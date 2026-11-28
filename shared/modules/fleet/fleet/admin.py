@@ -1,6 +1,7 @@
 """The lead's administration: ``python -m fleet.admin <command>``.
 
-Run by ``smoking-pi fleet init|token|nodes|revoke|ca`` (cli/lib/fleet.sh)
+Run by ``smoking-pi fleet init|token|nodes|label|revoke|delete-data|ca``
+(cli/lib/fleet.sh)
 inside the fleet-lead container (``compose exec``, or ``compose run`` when
 it is not running), because that is where the lead's volume and
 ``cryptography`` are. Not meant to be typed: the commands are the
@@ -27,8 +28,10 @@ import uuid
 from pathlib import Path
 
 from . import pki, protocol, settings
+from . import store as store_mod
+from .influx import InfluxError
 from .layout import LeadPaths, lead_paths
-from .lead import open_state, read_fleet
+from .lead import make_store, open_state, read_fleet
 from .registry import TOKEN_TTL_DEFAULT, TOKEN_TTL_MAX, Registry
 from .statefile import ABSENT, CORRUPT
 
@@ -182,53 +185,213 @@ def token(paths: LeadPaths, cfg: settings.Settings, ttl: int, name: str | None,
 # ---------------------------------------------------------------------------
 
 
-def node_view(node: dict, now: float) -> dict:
+def _report(text) -> dict | None:
     try:
-        last = json.loads(node["last_heartbeat"]) if node.get("last_heartbeat") else None
+        data = json.loads(text) if text else None
     except ValueError:
-        last = None
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def data_state(node: dict, row: dict | None, store_id: str | None) -> str:
+    """Where the node's data stands on this lead, one word (docs/fleet.md,
+    "Data: what the lead stores")."""
+    if row is None:
+        return "none"
+    if row.get("closed_at") is not None or node["state"] in ("revoked", "left"):
+        return "closed"
+    if store_id and node.get("reported_store_id") == store_id:
+        return "replicating"
+    if row.get("auth_id"):
+        return "token_sent"
+    return "pending"
+
+
+def node_view(node: dict, now: float, row: dict | None = None,
+              store_id: str | None = None) -> dict:
+    last = _report(node.get("last_heartbeat"))
     state = node["state"]
     stale = (state == "active" and node.get("last_seen") is not None
              and now - node["last_seen"] > 5 * protocol.HEARTBEAT_DEFAULT)
-    return {
+    replication = _report(node.get("replication"))
+    seed = _report(node.get("seed_report"))
+    view = {
         "node_id": node["node_id"], "node_name": node["node_name"],
+        "name_set_by": "operator" if node.get("name_by_operator") else "node",
         "site_id": node["site_id"], "site_name": node["site_name"],
+        "site_set_by": "operator" if node.get("site_by_operator") else "node",
         "state": state, "state_reason": node.get("state_reason"), "stale": stale,
+        "is_lead": False,
         "enrolled_at": _rfc(node["enrolled_at"]), "last_seen": _rfc(node.get("last_seen")),
         "version": node.get("version"), "edition": node.get("edition"),
         "cert_not_after": _rfc(node.get("cert_not_after")),
         "instance_id": node["instance_id"], "last_heartbeat": last,
+        "data": {
+            "location": "bucket" if row else None,
+            "state": data_state(node, row, store_id),
+            "bucket_name": row["bucket_name"] if row else None,
+            "bucket_id": row["bucket_id"] if row else None,
+            "token_issued_at": _rfc(row.get("token_issued_at")) if row else None,
+            "closed_at": _rfc(row.get("closed_at")) if row else None,
+        },
+        "replication": (dict(replication, reported_at=_rfc(node.get("replication_at")))
+                        if replication else None),
+        "seed": (dict(seed, reported_at=_rfc(node.get("seed_report_at"))) if seed else None),
+        "seed_requested": ({"since": _rfc(row["seed_since"]), "until": _rfc(row["seed_until"]),
+                            "sent_at": _rfc(row["seed_sent_at"]),
+                            "result": row.get("seed_result")}
+                           if row and row.get("seed_sent_at") else None),
     }
+    return view
+
+
+def lead_view(view: dict | None, cfg: settings.Settings, store: store_mod.Store) -> dict:
+    """The lead's own installation as a node (FLEET_LEAD_MODE=node): its
+    data is its local bucket, not a copy. Built from its registry row when
+    its agent joined this fleet, else from this host's settings."""
+    if view is None:
+        view = {
+            "node_id": cfg.node_id, "node_name": cfg.node_name, "name_set_by": "node",
+            "site_id": None, "site_name": cfg.site_name, "site_set_by": "node",
+            "state": "lead", "state_reason": None, "stale": False, "enrolled_at": None,
+            "last_seen": None, "version": None, "edition": "pro", "cert_not_after": None,
+            "instance_id": None, "last_heartbeat": None, "replication": None, "seed": None,
+            "seed_requested": None}
+    local = store.cfg.backend == "influxdb"
+    view = dict(view, is_lead=True, data={
+        "location": "local" if local else None,
+        "state": "local" if local else "none",
+        "bucket_name": store.cfg.local_bucket if local else None,
+        "bucket_id": store.local_bucket_id() if local else None,
+        "token_issued_at": None, "closed_at": None})
+    return view
+
+
+def nodes(paths: LeadPaths, cfg: settings.Settings,
+          store: store_mod.Store | None = None) -> list[dict]:
+    _fleet, ca, registry = _loaded(paths)
+    store = store or make_store(cfg, ca, registry)
+    now = time.time()
+    rows = registry.node_stores()
+    store_id = registry.store_id()
+    views = [node_view(n, now, rows.get(n["node_id"]), store_id) for n in registry.nodes()]
+    if store.lead_node_id:
+        mine = [v for v in views if v["node_id"] == store.lead_node_id]
+        others = [v for v in views if v["node_id"] != store.lead_node_id]
+        views = [lead_view(mine[0] if mine else None, cfg, store)] + others
+    return views
+
+
+_DATA_TEXT = {"local": "local bucket", "replicating": "replicating", "token_sent": "token sent",
+              "pending": "pending", "closed": "closed (kept)", "none": "-"}
 
 
 def nodes_text(views: list[dict], now: float) -> str:
     if not views:
         return "No nodes yet: smoking-pi fleet token prints a join string for one."
-    rows = [("NODE", "NAME", "SITE", "STATE", "LAST SEEN", "VERSION", "CERTIFICATE UNTIL")]
+    rows = [("NODE", "NAME", "SITE", "STATE", "LAST SEEN", "VERSION", "DATA",
+             "CERTIFICATE UNTIL")]
+    labeled = False
     for v in views:
         state = v["state"] + (" (silent)" if v["stale"] else "")
         last = v["last_seen"]
         seen = _ago(protocol.parse_time(last).timestamp(), now) if last else "never"
-        rows.append((v["node_id"][:8], v["node_name"], v["site_name"], state, seen,
-                     v["version"] or "?", (v["cert_not_after"] or "-")[:10]))
+        name = v["node_name"] + (" *" if v.get("name_set_by") == "operator" else "")
+        site = v["site_name"] + (" *" if v.get("site_set_by") == "operator" else "")
+        labeled = labeled or name.endswith(" *") or site.endswith(" *")
+        if v.get("is_lead"):
+            name += " (this lead)"
+        data = _DATA_TEXT.get((v.get("data") or {}).get("state") or "none", "-")
+        rows.append((v["node_id"][:8], name, site, state, seen, v["version"] or "?", data,
+                     (v["cert_not_after"] or "-")[:10]))
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
-    return "\n".join("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows)
+    text = "\n".join("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows)
+    if labeled:
+        text += "\n* set on this lead (smoking-pi fleet label), whatever the node calls itself"
+    return text
 
 
-def revoke(paths: LeadPaths, ref: str) -> str:
-    _fleet, _ca, registry = _loaded(paths)
+def _one(registry, ref: str) -> dict:
     found = registry.find(ref)
     if not found:
         raise Refusal(f"No node matches '{ref}' (its id, 8 or more of its first characters, "
                       "or its exact name: smoking-pi fleet nodes).")
     if len(found) > 1:
         raise Refusal(f"'{ref}' matches {len(found)} nodes; use more of the id.")
-    node = found[0]
+    return found[0]
+
+
+def revoke(paths: LeadPaths, ref: str, cfg: settings.Settings | None = None) -> str:
+    _fleet, ca, registry = _loaded(paths)
+    node = _one(registry, ref)
+    store = make_store(cfg or settings.load(), ca, registry)
     if node["state"] == "revoked":
+        store.close(node["node_id"])  # a token a failed earlier attempt left
         return f"Node {node['node_id']} ({node['node_name']}) was already revoked."
     registry.set_state(node["node_id"], "revoked", "operator")
-    return (f"Revoked node {node['node_id']} ({node['node_name']}). Its next heartbeat is "
-            "told to stop; only a new join string brings it back.")
+    store.close(node["node_id"])
+    pending = registry.token_deletions()
+    tail = ("" if not pending else " Its write token is deleted once InfluxDB answers "
+            "(the lead retries every minute); its writes are refused meanwhile.")
+    return (f"Revoked node {node['node_id']} ({node['node_name']}). Its writes to the store "
+            "are refused from now on and its next heartbeat is told to stop; only a new "
+            "join string brings it back. Its data stays on this lead (smoking-pi fleet "
+            "delete-data removes it)." + tail)
+
+
+def label(paths: LeadPaths, ref: str, name: str | None, site: str | None,
+          reset: bool) -> str:
+    for flag, value in (("--name", name), ("--site", site)):
+        if value is not None and not protocol.valid_name(value):
+            raise Refusal(f"{flag}: 1 to 64 letters, digits, spaces and . _ - ' ( )")
+    if name is None and site is None and not reset:
+        raise Refusal("Say what to set: --name NAME, --site SITE, or --reset.")
+    _fleet, _ca, registry = _loaded(paths)
+    node = _one(registry, ref)
+    row = registry.set_labels(node["node_id"], name, site, reset)
+    parts = []
+    if reset:
+        parts.append("the node's own name and site from its next heartbeat")
+    if name is not None:
+        parts.append(f"name '{row['node_name']}'")
+    if site is not None:
+        parts.append(f"site '{row['site_name']}'")
+    return (f"Node {node['node_id']}: " + ", ".join(parts)
+            + (". Set on this lead, they win over what the node proposes."
+               if name is not None or site is not None else "."))
+
+
+def delete_data(paths: LeadPaths, cfg: settings.Settings, ref: str,
+                confirm: str | None) -> dict:
+    """Without ``confirm``: what would be deleted (nothing is). With
+    ``confirm`` equal to the node's id: its bucket is deleted."""
+    _fleet, ca, registry = _loaded(paths)
+    node = _one(registry, ref)
+    if node["state"] == "active":
+        raise Refusal(f"Node {node['node_id']} ({node['node_name']}) is active: its data "
+                      "keeps arriving. Revoke it first (smoking-pi fleet revoke), or keep "
+                      "its data.")
+    row = registry.node_store(node["node_id"])
+    if row is None:
+        raise Refusal(f"Node {node['node_id']} ({node['node_name']}) has no data on this "
+                      "lead's store.")
+    about = {"node_id": node["node_id"], "node_name": node["node_name"],
+             "bucket_name": row["bucket_name"], "bucket_id": row["bucket_id"],
+             "deleted": False}
+    if confirm is None:
+        return about
+    if confirm != node["node_id"]:
+        raise Refusal("The confirmation is not this node's id; nothing was deleted.")
+    store = make_store(cfg, ca, registry)
+    if not store.ready():
+        raise Refusal("This lead's InfluxDB does not answer (" + store.detail
+                      + "); nothing was deleted.")
+    try:
+        store.delete_data(node["node_id"])
+    except InfluxError:
+        raise Refusal("InfluxDB refused to delete the bucket; nothing was forgotten, try "
+                      "again.") from None
+    return dict(about, deleted=True)
 
 
 # ---------------------------------------------------------------------------
@@ -303,6 +466,14 @@ def _parser() -> argparse.ArgumentParser:
     n.add_argument("--json", action="store_true")
     r = sub.add_parser("revoke")
     r.add_argument("node")
+    lb = sub.add_parser("label")
+    lb.add_argument("node")
+    lb.add_argument("--name")
+    lb.add_argument("--site")
+    lb.add_argument("--reset", action="store_true")
+    dd = sub.add_parser("delete-data")
+    dd.add_argument("node")
+    dd.add_argument("--confirm")
     c = sub.add_parser("ca")
     c.add_argument("action", choices=("status", "export-root-key", "remove-root-key",
                                       "restore-root-key"))
@@ -327,12 +498,14 @@ def main(argv: list[str] | None = None) -> int:
             _err(json.dumps(about))
             print(join)
         elif args.command == "nodes":
-            _fleet, _ca, registry = _loaded(paths)
-            now = time.time()
-            views = [node_view(n, now) for n in registry.nodes()]
-            print(json.dumps(views, indent=1) if args.json else nodes_text(views, now))
+            views = nodes(paths, cfg)
+            print(json.dumps(views, indent=1) if args.json else nodes_text(views, time.time()))
         elif args.command == "revoke":
-            print(revoke(paths, args.node))
+            print(revoke(paths, args.node, cfg))
+        elif args.command == "label":
+            print(label(paths, args.node, args.name, args.site, args.reset))
+        elif args.command == "delete-data":
+            print(json.dumps(delete_data(paths, cfg, args.node, args.confirm)))
         elif args.action == "status":
             print(json.dumps(ca_status(paths), indent=1))
         elif args.action == "export-root-key":

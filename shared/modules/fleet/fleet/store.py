@@ -1,0 +1,462 @@
+"""The lead's store: where the nodes' measurements land (docs/fleet.md,
+"Data: what the lead stores").
+
+Each node replicates its InfluxDB into its own bucket on the lead's
+InfluxDB, ``node-<node_id>``, with a write token scoped to that bucket
+alone. Nothing is tagged: the bucket is the attribution. The node's
+InfluxDB never talks to the lead's directly: its fleet agent forwards each
+replication write over mutual TLS to the lead's one HTTPS port
+(:data:`fleet.protocol.STORE_WRITE_PATH`), and the lead's service passes it
+on, unchanged, to its own InfluxDB, which is never published
+(:meth:`fleet.service.LeadService.store_write`). So the certificate that
+heartbeats is also what writes, and revoking a node closes both at once.
+
+The token: InfluxDB 2.9 shows a token only in the answer that creates it.
+The lead creates one per node, hands it over once (in ``EnrollResponse.store``
+or a ``repoint_store`` directive) and keeps only its InfluxDB authorization
+id, to delete it later. A node that reports no store, or another one,
+gets a fresh token (the old one is deleted), at most once per
+:data:`REISSUE_SECONDS`, and only when it says it can replicate
+(``capabilities`` holds ``replication``). Revoke and leave delete the token;
+the bucket and its data stay until ``smoking-pi fleet delete-data``.
+
+A lead that also measures (FLEET_LEAD_MODE=node) is a node of its own fleet
+whose data is its local bucket: it gets no ``node-`` bucket and no token,
+and `fleet nodes` shows the local bucket as its data.
+
+States (``Store.state``): ``off`` (TSDB_TYPE=clickhouse: Fleet's data plane
+is InfluxDB replication, so this lead has no store and says so),
+``unconfigured`` (no InfluxDB token or URL), ``unreachable`` (InfluxDB did
+not answer, or refused the token, the last time it was asked) and ``ready``.
+Every state but ``ready`` answers ``store: null`` at enrollment and sends no
+store directive; nothing else changes, and a later heartbeat catches up.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from . import protocol
+from .influx import (Influx, InfluxError, InfluxUnreachable, connector, http_sender,
+                     split_url)
+from .protocol import Secret
+from .registry import Registry
+
+log = logging.getLogger("fleet.store")
+
+STATES = ("off", "unconfigured", "unreachable", "ready")
+
+DEFAULT_INFLUX_URL = "http://influxdb:8086"
+DEFAULT_RETENTION_DAYS = 365
+DEFAULT_QUEUE_MB = 256
+DEFAULT_SEED_DAYS = 30
+
+#: A node that does not report this store gets a new token at most this
+#: often (it may be applying the last one; a lost one is replaced).
+REISSUE_SECONDS = 15 * 60
+
+#: The history seed's rate limit, bytes per second (60 days of a node at
+#: the real 300 s step are about 0.3-0.4 GiB: under two hours).
+SEED_BYTES_PER_SECOND = 64 * 1024
+
+#: A re-joining node's seed starts this long before it left (points that
+#: overlap overwrite, never duplicate).
+SEED_OVERLAP_SECONDS = 3600
+
+#: How often a store that is not ready asks InfluxDB again.
+RETRY_SECONDS = 60
+
+
+def bucket_name(node_id: str) -> str:
+    return f"node-{node_id}"
+
+
+def _int_setting(env, name: str, default: int, low: int, high: int,
+                 problems: list[str]) -> int:
+    text = (env.get(name) or "").strip()
+    if not text:
+        return default
+    try:
+        value = int(text)
+    except ValueError:
+        problems.append(f"{name}: a whole number")
+        return default
+    if not low <= value <= high:
+        problems.append(f"{name}: from {low} to {high}")
+        return default
+    return value
+
+
+@dataclass(frozen=True)
+class StoreConfig:
+    backend: str
+    url: str
+    token: Secret | None
+    org: str
+    local_bucket: str
+    retention_days: int
+    queue_bytes: int
+    seed_days: int
+    problems: tuple[str, ...] = field(default=())
+
+    @property
+    def retention_seconds(self) -> int:
+        return self.retention_days * 86400
+
+
+def load_config(env: dict[str, str] | None = None) -> StoreConfig:
+    """The store's settings: the stack's own InfluxDB ones (TSDB_TYPE,
+    INFLUX_URL, INFLUX_TOKEN, INFLUX_ORG, INFLUX_BUCKET) and the
+    FLEET_STORE_* ones. Problems name a setting, never its value."""
+    env = os.environ if env is None else env
+    problems: list[str] = []
+    backend = (env.get("TSDB_TYPE") or "").strip().lower() or "influxdb"
+    url = (env.get("INFLUX_URL") or "").strip() or DEFAULT_INFLUX_URL
+    try:
+        split_url(url)
+    except ValueError:
+        problems.append("INFLUX_URL: an http(s) base URL")
+        url = ""
+    token_text = (env.get("INFLUX_TOKEN") or "").strip()
+    token = Secret(token_text) if token_text else None
+    org = (env.get("INFLUX_ORG") or "").strip() or "smokeping"
+    local_bucket = (env.get("INFLUX_BUCKET") or "").strip() or "smokeping"
+    retention = _int_setting(env, "FLEET_STORE_RETENTION_DAYS", DEFAULT_RETENTION_DAYS,
+                             0, 36500, problems)
+    queue_mb = _int_setting(env, "FLEET_STORE_QUEUE_MB", DEFAULT_QUEUE_MB, 16, 1 << 20,
+                            problems)
+    seed_days = _int_setting(env, "FLEET_STORE_SEED_DAYS", DEFAULT_SEED_DAYS, 0, 36500,
+                             problems)
+    return StoreConfig(backend, url, token, org, local_bucket, retention, queue_mb << 20,
+                       seed_days, tuple(problems))
+
+
+def store_url(lead_url: str) -> str:
+    """The store's base URL for a node: the lead's own URL plus the store
+    prefix. The node appends InfluxDB's write path to it."""
+    return lead_url.rstrip("/") + protocol.STORE_PATH
+
+
+class Store:
+    """The store of one serving lead (or of one admin command)."""
+
+    def __init__(self, cfg: StoreConfig, registry: Registry, *, root_pem: str = "",
+                 url: str = "", lead_node_id: str | None = None,
+                 influx: Influx | None = None, connect: Callable | None = None,
+                 clock: Callable[[], float] = time.time):
+        self.cfg = cfg
+        self.registry = registry
+        self.root_pem = root_pem
+        self.url = url
+        self.lead_node_id = lead_node_id or None
+        self.clock = clock
+        self._org_id: str | None = None
+        self._store_id: str | None = None
+        self._lock = threading.Lock()
+        self._checked_at = 0.0
+        if cfg.backend != "influxdb":
+            self.state, self.detail = "off", (
+                "this lead's time-series backend is ClickHouse; Fleet's data plane is "
+                "InfluxDB replication, so it has no store (nodes still enroll and heartbeat)")
+        elif cfg.token is None or not cfg.url:
+            self.state, self.detail = "unconfigured", (
+                "INFLUX_TOKEN or INFLUX_URL is not set for the fleet-lead service")
+        else:
+            self.state, self.detail = "unreachable", "InfluxDB not asked yet"
+        configured = self.state != "off" and self.state != "unconfigured"
+        self.influx = influx if influx is not None else (
+            Influx(http_sender(cfg.url, cfg.token)) if configured else None)
+        self.connect = connect if connect is not None else (
+            connector(cfg.url) if configured else None)
+
+    # -- state --------------------------------------------------------------
+
+    @property
+    def configured(self) -> bool:
+        return self.state in ("unreachable", "ready")
+
+    def is_lead_self(self, node_id: str) -> bool:
+        return self.lead_node_id is not None and node_id == self.lead_node_id
+
+    def ready(self) -> bool:
+        """Whether the store can be used now (asks InfluxDB again when it
+        is due; never more often than RETRY_SECONDS, so a heartbeat does
+        not wait on an InfluxDB that is down)."""
+        return self.check() == "ready"
+
+    def store_id(self) -> str:
+        if self._store_id is None:
+            self._store_id = self.registry.store_id()
+        return self._store_id
+
+    def _failed(self, err: InfluxError) -> None:
+        self._org_id = None
+        self._checked_at = self.clock()
+        self.state = "unreachable"
+        # Literal sentences, chosen by the exception's type (never built
+        # from the exception or what InfluxDB answered).
+        self.detail = ("InfluxDB did not answer" if isinstance(err, InfluxUnreachable)
+                       else "InfluxDB refused the lead's request; is INFLUX_TOKEN this "
+                       "InfluxDB's operator token, and INFLUX_ORG its organization?")
+
+    def org_id(self) -> str:
+        """The lead's InfluxDB organization id (cached once found)."""
+        if not self.configured:
+            raise InfluxUnreachable()
+        if self._org_id is not None:
+            return self._org_id
+        try:
+            org = self.influx.org_id(self.cfg.org)
+        except InfluxError as err:
+            self._failed(err)
+            raise
+        self._org_id = org
+        self.state, self.detail = "ready", "InfluxDB answers"
+        return org
+
+    def check(self, force: bool = False) -> str:
+        """Ask InfluxDB again when not ready (at most every RETRY_SECONDS
+        unless ``force``); the state."""
+        if self.state == "unreachable" and self._org_id is None and (
+                force or self.clock() - self._checked_at >= RETRY_SECONDS):
+            self._checked_at = self.clock()
+            try:
+                self.org_id()
+            except InfluxError:
+                pass
+        return self.state
+
+    def facts(self) -> dict:
+        """What `fleet status` shows about the store (never a secret)."""
+        return {"state": self.state, "detail": self.detail,
+                "retention_days": self.cfg.retention_days,
+                "queue_mb": self.cfg.queue_bytes >> 20, "seed_days": self.cfg.seed_days,
+                "url": self.url or None}
+
+    # -- buckets and tokens --------------------------------------------------
+
+    def ensure_bucket(self, node_id: str) -> dict:
+        """The node's store row, its bucket created when missing. Decides
+        the history seed: everything within FLEET_STORE_SEED_DAYS for a new
+        bucket, the gap since it left for a node that joins again (its
+        bucket kept its data)."""
+        org = self.org_id()
+        row = self.registry.node_store(node_id)
+        now = int(self.clock())
+        horizon = now - self.cfg.seed_days * 86400
+        try:
+            bucket, created = self.influx.ensure_bucket(org, bucket_name(node_id),
+                                                        self.cfg.retention_seconds)
+        except InfluxError as err:
+            self._failed(err)
+            raise
+        if row is None or created or row["bucket_id"] != bucket.id:
+            if created:
+                log.info("created bucket %s for node %s (retention %s)", bucket.name,
+                         node_id, f"{self.cfg.retention_days} days"
+                         if self.cfg.retention_days else "forever")
+            fields: dict[str, Any] = dict(bucket_id=bucket.id, bucket_name=bucket.name,
+                                          org_id=org, created_at=now, closed_at=None)
+            if created or row is None:
+                fields.update(seed_wanted=int(self.cfg.seed_days > 0), seed_since=horizon,
+                              seed_until=None, seed_directive=None, seed_sent_at=None,
+                              seed_result=None)
+            self.registry.update_store(node_id, **fields)
+        elif row["closed_at"] is not None:
+            # Joining again: the bucket kept what came before; seed the gap.
+            self.registry.update_store(
+                node_id, closed_at=None, seed_wanted=int(self.cfg.seed_days > 0),
+                seed_since=max(horizon, int(row["closed_at"]) - SEED_OVERLAP_SECONDS),
+                seed_until=None, seed_directive=None, seed_sent_at=None, seed_result=None)
+        return self.registry.node_store(node_id)
+
+    def issue(self, node_id: str, via: str,
+              directive: str | None = None) -> protocol.StoreDescriptor | None:
+        """A new write token for the node's bucket, recorded as its current
+        one (the previous one is deleted), and the descriptor carrying it.
+        None when the node was revoked meanwhile (the token just made is
+        deleted again). Raises InfluxError when InfluxDB fails."""
+        with self._lock:
+            row = self.ensure_bucket(node_id)
+            try:
+                auth_id, token = self.influx.create_write_token(
+                    row["org_id"], row["bucket_id"],
+                    f"smoking-pi fleet: node {node_id} writes {row['bucket_name']}")
+            except InfluxError as err:
+                self._failed(err)
+                raise
+            if not self.registry.set_token(node_id, auth_id, via, directive):
+                self._delete_token(auth_id)
+                return None
+            log.info("issued a write token for node %s (bucket %s, via %s)", node_id,
+                     row["bucket_name"], via)
+        self.flush_deletions()
+        return protocol.StoreDescriptor(
+            store_id=self.store_id(), url=self.url, org_id=row["org_id"],
+            bucket_id=row["bucket_id"], bucket_name=row["bucket_name"], write_token=token,
+            ca_pem=self.root_pem, max_queue_bytes=self.cfg.queue_bytes)
+
+    def for_enroll(self, node_id: str) -> protocol.StoreDescriptor | None:
+        """``EnrollResponse.store``: None for the lead itself, without a
+        ready store, or when InfluxDB fails now (the node is enrolled all
+        the same; a heartbeat brings the store later)."""
+        if self.is_lead_self(node_id) or not self.ready():
+            return None
+        try:
+            return self.issue(node_id, "enroll")
+        except InfluxError as err:
+            log.warning("node %s enrolled without a store: InfluxDB failed (%s); a later "
+                        "heartbeat brings it", node_id, type(err).__name__)
+            return None
+
+    # -- heartbeats ----------------------------------------------------------
+
+    def on_heartbeat(self, node_id: str, req: protocol.HeartbeatRequest,
+                     new_id: Callable[[], str]) -> list:
+        """The store directives for this heartbeat (already recorded): a
+        ``repoint_store`` with a fresh token when the node does not report
+        this store, and a ``start_seed`` once it does. Never raises for
+        InfluxDB: a failed round sends nothing and the next one retries."""
+        if self.is_lead_self(node_id) or not self.ready():
+            return []
+        store_id = self.store_id()
+        row = self.registry.node_store(node_id)
+        if row is not None:
+            self._results(node_id, row, req.directive_results)
+            row = self.registry.node_store(node_id)
+        now = int(self.clock())
+        try:
+            if row is None:
+                # Enrolled before this lead had a store (or InfluxDB failed
+                # then): the bucket now; the token below.
+                row = self.ensure_bucket(node_id)
+            if req.store_id != store_id:
+                capable = "replication" in req.inventory.capabilities
+                due = (row["token_issued_at"] is None
+                       or now - int(row["token_issued_at"]) >= REISSUE_SECONDS)
+                if capable and due:
+                    directive = new_id()
+                    store = self.issue(node_id, "repoint", directive)
+                    return [] if store is None else [
+                        protocol.RepointStore(id=directive, store=store)]
+                return []
+        except InfluxError as err:
+            log.warning("store for node %s not ready: InfluxDB failed (%s); retried at its "
+                        "next heartbeat", node_id, type(err).__name__)
+            return []
+        return self._seed(node_id, row, now, new_id)
+
+    def _results(self, node_id: str, row: dict, results) -> None:
+        for r in results or ():
+            if row.get("repoint_directive") and r.id == row["repoint_directive"]:
+                self.registry.update_store(node_id, repoint_result=r.status)
+            if row.get("seed_directive") and r.id == row["seed_directive"]:
+                self.registry.update_store(node_id, seed_result=r.status)
+
+    def _seed(self, node_id: str, row: dict, now: int, new_id) -> list:
+        """The node replicates here: ask once for the history before that."""
+        if not row["seed_wanted"] or row["seed_sent_at"] is not None:
+            return []
+        since = int(row["seed_since"] or now - self.cfg.seed_days * 86400)
+        if since >= now:
+            self.registry.update_store(node_id, seed_wanted=0)
+            return []
+        directive = new_id()
+        seed = protocol.StartSeed(id=directive, since=_rfc(since), until=_rfc(now),
+                                  max_bytes_per_second=SEED_BYTES_PER_SECOND)
+        self.registry.update_store(node_id, seed_until=now, seed_directive=directive,
+                                   seed_sent_at=now, seed_result=None)
+        log.info("asked node %s to seed its history from %s to %s", node_id, seed.since,
+                 seed.until)
+        return [seed]
+
+    # -- closing -------------------------------------------------------------
+
+    def close(self, node_id: str) -> None:
+        """Revoke or leave: the node's token is deleted (now, or by the
+        serving lead's housekeeping once InfluxDB answers). Its bucket and
+        data stay. The data plane is already closed by then: the store
+        route refuses a revoked or left node's certificate."""
+        if self.registry.close_store(node_id):
+            log.info("closed node %s's write token (its data stays)", node_id)
+        self.flush_deletions()
+
+    def _delete_token(self, auth_id: str) -> bool:
+        try:
+            self.influx.delete_token(auth_id)
+        except InfluxError as err:
+            self._failed(err)
+            return False
+        return True
+
+    def flush_deletions(self) -> int:
+        """Delete the tokens waiting for it; how many are left."""
+        pending = self.registry.token_deletions()
+        if not pending or not self.configured:
+            return len(pending)
+        left = 0
+        for auth_id in pending:
+            if self._delete_token(auth_id):
+                self.registry.token_deleted(auth_id)
+            else:
+                left += 1
+        if left:
+            log.warning("%d write token(s) of revoked, departed or re-issued nodes could "
+                        "not be deleted yet; retried every minute", left)
+        return left
+
+    def apply_retention(self) -> int:
+        """FLEET_STORE_RETENTION_DAYS on every node bucket (a change takes
+        effect when the lead restarts, which a setting change does). The
+        number of buckets changed."""
+        changed = 0
+        for node_id, row in self.registry.node_stores().items():
+            try:
+                bucket = self.influx.find_bucket(self.org_id(), row["bucket_name"])
+                if bucket is not None and bucket.retention_seconds != self.cfg.retention_seconds:
+                    self.influx.set_retention(bucket.id, self.cfg.retention_seconds)
+                    changed += 1
+            except InfluxError as err:
+                self._failed(err)
+                break
+        if changed:
+            log.info("retention of %d node bucket(s) set to %s", changed,
+                     f"{self.cfg.retention_days} days" if self.cfg.retention_days
+                     else "forever")
+        return changed
+
+    def delete_data(self, node_id: str) -> bool:
+        """Delete the node's bucket and everything in it, and forget it.
+        True when a bucket was deleted now."""
+        row = self.registry.node_store(node_id)
+        if row is None:
+            return False
+        self.close(node_id)
+        try:
+            deleted = self.influx.delete_bucket(row["bucket_id"])
+        except InfluxError as err:
+            self._failed(err)
+            raise
+        self.registry.forget_store(node_id)
+        log.info("deleted bucket %s of node %s", row["bucket_name"], node_id)
+        return deleted
+
+    def local_bucket_id(self) -> str | None:
+        """The id of this host's own bucket (INFLUX_BUCKET), for the lead's
+        own row in `fleet nodes`; None when InfluxDB does not say."""
+        if not self.configured:
+            return None
+        try:
+            bucket = self.influx.find_bucket(self.org_id(), self.cfg.local_bucket)
+        except InfluxError:
+            return None
+        return bucket.id if bucket else None
+
+
+def _rfc(ts: int) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))

@@ -213,3 +213,30 @@ def test_the_transport_refuses_a_chain_from_another_fleet(fleet, tmp_path):
     with pytest.raises(TransportError):
         stranger.request("POST", LEAD_URL + "/fleet/heartbeat", b"{}",
                          type("T", (), {"root": None, "chain": npaths.chain, "key": None})())
+
+
+def test_a_lead_with_a_store_hands_the_joining_node_its_bucket_and_token(fleet):
+    """Enrollment now carries a store (PR D1). The agent of this release
+    keeps it without applying it (the node side is PR D2): the token lands
+    in store-token (0600) only, and revoking the node deletes it on the
+    lead's InfluxDB while the bucket and its data stay."""
+    from fakeinflux import FakeInflux
+    from leadkit import attach_store
+
+    clock, lead_paths, service, transport, npaths = fleet
+    fake = FakeInflux()
+    attach_store(service, fake, clock=clock)
+    result = join.enroll(join_string(service), node_cfg(), npaths, transport)
+    assert result["store_received"] is True
+    (token,) = fake.tokens()
+    assert npaths.store_token.read_text() == token
+    assert (npaths.store_token.stat().st_mode & 0o777) == 0o600
+    enrollment = json.loads(npaths.enrollment.read_text())
+    assert enrollment["store"]["bucket_name"] == f"node-{NODE}"
+    assert token not in npaths.enrollment.read_text()
+    assert token.encode() not in lead_paths.registry.read_bytes()
+
+    admin.revoke(lead_paths, NODE)
+    service.store.flush_deletions()
+    assert fake.auths == {}
+    assert f"node-{NODE}" in {b["name"] for b in fake.buckets.values()}

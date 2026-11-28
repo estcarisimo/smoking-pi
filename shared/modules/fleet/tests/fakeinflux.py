@@ -1,0 +1,174 @@
+"""A fake InfluxDB 2 for the lead's store: the management API the store
+calls (fleet/influx.py ``send``) and the write endpoint the store route
+streams to (``connect``). No socket. It enforces what the Fleet spike
+measured on InfluxDB 2.9 (3a): a write token writes its one bucket (204),
+another bucket is 403, an unknown or deleted token 401, a missing bucket
+404; a second bucket with the same name is 422."""
+
+from __future__ import annotations
+
+import gzip
+import itertools
+import json
+import secrets
+from urllib.parse import parse_qs, urlsplit
+
+from fleet.influx import Answer
+
+ORG = "smokeping"
+ORG_ID = "0123456789abcdef"
+ADMIN_TOKEN = "ADMIN-TOKEN-SENTINEL-1234567890"
+
+
+class FakeInflux:
+    def __init__(self):
+        self._ids = itertools.count(0x1000)
+        self.buckets: dict[str, dict] = {"aaaaaaaaaaaaaaaa": {"name": "smokeping",
+                                                             "retention": 0}}
+        self.auths: dict[str, dict] = {}
+        self.down = False
+        self.calls: list[tuple[str, str]] = []
+        self.writes: list[dict] = []
+        # Set to answer every write with this (status, headers, body).
+        self.write_answer: tuple[int, dict, bytes] | None = None
+        # Called before a bucket POST is answered (to stage a race).
+        self.before_bucket_create = None
+        self.connections: list["FakeConn"] = []
+
+    def new_id(self) -> str:
+        return format(next(self._ids), "016x")
+
+    def tokens(self) -> set[str]:
+        return {a["token"] for a in self.auths.values()}
+
+    def bucket_named(self, name: str) -> tuple[str, dict] | None:
+        for bid, b in self.buckets.items():
+            if b["name"] == name:
+                return bid, b
+        return None
+
+    # -- management ------------------------------------------------------------
+
+    def send(self, method: str, path: str, body: dict | None) -> Answer:
+        from fleet.influx import InfluxUnreachable
+
+        if self.down:
+            raise InfluxUnreachable()
+        self.calls.append((method, path))
+        url = urlsplit(path)
+        q = {k: v[0] for k, v in parse_qs(url.query).items()}
+        if method == "GET" and url.path == "/api/v2/orgs":
+            orgs = [{"id": ORG_ID, "name": ORG}] if q.get("org") == ORG else []
+            return Answer(200 if orgs else 404, json.dumps({"orgs": orgs}).encode())
+        if method == "GET" and url.path == "/api/v2/buckets":
+            found = self.bucket_named(q.get("name", ""))
+            items = [] if found is None else [{
+                "id": found[0], "name": found[1]["name"], "orgID": ORG_ID,
+                "retentionRules": ([{"type": "expire", "everySeconds": found[1]["retention"]}]
+                                   if found[1]["retention"] else [])}]
+            return Answer(200, json.dumps({"buckets": items}).encode())
+        if method == "POST" and url.path == "/api/v2/buckets":
+            if self.before_bucket_create:
+                hook, self.before_bucket_create = self.before_bucket_create, None
+                hook(self, body)
+            if self.bucket_named(body["name"]):
+                return Answer(422, b'{"code":"conflict","message":"bucket exists"}')
+            rules = body.get("retentionRules") or []
+            bid = self.new_id()
+            self.buckets[bid] = {"name": body["name"],
+                                 "retention": rules[0]["everySeconds"] if rules else 0}
+            return Answer(201, json.dumps({"id": bid, "name": body["name"]}).encode())
+        if method == "PATCH" and url.path.startswith("/api/v2/buckets/"):
+            bid = url.path.rsplit("/", 1)[1]
+            if bid not in self.buckets:
+                return Answer(404, b"{}")
+            rules = body.get("retentionRules") or []
+            self.buckets[bid]["retention"] = rules[0]["everySeconds"] if rules else 0
+            return Answer(200, b"{}")
+        if method == "DELETE" and url.path.startswith("/api/v2/buckets/"):
+            bid = url.path.rsplit("/", 1)[1]
+            return Answer(204 if self.buckets.pop(bid, None) else 404, b"")
+        if method == "POST" and url.path == "/api/v2/authorizations":
+            perms = body["permissions"]
+            assert perms == [{"action": "write", "resource": {
+                "type": "buckets", "id": perms[0]["resource"]["id"], "orgID": ORG_ID}}]
+            aid = self.new_id()
+            token = "wt_" + secrets.token_urlsafe(30)
+            self.auths[aid] = {"token": token, "bucket": perms[0]["resource"]["id"],
+                               "description": body["description"]}
+            # 2.9: the token is in this answer, and nowhere else afterwards.
+            return Answer(201, json.dumps({"id": aid, "token": token}).encode())
+        if method == "DELETE" and url.path.startswith("/api/v2/authorizations/"):
+            aid = url.path.rsplit("/", 1)[1]
+            return Answer(204 if self.auths.pop(aid, None) else 404, b"")
+        return Answer(404, b"{}")
+
+    # -- writes ------------------------------------------------------------------
+
+    def connect(self) -> "FakeConn":
+        conn = FakeConn(self)
+        self.connections.append(conn)
+        return conn
+
+    def answer_write(self, target: str, headers: dict, body: bytes):
+        q = {k: v[0] for k, v in parse_qs(urlsplit(target).query).items()}
+        self.writes.append({"target": target, "headers": dict(headers), "body": body,
+                            "query": q})
+        if self.write_answer is not None:
+            return self.write_answer
+        auth = headers.get("Authorization", "")
+        holder = next((a for a in self.auths.values() if "Token " + a["token"] == auth), None)
+        if holder is None:
+            return 401, {"Content-Type": "application/json"}, b'{"code":"unauthorized"}'
+        if q.get("bucket") not in self.buckets:
+            return 404, {"Content-Type": "application/json"}, b'{"code":"not found"}'
+        if holder["bucket"] != q.get("bucket") or q.get("org") != ORG_ID:
+            return 403, {"Content-Type": "application/json"}, b'{"code":"forbidden"}'
+        if headers.get("Content-Encoding") == "gzip":
+            gzip.decompress(body)  # a broken gzip would be a 400 in InfluxDB
+        return 204, {}, b""
+
+
+class FakeResponse:
+    def __init__(self, status: int, headers: dict, body: bytes):
+        self.status = status
+        self._headers = {k.lower(): v for k, v in headers.items()}
+        self._body = body
+
+    def getheader(self, name: str, default=None):
+        return self._headers.get(name.lower(), default)
+
+    def read(self, n: int = -1) -> bytes:
+        return self._body if n < 0 else self._body[:n]
+
+
+class FakeConn:
+    def __init__(self, influx: FakeInflux):
+        self.influx = influx
+        self.target = None
+        self.headers: dict[str, str] = {}
+        self.body = b""
+        self.closed = False
+        self.answered = False
+
+    def putrequest(self, method, target, skip_accept_encoding=False):
+        assert method == "POST" and skip_accept_encoding
+        self.target = target
+
+    def putheader(self, name, value):
+        self.headers[name] = value
+
+    def endheaders(self):
+        if self.influx.down:
+            raise ConnectionRefusedError()
+
+    def send(self, data: bytes):
+        self.body += data
+
+    def getresponse(self):
+        self.answered = True
+        assert int(self.headers["Content-Length"]) == len(self.body)
+        return FakeResponse(*self.influx.answer_write(self.target, self.headers, self.body))
+
+    def close(self):
+        self.closed = True

@@ -5100,7 +5100,7 @@ assert d["fleet_id"] == "0b1e2f3a-0000-4000-8000-000000000001", d
 @test "fleet: Pro only, every subcommand known, help reads nothing" {
     run "$CLI" fleet promote
     [ "$status" -eq 2 ]
-    [[ "$output" == *"unknown fleet command: promote (one of: status, join, leave, init, token, nodes, revoke, ca)"* ]]
+    [[ "$output" == *"unknown fleet command: promote (one of: status, join, leave, init, token, nodes, label, revoke, delete-data, ca)"* ]]
     run "$CLI" fleet
     [ "$status" -eq 0 ]
     [[ "$output" == *"fleet status [--json]"* ]]
@@ -5332,6 +5332,47 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     compose_calls | grep -q 'fleet.admin revoke Kitchen Pi'
 }
 
+@test "fleet label passes names on to the lead, and needs something to set" {
+    run "$CLI" fleet label
+    [ "$status" -eq 2 ]
+    run "$CLI" fleet label "Kitchen Pi"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"fleet label NODE [--name NAME] [--site SITE] [--reset]"* ]]
+    run "$CLI" fleet label "Kitchen Pi" --name
+    [ "$status" -eq 2 ]
+    if grep -q 'fleet.admin label' "$DOCKER_LOG"; then false; fi
+    export STUB_FLEET_ADMIN_OUT="Node 6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b: name 'Cocina'.\n"
+    run "$CLI" fleet label "Kitchen Pi" --name Cocina --site 'Casa de Ana'
+    [ "$status" -eq 0 ]
+    compose_calls | grep -q 'fleet.admin label Kitchen Pi --name Cocina --site Casa de Ana'
+    run "$CLI" fleet label 6f1c2a3b --reset
+    [ "$status" -eq 0 ]
+    compose_calls | grep -q 'fleet.admin label 6f1c2a3b --reset'
+}
+
+@test "fleet delete-data asks for the node's name, and deletes by id only then" {
+    export STUB_FLEET_ADMIN_OUT='{"node_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "node_name": "Kitchen Pi", "bucket_name": "node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "bucket_id": "0123456789abcdef", "deleted": false}\n'
+    run "$CLI" fleet delete-data
+    [ "$status" -eq 2 ]
+    # Not on a terminal and no --yes: told what would go, nothing deleted.
+    run bash -c "'$CLI' fleet delete-data 'Kitchen Pi' < /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"bucket node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b"* ]]
+    [[ "$output" == *"--yes"* ]]
+    if grep -q -- '--confirm' "$DOCKER_LOG"; then false; fi
+    run "$CLI" fleet delete-data 'Kitchen Pi' --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Deleted bucket node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b"* ]]
+    compose_calls | grep -q 'fleet.admin delete-data 6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b --confirm 6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b'
+    # The lead refuses (an active node): nothing more is asked.
+    : > "$DOCKER_LOG"
+    export STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_OUT='' STUB_FLEET_ADMIN_ERR='Node x is active: revoke it first.\n'
+    run "$CLI" fleet delete-data 'Kitchen Pi' --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"revoke it first"* ]]
+    if grep -q -- '--confirm' "$DOCKER_LOG"; then false; fi
+}
+
 @test "fleet ca offline-root refuses a RAM-backed path: the only copy would vanish at reboot" {
     export STUB_FLEET_ADMIN_OUT='-----BEGIN PRIVATE KEY-----\nMIGHAgEA\n-----END PRIVATE KEY-----\n'
     for f in /dev/shm/fleet-root.pem /run/fleet-root.pem /tmp/fleet-root-$$.pem; do
@@ -5383,6 +5424,18 @@ d = json.load(sys.stdin)
 assert d["lead"]["state"] == "serving" and d["lead"]["nodes"] == {"active": 2, "revoked": 1}, d
 assert d["lead"]["port"] == 9443 and d["lead"]["root_key_online"] is True, d
 '
+    # The store: ready, or none on a ClickHouse lead.
+    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {"active": 2}, "store": {"state": "ready", "retention_days": 365}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"store:      ready: each node in its own bucket node-<id>, kept 365 days"* ]]
+    run bash -c "'$CLI' fleet status --json 2>/dev/null"
+    echo "$output" | python3 -c 'import json,sys; assert json.load(sys.stdin)["lead"]["store"]["state"] == "ready"'
+    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {}, "store": {"state": "off", "retention_days": 365}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"store:      none: this lead runs ClickHouse"* ]]
+    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {}, "store": {"state": "unreachable", "detail": "InfluxDB did not answer"}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"store:      unreachable: InfluxDB did not answer"* ]]
     export STUB_FLEET_LEAD='{"role": "lead", "state": "no_fleet", "lead": null}'
     run "$CLI" fleet status
     [[ "$output" == *"lead:       no fleet yet (smoking-pi fleet init --url https://<this host>:9443)"* ]]

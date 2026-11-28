@@ -24,7 +24,25 @@ Route                      Authentication         Bodies
                                                   :class:`RenewResponse`
 ``POST /fleet/leave``      mTLS                   :class:`LeaveRequest` →
                                                   :class:`LeaveResponse`
+``POST /fleet/store/``     mTLS; then the node's  InfluxDB line protocol, as
+``api/v2/write``           write token, checked   InfluxDB's own write call →
+                           by InfluxDB            InfluxDB's answer, passed on
 =========================  =====================  ============================
+
+The store route is the data plane: :data:`STORE_WRITE_PATH`. It takes the
+InfluxDB 2 write call a node's replication makes (``bucket`` and ``org`` in
+the query, both this node's: its bucket id or name, the store's org id or
+name; ``precision`` optional), only from an active node's certificate, and
+passes the body untouched (gzip included) with the node's
+``Authorization: Token`` to the lead's InfluxDB, whose status, body and
+``Retry-After`` come back as they were. What the lead refuses itself comes
+as an :class:`ErrorResponse` with :data:`STORE_REFUSED_HEADER` set to its
+code: ``revoked`` (403) for a revoked or departed node, which must stop
+replicating; ``unauthenticated`` (401) for a missing, unknown or expired
+certificate; ``bad_request`` (400) for anything that is not this node's
+write call; ``too_large`` (413) above :data:`MAX_STORE_BODY_BYTES`;
+``unavailable`` (503, with ``retry_after``) when the store or its InfluxDB
+cannot take writes now.
 
 Any non-2xx answer carries an :class:`ErrorResponse`; :data:`ERROR_STATUS`
 maps each error code to its HTTP status and :data:`ERROR_ACTION` says what
@@ -119,6 +137,21 @@ INSTANCE_MEMORY_SECONDS = 7 * 24 * 3600
 
 #: The largest request or response body either side reads, in bytes.
 MAX_BODY_BYTES = 256 * 1024
+
+#: The store route (see the module docstring): the store's base URL in a
+#: StoreDescriptor ends with STORE_PATH, and a node's agent forwards each
+#: replication write to STORE_WRITE_PATH (InfluxDB's own write path under
+#: it), with InfluxDB's query string and its ``Authorization: Token``.
+STORE_PATH = "/fleet/store"
+STORE_WRITE_PATH = STORE_PATH + "/api/v2/write"
+#: Largest write body the store route takes (bytes as sent, gzip or not).
+MAX_STORE_BODY_BYTES = 32 * 1024 * 1024
+#: Set on every store-route answer the lead itself makes (an ErrorResponse
+#: with this code); absent from an answer InfluxDB made. So a forwarder
+#: tells "the lead refused" (stop on ``revoked``/``unauthenticated``, as
+#: ERROR_ACTION says) from "InfluxDB answered" (passed on to the node's
+#: replication as it came).
+STORE_REFUSED_HEADER = "X-Fleet-Refused"
 
 #: Client certificates last this long; the agent renews from 2/3 of it on.
 CERT_LIFETIME_DAYS = 90

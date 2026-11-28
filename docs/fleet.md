@@ -12,8 +12,11 @@ its own history, whatever happens to the lead.
     lead** (creating a fleet and its CA, join strings, the node registry and
     the HTTPS endpoints: [Setting up a lead](#setting-up-a-lead)) and the
     **node's side**: `smoking-pi fleet join`, heartbeats, certificate
-    renewal and `smoking-pi fleet leave` ([On a node](#on-a-node)). It does
-    **not** replicate any data. See
+    renewal and `smoking-pi fleet leave` ([On a node](#on-a-node)), and the
+    **lead's store**: a bucket and a write token per node, and the route
+    that takes their writes ([Data: what the lead stores](#data-what-the-lead-stores)).
+    Nodes of this release keep the store they are given but do **not**
+    replicate into it yet. See
     [What is not built yet](#what-is-not-built-yet).
 
 Fleet is part of the **Pro** edition. Basic and Standard have no fleet agent:
@@ -43,7 +46,7 @@ The first `fleet status` (or `smoking-pi enable fleet`) creates the node id.
 | Service | Profile | Turn on | What it is |
 | --- | --- | --- | --- |
 | `fleet-agent` | `fleet` | `smoking-pi enable fleet` | The node agent: this host reports to a lead. |
-| `fleet-lead` | `fleet-lead` | `smoking-pi fleet init` ([Setting up a lead](#setting-up-a-lead)) | The lead: other hosts report here. Its CA, node registry and HTTPS endpoints (port `FLEET_LEAD_PORT`). |
+| `fleet-lead` | `fleet-lead` | `smoking-pi fleet init` ([Setting up a lead](#setting-up-a-lead)) | The lead: other hosts report here. Its CA, node registry, HTTPS endpoints (port `FLEET_LEAD_PORT`) and the store nodes' data lands in. |
 
 Both run the same image (`fleet`), with no capability, a read-only root
 filesystem and one volume each (`fleet-agent-state`, `fleet-lead-state`).
@@ -78,8 +81,10 @@ certificate, all in the `fleet-lead-state` volume, then turns the
 | Command | What it does |
 | --- | --- |
 | `smoking-pi fleet token [--name N] [--site S] [--ttl 15m]` | Prints a join string for one node, once. It is single-use and expires (15 minutes unless `--ttl`, at most 24 h); the lead keeps only its SHA-256. `--name`/`--site` file the node under these names, whatever it calls itself. |
-| `smoking-pi fleet nodes [--json]` | The enrolled nodes: state (`active`, `revoked`, `left`, `conflict`, "silent" when not heard from in 5 minutes), last heartbeat, version, certificate expiry. |
-| `smoking-pi fleet revoke NODE` | Cuts a node off (its id, 8 or more characters of it, or its name). Its next heartbeat is told to stop; only a new join string brings it back. |
+| `smoking-pi fleet nodes [--json]` | The nodes, this lead first when it measures too: state (`active`, `revoked`, `left`, `conflict`, "silent" when not heard from in 5 minutes), last heartbeat, version, where its data is, certificate expiry ([Seeing where each node stands](#seeing-where-each-node-stands)). |
+| `smoking-pi fleet label NODE [--name N] [--site S] [--reset]` | The name and site this lead shows for a node; they win over what the node calls itself ([Naming nodes](#naming-nodes)). |
+| `smoking-pi fleet revoke NODE` | Cuts a node off (its id, 8 or more characters of it, or its name). Its writes are refused at once, its write token is deleted, and its next heartbeat is told to stop; its data stays. Only a new join string brings it back. |
+| `smoking-pi fleet delete-data NODE [--yes]` | Deletes everything a revoked or departed node sent ([Keeping and deleting data](#keeping-and-deleting-data)). |
 | `smoking-pi fleet ca status` | The CA: root fingerprint, whether the root key is on this lead, the intermediate's expiry. |
 | `smoking-pi fleet status` | Also shows what the lead serves, and whether its root key is still online. |
 
@@ -319,6 +324,174 @@ revoked and left nodes stay in `fleet nodes`). A revoked node leaves without ask
 lead. Leaving never touches the measurements or their history, and the node
 id stays: it belongs to the installation.
 
+## Data: what the lead stores
+
+The lead keeps a copy of every node's measurements, so it can show them
+together. Each node still keeps its own full history; the lead's copy is
+in addition, never instead.
+
+!!! note "Where this stands"
+    The lead's side is built: it creates each node's bucket and token,
+    hands them over, and takes the writes. The node's side (setting up the
+    replication and copying its history) comes in the next release; until
+    then a node keeps what the lead gave it and sends no data, and
+    `fleet nodes` shows it as `token sent`.
+
+### Where a node's data lands
+
+On the lead's own InfluxDB (the one the Pro stack runs), **one bucket per
+node**, named `node-<node_id>`. The bucket is the attribution: the
+measurements arrive exactly as the node wrote them, with no extra tag, so
+the same queries and dashboards work on any node's bucket.
+
+How it gets there:
+
+1. When a node joins, the lead creates its bucket and a **write-only token
+   for that bucket alone**, and gives both to the node in the answer to its
+   enrollment. The node cannot read anything, list other buckets, or write
+   anywhere else.
+2. The node's InfluxDB replicates every new measurement (InfluxDB's own
+   replication, queued on the node while the lead is away), through the
+   node's fleet agent, to the lead's HTTPS port: the same port and the
+   same mutual TLS as the heartbeats. The node's `influxdb` service is not
+   reconfigured or restarted for it.
+3. The lead checks the client certificate (this node's, not revoked) and
+   that the write is for this node's bucket, then passes it unchanged to
+   its InfluxDB, which checks the token. Anything else is refused.
+4. Once the node replicates, the lead asks it once to **copy its history**
+   (replication carries only new writes): the last `FLEET_STORE_SEED_DAYS`
+   days (30 by default), rate-limited to 64 KiB/s. A point copied twice
+   overwrites itself; nothing is duplicated.
+
+The lead's InfluxDB never needs to be reachable by nodes: only the lead's
+port (`FLEET_LEAD_PORT`) does. The Pro stack publishes InfluxDB on port
+8086 for tools on your own network; Fleet does not use that port, but a
+node's write token would be accepted there too (for its own bucket only).
+That is one reason revoking a node deletes its token, not just refuses its
+certificate. If nodes reach the lead over a network that is not yours,
+keep 8086 closed to it (a firewall on the lead).
+
+### What it costs
+
+From the Fleet spike's measurements (InfluxDB 2.9, a node at the real 300 s
+step; amd64, so take them as orders of magnitude for a Pi):
+
+| What | Per node | Notes |
+| --- | --- | --- |
+| Lead disk | about 5 MiB a day, 1.7 GiB a year | an upper bound: the spike's values were random, real latency series compress better. 10 nodes for a year with the default retention: about 17 GiB. |
+| Node uplink | about 50 MiB a day up, 10 MiB down | almost all of it per-request HTTP overhead; the exporters writing once per cycle instead of once per target cuts it several times. Counted in the node's measurement budget. |
+| History copy | 30 days: about 0.15–0.2 GiB, under an hour | once, when the node first replicates (and the gap after it rejoins). |
+| Node queue | up to `FLEET_STORE_QUEUE_MB` (256 MiB) on the node's disk | while the lead is unreachable: about two weeks at today's write rate. When it is full the node drops the **newest** points, and only its log says so. |
+| Lead CPU | about 1 % of a core per node | the lead's InfluxDB, plus the lead passing each write on. |
+
+### Seeing where each node stands
+
+```bash
+smoking-pi fleet nodes
+```
+
+```text
+NODE      NAME                      SITE    STATE   LAST SEEN  VERSION  DATA           CERTIFICATE UNTIL
+0b1e2f3a  Lead Pi (this lead)       Home    active  12 s ago   2.56.0   local bucket   2027-02-25
+6f1c2a3b  Kitchen Pi                Home    active  40 s ago   2.56.0   replicating    2027-02-25
+7a2b3c4d  Office *                  Work *  active  2 min ago  2.55.0   token sent     2027-02-20
+* set on this lead (smoking-pi fleet label), whatever the node calls itself
+```
+
+The **DATA** column:
+
+| Value | Means |
+| --- | --- |
+| `local bucket` | this lead itself: its data is its own bucket (`INFLUX_BUCKET`), not a copy |
+| `replicating` | the node's last heartbeat says it replicates to this lead |
+| `token sent` | the node has its bucket and token, and does not replicate yet (an older node, or one still setting up). A node that says it can replicate but does not report this store gets a fresh token, at most every 15 minutes. |
+| `pending` | the bucket exists, no token yet (the lead's InfluxDB was away when the node joined; the next heartbeat brings it) |
+| `closed (kept)` | revoked or left: no token, writes refused, data kept |
+| `-` | no data on this lead (no store, or its data was deleted) |
+
+`smoking-pi fleet nodes --json` prints one object per node, for scripts and
+the views to come: `node_id`, `node_name`, `site_name` (and
+`name_set_by`/`site_set_by`: `operator` or `node`), `state`, `last_seen`,
+`version`, `is_lead`, and
+
+| Field | What |
+| --- | --- |
+| `data` | `location` (`bucket`, `local` or null), `state` (the DATA column), `bucket_name`, `bucket_id`, `token_issued_at`, `closed_at` |
+| `replication` | the replication state the node last reported (bytes queued, last response code and error, whether its queue overflowed) with `reported_at` |
+| `seed` | the history copy's progress as the node last reported it, with `reported_at` |
+| `seed_requested` | what the lead asked for: `since`, `until`, `sent_at`, and the node's `result` |
+
+### Naming nodes
+
+A node proposes its own name and site (`FLEET_NODE_NAME`,
+`FLEET_SITE_NAME` on the node). On the lead you can set your own, and
+**yours win**: whatever the node calls itself afterwards, the lead shows
+yours.
+
+```bash
+smoking-pi fleet label "Kitchen Pi" --name "Ana's kitchen" --site "Buenos Aires"
+smoking-pi fleet label 6f1c2a3b --reset     # back to what the node proposes
+```
+
+`smoking-pi fleet token --name N --site S` sets the same labels before the
+node even joins. The bucket name never changes: it is the node id.
+
+### Keeping and deleting data
+
+- **Retention** is the lead's: `FLEET_STORE_RETENTION_DAYS` (365 by
+  default; 0 keeps everything). Change it with
+  `smoking-pi config set FLEET_STORE_RETENTION_DAYS 730`; it applies to
+  every node bucket when the lead restarts, which the command does. A node
+  deleting its own data does not delete the lead's copy.
+- **Revoking a node** (`smoking-pi fleet revoke NODE`) refuses its writes
+  at once (by its certificate) and deletes its write token. **Its data
+  stays.**
+- **A node leaving** (`smoking-pi fleet leave` on the node) does the same:
+  token deleted, data kept.
+- **Joining again** with a new join string reuses the same bucket, with a
+  new token, and the lead asks for a copy of the gap since it left.
+- **Deleting a node's data** is explicit, for a revoked or departed node
+  only:
+
+  ```bash
+  smoking-pi fleet delete-data "Kitchen Pi"
+  ```
+
+  ```text
+  This deletes everything node 6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b (Kitchen Pi) sent to this lead: bucket node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b.
+  The node's own measurements, on the node, are not touched. It cannot be undone.
+  Type the node name (Kitchen Pi) to delete its data:
+  ```
+
+  `--yes` skips the question (for scripts). An active node is refused:
+  revoke it first.
+
+### A lead that also measures
+
+With `FLEET_LEAD_MODE=node` (the default) the lead is a node of its own
+fleet. Its data is its own bucket: it gets no `node-` bucket and no token,
+and it never replicates to itself. `fleet nodes` lists it first, marked
+`(this lead)`, with `local bucket` as its data, whether or not its own
+agent has joined.
+
+### A lead on ClickHouse
+
+Fleet's data plane is InfluxDB replication. A lead installed with
+`TSDB_TYPE=clickhouse` has **no store**: nodes still join, heartbeat and
+show in `fleet nodes`, but no data is collected, and `fleet status` says so:
+
+```text
+  store:      none: this lead runs ClickHouse, and Fleet's data plane is InfluxDB (nodes enroll and heartbeat; no data is collected)
+```
+
+### When the lead's InfluxDB is away
+
+Nothing stops: nodes still join and heartbeat, and a node that joins then
+gets its store from a later heartbeat. Writes are answered "try again"
+(`503` with `Retry-After`) and wait in the node's queue. `fleet status`
+shows `store: unreachable` until InfluxDB answers; the lead asks again every
+minute.
+
 ## Security model
 
 - **Private CA, offline root plus one intermediate per lead.** Nodes trust
@@ -342,9 +515,12 @@ id stays: it belongs to the installation.
 - **The agent always opens the connection** (outbound HTTPS), so a node
   behind NAT needs nothing opened. The lead never changes a node's
   configuration or triggers an upgrade: version 1 is read-only toward nodes.
-- **Data plane** (later): InfluxDB replication to the lead's store over TLS
-  with a certificate from the fleet CA; the node authenticates with a
-  write-only token scoped to its own bucket.
+- **Data plane**: InfluxDB replication, forwarded by the node's agent to the
+  lead's one HTTPS port over the same mutual TLS as the control plane. The
+  lead accepts a write only from an active node's certificate and only for
+  that node's bucket, then InfluxDB checks the node's write-only token,
+  scoped to that bucket. Revoking a node closes its writes at once (the
+  certificate) and deletes its token.
 
 ### On the lead
 
@@ -425,6 +601,8 @@ not exist yet.
 | Intermediate key | `fleet-lead-state`: `lead/ca/intermediate-key.pem`, 0600 | any message |
 | Lead TLS key | `fleet-lead-state`: `lead/tls/server-key.pem`, 0600 | any message |
 | Join tokens | the lead's registry (`lead/registry.db`, 0600), as SHA-256 only | logs, status |
+| Store write token (lead side) | nowhere on the lead: InfluxDB keeps it hashed and shows it only when created; the lead hands it to the node in the same exchange and keeps only InfluxDB's id for it, to delete it | the registry, logs, status, `fleet nodes` |
+| InfluxDB operator token | the env file (`INFLUX_TOKEN`), passed to `fleet-lead` as to every service that writes InfluxDB; it creates and deletes buckets and tokens | logs, status, any message |
 
 `fleet/layout.py` is the one list of these paths. The protocol types the two
 secrets that do travel (`Secret`): their `repr` and `str` are redacted, a
@@ -451,8 +629,45 @@ HTTPS with JSON bodies. The routes:
 | `POST /fleet/heartbeat` | mTLS | `HeartbeatRequest` → `HeartbeatResponse` |
 | `POST /fleet/renew` | mTLS | `RenewRequest` → `RenewResponse` |
 | `POST /fleet/leave` | mTLS | `LeaveRequest` → `LeaveResponse` |
+| `POST /fleet/store/api/v2/write` | mTLS, then the node's write token (checked by InfluxDB) | InfluxDB's write call → InfluxDB's answer ([The store route](#the-store-route)) |
 
 Any other answer is an `ErrorResponse`.
+
+### The store route
+
+The data plane. A node's agent forwards each write its InfluxDB's
+replication makes to `<store url>/api/v2/write?…`, where the store URL is
+`StoreDescriptor.url` (the lead's URL plus `/fleet/store`). The lead:
+
+- takes `POST` only, from a client certificate it issued, unexpired, of an
+  `active` node;
+- takes the query InfluxDB's write call has: `bucket` (this node's bucket
+  id or name), `org` or `orgID` (the store's org id or name), optionally
+  `precision` (`ns`, `us`, `ms`, `s`), each once, nothing else;
+- requires `Authorization: Token …`, `Content-Length`, and a
+  `Content-Encoding` of `gzip` or none, and a body of at most 32 MiB;
+- checks all of that **before reading the body**, then streams the body,
+  byte for byte (gzip included), with the node's `Authorization` header, to
+  its InfluxDB's `/api/v2/write`, under a query it builds itself from the
+  registry's ids;
+- passes InfluxDB's answer back as it came: status, body, `Content-Type`,
+  `Retry-After` and `X-Platform-Error-Code`. InfluxDB's replication retries
+  every failure except 204 forever (the Fleet spike: even 401 and 404), so
+  the status matters to the node's agent, not to the replication.
+
+What the lead refuses itself is an `ErrorResponse` carrying the header
+`X-Fleet-Refused: <code>`, which an answer from InfluxDB never has:
+
+| Code | Status | When | The node's agent |
+| --- | --- | --- | --- |
+| `revoked` | 403 | the node is revoked or left (or in conflict) | stops replicating |
+| `unauthenticated` | 401 | no certificate, one not issued here, or expired | stops |
+| `bad_request` | 400 | anything but this node's write call (another node's bucket, another org, a query key or encoding not listed, no `Content-Length`, a body shorter than it says) | stops and logs |
+| `too_large` | 413 | a body over 32 MiB | stops and logs |
+| `unavailable` | 503, `Retry-After` | the lead has no store for this node yet (300 s), its InfluxDB does not answer (10 s), or four writes are already in flight (5 s) | retries |
+
+A refusal of one kind for one node is logged once a minute at most: a
+revoked node's replication retries several times a second.
 
 ### Compatibility rules
 
@@ -866,6 +1081,13 @@ explains each.
 | `FLEET_LEAD_URLS` | empty | The leads' https base URLs, comma-separated, in order. On a node, `fleet join` writes it and `fleet leave` clears it; once joined, the agent follows the list the lead gives and tries these after it. On the lead: where nodes reach it (`fleet init --url`; `fleet leave` keeps it there); its certificate names these hosts. |
 | `FLEET_LEAD_MODE` | `node` | On the lead: `node` (it measures too) or `dedicated`. |
 | `FLEET_LEAD_PORT` | `8443` | On the lead: the host port nodes connect to. |
+| `FLEET_STORE_RETENTION_DAYS` | `365` | On the lead: days a node's data is kept in its bucket; `0` keeps it forever. Applied to every node bucket when the lead restarts. |
+| `FLEET_STORE_QUEUE_MB` | `256` | On the lead: the replication queue, in MiB, each node is told to keep for the lead while it is unreachable. |
+| `FLEET_STORE_SEED_DAYS` | `30` | On the lead: days of history a node copies when it first replicates; `0` copies none. |
+
+The lead also reads the stack's own InfluxDB settings (`TSDB_TYPE`,
+`INFLUX_TOKEN`, `INFLUX_ORG`, `INFLUX_BUCKET`), passed to it by the
+compose file; there is nothing to set for them.
 
 ## What is not built yet
 
@@ -884,8 +1106,13 @@ Stated plainly, so nothing here is mistaken for a feature:
   it, so a new root means every node joins again.
 - **Resolving a `conflict` node** other than by revoking it, and deleting
   nodes from the registry (revoked and left nodes stay listed).
-- **The data plane**: the lead's store, per-node buckets and tokens,
-  replication, the history seed, and showing the nodes' data on the lead.
-  Until then enrollment answers `store: null` ("no store yet", as the
-  protocol defines), and no heartbeat directive concerns replication.
+- **The node's side of the data plane**: setting up the replication (to a
+  forwarder in the fleet agent), forwarding writes to the store route, and
+  the history copy. Until then a node keeps the store the lead gave it and
+  reports `ignored` to `repoint_store` and `start_seed`.
+- **Showing the nodes' data on the lead** (dashboards over the node
+  buckets).
+- **Re-asking for a history copy** that failed: the lead asks once per
+  bucket (and once after a rejoin); a failed copy is shown in
+  `fleet nodes --json` but not retried.
 - **Election** (topology 3).

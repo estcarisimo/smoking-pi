@@ -11,17 +11,24 @@ it), ``ca_broken`` (the CA or the registry is missing or inconsistent:
 idle), ``no_urls`` (FLEET_LEAD_URLS empty: nodes could not be told where
 the lead is, and the server certificate would name nothing: idle),
 ``serving``.
+
+The store (:mod:`fleet.store`) is part of a serving lead, never a reason
+not to serve: a lead whose InfluxDB is down, unset, or ClickHouse enrolls
+and heartbeats nodes as before, answers ``store: null``, and says why in
+its status (``lead.store``).
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 import sys
 import threading
 import time
 
 from . import pki, protocol, runner, settings, statefile, status
+from . import store as store_mod
 from .layout import LeadPaths, lead_paths
 from .protocol import valid_uuid
 from .registry import (REGISTRY_PROBLEMS, Registry, RegistryError, RegistryMissing,
@@ -64,16 +71,33 @@ def open_state(paths: LeadPaths) -> tuple[pki.CA | None, Registry | None, str | 
     registry = Registry(paths.registry)
     try:
         registry.check()
+        # Schema 1 (before the store) gains the store's tables in place.
+        registry.migrate()
     except RegistryMissing:
         return None, None, REGISTRY_PROBLEMS[RegistryMissing]
-    except RegistryError:
+    except (RegistryError, sqlite3.DatabaseError):
         return None, None, REGISTRY_PROBLEMS[RegistryUnreadable]
     return ca, registry, None
 
 
-def lead_facts(paths: LeadPaths, ca: pki.CA | None, registry: Registry | None) -> dict:
+def make_store(cfg: settings.Settings, ca: pki.CA, registry: Registry,
+               env: dict | None = None) -> store_mod.Store:
+    """The store of this lead, from the environment (the stack's InfluxDB
+    settings, FLEET_STORE_*). The lead's own node id is set when it also
+    measures (FLEET_LEAD_MODE=node): its data is its local bucket."""
+    scfg = store_mod.load_config(env)
+    return store_mod.Store(
+        scfg, registry, root_pem=pki.cert_pem(ca.root),
+        url=store_mod.store_url(cfg.lead_urls[0]) if cfg.lead_urls else "",
+        lead_node_id=cfg.node_id if cfg.lead_mode == "node" and cfg.has_identity else None)
+
+
+def lead_facts(paths: LeadPaths, ca: pki.CA | None, registry: Registry | None,
+               store: store_mod.Store | None = None) -> dict:
     """The non-secret facts `fleet status` shows about this lead."""
     out: dict = {}
+    if store is not None:
+        out["store"] = store.facts()
     if ca is not None:
         out.update(root_sha256=ca.root_sha256, root_key_online=paths.root_key.exists(),
                    intermediate_not_after=pki.rfc3339(pki.not_after(ca.intermediate)))
@@ -134,13 +158,27 @@ def describe(cfg: settings.Settings, paths=None) -> tuple[dict, str]:
 
 def housekeeping(report: dict, paths: LeadPaths, ca: pki.CA, lead_id: str,
                  hosts: list[str], registry: Registry, stop: threading.Event,
-                 tick: float = status.TICK_SECONDS) -> None:
+                 tick: float = status.TICK_SECONDS,
+                 store: store_mod.Store | None = None) -> None:
     """Runs in the serving worker: the status file every tick (the
-    healthcheck reads it), the server certificate every hour. Never
-    raises: a failed round is logged by type and retried."""
+    healthcheck reads it), the server certificate every hour, and the
+    store's chores (asking InfluxDB again when it was away, deleting the
+    write tokens of revoked or departed nodes, the node buckets' retention
+    once InfluxDB answers). Never raises: a failed round is logged by type
+    and retried."""
     report = dict(report, started=time.time(), protocol=protocol.PROTOCOL_MAX)
     last_cert_check = time.monotonic()
+    retention_applied = False
     while True:
+        try:
+            if store is not None and store.configured:
+                if store.ready():
+                    if not retention_applied:
+                        store.apply_retention()
+                        retention_applied = store.state == "ready"
+                    store.flush_deletions()
+        except Exception as err:  # the store must never stop the status
+            log.warning("store housekeeping failed (%s)", type(err).__name__)
         try:
             if time.monotonic() - last_cert_check >= SERVER_CERT_CHECK_SECONDS:
                 last_cert_check = time.monotonic()
@@ -148,7 +186,7 @@ def housekeeping(report: dict, paths: LeadPaths, ca: pki.CA, lead_id: str,
                     log.info("re-issued this lead's server certificate")
             status.write(dict(report, at=time.time(),
                               lead=dict(report.get("lead") or {},
-                                        **lead_facts(paths, ca, registry))),
+                                        **lead_facts(paths, ca, registry, store))),
                          paths.root)
         except Exception as err:  # keep serving; the healthcheck will tell
             log.warning("housekeeping failed (%s)", type(err).__name__)
@@ -170,7 +208,11 @@ def build(cfg: settings.Settings, paths: LeadPaths):
     hosts = pki.url_hosts(cfg.lead_urls)
     if pki.ensure_server_cert(paths, ca, fleet.lead_id, hosts):
         log.info("issued this lead's server certificate for %s", ", ".join(hosts))
-    service = LeadService(fleet, ca, registry, cfg.lead_urls, cfg.lead_mode)
+    store = make_store(cfg, ca, registry)
+    for problem in store.cfg.problems:
+        log.warning("store setting ignored: %s", problem)
+    log.info("store: %s (%s)", store.state, store.detail)
+    service = LeadService(fleet, ca, registry, cfg.lead_urls, cfg.lead_mode, store=store)
     return service, ca, registry, fleet, hosts
 
 
@@ -195,7 +237,8 @@ def main() -> int:
     def worker_started(_worker) -> None:
         threading.Thread(target=housekeeping, name="fleet-housekeeping", daemon=True,
                          args=(report, paths, ca, fleet.lead_id, hosts, registry,
-                               threading.Event())).start()
+                               threading.Event()),
+                         kwargs={"store": service.store}).start()
 
     server.serve(service, paths, worker_started)
     return 0

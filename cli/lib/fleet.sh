@@ -3,8 +3,8 @@
 # Sourced by cli/smoking-pi, never run on its own.
 #
 # Subcommands: `status`; on a node `join` and `leave` (fleet_join,
-# fleet_leave); on the lead `init`, `token`, `nodes`, `revoke` and `ca`
-# (below, "The lead").
+# fleet_leave); on the lead `init`, `token`, `nodes`, `label`, `revoke`,
+# `delete-data` and `ca` (below, "The lead").
 
 # A version 4 UUID, lowercase. /proc has one on Linux; elsewhere (macOS)
 # 16 random bytes with the version and variant bits set.
@@ -166,6 +166,8 @@ if "lead" in role:
         "nodes": facts.get("nodes"),
         "root_key_online": facts.get("root_key_online"),
         "root_sha256": facts.get("root_sha256"),
+        # The store nodes replicate to (fleet/store.py facts; no secret).
+        "store": facts.get("store") if isinstance(facts.get("store"), dict) else None,
         "port": int(e["FLEET_PORT"]) if e["FLEET_PORT"].isdigit() else e["FLEET_PORT"],
         "problems": [str(p) for p in lead.get("problems") or []],
     }
@@ -250,6 +252,18 @@ if lead is not None:
     else:
         text = f"not serving ({state}): " + "; ".join(lead["problems"] or ["see its log"])
     print(f"  lead:       {text}")
+    store = lead["store"]
+    if state == "serving" and store:
+        kept = (f"{store.get('retention_days')} days" if store.get("retention_days")
+                else "forever")
+        if store.get("state") == "ready":
+            print(f"  store:      ready: each node in its own bucket node-<id>, kept {kept} "
+                  f"({cli} fleet nodes)")
+        elif store.get("state") == "off":
+            print("  store:      none: this lead runs ClickHouse, and Fleet's data plane is "
+                  "InfluxDB (nodes enroll and heartbeat; no data is collected)")
+        else:
+            print(f"  store:      {store.get('state')}: {store.get('detail') or 'see its log'}")
     if lead["root_key_online"]:
         print(f"  root key:   on this lead; take it offline: {cli} fleet ca offline-root FILE")
     elif lead["root_key_online"] is False:
@@ -543,6 +557,71 @@ PY
     esac
 }
 
+# fleet label NODE [--name NAME] [--site SITE] [--reset]: the lead's own
+# labels for a node, which win over what the node calls itself.
+fleet_label() {
+    local node="" args=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --name|--site)
+                [ $# -ge 2 ] || { echo "$1 needs a value" >&2; return 2; }
+                args+=("$1" "$2"); shift 2 ;;
+            --reset) args+=(--reset); shift ;;
+            -h|--help) command_help fleet; return 0 ;;
+            -*) echo "unknown option $1" >&2; return 2 ;;
+            *) [ -z "$node" ] || { echo "one NODE only" >&2; return 2; }
+               node="$1"; shift ;;
+        esac
+    done
+    if [ -z "$node" ] || [ ${#args[@]} -eq 0 ]; then
+        echo "Usage: $(cli_name) fleet label NODE [--name NAME] [--site SITE] [--reset]" >&2
+        return 2
+    fi
+    fleet_admin label "$node" "${args[@]}"
+}
+
+# fleet delete-data NODE [--yes]: delete a revoked or departed node's bucket
+# (everything it sent) from the lead's store. Asks for the node's name
+# first, unless --yes.
+fleet_delete_data() {
+    local node="" yes=0 about answer
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --yes) yes=1; shift ;;
+            -h|--help) command_help fleet; return 0 ;;
+            -*) echo "unknown option $1" >&2; return 2 ;;
+            *) [ -z "$node" ] || { echo "one NODE only" >&2; return 2; }
+               node="$1"; shift ;;
+        esac
+    done
+    [ -n "$node" ] || { echo "Usage: $(cli_name) fleet delete-data NODE [--yes]" >&2; return 2; }
+    # What would go (nothing is deleted by this call).
+    about="$(fleet_admin delete-data "$node")" || return 1
+    local id name bucket
+    IFS=$'\t' read -r id name bucket < <(FLEET_ABOUT="$about" python3 -c '
+import json, os
+a = json.loads(os.environ["FLEET_ABOUT"])
+print("\t".join(str(a[k]).replace("\t", " ") for k in ("node_id", "node_name", "bucket_name")))
+') || true
+    fleet_valid_id "$id" || { echo "The lead did not say which node this is; nothing deleted." >&2; return 1; }
+    echo "This deletes everything node $id ($name) sent to this lead: bucket $bucket."
+    echo "The node's own measurements, on the node, are not touched. It cannot be undone."
+    if [ "$yes" -ne 1 ]; then
+        if [ ! -t 0 ]; then
+            echo "Not on a terminal: run it again with --yes to delete." >&2
+            return 1
+        fi
+        printf 'Type the node name (%s) to delete its data: ' "$name"
+        IFS= read -r answer || answer=""
+        if [ "$answer" != "$name" ]; then
+            echo "Not deleted." >&2
+            return 1
+        fi
+    fi
+    fleet_admin delete-data "$id" --confirm "$id" > /dev/null || return 1
+    echo "Deleted bucket $bucket."
+}
+
 cmd_fleet() {
     need_edition
     if ! edition_has_profile fleet; then
@@ -562,8 +641,10 @@ cmd_fleet() {
         revoke)
             [ $# -eq 1 ] || { echo "Usage: $(cli_name) fleet revoke NODE (its id, 8+ characters of it, or its name)" >&2; return 2; }
             fleet_admin revoke "$1" ;;
+        label) fleet_label "$@" ;;
+        delete-data) fleet_delete_data "$@" ;;
         ca) fleet_ca "$@" ;;
         ""|-h|--help) command_help fleet ;;
-        *) echo "unknown fleet command: $sub (one of: status, join, leave, init, token, nodes, revoke, ca)" >&2; return 2 ;;
+        *) echo "unknown fleet command: $sub (one of: status, join, leave, init, token, nodes, label, revoke, delete-data, ca)" >&2; return 2 ;;
     esac
 }
