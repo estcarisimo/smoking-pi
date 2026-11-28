@@ -138,8 +138,8 @@ version gets a matching GitHub release and git tag.
   some 12 minutes per cycle at 250 targets. Now:
   - `rrd2influx` collects the cycle's points and sends them in requests of
     up to 5,000 lines (one per 60 s cycle that has new rows; a 24 h backfill
-    takes a few),
-    never splitting one RRD across requests. An RRD's state advances only
+    takes a few), never splitting one RRD across requests. An RRD's state
+    advances only
     when the request carrying its points succeeded, so a failure costs
     what it did before: those RRDs are read again next cycle, within the
     24 h backfill, and nothing is held in memory between cycles. A request
