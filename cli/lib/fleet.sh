@@ -273,6 +273,14 @@ if enrolled:
             if rep.get("latest_error") and code != 204:
                 print(f"  last error: {rep['latest_error']}")
         fwd = data.get("forwarder") if isinstance(data.get("forwarder"), dict) else {}
+        if data.get("token_refused"):
+            print(f"  token:      the lead's InfluxDB refused this node's token or bucket "
+                  f"(HTTP {data['token_refused']}); writes stay queued, and the lead is asked "
+                  "for a new token")
+        if fwd.get("rejected"):
+            print(f"  rejected:   {fwd['rejected']} batch(es) the lead's InfluxDB refused as "
+                  f"invalid points, last at {fwd.get('rejected_last_at') or '?'}: missing from "
+                  "the lead's copy, still on this node (smoking-pi logs fleet-agent)")
         if fwd.get("last_refused"):
             print(f"  refused:    the lead last refused this node's writes "
                   f"('{fwd['last_refused']}') at {fwd.get('last_refused_at') or '?'}; "
@@ -282,6 +290,8 @@ if enrolled:
             text = (f"{state}, {seed.get('since')} to {seed.get('until')}, copied up to "
                     f"{seed.get('cursor') or seed.get('since')}, {size(seed.get('bytes_sent'))} "
                     f"sent at most {size(seed.get('rate'))}/s")
+            if seed.get("rejected_batches"):
+                text += f", {seed['rejected_batches']} batch(es) rejected"
             if state == "failed":
                 text += f" (error id {seed.get('error_id') or '?'}: {seed.get('detail') or '?'})"
             elif state in ("paused", "pending") and seed.get("detail"):

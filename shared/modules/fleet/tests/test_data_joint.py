@@ -101,7 +101,7 @@ def fleet(tmp_path):
     route = Route(targets=store_targets(store.url, [LEAD_URL]), tls=Tls(root=None),
                   org_id=store.org_id, bucket_id=store.bucket_id)
     fw = Forwarder(lambda: route, WsgiUpstream(service, service._test_cert[NODE]),
-                   on_refused=refused.append)
+                   on_refused=refused.append, on_token_refused=lambda status: None)
     return paths, service, fake, store, fw, refused
 
 
@@ -130,10 +130,13 @@ def test_a_replication_write_lands_in_the_nodes_bucket_byte_for_byte(fleet):
     assert sent["headers"]["Authorization"] == "Token " + store.write_token.reveal()
 
 
-def test_a_wrong_token_is_influxdbs_answer_passed_back(fleet):
+def test_a_token_the_leads_influxdb_refuses_is_held_and_a_new_one_asked_for(fleet):
     *_, fw, refused = fleet
     reply = replicate(fw, "W" * 40, gzip.compress(LINES))
-    assert reply.status == 401 and not refused  # InfluxDB's, not the lead's
+    # InfluxDB's 401, not the lead's refusal: held, never retried at speed.
+    assert reply.status == 503 and reply.upstream_status == 401 and not refused
+    assert ("Retry-After", "60") in reply.headers
+    assert fw.stats.as_dict()["upstream_refused"] == 401
 
 
 def test_a_revoked_node_is_refused_and_keeps_its_queue(fleet):

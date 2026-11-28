@@ -11,7 +11,7 @@ store route, the same failover as the replication). Nothing ever holds a
 whole window: memory is one batch.
 
 * **Paced.** Bytes on the wire are limited to the smaller of the
-  directive's ``max_bytes_per_second`` and FLEET_SEED_KIBPS (default 32
+  directive's ``max_bytes_per_second`` and FLEET_SEED_KIBPS (default 64
   KiB/s): the seed waits after each batch for as long as its bytes take at
   that rate. Measurements never wait on it.
 * **Resumable.** ``seed.json`` (in the agent's volume, no secret) holds the
@@ -19,6 +19,12 @@ whole window: memory is one batch.
   it. A window cut midway is sent again from its start: a point written
   twice is one point (same series, same time), so overlap costs bytes,
   never duplicates; the same goes for the seed overlapping the replication.
+* **Rejected points.** A batch the lead's InfluxDB rejects as content (400;
+  422 is a partial write whose valid points are stored) is skipped,
+  counted (``rejected_batches``) and logged with an error id; the copy
+  goes on. What the annotated CSV cannot carry is not copied: an
+  empty-string field value is indistinguishable from "no value" after the
+  pivot, and InfluxDB stores no NaN or infinity to begin with.
 * **States**: ``pending`` (accepted, waiting for a store), ``running``,
   ``paused`` (no store applied, the store unreachable, or the node's
   InfluxDB not answering: it resumes by itself), ``done``, ``failed`` (the
@@ -195,6 +201,7 @@ class Job:
     bytes_sent: int = 0
     error_id: str | None = None
     detail: str | None = None
+    rejected_batches: int = 0
 
     def as_dict(self) -> dict:
         return dict(self.__dict__)
@@ -205,7 +212,8 @@ class Job:
             job = cls(id=str(d["id"]), since=str(d["since"]), until=str(d["until"]),
                       rate=int(d["rate"]), state=str(d.get("state", "pending")),
                       cursor=d.get("cursor"), bytes_sent=int(d.get("bytes_sent", 0)),
-                      error_id=d.get("error_id"), detail=d.get("detail"))
+                      error_id=d.get("error_id"), detail=d.get("detail"),
+                      rejected_batches=int(d.get("rejected_batches", 0)))
             protocol.parse_time(job.since)
             protocol.parse_time(job.until)
             if job.cursor is not None:
@@ -299,7 +307,7 @@ class Seeder:
             j = self._job
             return {"state": j.state, "since": j.since, "until": j.until, "cursor": j.cursor,
                     "bytes_sent": j.bytes_sent, "rate": j.rate, "error_id": j.error_id,
-                    "detail": j.detail}
+                    "detail": j.detail, "rejected_batches": j.rejected_batches}
 
     def forget(self) -> None:
         with self._lock:
@@ -424,6 +432,18 @@ class Seeder:
                                       io.BytesIO(body).read)
         if reply.abort:
             raise _Later("the store could not be reached", paused=True)
+        if reply.upstream_status in (401, 403, 404):
+            raise _Failed(f"the lead's InfluxDB refused this node's token or bucket "
+                          f"({reply.upstream_status})")
+        if reply.upstream_status in (400, 422):
+            error_id = protocol.new_error_id()
+            log.warning("seed: the lead's InfluxDB rejected a batch of %d points as invalid "
+                        "(%d, error id %s); the copy goes on without it", len(batch),
+                        reply.upstream_status, error_id)
+            with self._lock:
+                job.rejected_batches += 1
+                job.bytes_sent += len(body)
+            return
         if reply.status in (429, 503):
             raise _Later(f"the store asked to wait ({reply.status})", paused=True,
                          retry_after=_retry_after(reply))

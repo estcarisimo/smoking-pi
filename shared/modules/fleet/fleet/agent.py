@@ -285,8 +285,12 @@ class Agent:
         # The lead refused this node's writes ('revoked', 'unauthenticated'):
         # set by the forwarder thread, read by the loop (a plain attribute).
         self.refused: str | None = None
+        # The lead's InfluxDB refused the write token or bucket (401/403/404):
+        # set by the forwarder thread; the heartbeat then reports no store,
+        # which makes the lead send a fresh token (repoint_store).
+        self.token_refused: int | None = None
         self.forwarder = forwarder.Forwarder(lambda: self._route, upstream, clock,
-                                             self._writes_refused)
+                                             self._writes_refused, self._token_refused)
         self.seeder = None
         if self.data.capable:
             influx = Influx(self.data.influx_url, self.data.token, self.data.org,
@@ -521,6 +525,8 @@ class Agent:
             self.interval = resp.next_heartbeat
             self.next_attempt = self.clock() + resp.next_heartbeat
             self.pending = []
+            if self.plane is not None:
+                self.plane.acknowledged()
             self._check_skew(resp.server_time)
             refused, self.refused = self.refused, None
             self.apply(resp)
@@ -649,6 +655,8 @@ class Agent:
             log.info("directive %s: replicating to store %s from now on", d.id,
                      d.store.store_id)
             ok, error_id = self.apply_store(self.clock(), force=True)
+            if ok:
+                self.token_refused = None  # a new token: writes resume
             self._result(d.id, "done" if ok else "failed", error_id)
         elif isinstance(d, protocol.StartSeed):
             kept = nodestate.save_seed(local.enrollment, protocol.encode(d),
@@ -691,6 +699,12 @@ class Agent:
         self.data_step(now)
 
     # -- the data plane ----------------------------------------------------------
+
+    def _token_refused(self, status: int) -> None:
+        """From the forwarder thread: the lead's InfluxDB does not take this
+        node's token or bucket. Writes stay queued; the next heartbeat
+        reports no store, so the lead issues a new token."""
+        self.token_refused = status
 
     def _writes_refused(self, code: str) -> None:
         """From the forwarder thread: the lead says this node may not write.
@@ -835,7 +849,8 @@ class Agent:
         store = local.enrollment.get("store") if local is not None else None
         if (self.plane is not None and isinstance(store, dict) and store.get("applied")
                 and not store.get("local") and protocol.valid_uuid(str(store.get("store_id")))):
-            out["store_id"] = store["store_id"]
+            if self.token_refused is None:
+                out["store_id"] = store["store_id"]
             if self.replication is not None:
                 out["replication"] = self.plane.state(store["store_id"], self.replication)
         if self.seeder is not None:
@@ -847,7 +862,7 @@ class Agent:
     def data_report(self) -> dict:
         """What `fleet status` shows of the data plane (no secret)."""
         out: dict[str, Any] = {"capable": self.data.capable, "why_not": self.data.why_not,
-                               "error": self.data_error,
+                               "error": self.data_error, "token_refused": self.token_refused,
                                "route": None if isinstance(self._route, Route)
                                else self._route.why}
         rep = self.replication
@@ -860,7 +875,7 @@ class Agent:
                 "queue_full_last_at": (iso(self.plane.full_last_at)
                                        if self.plane.full_last_at else None)}
         out["forwarder"] = self.forwarder.stats.as_dict()
-        for k in ("last_at", "last_refused_at"):
+        for k in ("last_at", "last_refused_at", "upstream_refused_at", "rejected_last_at"):
             if out["forwarder"][k] is not None:
                 out["forwarder"][k] = iso(out["forwarder"][k])
         out["seed"] = self.seeder.facts() if self.seeder is not None else None

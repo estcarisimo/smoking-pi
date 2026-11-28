@@ -132,6 +132,11 @@ def leave(cfg: settings.Settings, paths: NodePaths, transport: Transport, force:
             "revoke' on the lead).")
         return 1, {"left": False, "told_lead": False}
     if not _stop_replication(plane, force, say):
+        if told:
+            say("The lead already has this node as left and refuses its writes; here it "
+                "is still enrolled, its replication waiting. Run 'smoking-pi fleet leave' "
+                "again once this node's InfluxDB answers (or --force now: the replication "
+                "then stays on InfluxDB until a later 'smoking-pi fleet leave --force').")
         return 1, {"left": False, "told_lead": told}
     nodestate.remove_all(paths)
     fleet = local.enrollment.get("fleet_id", "?")

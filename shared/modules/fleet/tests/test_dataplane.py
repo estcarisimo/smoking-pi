@@ -111,7 +111,7 @@ def test_applying_a_store_creates_a_remote_to_the_forwarder_and_a_replication():
     assert rem["remoteAPIToken"] == WRITE_TOKEN and rem["allowInsecureTLS"] is False
     assert rep["remoteID"] == rem["id"] and rep["localBucketID"] == BUCKET_ID
     assert rep["remoteBucketID"] == "9270c06460e70461"
-    assert rep["maxQueueSizeBytes"] == 256 << 20 and rep["dropNonRetryableData"] is False
+    assert rep["maxQueueSizeBytes"] == 256 << 20 and rep["dropNonRetryableData"] is True
 
 
 def test_the_descriptors_queue_size_wins_over_the_default():
@@ -187,8 +187,11 @@ def test_replication_state_maps_influxdbs_fields_and_infers_a_full_queue():
     st = p.state(STORE_ID, p.look())
     assert st.queue_full_seen is True and st.queue_full_last_at == "1970-01-01T00:16:40Z"
     rep["remainingBytesToBeSynced"] = 0
+    # Not acknowledged yet (the heartbeat failed): still reported.
+    assert p.state(STORE_ID, p.look()).queue_full_seen is True
+    p.acknowledged()
     st = p.state(STORE_ID, p.look())
-    assert st.queue_full_seen is False  # reported once, then reset
+    assert st.queue_full_seen is False  # reported and answered, then reset
     protocol.decode(protocol.ReplicationState, protocol.encode(st))  # valid on the wire
 
 
@@ -464,3 +467,64 @@ def test_a_write_the_lead_will_never_take_stays_queued_without_stopping(code, st
     h["Content-Length"] = "1"
     reply = fw.handle("POST", "/api/v2/write", h, io.BytesIO(b"x").read)
     assert reply.status == 503 and code.encode() in reply.body
+
+
+def test_an_existing_replication_without_drop_is_updated_in_place(paths):
+    db = FakeInflux()
+    p = plane(db)
+    p.apply(store_dict(store()), protocol.Secret(WRITE_TOKEN))
+    rep = db.the_replication()
+    rep["dropNonRetryableData"] = False  # made by an earlier build
+    assert p.apply(store_dict(store()), protocol.Secret(WRITE_TOKEN)).kind == "updated"
+    assert db.the_replication()["dropNonRetryableData"] is True
+    assert db.the_replication()["id"] == rep["id"]
+
+
+def test_a_full_queue_during_an_outage_reaches_the_lead_once_it_answers(paths):
+    lead = joined(paths, store())
+    db = FakeInflux()
+    a = make(paths, lead, db)
+    a.step()
+    lead.down.add(LEAD)  # the outage that fills the queue
+    db.the_replication()["remainingBytesToBeSynced"] = 256 << 20
+    for _ in range(3):
+        a.clock.advance(600)
+        a.step()
+    db.the_replication()["remainingBytesToBeSynced"] = 1000  # draining already
+    lead.down.clear()
+    a.clock.advance(3600)
+    a.step()
+    body = lead.to("/fleet/heartbeat")[-1].body
+    assert body["replication"]["queue_full_seen"] is True
+    assert body["replication"]["queue_full_last_at"]
+    a.clock.advance(61)
+    a.step()
+    assert lead.to("/fleet/heartbeat")[-1].body["replication"]["queue_full_seen"] is False
+
+
+def test_a_token_the_leads_influxdb_refuses_gets_replaced_and_writes_resume(paths):
+    lead = joined(paths, store())
+    db = FakeInflux()
+    up = FakeStore(status=401)
+    a = make(paths, lead, db, up=up)
+    a.step()
+    rep_id = db.the_replication()["id"]
+    h = Message()
+    h["Content-Length"] = "1"
+    assert a.forwarder.handle("POST", "/api/v2/write", h, io.BytesIO(b"x").read).status == 503
+    a.clock.advance(61)
+    a.step()
+    # No store reported: the lead (#476) answers with a fresh token.
+    assert "store_id" not in lead.to("/fleet/heartbeat")[-1].body
+    assert a.report()["data"]["token_refused"] == 401
+    lead.directives.append([{"id": "rp9", "type": "repoint_store",
+                             "store": protocol.encode(store(token=WRITE_TOKEN2))}])
+    a.clock.advance(61)
+    a.step()
+    assert a.token_refused is None and db.the_replication()["id"] == rep_id
+    assert db.the_remote()["remoteAPIToken"] == WRITE_TOKEN2
+    up.status = 204
+    assert a.forwarder.handle("POST", "/api/v2/write", h, io.BytesIO(b"x").read).status == 204
+    a.clock.advance(61)
+    a.step()
+    assert lead.to("/fleet/heartbeat")[-1].body["store_id"] == STORE_ID

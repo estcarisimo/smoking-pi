@@ -18,7 +18,13 @@ mutual TLS (the node certificate, the pinned fleet root):
   store checks the node's write token); the destination bucket and org are
   always this node's store's, whatever the request named;
 * InfluxDB's answer on the lead (status, ``Retry-After``, body up to 64
-  KiB) comes back as it is: the replication's retry logic reads it;
+  KiB) comes back as it is, with two exceptions. 401, 403 and 404 (this
+  node's token or bucket is gone there) are held like the refusals below,
+  and the agent asks the lead for a new token (``on_token_refused``).
+  400 and 422 (the points themselves rejected) go back as 400, which the
+  replication drops (``dropNonRetryableData`` on): that one batch misses
+  the lead's copy, counted and shown, instead of blocking every later
+  write behind it forever. docs/fleet.md has the whole table;
 * an answer the lead made itself carries ``X-Fleet-Refused``
   (protocol.STORE_REFUSED_HEADER, docs/fleet.md "The store route").
   ``unavailable`` (with its Retry-After) and ``internal`` pass on as they
@@ -30,7 +36,9 @@ mutual TLS (the node certificate, the pinned fleet root):
   which heartbeats at once to learn why (a revocation then deletes the
   replication: docs/fleet.md, "Revoked");
 * the stores are tried in the agent's lead order (``store_targets``), and
-  one that refuses the connection or the TLS handshake is skipped. Once a
+  one that refuses the connection or the TLS handshake is skipped (at most
+  CONNECT_TIMEOUT each, CONNECT_BUDGET in all; then the read waits up to
+  UPSTREAM_TIMEOUT). Once a
   body has started toward one, it is not replayed to another: a write cut
   midway is answered by closing the connection, which InfluxDB records as
   ``latestResponseCode 0`` (a network failure) and retries, as it would
@@ -39,11 +47,14 @@ mutual TLS (the node certificate, the pinned fleet root):
 When there is nowhere to send (not enrolled, revoked, no store applied, a
 store local to this host), the answer is **503 with Retry-After: 60** and a
 sentence saying why. InfluxDB keeps the write queued and retries later; it
-never drops data on a 503 (it drops only "non-retryable" answers, and only
-when ``dropNonRetryableData`` is set, which the agent never sets). Dropping
-would lose measurements the lead may still get once the node is fixed; a
-revoked node's queue is discarded anyway, when the agent deletes the
-replication (fleet/dataplane.py).
+never drops data on a 503 (it drops only "non-retryable" answers, a 400,
+which the forwarder sends only for points the lead's InfluxDB rejected).
+Dropping would lose measurements the lead may still get once the node is
+fixed; a revoked node's queue is discarded anyway, when the agent deletes
+the replication (fleet/dataplane.py).
+
+The listener serves at most MAX_CONNECTIONS connections at once; one more
+is closed before a thread is made for it.
 
 The listener runs in a thread of the agent process. Nothing it does can
 block or crash the heartbeat loop: it holds no lock the loop waits on, it
@@ -94,9 +105,30 @@ PASS_CODES = ("unavailable", "internal")
 #: `fleet status` and costs one try in this many seconds, never data.
 RETRY_AFTER_HELD = {"revoked": 60, "unauthenticated": 60, "bad_request": 15,
                     "too_large": 60}
-#: Longer than the lead's own wait on its InfluxDB (10 s, 30 s planned),
-#: so the lead's answer, not our timeout, decides.
+#: Waiting for the lead's answer: longer than the lead's own wait on its
+#: InfluxDB (30 s), so the lead's answer, not our timeout, decides.
 UPSTREAM_TIMEOUT = 45.0
+#: Opening a connection (TCP and TLS) to one lead, and to all of them in
+#: turn: a lead that drops packets costs this, not the read timeout, and
+#: never holds a slot for long.
+CONNECT_TIMEOUT = 8.0
+CONNECT_BUDGET = 20.0
+#: Connections the listener serves at once; one more is closed unanswered
+#: (InfluxDB retries it), so no flood of connections makes threads.
+MAX_CONNECTIONS = 16
+#: InfluxDB's own answers (no X-Fleet-Refused) that say this node's token
+#: or bucket is gone on the lead: held (503, 60 s) like the lead's refusals,
+#: and the agent asks the lead for a fresh token (it stops reporting the
+#: store, which makes the lead issue one; the update is in place).
+UPSTREAM_HELD = (401, 403, 404)
+RETRY_AFTER_UPSTREAM = 60
+#: InfluxDB's own answers that reject the points themselves (malformed, or
+#: a partial write whose valid points are already stored): retrying cannot
+#: help and, held, would block every later write behind it. They go back
+#: as 400, which the replication (dropNonRetryableData on) drops: that one
+#: batch is missing from the lead's copy, never from the node, and it is
+#: counted and shown.
+UPSTREAM_REJECTED = (400, 422)
 CLIENT_TIMEOUT = 60.0
 _PRECISIONS = ("ns", "us", "ms", "s")
 _PASS_HEADERS = ("Authorization", "Content-Type", "Content-Encoding")
@@ -128,6 +160,8 @@ class Reply:
     body: bytes = b""
     #: Close the client connection without an answer (a network failure).
     abort: bool = False
+    #: When the answer was held or rewritten: the status the store gave.
+    upstream_status: int | None = None
 
 
 ABORT = Reply(0, abort=True)
@@ -187,8 +221,10 @@ class HttpsUpstream:
     pinned root as the only trust anchor, hostname checked, the node's
     chain presented. The context is rebuilt when a file changes (renewal)."""
 
-    def __init__(self, timeout: float = UPSTREAM_TIMEOUT):
+    def __init__(self, timeout: float = UPSTREAM_TIMEOUT,
+                 connect_timeout: float = CONNECT_TIMEOUT):
         self.timeout = timeout
+        self.connect_timeout = connect_timeout
         self._lock = threading.Lock()
         self._cached: tuple[tuple, ssl.SSLContext] | None = None
 
@@ -212,11 +248,12 @@ class HttpsUpstream:
         try:
             ctx = self._context(tls)
             conn = http.client.HTTPSConnection(parts.hostname, parts.port or 443,
-                                               context=ctx, timeout=self.timeout)
+                                               context=ctx, timeout=self.connect_timeout)
         except (OSError, ValueError, ssl.SSLError):
             raise TransportError("local_credentials") from None
         try:
             conn.connect()
+            conn.sock.settimeout(self.timeout)
         except (OSError, ssl.SSLError, http.client.HTTPException) as err:
             conn.close()
             raise TransportError(transport.failure_kind(err)) from None
@@ -241,6 +278,14 @@ class Stats:
     #: The lead's last own refusal (X-Fleet-Refused) and when.
     last_refused: str | None = None
     last_refused_at: float | None = None
+    #: InfluxDB-on-the-lead's last held answer (UPSTREAM_HELD) and when.
+    upstream_refused: int | None = None
+    upstream_refused_at: float | None = None
+    #: Batches the lead's InfluxDB rejected as content (UPSTREAM_REJECTED).
+    rejected: int = 0
+    rejected_last_at: float | None = None
+    #: Writes InfluxDB (the node's) stopped sending mid-body.
+    cut_by_influxdb: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def as_dict(self) -> dict:
@@ -249,15 +294,23 @@ class Stats:
                     "unreachable": self.unreachable, "last_status": self.last_status,
                     "last_at": self.last_at, "last_store": self.last_store,
                     "last_refused": self.last_refused,
-                    "last_refused_at": self.last_refused_at}
+                    "last_refused_at": self.last_refused_at,
+                    "upstream_refused": self.upstream_refused,
+                    "upstream_refused_at": self.upstream_refused_at,
+                    "rejected": self.rejected, "rejected_last_at": self.rejected_last_at,
+                    "cut_by_influxdb": self.cut_by_influxdb}
 
 
 class Forwarder:
     def __init__(self, route: Callable[[], Route | Nowhere], upstream: Upstream | None = None,
                  clock: Callable[[], float] = time.time,
-                 on_refused: Callable[[str], None] | None = None):
+                 on_refused: Callable[[str], None] | None = None,
+                 on_token_refused: Callable[[int], None] | None = None,
+                 monotonic: Callable[[], float] = time.monotonic):
         self.route = route
         self.on_refused = on_refused or (lambda code: None)
+        self.on_token_refused = on_token_refused or (lambda status: None)
+        self.monotonic = monotonic
         self.upstream = upstream or HttpsUpstream()
         self.clock = clock
         self.stats = Stats()
@@ -278,7 +331,7 @@ class Forwarder:
     def _count(self, **changes) -> None:
         with self.stats.lock:
             for k, v in changes.items():
-                if k in ("forwarded", "refused", "unreachable"):
+                if k in ("forwarded", "refused", "unreachable", "rejected", "cut_by_influxdb"):
                     setattr(self.stats, k, getattr(self.stats, k) + v)
                 else:
                     setattr(self.stats, k, v)
@@ -319,7 +372,10 @@ class Forwarder:
     def _send(self, route: Route, query: str, headers, length: int,
               body: Callable[[int], bytes]) -> Reply:
         conn = base_path = target = None
+        budget = self.monotonic() + CONNECT_BUDGET
         for url in route.targets:
+            if self.monotonic() >= budget:
+                break
             try:
                 conn, base_path = self.upstream.connect(url, route.tls)
                 target = url
@@ -345,8 +401,12 @@ class Forwarder:
             conn.endheaders()
             left = length
             while left:
-                piece = body(min(CHUNK_BYTES, left))
-                if not piece:  # InfluxDB went away mid-body
+                try:
+                    piece = body(min(CHUNK_BYTES, left))
+                except OSError:
+                    piece = b""
+                if not piece:  # InfluxDB (this node's) went away mid-body
+                    self._count(cut_by_influxdb=1)
                     return ABORT
                 conn.send(piece)
                 left -= len(piece)
@@ -368,6 +428,24 @@ class Forwarder:
                     return _json_reply(503, f"fleet agent: the lead refused this node's "
                                        f"writes ('{code}'); the data stays queued on this "
                                        "node", RETRY_AFTER_HELD.get(code, RETRY_AFTER_NOWHERE))
+            if resp.status in UPSTREAM_HELD:
+                self._count(upstream_refused=resp.status, upstream_refused_at=self.clock())
+                self._say(f"upstream:{resp.status}", "forwarder: the lead's InfluxDB refused "
+                          "this node's write token or bucket (HTTP %d); writes stay queued "
+                          "and the agent asks the lead for a new token", resp.status)
+                self.on_token_refused(resp.status)
+                reply = _json_reply(503, "fleet agent: the lead's InfluxDB refused this "
+                                    f"node's token or bucket (HTTP {resp.status}); the data "
+                                    "stays queued on this node until the lead sends a new "
+                                    "token", RETRY_AFTER_UPSTREAM)
+                return Reply(reply.status, reply.headers, reply.body,
+                             upstream_status=resp.status)
+            if resp.status in UPSTREAM_REJECTED:
+                self._count(rejected=1, rejected_last_at=self.clock())
+                self._say("rejected", "forwarder: the lead's InfluxDB rejected a batch of "
+                          "this node's points as invalid (HTTP %d); InfluxDB skips that "
+                          "batch for the lead's copy (it stays on this node)", resp.status)
+                return Reply(400, out_headers, data, upstream_status=resp.status)
             return Reply(resp.status, out_headers, data)
         except (OSError, ssl.SSLError, http.client.HTTPException) as err:
             self._count(unreachable=1)
@@ -425,6 +503,29 @@ class Handler(BaseHTTPRequestHandler):
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    block_on_close = False
+
+    def __init__(self, *args, **kwargs):
+        self._conns = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        # Before a thread exists: past MAX_CONNECTIONS the connection is
+        # closed unanswered, and InfluxDB retries it.
+        if not self._conns.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._conns.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conns.release()
 
     def handle_error(self, request, client_address):
         log.warning("forwarder: a request failed (%s)", "connection error")

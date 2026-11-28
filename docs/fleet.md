@@ -347,6 +347,15 @@ agent does the rest within a minute; `smoking-pi fleet status` shows it.
 | Once, on the lead's request: the history from before it joined (by default the last 30 days) | Grafana, PostgreSQL (targets, settings, alert rules), logs, the DNS observer's queries |
 | Every heartbeat: a few facts about the replication (bytes queued, the lead's last answer, the history copy's progress) | Deletions: deleting data on the node does **not** delete the lead's copy, and the lead's retention is its own |
 
+What the agent holds to do this: the stack's **InfluxDB operator token**
+(`INFLUX_TOKEN`, the same one every Pro service that writes InfluxDB gets),
+which can read and change everything in the node's InfluxDB. It uses it
+only to set up and watch the replication and to read history for the
+seed; it never sends it anywhere. It sits in the same container as the
+node's private key and the forwarder's listener (which takes only
+InfluxDB's write call, on the compose network). A narrower token for the
+agent is planned, not built.
+
 The data goes to **one place**: this node's own bucket on the lead
 (`node-<node_id>`), with a token that can write that bucket and nothing
 else. It travels over the same mutual TLS as the heartbeats, to the lead's
@@ -409,11 +418,14 @@ carry `X-Fleet-Refused`; anything else is the lead's InfluxDB, passed on.
 | lead `unauthenticated` (401) | the lead does not accept this node's certificate (expired, not its fleet's) | kept queued, the agent asks the lead at once; `fleet status` says why |
 | lead `internal` (500), or a code this agent does not know | the lead failed | passed on: InfluxDB retries |
 | InfluxDB `429` / `5xx` | the lead's InfluxDB is busy or failing | passed on: InfluxDB retries (after `Retry-After` when given) |
-| InfluxDB `401` / `404` | the write token or the bucket is gone on the lead | passed on; InfluxDB retries them forever (the Fleet spike, 3g). See the troubleshooting table |
-| InfluxDB `400` | InfluxDB refused the points themselves | passed on; with the replication's `dropNonRetryableData` off (the agent never turns it on), it is retried too |
+| InfluxDB `401` / `403` / `404` | the write token or the bucket is gone on the lead | kept queued, retried every 60 s (passed on, InfluxDB would retry it several times a second, forever: the Fleet spike, 3g); the next heartbeat reports no store, so the lead sends a **new token**, applied in place, and the queue drains. `fleet status` shows `token:` meanwhile |
+| InfluxDB `400` / `422` | the lead's InfluxDB rejected the points themselves (malformed; `422` is a partial write whose valid points are stored) | answered `400`, which the replication drops (`dropNonRetryableData` is on for this reason): **that one batch is missing from the lead's copy**, never from the node. Held instead, it would block every later write behind it until the queue filled. Counted, and shown in `fleet status` (`rejected:`) and the agent's log |
 
 Every write goes with its size (`Content-Length`, never chunked) and at
-most 32 MiB. The history seed sends batches of half a megabyte before
+most 32 MiB. Opening the connection to a lead waits at most 8 s (20 s for
+all of them in turn), then the lead's answer up to 45 s. The lead takes **four
+writes at once from all its nodes together**: with many nodes, or several
+seeding, "busy" (`unavailable`, retry in 5 s) is normal and costs nothing. The history seed sends batches of half a megabyte before
 compression and waits when the lead says `unavailable`: for its
 `Retry-After`, or from one minute doubling to fifteen.
 
@@ -526,7 +538,8 @@ standalone node. `smoking-pi fleet leave` clears the rest.
 | `data error: … refused INFLUX_TOKEN (401)` | the env file's `INFLUX_TOKEN` is not the node's InfluxDB operator token | `smoking-pi doctor`; the token the stack was set up with must be in the env file |
 | `queue:` growing, last answer `none (the store cannot be reached)` | the node cannot reach the lead's port | from the node: `curl -sk https://<lead>:8443/fleet/root` must answer; check the lead's firewall and `FLEET_LEAD_PORT` |
 | `refused:` line, or `last error` says "the lead refused this node's writes" | the lead refuses this node: revoked, its certificate, or a write that is not this node's (the code is in quotes; [the table above](#what-happens-to-a-write-the-lead-does-not-take)) | `smoking-pi fleet status` on both ends; a revoked node leaves and joins again |
-| last answer `401` without that sentence | the lead's InfluxDB refused the write token (deleted on the lead) | `smoking-pi fleet leave`, then a new join: it sets everything up again and copies the gap |
+| `token:` line (the lead's InfluxDB refused this node's token or bucket) | the token was deleted on the lead, or the bucket | usually nothing: the lead sends a new token within 15 minutes and the queue drains. If it stays: `smoking-pi fleet nodes` on the lead; as a last resort `smoking-pi fleet leave`, then a new join |
+| `rejected:` line | the lead's InfluxDB refused some batches as invalid points; they are missing from the lead's copy only | look up the error id in `smoking-pi logs fleet-agent`, and the lead's InfluxDB log for why; the points are still on the node. Report it: it is a bug somewhere, not something to fix by hand |
 | `QUEUE FULL` | the lead has been unreachable for days | fix the link; ask the lead's operator for a history copy of the gap |
 | seed `failed` | a refusal a retry cannot fix | `smoking-pi logs fleet-agent`, search for the error id |
 | `data: not sent: … ClickHouse` | Fleet's data plane is InfluxDB replication | nothing to do: the node still heartbeats |

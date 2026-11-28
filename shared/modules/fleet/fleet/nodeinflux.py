@@ -118,6 +118,7 @@ class Replication:
     remaining_bytes: int
     latest_response_code: int
     latest_error: str | None
+    drop_non_retryable: bool = False
 
     @classmethod
     def from_api(cls, d: dict) -> "Replication":
@@ -132,7 +133,8 @@ class Replication:
                    current_queue_bytes=num("currentQueueSizeBytes"),
                    remaining_bytes=num("remainingBytesToBeSynced"),
                    latest_response_code=num("latestResponseCode"),
-                   latest_error=err if isinstance(err, str) and err else None)
+                   latest_error=err if isinstance(err, str) and err else None,
+                   drop_non_retryable=d.get("dropNonRetryableData") is True)
 
 
 @dataclass(frozen=True)
@@ -276,9 +278,10 @@ class Influx:
             "localBucketID": self.bucket_id(), "remoteBucketID": remote_bucket_id,
             "maxQueueSizeBytes": max_queue_bytes,
             # 401 and 404 are retried whatever this says (the spike, 3g);
-            # what it would drop is a 400, which only a broken point earns.
-            # Keep everything: the queue is the node's promise.
-            "dropNonRetryableData": False,
+            # what it drops is a 400, which the forwarder answers only for
+            # points the lead's InfluxDB rejected: skipping that batch beats
+            # blocking every later write behind it (fleet/forwarder.py).
+            "dropNonRetryableData": True,
             "description": "Smoking Pi Fleet: this node's measurements to its fleet store"})
         if not isinstance(out, dict) or not out.get("id"):
             raise InfluxError("the node's InfluxDB created a replication without an id")
@@ -288,7 +291,7 @@ class Influx:
                            remote_bucket_id: str, max_queue_bytes: int) -> None:
         self.call("PATCH", "/api/v2/replications/" + quote(replication_id, safe=""), body={
             "remoteID": remote_id, "remoteBucketID": remote_bucket_id,
-            "maxQueueSizeBytes": max_queue_bytes})
+            "maxQueueSizeBytes": max_queue_bytes, "dropNonRetryableData": True})
 
     def delete_replication(self, replication_id: str) -> None:
         self._delete("/api/v2/replications/" + quote(replication_id, safe=""))

@@ -189,3 +189,22 @@ def test_a_start_seed_directive_runs_and_is_reported_in_heartbeats(paths):
     assert body["seed"]["state"] == "done" and body["seed"]["cursor"] == "2026-11-01T02:00:00Z"
     assert len(db.queries) == 2
     assert a.report()["data"]["seed"]["rate"] == 4096
+
+
+def test_told_the_lead_but_influxdb_away_says_where_things_stand(paths):
+    lead, db = replicating(paths)
+    real = db.open
+    calls = {"n": 0}
+
+    def flaky(method, url, headers, body):
+        # Answers the queue check, then goes away before the deletion.
+        if method == "DELETE" or calls["n"] > 3:
+            raise ConnectionRefusedError()
+        calls["n"] += 1
+        return real(method, url, headers, body)
+
+    db.open = flaky
+    code, result, err = run_leave(paths, lead, db, "--drained")
+    assert code == 1 and result == {"left": False, "told_lead": True}
+    assert "already has this node as left" in err and "fleet leave' again" in err
+    assert paths.enrollment.exists()

@@ -174,14 +174,26 @@ def test_a_store_asking_to_wait_is_honored(paths):
     assert s.step() == 120.0 and s.progress().state == "paused"
 
 
-def test_a_refusal_fails_the_seed_with_an_error_id(paths, caplog):
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_a_token_or_bucket_refusal_fails_the_seed_with_an_error_id(paths, caplog, status):
     db = FakeInflux(query_chunks=[[CSV.encode()]])
-    s, _, _ = make(paths, db, store=FakeStore(status=400))
+    s, _, _ = make(paths, db, store=FakeStore(status=status))
     start(s)
     s.step()
     p = s.progress()
     assert p.state == "failed" and p.error_id and p.error_id in caplog.text
     assert s.step() == 3600.0  # a failed seed waits for a new start_seed
+
+
+@pytest.mark.parametrize("status", [400, 422])
+def test_rejected_points_are_skipped_counted_and_the_copy_goes_on(paths, caplog, status):
+    db = FakeInflux(query_chunks=[[CSV.encode()], [CSV.encode()]])
+    s, store, _ = make(paths, db, store=FakeStore(status=status))
+    start(s, until="2026-11-01T02:00:00Z")
+    while s.step() == 0.0:
+        pass
+    assert s.progress().state == "done" and s.facts()["rejected_batches"] == 2
+    assert "error id" in caplog.text and len(store.sent) == 2
 
 
 def test_repeated_store_errors_end_in_failed(paths):

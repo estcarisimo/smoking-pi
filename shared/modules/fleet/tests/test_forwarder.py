@@ -61,8 +61,6 @@ def test_a_write_reaches_the_store_byte_for_byte_with_its_token():
 
 @pytest.mark.parametrize("status,hdrs,body", [
     (204, {}, b""),
-    (401, {"Content-Type": "application/json"}, b'{"code":"unauthorized"}'),
-    (404, {"Content-Type": "application/json"}, b'{"code":"not found"}'),
     (429, {"Retry-After": "17"}, b""),
     (503, {"Retry-After": "30"}, b"busy"),
     (500, {}, b"oops"),
@@ -260,8 +258,7 @@ def test_a_cut_store_closes_the_connection_without_an_answer():
     (204, {}, 204, None, None),
     (429, {"Retry-After": "7"}, 429, "7", None),
     (500, {}, 500, None, None),
-    (400, {}, 400, None, None),
-    (401, {}, 401, None, None),
+    (503, {"Retry-After": "3"}, 503, "3", None),
 ])
 def test_each_answer_is_handled_as_the_table_says(status, hdrs, expect_status, retry_after,
                                                     stop):
@@ -289,3 +286,76 @@ def test_the_store_always_gets_a_content_length_never_chunked():
     write(Forwarder(lambda: ROUTE, store), os.urandom(3 * forwarder.CHUNK_BYTES))
     names = [k.lower() for k, _ in store.sent[0].headers]
     assert "content-length" in names and "transfer-encoding" not in names
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_influxdbs_token_or_bucket_refusal_is_held_and_a_new_token_asked_for(status):
+    tokens, stops = [], []
+    fw = Forwarder(lambda: ROUTE, FakeStore(status=status, body=b'{"code":"unauthorized"}'),
+                   on_refused=stops.append, on_token_refused=tokens.append)
+    reply = write(fw, gzip.compress(LP))
+    # Passed on, InfluxDB would retry it several times a second, forever.
+    assert reply.status == 503 and ("Retry-After", "60") in reply.headers
+    assert reply.upstream_status == status and tokens == [status] and stops == []
+    assert b"new token" in reply.body
+    st = fw.stats.as_dict()
+    assert st["upstream_refused"] == status and st["upstream_refused_at"] is not None
+
+
+@pytest.mark.parametrize("status", [400, 422])
+def test_points_the_leads_influxdb_rejects_are_skipped_counted_never_looped(status):
+    fw = Forwarder(lambda: ROUTE, FakeStore(status=status, body=b'{"code":"invalid"}'),
+                   on_token_refused=lambda s: pytest.fail("not a token problem"))
+    reply = write(fw, gzip.compress(LP))
+    # 400 is what the replication (dropNonRetryableData on) drops.
+    assert reply.status == 400 and reply.upstream_status == status
+    assert reply.body == b'{"code":"invalid"}'
+    assert fw.stats.as_dict()["rejected"] == 1
+
+
+def test_a_lead_that_drops_packets_costs_the_connect_budget_not_the_read_timeout():
+    t = [0.0]
+
+    class Blackhole(FakeStore):
+        def connect(self, base_url, tls):
+            self.tried.append(base_url)
+            t[0] += forwarder.CONNECT_TIMEOUT
+            from fleet.transport import TransportError
+            raise TransportError("timeout")
+
+    many = Route(targets=tuple(f"https://l{i}.example/fleet/store" for i in range(6)),
+                 tls=TLS, org_id="a" * 16, bucket_id="b" * 16)
+    store = Blackhole()
+    fw = Forwarder(lambda: many, store, monotonic=lambda: t[0])
+    assert write(fw, gzip.compress(LP)).abort
+    assert len(store.tried) == 3 and t[0] <= forwarder.CONNECT_BUDGET + forwarder.CONNECT_TIMEOUT
+
+
+def test_the_upstream_uses_a_short_connect_timeout_then_the_read_timeout():
+    up = forwarder.HttpsUpstream()
+    assert up.connect_timeout == forwarder.CONNECT_TIMEOUT < up.timeout
+
+
+def test_influxdb_going_away_mid_body_is_not_counted_against_the_store():
+    def broken(n):
+        raise ConnectionResetError()
+
+    fw = Forwarder(lambda: ROUTE, FakeStore())
+    h = headers(Content_Length="10")
+    assert fw.handle("POST", "/api/v2/write", h, broken).abort
+    st = fw.stats.as_dict()
+    assert st["cut_by_influxdb"] == 1 and st["unreachable"] == 0
+
+
+def test_the_listener_closes_connections_past_its_cap_before_any_thread(monkeypatch):
+    import socketserver
+    started, closed = [], []
+    monkeypatch.setattr(socketserver.ThreadingMixIn, "process_request",
+                        lambda self, request, address: started.append(request))
+    monkeypatch.setattr(forwarder, "MAX_CONNECTIONS", 1)
+    server = forwarder._Server.__new__(forwarder._Server)
+    server._conns = threading.BoundedSemaphore(forwarder.MAX_CONNECTIONS)
+    server.shutdown_request = closed.append
+    server.process_request("first", None)
+    server.process_request("second", None)
+    assert started == ["first"] and closed == ["second"]

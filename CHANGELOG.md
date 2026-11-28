@@ -198,19 +198,27 @@ version gets a matching GitHub release and git tag.
     byte, to the lead's store route over the node's mutual TLS, failing
     over in lead order, with bounded memory (64 KiB pieces, four writes at
     most in flight). With nowhere to send (no store, revoked) it answers
-    503 so InfluxDB keeps the data queued; a lead's refusal that a retry
-    cannot fix is held the same way instead of being retried several times
-    a second, and `revoked` makes the agent heartbeat at once and delete the
-    replication;
+    503 so InfluxDB keeps the data queued. Every answer has a stated fate
+    (docs/fleet.md, "What happens to a write the lead does not take"): a
+    lead refusal, or the lead's InfluxDB refusing the node's token or
+    bucket, is held (503, one try a minute) instead of retried several times
+    a second forever; `revoked` makes the agent heartbeat at once and delete
+    the replication; a refused token makes it ask the lead for a new one,
+    applied in place; a batch the lead's InfluxDB rejects as invalid points
+    is skipped (the replication runs with `dropNonRetryableData`), counted
+    and shown, rather than blocking the queue. Connecting waits 8 s per lead
+    and 20 s in all, and at most 16 connections are served at once;
   - every heartbeat carries the replication's state (bytes queued, the
     store's last answer and error, the queue's limit) and whether the queue
     was **full**, which InfluxDB says only in its log (when full it drops
-    the newest points): the agent infers it from the queue at its limit;
+    the newest points): the agent infers it from the queue at its limit,
+    and keeps saying so until a heartbeat carrying it is answered;
   - the **history seed** (`start_seed`) copies the node's past to the lead,
     one hour at a time, streamed (half a megabyte in memory), gzip, through
     the same forwarder, paced to the lower of the lead's rate and the new
     `FLEET_SEED_KIBPS` (64 KiB/s), resuming from the hour reached after a
-    restart; states pending, running, paused, done, failed (with an error
+    restart, backing off on a busy lead; a rejected batch is skipped and
+    counted; states pending, running, paused, done, failed (with an error
     id);
   - **`smoking-pi fleet leave`** waits (up to `--wait`, 15 minutes by
     default, with progress) for the queue to empty, since deleting a

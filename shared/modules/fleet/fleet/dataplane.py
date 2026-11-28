@@ -8,7 +8,10 @@ What it sets up, on the node's own InfluxDB (fleet/nodeinflux.py), both named
   (FORWARDER_URL), with the store's org id and this node's write token;
 * a **replication** from INFLUX_BUCKET to the store's bucket id, with a
   queue of ``max_queue_bytes`` (the store descriptor's, else
-  256 MiB) and ``dropNonRetryableData`` off.
+  256 MiB) and ``dropNonRetryableData`` on: InfluxDB then drops a batch
+  answered 400, which the forwarder sends only for points the lead's
+  InfluxDB rejected as invalid (fleet/forwarder.py). Every other failure,
+  401 and 404 included (spike 3g), stays queued and is retried.
 
 Rules the spike (3b, 3e, 3g, 3k; docs/fleet.md) forces:
 
@@ -89,6 +92,10 @@ class DataPlane:
         self.clock = clock
         self.full_seen = False
         self.full_last_at: float | None = None
+        # A full queue stays reported until a heartbeat carrying it is
+        # answered: heartbeats fail exactly when the queue fills.
+        self._full_gen = 0
+        self._sent_gen = -1
         self.last: Replication | None = None
 
     def queue_bytes(self, store: dict) -> int:
@@ -128,8 +135,8 @@ class DataPlane:
         if rep is None:
             rep = self.influx.create_replication(remote.id, bucket_id, size)
             kind = "created"
-        elif (rep.remote_id, rep.remote_bucket_id, rep.max_queue_bytes) != (
-                remote.id, bucket_id, size):
+        elif (rep.remote_id, rep.remote_bucket_id, rep.max_queue_bytes,
+              rep.drop_non_retryable) != (remote.id, bucket_id, size, True):
             self.influx.update_replication(rep.id, remote.id, bucket_id, size)
             kind = "updated" if kind == "unchanged" else kind
         return Applied(kind, rep.id)
@@ -163,12 +170,21 @@ class DataPlane:
                             rep.remaining_bytes, rep.max_queue_bytes)
             self.full_seen = True
             self.full_last_at = self.clock()
+            self._full_gen += 1
         return rep
 
+    def acknowledged(self) -> None:
+        """A heartbeat built by :meth:`state` was answered: what it said
+        about a full queue reached the lead, unless the queue was seen full
+        again since."""
+        if self._sent_gen == self._full_gen:
+            self.full_seen = False
+
     def state(self, store_id: str, rep: Replication) -> protocol.ReplicationState:
-        """The heartbeat's ReplicationState; resets ``queue_full_seen``."""
+        """The heartbeat's ReplicationState. ``queue_full_seen`` stays set
+        until :meth:`acknowledged`."""
         seen, at = self.full_seen, self.full_last_at
-        self.full_seen = False
+        self._sent_gen = self._full_gen
         return protocol.ReplicationState(
             store_id=store_id, remaining_bytes=min(rep.remaining_bytes, 2**53),
             latest_response_code=rep.latest_response_code if rep.latest_response_code <= 599
