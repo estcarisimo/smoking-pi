@@ -60,7 +60,7 @@ answer is ``unknown``, an address on the LAN ``local``; neither is an
 error, and a later answer is a change like any other.
 
 WRITES (batched 2026-11): a cycle's points go to InfluxDB in as few
-requests as BATCH_LINES allows -- one, at a 300 s step -- instead of one
+requests as BATCH_LINES allows -- one per cycle with new rows -- instead of one
 request per RRD. The points themselves (measurement, tags, fields, second
 timestamps) are what they were. An RRD's state advances only once the
 request that carried its points succeeded, so a failed request costs what a
