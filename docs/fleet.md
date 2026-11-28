@@ -392,6 +392,31 @@ in the lead's copy). InfluxDB says so only in its own log; the agent
 infers it from a queue within 2 % of its limit, and `fleet status` shows
 `QUEUE FULL`. The lead can fill such a gap later with a history copy.
 
+### What happens to a write the lead does not take
+
+The node never drops a write on its own: everything below either reaches
+the lead or stays in the node's queue. Answers the **lead itself** makes
+carry `X-Fleet-Refused`; anything else is the lead's InfluxDB, passed on.
+
+| Answer | Means | What happens on the node |
+| --- | --- | --- |
+| `204` | stored | nothing more to do |
+| no answer, or the connection cut mid-write | network, TLS, the lead restarting | InfluxDB sends the whole write again (its retries, then the next new point); a lead that cannot be reached at all is skipped for the next in the list |
+| lead `unavailable` (503, `Retry-After`) | the lead's InfluxDB is away, no store for this node yet, or too many writes at once | passed on: InfluxDB waits `Retry-After`, then retries |
+| lead `bad_request` (400) | a body cut short on the way (transient), or a write that is not this node's (a real rejection) | kept queued, retried every 15 s; `fleet status` shows `refused: … ('bad_request')` while it lasts. A cut transfer passes at the next try; a real rejection keeps showing, and costs one try per 15 s, never data |
+| lead `too_large` (413) | a write over 32 MiB (InfluxDB's batches are far smaller) | kept queued, retried every 60 s, shown in `fleet status` |
+| lead `revoked` (403) | the node is out of the fleet | kept queued, and the agent asks the lead at once; the revocation then **deletes the replication** ([Revoked](#revoked)) |
+| lead `unauthenticated` (401) | the lead does not accept this node's certificate (expired, not its fleet's) | kept queued, the agent asks the lead at once; `fleet status` says why |
+| lead `internal` (500), or a code this agent does not know | the lead failed | passed on: InfluxDB retries |
+| InfluxDB `429` / `5xx` | the lead's InfluxDB is busy or failing | passed on: InfluxDB retries (after `Retry-After` when given) |
+| InfluxDB `401` / `404` | the write token or the bucket is gone on the lead | passed on; InfluxDB retries them forever (the Fleet spike, 3g). See the troubleshooting table |
+| InfluxDB `400` | InfluxDB refused the points themselves | passed on; with the replication's `dropNonRetryableData` off (the agent never turns it on), it is retried too |
+
+Every write goes with its size (`Content-Length`, never chunked) and at
+most 32 MiB. The history seed sends batches of half a megabyte before
+compression and waits when the lead says `unavailable`: for its
+`Retry-After`, or from one minute doubling to fifteen.
+
 Two InfluxDB habits worth knowing:
 
 - After InfluxDB restarts, it resends its queue only **once the next point
@@ -500,7 +525,7 @@ standalone node. `smoking-pi fleet leave` clears the rest.
 | `store: none named by the lead yet` for more than a few minutes | the lead's InfluxDB is away, or the lead runs ClickHouse | `smoking-pi fleet status` on the lead (`store:` line) |
 | `data error: … refused INFLUX_TOKEN (401)` | the env file's `INFLUX_TOKEN` is not the node's InfluxDB operator token | `smoking-pi doctor`; the token the stack was set up with must be in the env file |
 | `queue:` growing, last answer `none (the store cannot be reached)` | the node cannot reach the lead's port | from the node: `curl -sk https://<lead>:8443/fleet/root` must answer; check the lead's firewall and `FLEET_LEAD_PORT` |
-| last answer `503`, `last error` says "the lead refused this node's writes" | the lead refuses this node: revoked, its certificate, or a write that is not this node's (the code is in quotes) | `smoking-pi fleet status` on both ends; a revoked node leaves and joins again |
+| `refused:` line, or `last error` says "the lead refused this node's writes" | the lead refuses this node: revoked, its certificate, or a write that is not this node's (the code is in quotes; [the table above](#what-happens-to-a-write-the-lead-does-not-take)) | `smoking-pi fleet status` on both ends; a revoked node leaves and joins again |
 | last answer `401` without that sentence | the lead's InfluxDB refused the write token (deleted on the lead) | `smoking-pi fleet leave`, then a new join: it sets everything up again and copies the gap |
 | `QUEUE FULL` | the lead has been unreachable for days | fix the link; ask the lead's operator for a history copy of the gap |
 | seed `failed` | a refusal a retry cannot fix | `smoking-pi logs fleet-agent`, search for the error id |
@@ -840,7 +865,7 @@ What the lead refuses itself is an `ErrorResponse` carrying the header
 | --- | --- | --- | --- |
 | `revoked` | 403 | the node is revoked or left (or in conflict) | keeps the write queued (answers its InfluxDB 503, retry in 60 s), heartbeats at once; the revocation it learns there deletes the replication |
 | `unauthenticated` | 401 | no certificate, one not issued here, or expired | the same; the heartbeat says why (an expired certificate, a stop) |
-| `bad_request` | 400 | anything but this node's write call (another node's bucket, another org, a query key or encoding not listed, no `Content-Length`, a body shorter than it says) | keeps it queued (503, retry in 60 s) and logs |
+| `bad_request` | 400 | anything but this node's write call (another node's bucket, another org, a query key or encoding not listed, no `Content-Length`, a body shorter than it says) | keeps it queued (503, retry in 15 s: a cut transfer passes next time) and logs |
 | `too_large` | 413 | a body over 32 MiB | the same |
 | `unavailable` | 503, `Retry-After` | the lead has no store for this node yet (300 s), its InfluxDB does not answer (10 s), or four writes are already in flight (5 s) | passes it on: InfluxDB retries after `Retry-After` |
 

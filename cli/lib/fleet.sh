@@ -272,6 +272,11 @@ if enrolled:
                       "it is reachable (they stay on this node)")
             if rep.get("latest_error") and code != 204:
                 print(f"  last error: {rep['latest_error']}")
+        fwd = data.get("forwarder") if isinstance(data.get("forwarder"), dict) else {}
+        if fwd.get("last_refused"):
+            print(f"  refused:    the lead last refused this node's writes "
+                  f"('{fwd['last_refused']}') at {fwd.get('last_refused_at') or '?'}; "
+                  "they stay queued here")
         if seed:
             state = seed.get("state")
             text = (f"{state}, {seed.get('since')} to {seed.get('until')}, copied up to "

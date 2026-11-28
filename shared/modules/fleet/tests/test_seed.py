@@ -210,3 +210,27 @@ def test_the_seed_file_and_the_progress_hold_no_token(paths):
     s.step()
     text = paths.seed.read_text() + repr(s.facts()) + repr(s.progress())
     assert WRITE_TOKEN not in text and ADMIN_TOKEN not in text
+
+
+def test_a_busy_store_without_retry_after_backs_off_and_never_fails(paths):
+    db = FakeInflux(query_chunks=[[CSV.encode()]] * 20)
+    s, _, _ = make(paths, db, store=FakeStore(status=503))
+    start(s)
+    delays = [s.step() for _ in range(8)]
+    assert delays == [60.0, 120.0, 240.0, 480.0, 900.0, 900.0, 900.0, 900.0]
+    assert s.progress().state == "paused"
+
+
+def test_batches_stay_far_under_the_store_routes_cap(paths, monkeypatch):
+    rows = "".join(f",_result,0,2026-11-01T00:{m:02d}:{sec:02d}Z,latency,t{i},0.0123,10,0\r\n"
+                   for i in range(200) for m in range(60) for sec in (0, 30))
+    head = CSV.split(",_result,0")[0]
+    db = FakeInflux(query_chunks=[[(head + rows).encode()]])
+    s, store, _ = make(paths, db)
+    start(s, until="2026-11-01T01:00:00Z")
+    s.step()
+    assert len(store.sent) >= 2
+    for sent in store.sent:
+        raw = gzip.decompress(sent.body)
+        assert len(raw) < seed.BATCH_RAW_BYTES + 200
+        assert len(sent.body) < protocol.MAX_STORE_BODY_BYTES // 16

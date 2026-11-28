@@ -5231,12 +5231,13 @@ assert d["fleet_id"] == "0b1e2f3a-0000-4000-8000-000000000001", d
 
 @test "fleet status: what leaves the node, the queue and the seed" {
     printf 'COMPOSE_PROFILES=influxdb,fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://a.example\n' > "$SMOKING_PI_ENV_FILE"
-    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "applied": true, "applied_at": "2026-11-27T12:00:00Z", "local": false, "replication": {"remaining_bytes": 3145728, "max_queue_bytes": 268435456, "latest_response_code": 0, "latest_error": "Post: EOF", "queue_full": false}, "seed": {"state": "running", "since": "2026-10-01T00:00:00Z", "until": "2026-11-27T12:00:00Z", "cursor": "2026-10-15T00:00:00Z", "bytes_sent": 1048576, "rate": 32768}}}'
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "applied": true, "applied_at": "2026-11-27T12:00:00Z", "local": false, "replication": {"remaining_bytes": 3145728, "max_queue_bytes": 268435456, "latest_response_code": 0, "latest_error": "Post: EOF", "queue_full": false}, "forwarder": {"last_refused": "bad_request", "last_refused_at": "2026-11-27T12:05:00Z"}, "seed": {"state": "running", "since": "2026-10-01T00:00:00Z", "until": "2026-11-27T12:00:00Z", "cursor": "2026-10-15T00:00:00Z", "bytes_sent": 1048576, "rate": 32768}}}'
     run "$CLI" fleet status
     [ "$status" -eq 0 ]
     [[ "$output" == *"store:      https://a.example/fleet/store (bucket node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b), replicating since 2026-11-27T12:00:00Z"* ]]
     [[ "$output" == *"queue:      3.0 MiB waiting, limit 256.0 MiB; the store's last answer: none (the store cannot be reached)"* ]]
     [[ "$output" == *"last error: Post: EOF"* ]]
+    [[ "$output" == *"refused:    the lead last refused this node's writes ('bad_request') at 2026-11-27T12:05:00Z"* ]]
     [[ "$output" == *"seed:       running, 2026-10-01T00:00:00Z to 2026-11-27T12:00:00Z, copied up to 2026-10-15T00:00:00Z, 1.0 MiB sent at most 32.0 KiB/s"* ]]
     run bash -c "'$CLI' fleet status --json 2>/dev/null"
     echo "$output" | python3 -c '

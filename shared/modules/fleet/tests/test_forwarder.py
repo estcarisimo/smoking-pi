@@ -240,3 +240,52 @@ def test_a_cut_store_closes_the_connection_without_an_answer():
            + str(len(body)).encode() + b"\r\n\r\n" + body)
     out = _serve_bytes(Forwarder(lambda: ROUTE, FakeStore(down=set(ROUTE.targets))), raw)
     assert out == b""
+
+
+# -- what happens to a write, answer by answer (docs/fleet.md, the table) --------
+
+
+@pytest.mark.parametrize("status,hdrs,expect_status,retry_after,stop", [
+    # The lead's own refusals (X-Fleet-Refused).
+    (403, {"X-Fleet-Refused": "revoked"}, 503, "60", "revoked"),
+    (401, {"X-Fleet-Refused": "unauthenticated"}, 503, "60", "unauthenticated"),
+    # Also what the lead says for a body cut short in transit: retried soon.
+    (400, {"X-Fleet-Refused": "bad_request"}, 503, "15", None),
+    (413, {"X-Fleet-Refused": "too_large"}, 503, "60", None),
+    (503, {"X-Fleet-Refused": "unavailable", "Retry-After": "10"}, 503, "10", None),
+    (500, {"X-Fleet-Refused": "internal"}, 500, None, None),
+    # A code this agent does not know counts as 'internal': passed on.
+    (503, {"X-Fleet-Refused": "something-new"}, 503, None, None),
+    # InfluxDB's answers through the lead: passed on, InfluxDB retries.
+    (204, {}, 204, None, None),
+    (429, {"Retry-After": "7"}, 429, "7", None),
+    (500, {}, 500, None, None),
+    (400, {}, 400, None, None),
+    (401, {}, 401, None, None),
+])
+def test_each_answer_is_handled_as_the_table_says(status, hdrs, expect_status, retry_after,
+                                                    stop):
+    stops = []
+    fw = Forwarder(lambda: ROUTE, FakeStore(status=status, headers=hdrs),
+                   on_refused=stops.append)
+    reply = write(fw, gzip.compress(LP))
+    assert reply.status == expect_status
+    assert dict(reply.headers).get("Retry-After") == retry_after
+    assert stops == ([stop] if stop else [])
+    if "X-Fleet-Refused" in hdrs:
+        assert fw.stats.as_dict()["last_refused"] in (hdrs["X-Fleet-Refused"], "internal")
+
+
+def test_a_transfer_cut_is_retried_never_a_refusal():
+    # Cut on the way to the lead: InfluxDB sees a network failure (code 0)
+    # and sends the whole write again; nothing is counted as refused.
+    fw = Forwarder(lambda: ROUTE, FakeStore(cut_after=0))
+    reply = write(fw, os.urandom(2 * forwarder.CHUNK_BYTES))
+    assert reply.abort and fw.stats.as_dict()["last_refused"] is None
+
+
+def test_the_store_always_gets_a_content_length_never_chunked():
+    store = FakeStore()
+    write(Forwarder(lambda: ROUTE, store), os.urandom(3 * forwarder.CHUNK_BYTES))
+    names = [k.lower() for k, _ in store.sent[0].headers]
+    assert "content-length" in names and "transfer-encoding" not in names

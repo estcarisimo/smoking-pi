@@ -48,12 +48,19 @@ from .layout import NodePaths
 log = logging.getLogger("fleet")
 
 WINDOW_SECONDS = 3600
+#: One POST's uncompressed size (gzip makes it several times smaller): far
+#: under the store route's cap (protocol.MAX_STORE_BODY_BYTES, 32 MiB) and
+#: short enough that the lead's 10-30 s wait on its InfluxDB never matters.
 BATCH_RAW_BYTES = 512 << 10
+assert BATCH_RAW_BYTES * 16 <= protocol.MAX_STORE_BODY_BYTES
 READ_BYTES = 64 << 10
 #: A store or InfluxDB failure that may pass is retried this often...
 RETRY_SECONDS = 60
 #: ...and this many times in a row before the seed is ``failed``.
 MAX_TRANSIENT = 30
+#: Waiting for something outside (a busy or absent store) without a
+#: Retry-After: from RETRY_SECONDS, doubling, up to this.
+MAX_BACKOFF_SECONDS = 900
 STATES = ("pending", "running", "paused", "done", "failed")
 _SKIP = {"", "result", "table", "_start", "_stop", "_time", "_measurement"}
 _TIME = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z", re.ASCII)
@@ -222,7 +229,7 @@ class _Failed(Exception):
 class _Later(Exception):
     """Try again later; ``paused`` says the seed waits for something outside."""
 
-    def __init__(self, detail: str, paused: bool = True, retry_after: float = RETRY_SECONDS):
+    def __init__(self, detail: str, paused: bool = True, retry_after: float | None = None):
         self.detail = detail
         self.paused = paused
         self.retry_after = retry_after
@@ -247,6 +254,7 @@ class Seeder:
         self._wake = threading.Event()
         self._job: Job | None = self._load()
         self._transient = 0
+        self._waits = 0  # pauses in a row, for the backoff
 
     # -- the job file ------------------------------------------------------------
 
@@ -348,10 +356,13 @@ class Seeder:
             if self._transient >= MAX_TRANSIENT:
                 return self._fail(job, later.detail)
             self._set(job, "paused" if later.paused else "running", later.detail)
-            return later.retry_after
+            if later.retry_after is not None:  # the store said how long
+                return later.retry_after
+            self._waits += 1
+            return float(min(MAX_BACKOFF_SECONDS, RETRY_SECONDS * 2 ** (self._waits - 1)))
         except _Failed as failed:
             return self._fail(job, failed.detail)
-        self._transient = 0
+        self._transient = self._waits = 0
         with self._lock:
             job.cursor = _iso(stop)
             job.state, job.detail = "running", None
@@ -426,8 +437,8 @@ class Seeder:
             raise _Later("the agent is stopping", paused=True)
 
 
-def _retry_after(reply) -> float:
+def _retry_after(reply) -> float | None:
     for k, v in reply.headers:
         if k.lower() == "retry-after" and v.isascii() and v.isdigit():
             return float(min(max(int(v), 1), 3600))
-    return float(RETRY_SECONDS)
+    return None

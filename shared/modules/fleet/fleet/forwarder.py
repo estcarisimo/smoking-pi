@@ -87,7 +87,16 @@ RETRY_AFTER_BUSY = 5
 STOP_CODES = ("revoked", "unauthenticated")
 #: The lead's refusals passed on to InfluxDB as they came (it retries them).
 PASS_CODES = ("unavailable", "internal")
-UPSTREAM_TIMEOUT = 30.0
+#: Every other refusal is held: InfluxDB gets 503 with this Retry-After
+#: and keeps the write queued. ``bad_request`` is the shortest: the lead
+#: also answers it for a body cut short in transit, which the next try
+#: fixes; a real rejection (a write that is not this node's) then shows in
+#: `fleet status` and costs one try in this many seconds, never data.
+RETRY_AFTER_HELD = {"revoked": 60, "unauthenticated": 60, "bad_request": 15,
+                    "too_large": 60}
+#: Longer than the lead's own wait on its InfluxDB (10 s, 30 s planned),
+#: so the lead's answer, not our timeout, decides.
+UPSTREAM_TIMEOUT = 45.0
 CLIENT_TIMEOUT = 60.0
 _PRECISIONS = ("ns", "us", "ms", "s")
 _PASS_HEADERS = ("Authorization", "Content-Type", "Content-Encoding")
@@ -229,13 +238,18 @@ class Stats:
     last_status: int | None = None
     last_at: float | None = None
     last_store: str | None = None
+    #: The lead's last own refusal (X-Fleet-Refused) and when.
+    last_refused: str | None = None
+    last_refused_at: float | None = None
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def as_dict(self) -> dict:
         with self.lock:
             return {"forwarded": self.forwarded, "refused": self.refused,
                     "unreachable": self.unreachable, "last_status": self.last_status,
-                    "last_at": self.last_at, "last_store": self.last_store}
+                    "last_at": self.last_at, "last_store": self.last_store,
+                    "last_refused": self.last_refused,
+                    "last_refused_at": self.last_refused_at}
 
 
 class Forwarder:
@@ -345,6 +359,7 @@ class Forwarder:
             refused = resp.getheader(protocol.STORE_REFUSED_HEADER)
             if refused is not None:
                 code = refused if refused in protocol.ERROR_STATUS else "internal"
+                self._count(last_refused=code, last_refused_at=self.clock())
                 self._say(f"refused:{code}", "forwarder: the lead at %s refused this node's "
                           "writes ('%s', HTTP %d)", target, code, resp.status)
                 if code not in PASS_CODES:
@@ -352,7 +367,7 @@ class Forwarder:
                         self.on_refused(code)
                     return _json_reply(503, f"fleet agent: the lead refused this node's "
                                        f"writes ('{code}'); the data stays queued on this "
-                                       "node", RETRY_AFTER_NOWHERE)
+                                       "node", RETRY_AFTER_HELD.get(code, RETRY_AFTER_NOWHERE))
             return Reply(resp.status, out_headers, data)
         except (OSError, ssl.SSLError, http.client.HTTPException) as err:
             self._count(unreachable=1)
