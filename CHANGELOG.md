@@ -143,14 +143,18 @@ version gets a matching GitHub release and git tag.
     when the request carrying its points succeeded, so a failure costs
     what it did before: those RRDs are read again next cycle, within the
     24 h backfill, and nothing is held in memory between cycles. A request
-    InfluxDB refuses as malformed (400/413/422) is retried one RRD at a
-    time, so one bad RRD cannot hold back the rest; any other failure ends
-    the cycle's writes after one request's retries;
+    InfluxDB refuses as malformed (400/413/422) is not retried as is but
+    split one RRD per request, so one bad RRD cannot hold back the rest;
+    any other failure ends the cycle's writes after one request's retries,
+    including partway through that split;
   - the microcut detector writes both points in one synchronous request at
     the end of the cycle; a failed request is kept and resent with the next
     cycle's points for 180 s (what the batching writer retried for), then
-    dropped with an error, and is never retried inside a cycle, so probing
-    keeps its cadence. The IPv4 point reaches InfluxDB about 10 s later
+    dropped with an error; a request InfluxDB refuses as malformed is
+    dropped at once. It is never retried inside a cycle, but it is
+    synchronous: an InfluxDB that does not answer costs up to the 10 s
+    timeout, which the default 20 s idle absorbs (an idle under 10 s
+    stretches the cycle by the rest). The IPv4 point reaches InfluxDB about 10 s later
     than before (after the IPv6 probe), still well inside the alerter's
     60 s round.
 

@@ -318,25 +318,34 @@ def save_state(path: str, state: dict) -> None:
 
 
 # ───────────────────────── influx write ─────────────────────────
+def rejected(exc) -> bool:
+    """Whether InfluxDB refused the request's content (see REJECTED_STATUSES)
+    rather than being unreachable, overloaded or refusing the token.
+    influxdb-client raises ``ApiException(http_resp=...)`` for every non-2xx
+    answer, which carries the HTTP status."""
+    return getattr(exc, "status", None) in REJECTED_STATUSES
+
+
 def write_batch(write_api, bucket: str, points, retries: int = WRITE_RETRIES):
     """Write points with exponential backoff (1 s, 2 s, 4 s). Returns None
     on success, or the last exception after the final attempt; the caller
     then leaves the state untouched so the same window is re-fetched next
-    cycle (bounded by MAX_BACKFILL)."""
+    cycle (bounded by MAX_BACKFILL). A rejected request is not retried:
+    sending the same lines again cannot change the answer."""
     delay = 1.0
     for attempt in range(1, retries + 1):
         try:
             write_api.write(bucket=bucket, record=points)
             return None
         except Exception as exc:
-            if attempt < retries:
+            if attempt < retries and not rejected(exc):
                 logging.warning("Influx write failed (attempt %d/%d): %s — retrying in %.0fs",
                                 attempt, retries, exc, delay)
                 time.sleep(delay)
                 delay *= 2
             else:
-                logging.error("Influx write of %d points failed after %d attempts, "
-                              "not written this cycle: %s", len(points), retries, exc)
+                logging.error("Influx write of %d points failed after %d attempt(s), "
+                              "not written this cycle: %s", len(points), attempt, exc)
                 return exc
     return None
 
@@ -346,17 +355,12 @@ def write_with_retry(write_api, bucket: str, points, retries: int = WRITE_RETRIE
     return write_batch(write_api, bucket, points, retries) is None
 
 
-def rejected(exc) -> bool:
-    """Whether InfluxDB refused the request's content (see REJECTED_STATUSES)
-    rather than being unreachable, overloaded or refusing the token."""
-    return getattr(exc, "status", None) in REJECTED_STATUSES
-
-
 def flush(write_api, bucket: str, pending, state: dict) -> tuple[bool, int]:
     """Write ``pending`` ([(rrd, points, last_ts)]) as one request and
-    advance each RRD's state on success. Returns (InfluxDB took requests,
-    points written). A rejected request is retried one RRD at a time, once
-    each, so only the bad RRD's state stays behind."""
+    advance each RRD's state on success. Returns (InfluxDB is taking
+    requests, points written). A rejected request is retried one RRD at a
+    time, once each, so only the bad RRD's state stays behind; a failure
+    that is not a rejection ends that too, as it ends the cycle."""
     points = [p for _, pts, _ in pending for p in pts]
     exc = write_batch(write_api, bucket, points)
     if exc is None:
@@ -367,13 +371,21 @@ def flush(write_api, bucket: str, pending, state: dict) -> tuple[bool, int]:
         return rejected(exc), 0
     logging.warning("Influx refused a batch of %d RRDs; writing them one at a time",
                     len(pending))
+    # InfluxDB may have kept the valid lines of the refused request (a
+    # partial write). Writing them again here is harmless: a point with the
+    # same series and timestamp overwrites, it does not duplicate.
     written = 0
     for rrd, pts, last_ts in pending:
-        if write_batch(write_api, bucket, pts, retries=1) is None:
+        exc = write_batch(write_api, bucket, pts, retries=1)
+        if exc is None:
             state[rrd] = last_ts
             written += len(pts)
-        else:
+        elif rejected(exc):
             logging.warning("%s → not written (InfluxDB refused its points)", rrd)
+        else:
+            # Down or hanging mid-isolation: one request per remaining RRD
+            # would each wait out the timeout. They keep their state.
+            return False, written
     return True, written
 
 

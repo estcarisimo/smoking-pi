@@ -10,6 +10,7 @@ import sys
 import pytest
 from influxdb_client import InfluxDBClient, Point, WritePrecision
 from influxdb_client.client.write_api import SYNCHRONOUS
+from influxdb_client.rest import ApiException
 from urllib3.exceptions import NewConnectionError
 
 MODULE_DIR = pathlib.Path(__file__).resolve().parents[1]
@@ -48,16 +49,19 @@ def legacy_point(ip, protocol, data, ts):
 
 
 class Capture:
-    def __init__(self, down=False):
+    def __init__(self, down=False, refuse=False):
         client = InfluxDBClient(url="http://influx.invalid:8086", token="t", org="o")
         self.api = client.write_api(write_options=SYNCHRONOUS)
         self.api._post_write = self._post
         self.posts = []
         self.down = down
+        self.refuse = refuse
 
     def _post(self, _async_req, bucket, org, body, precision, **kwargs):
         if self.down:
             raise NewConnectionError(None, "refused")
+        if self.refuse:
+            raise ApiException(status=400, reason="Bad Request")
         self.posts.append((precision, body.decode().split("\n")))
 
     def writer(self, **kw):
@@ -121,6 +125,31 @@ def test_a_failed_cycle_is_sent_with_the_next():
     assert len(cap.posts) == 1
     assert len(cap.posts[0][1]) == 4   # the held two, then this cycle's two
     assert writer.held == []
+
+
+def test_a_refused_batch_is_dropped_not_held():
+    """Held, a batch InfluxDB refuses would sink every later good point
+    with it until it aged out."""
+    cap = Capture(refuse=True)
+    writer = cap.writer()
+    clock = Clock(1_700_000_000)
+    mc.run_cycle(STATE, writer, clock.probe, clock)
+    assert writer.held == []
+    cap.refuse = False
+    clock.t += 10
+    mc.run_cycle(STATE, writer, clock.probe, clock)
+    assert len(cap.posts) == 1 and len(cap.posts[0][1]) == 2
+
+
+@pytest.mark.parametrize("status", [429, 500, 503])
+def test_overload_and_server_errors_are_held(status):
+    cap = Capture()
+    cap.api._post_write = lambda *a, **k: (_ for _ in ()).throw(
+        ApiException(status=status, reason="x"))
+    writer = cap.writer()
+    clock = Clock(1_700_000_000)
+    mc.run_cycle(STATE, writer, clock.probe, clock)
+    assert len(writer.held) == 2
 
 
 def test_held_points_age_out_so_an_outage_holds_no_backlog():

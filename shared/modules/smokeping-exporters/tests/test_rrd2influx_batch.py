@@ -258,6 +258,43 @@ class TestFailures:
         assert all(ts > NOW - 900 for k, ts in state.items() if k != bad)
         assert not any("target=Cloudflare" in line for line in cap.lines())
 
+    def test_a_rejection_is_not_retried_with_backoff(self, tree, monkeypatch):
+        """One refused request, then one request per RRD: no 1 s + 2 s
+        backoff on an answer that cannot change."""
+        sleeps = []
+        monkeypatch.setattr(rrd2influx.time, "sleep", sleeps.append)
+
+        def bad_cloudflare(lines):
+            if any("target=Cloudflare" in line for line in lines):
+                return ApiException(status=400, reason="Bad Request")
+            return None
+
+        cap = Capture(fail=bad_cloudflare)
+        state = {os.path.join(tree, rel): NOW - 900 for rel in RRDS}
+        rrd2influx.run_cycle(cap.api, "b", tree, state, 20)
+        assert sleeps == []
+        assert cap.attempts == 1 + len(RRDS)
+
+    def test_down_during_the_per_rrd_split_stops_it(self, tree):
+        """InfluxDB going away mid-split must not cost one timeout per
+        remaining RRD; those keep their state and the cycle ends."""
+        singles = []
+
+        def split_then_down(lines):
+            series = {re.search(r",target=([^, ]+)", line).group(1) for line in lines}
+            if len(series) > 1:
+                return ApiException(status=400, reason="Bad Request")
+            singles.append(series.pop())
+            return NewConnectionError(None, "refused") if len(singles) > 2 else None
+
+        cap = Capture(fail=split_then_down)
+        state = {os.path.join(tree, rel): NOW - 900 for rel in RRDS}
+        rrd2influx.run_cycle(cap.api, "b", tree, state, 20)
+        advanced = {pathlib.Path(k).stem for k, ts in state.items() if ts != NOW - 900}
+        assert advanced == set(singles[:2])
+        assert len(singles) == 3            # stopped at the first network error
+        assert cap.attempts == 1 + 3
+
     @pytest.mark.parametrize("status", [401, 404, 429, 500, 503])
     def test_other_statuses_are_not_retried_per_rrd(self, tree, status):
         cap = Capture(fail=lambda lines: ApiException(status=status, reason="x"))

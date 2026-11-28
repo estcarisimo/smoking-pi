@@ -15,8 +15,12 @@ cycle cost two requests -- each its own queued entry and POST to the lead
 under replication (Fleet). The points are unchanged: same tags and fields,
 timestamped when their probe finished, second precision. A failed write is
 kept and sent again with the next cycle's points for HOLD_SECONDS, which is
-what the batching writer retried for (its max_retry_time); the write never
-retries inside a cycle, so probing keeps its cadence.
+what the batching writer retried for (its max_retry_time); a request
+InfluxDB refuses as malformed (400/413/422) is dropped at once, since
+sending it again cannot succeed. The write never retries inside a cycle,
+but it is synchronous: an InfluxDB that does not answer costs up to the
+client's 10 s timeout, which the 20 s idle absorbs at the default
+CPE_PROBE_IDLE; with an idle under 10 s it stretches the cycle by the rest.
 """
 
 import json
@@ -53,6 +57,8 @@ PROBE_IDLE = int(os.getenv("CPE_PROBE_IDLE", "20"))         # seconds
 STATE_FILE = "/tmp/cpe_state.json"
 # How long a point that could not be written is kept and sent again.
 HOLD_SECONDS = 180
+# Statuses that say InfluxDB refused the content itself: never held.
+REJECTED_STATUSES = (400, 413, 422)
 
 TOTAL_PINGS = PROBE_RATE * PROBE_WINDOW   # 50
 INTERVAL_MS = 1000 // PROBE_RATE          # 200 ms
@@ -163,7 +169,9 @@ class CycleWriter:
     carried are kept and sent with the next cycle's while they are younger
     than ``hold`` seconds, then dropped with an error; at most a few
     cycles' points are ever held, so an InfluxDB that stays down costs no
-    growing backlog."""
+    growing backlog. A request InfluxDB refuses (REJECTED_STATUSES) is
+    dropped, not held: held, it would take every later good point down
+    with it until it aged out."""
 
     def __init__(self, write, hold: int = HOLD_SECONDS):
         self.write = write
@@ -182,6 +190,10 @@ class CycleWriter:
         try:
             self.write([pt for _, pt in batch])
         except Exception as e:
+            if getattr(e, "status", None) in REJECTED_STATUSES:
+                log.error("InfluxDB refused %d CPE point(s), dropped: %s", len(batch), e)
+                self.held = []
+                return False
             log.error("InfluxDB write failed for %d CPE point(s), kept for the next "
                       "cycle: %s", len(batch), e)
             self.held = batch
