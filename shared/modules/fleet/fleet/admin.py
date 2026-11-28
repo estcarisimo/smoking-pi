@@ -248,21 +248,25 @@ def node_view(node: dict, now: float, row: dict | None = None,
 def lead_view(view: dict | None, cfg: settings.Settings, store: store_mod.Store) -> dict:
     """The lead's own installation as a node (FLEET_LEAD_MODE=node): its
     data is its local bucket, not a copy. Built from its registry row when
-    its agent joined this fleet, else from this host's settings."""
+    its agent joined this fleet; else from this host's settings, with
+    ``state`` null (it is in no registry state: it never joined). The data
+    is ``local`` only when InfluxDB confirms the bucket exists, ``unknown``
+    when it does not answer or has no such bucket."""
     if view is None:
         view = {
             "node_id": cfg.node_id, "node_name": cfg.node_name, "name_set_by": "node",
             "site_id": None, "site_name": cfg.site_name, "site_set_by": "node",
-            "state": "lead", "state_reason": None, "stale": False, "enrolled_at": None,
+            "state": None, "state_reason": None, "stale": False, "enrolled_at": None,
             "last_seen": None, "version": None, "edition": "pro", "cert_not_after": None,
             "instance_id": None, "last_heartbeat": None, "replication": None, "seed": None,
             "seed_requested": None}
     local = store.cfg.backend == "influxdb"
+    bucket_id = store.local_bucket_id() if local else None
     view = dict(view, is_lead=True, data={
         "location": "local" if local else None,
-        "state": "local" if local else "none",
+        "state": ("local" if bucket_id else "unknown") if local else "none",
         "bucket_name": store.cfg.local_bucket if local else None,
-        "bucket_id": store.local_bucket_id() if local else None,
+        "bucket_id": bucket_id,
         "token_issued_at": None, "closed_at": None})
     return view
 
@@ -282,7 +286,7 @@ def nodes(paths: LeadPaths, cfg: settings.Settings,
     return views
 
 
-_DATA_TEXT = {"local": "local bucket", "replicating": "replicating", "token_sent": "token sent",
+_DATA_TEXT = {"local": "local bucket", "unknown": "local (unconfirmed)", "replicating": "replicating", "token_sent": "token sent",
               "pending": "pending", "closed": "closed (kept)", "none": "-"}
 
 
@@ -293,7 +297,7 @@ def nodes_text(views: list[dict], now: float) -> str:
              "CERTIFICATE UNTIL")]
     labeled = False
     for v in views:
-        state = v["state"] + (" (silent)" if v["stale"] else "")
+        state = (v["state"] or "not joined") + (" (silent)" if v["stale"] else "")
         last = v["last_seen"]
         seen = _ago(protocol.parse_time(last).timestamp(), now) if last else "never"
         name = v["node_name"] + (" *" if v.get("name_set_by") == "operator" else "")
@@ -387,10 +391,17 @@ def delete_data(paths: LeadPaths, cfg: settings.Settings, ref: str,
         raise Refusal("This lead's InfluxDB does not answer (" + store.detail
                       + "); nothing was deleted.")
     try:
-        store.delete_data(node["node_id"])
+        outcome = store.delete_data(node["node_id"])
     except InfluxError:
         raise Refusal("InfluxDB refused to delete the bucket; nothing was forgotten, try "
                       "again.") from None
+    except store_mod.NotANodeBucket:
+        raise Refusal("The registry names a bucket that is not this node's; nothing was "
+                      "deleted.") from None
+    if outcome == "active":
+        raise Refusal(f"Node {node['node_id']} joined again meanwhile; nothing was deleted.")
+    if outcome == "none":
+        raise Refusal(f"Node {node['node_id']} has no data on this lead's store any more.")
     return dict(about, deleted=True)
 
 

@@ -146,8 +146,13 @@ version gets a matching GitHub release and git tag.
     (gzip included) with the node's token to the lead's InfluxDB, whose
     answer comes back as it was. The lead's own refusals carry
     `X-Fleet-Refused` (a revoked node gets `revoked`, which tells its agent
-    to stop); an InfluxDB that is down is a retryable 503. A revoked node's
-    refusals are logged once a minute, not at its retry rate;
+    to stop); an InfluxDB that is down is a retryable 503. A node's body
+    is read with a 15 s per-read and 120 s total limit (gunicorn's gthread
+    worker reads with no timeout, so one stalled node could otherwise hold
+    a write slot until restart), a gzip body may inflate to 256 MiB at
+    most, and InfluxDB gets 30 s per write. A revoked node's refusals are
+    logged once a minute, not at its retry rate; a token a crash left
+    untracked is deleted within the hour;
   - **revoke and leave** refuse the node's writes at once and delete its
     token; **its data stays** until `smoking-pi fleet delete-data NODE`,
     which asks for the node's name first (`--yes` for scripts) and refuses

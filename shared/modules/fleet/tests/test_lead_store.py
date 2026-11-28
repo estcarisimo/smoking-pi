@@ -155,11 +155,11 @@ def test_a_lead_not_yet_joined_to_its_own_fleet_is_listed_too(lead_store):
     join_node(service, paths)
     views = admin.nodes(paths, lead_cfg, service.store)
     assert [v["node_id"] for v in views] == [NODE2, NODE]
-    assert views[0]["state"] == "lead" and views[0]["node_name"] == "Lead Pi"
+    assert views[0]["state"] is None and views[0]["node_name"] == "Lead Pi"
     assert views[0]["data"]["state"] == "local"
     assert views[1]["data"]["state"] == "token_sent" and not views[1]["is_lead"]
     text = admin.nodes_text(views, 0)
-    assert "Lead Pi (this lead)" in text and "local bucket" in text
+    assert "Lead Pi (this lead)" in text and "local bucket" in text and "not joined" in text
 
 
 def test_clickhouse_lead_has_no_store_and_says_so(tmp_path):
@@ -695,3 +695,159 @@ def test_status_shows_the_store(lead_store):
     facts = status.read(paths.root)["lead"]["store"]
     assert facts == {"state": "ready", "detail": "InfluxDB answers", "retention_days": 365,
                      "queue_mb": 256, "seed_days": 30, "url": LEAD_URL + "/fleet/store"}
+
+
+# -- review fixes: stalls, inflation, timeouts, untracked tokens, delete race ---------
+
+
+class StallingInput:
+    """A node that sends its first chunk, then nothing: the real socket's
+    read timeout (set by the lead) raises; here it is raised directly."""
+
+    def __init__(self, first: bytes):
+        self.first = first
+        self.reads = 0
+
+    def read(self, n):
+        self.reads += 1
+        if self.reads == 1:
+            return self.first[:n]
+        raise TimeoutError()
+
+
+class TimedSocket:
+    def __init__(self, der):
+        self.der = der
+        self.timeouts = []
+        self.current = None
+
+    def getpeercert(self, binary_form=False):
+        return self.der
+
+    def gettimeout(self):
+        return self.current
+
+    def settimeout(self, value):
+        self.timeouts.append(value)
+        self.current = value
+
+
+def test_a_stalled_body_frees_its_slot_and_is_retried(lead_store):
+    from leadkit import der_of
+
+    from fleet import service as service_mod
+
+    _clock, paths, service, fake = lead_store
+    token = join_node(service, paths).store.write_token.reveal()
+    service._store_slots = threading.BoundedSemaphore(1)
+    row = service.registry.node_store(NODE)
+    sock = TimedSocket(der_of(service._test_cert[NODE]))
+    environ = {"REQUEST_METHOD": "POST", "PATH_INFO": protocol.STORE_WRITE_PATH,
+               "QUERY_STRING": f"bucket={row['bucket_id']}&org={ORG_ID}",
+               "CONTENT_LENGTH": str(10 * service_mod.STORE_CHUNK),
+               "HTTP_AUTHORIZATION": "Token " + token,
+               "wsgi.input": StallingInput(b"x" * service_mod.STORE_CHUNK),
+               "gunicorn.socket": sock}
+    seen = {}
+    out = b"".join(service(environ, lambda st, h: seen.update(status=st, headers=dict(h))))
+    assert seen["status"].startswith("503") and seen["headers"]["Retry-After"] == "10"
+    assert seen["headers"]["X-Fleet-Refused"] == "unavailable"
+    assert json.loads(out)["code"] == "unavailable"
+    # Reads were bounded, and the socket got its own timeout back.
+    assert sock.timeouts[0] == service_mod.STORE_READ_TIMEOUT and sock.current is None
+    conn = fake.connections[-1]
+    assert conn.closed and not conn.answered and fake.writes == []
+    # The one slot is free again.
+    assert write(service, NODE, token)[0] == 204
+
+
+def test_a_body_slower_than_the_deadline_is_cut(lead_store):
+    from fleet import service as service_mod
+
+    _clock, paths, service, fake = lead_store
+    token = join_node(service, paths).store.write_token.reveal()
+    ticks = iter(range(0, 10000, service_mod.STORE_BODY_DEADLINE // 2))
+    service.monotonic = lambda: next(ticks)
+    body = b"y" * (4 * service_mod.STORE_CHUNK)
+    code, headers, _out, _ = write(service, NODE, token, body=body, encoding=None)
+    assert code == 503 and headers["X-Fleet-Refused"] == "unavailable"
+    assert fake.writes == [] and fake.connections[-1].closed
+
+
+def test_a_gzip_body_that_inflates_past_the_limit_is_refused(lead_store, monkeypatch):
+    from fleet import service as service_mod
+
+    _clock, paths, service, fake = lead_store
+    token = join_node(service, paths).store.write_token.reveal()
+    monkeypatch.setattr(service_mod, "MAX_STORE_DECODED_BYTES", 1 << 20)
+    bomb = gzip.compress(b"0" * (2 << 20))
+    code, headers, _out, _ = write(service, NODE, token, body=bomb)
+    assert code == 413 and headers["X-Fleet-Refused"] == "too_large"
+    assert fake.writes == [] and not fake.connections[-1].answered
+    # Two members, each under the limit, together over it: counted too.
+    pair = gzip.compress(b"0" * (700 << 10)) + gzip.compress(b"0" * (700 << 10))
+    assert write(service, NODE, token, body=pair)[0] == 413
+    # Under the limit, and a body that is not gzip at all (InfluxDB judges).
+    assert write(service, NODE, token, body=gzip.compress(b"0" * (900 << 10)))[0] == 204
+    fake.write_answer = (400, {"Content-Type": "application/json"}, b'{"code":"invalid"}')
+    assert write(service, NODE, token, body=b"not gzip")[0] == 400
+
+
+def test_writes_get_30_seconds_management_calls_10():
+    from fleet import influx
+
+    s = store_mod.Store(store_mod.load_config({"INFLUX_TOKEN": ADMIN_TOKEN}), registry=None)
+    conn = s.connect()  # not connected: no socket opens here
+    assert conn.timeout == store_mod.WRITE_TIMEOUT == 30
+    assert influx.TIMEOUT == 10
+
+
+def test_a_token_a_crash_left_untracked_is_deleted(lead_store):
+    clock, paths, service, fake = lead_store
+    join_node(service, paths)
+    current = service.registry.node_store(NODE)["auth_id"]
+    influx = Influx(fake.send)
+    # Created in InfluxDB, then the lead died before recording it.
+    orphan, _ = influx.create_write_token(
+        ORG_ID, service.registry.node_store(NODE)["bucket_id"],
+        store_mod.TOKEN_DESCRIPTION.format(store_id=service.store.store_id(), node_id=NODE))
+    # Someone else's token on the same InfluxDB is not ours to touch.
+    foreign, _ = influx.create_write_token(ORG_ID, "aaaaaaaaaaaaaaaa", "grafana writer")
+    assert service.store.reconcile_tokens() == 1
+    assert set(fake.auths) == {current, foreign}
+    # Hourly, not every tick.
+    influx.create_write_token(ORG_ID, "aaaaaaaaaaaaaaaa", store_mod.TOKEN_DESCRIPTION.format(
+        store_id=service.store.store_id(), node_id=NODE2))
+    assert service.store.reconcile_tokens() == 0
+    clock.advance(store_mod.RECONCILE_SECONDS)
+    assert service.store.reconcile_tokens() == 1
+
+
+def test_delete_data_rechecks_in_the_transaction_and_deletes_only_node_buckets(lead_store):
+    _clock, paths, service, fake = lead_store
+    join_node(service, paths)
+    service.registry.set_state(NODE, "revoked", "operator")
+    # A rejoin lands between the confirmation and the delete.
+    with service.registry._db(write=True) as conn:
+        conn.execute("UPDATE nodes SET state = 'active' WHERE node_id = ?", (NODE,))
+    bucket_id = service.registry.node_store(NODE)["bucket_id"]
+    assert service.store.delete_data(NODE) == "active"
+    assert bucket_id in fake.buckets
+    # A row that names any other bucket is never deleted.
+    service.registry.set_state(NODE, "revoked", "operator")
+    service.registry.update_store(NODE, bucket_name="smokeping", bucket_id="aaaaaaaaaaaaaaaa")
+    with pytest.raises(store_mod.NotANodeBucket):
+        service.store.delete_data(NODE)
+    assert "aaaaaaaaaaaaaaaa" in fake.buckets and service.registry.node_store(NODE)
+
+
+def test_the_lead_row_says_unknown_when_its_bucket_is_not_confirmed(tmp_path):
+    clock = Clock()
+    paths, service = make_lead(tmp_path / "lead", clock=clock)
+    fake = FakeInflux()
+    attach_store(service, fake, lead_node_id=NODE, clock=clock)
+    fake.down = True
+    lead_cfg = settings.load({"FLEET_LEAD_URLS": LEAD_URL, "FLEET_NODE_ID": NODE})
+    view = admin.nodes(paths, lead_cfg, service.store)[0]
+    assert view["is_lead"] and view["state"] is None
+    assert view["data"]["state"] == "unknown" and view["data"]["bucket_id"] is None

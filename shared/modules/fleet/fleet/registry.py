@@ -661,10 +661,27 @@ class Registry:
         with self._db(write=True) as conn:
             conn.execute("DELETE FROM token_deletions WHERE auth_id = ?", (auth_id,))
 
-    def forget_store(self, node_id: str) -> None:
-        """After the node's bucket was deleted: no store row any more."""
+    def forget_store_if_inactive(self, node_id: str, delete) -> str:
+        """Delete a node's data, all or nothing, in one transaction with the
+        check that the node is not active (a rejoin that lands meanwhile
+        wins): ``delete(row)`` deletes the bucket (it may raise, which
+        changes nothing here), then the row goes and its token, if any, is
+        queued for deletion. ``deleted``, ``active`` or ``none``."""
         with self._db(write=True) as conn:
+            node = conn.execute("SELECT state FROM nodes WHERE node_id = ?",
+                                (node_id,)).fetchone()
+            if node is None or node["state"] == "active":
+                return "active"
+            row = conn.execute("SELECT * FROM node_stores WHERE node_id = ?",
+                               (node_id,)).fetchone()
+            if row is None:
+                return "none"
+            delete(dict(row))
+            if row["auth_id"]:
+                conn.execute("INSERT OR IGNORE INTO token_deletions VALUES (?, ?, ?)",
+                             (row["auth_id"], node_id, self.now()))
             conn.execute("DELETE FROM node_stores WHERE node_id = ?", (node_id,))
+        return "deleted"
 
     def find(self, ref: str) -> list[dict]:
         """Nodes matching a reference: the whole id, a prefix of at least 8
