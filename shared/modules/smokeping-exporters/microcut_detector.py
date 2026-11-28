@@ -7,6 +7,16 @@ probes them with fping in 10-second windows, and writes per-window
 latency/loss data to InfluxDB as measurement "cpe_latency".
 
 Pro edition only (requires InfluxDB).
+
+WRITES (2026-11): a cycle's points (IPv4 and IPv6) go to InfluxDB in one
+request at the end of the cycle. Before, the client's background batching
+writer flushed every 5 s, and the two probes finish ~10 s apart, so every
+cycle cost two requests -- each its own queued entry and POST to the lead
+under replication (Fleet). The points are unchanged: same tags and fields,
+timestamped when their probe finished, second precision. A failed write is
+kept and sent again with the next cycle's points for HOLD_SECONDS, which is
+what the batching writer retried for (its max_retry_time); the write never
+retries inside a cycle, so probing keeps its cadence.
 """
 
 import json
@@ -17,7 +27,8 @@ import subprocess
 import sys
 import time
 
-from influxdb_client import InfluxDBClient, Point, WriteOptions, WritePrecision
+from influxdb_client import InfluxDBClient, Point, WritePrecision
+from influxdb_client.client.write_api import SYNCHRONOUS
 
 logging.basicConfig(
     level=logging.INFO,
@@ -40,30 +51,11 @@ PROBE_WINDOW = int(os.getenv("CPE_PROBE_WINDOW", "10"))     # seconds
 # microcut detection (windows are still 10 s of 5 pps) at a third of the cost.
 PROBE_IDLE = int(os.getenv("CPE_PROBE_IDLE", "20"))         # seconds
 STATE_FILE = "/tmp/cpe_state.json"
+# How long a point that could not be written is kept and sent again.
+HOLD_SECONDS = 180
 
 TOTAL_PINGS = PROBE_RATE * PROBE_WINDOW   # 50
 INTERVAL_MS = 1000 // PROBE_RATE          # 200 ms
-
-
-# ── InfluxDB client ──────────────────────────────────────────────
-_missing = [
-    name
-    for name, value in (
-        ("INFLUX_URL", INFLUX_URL),
-        ("INFLUX_TOKEN", INFLUX_TOKEN),
-        ("INFLUX_ORG", INFLUX_ORG),
-        ("INFLUX_BUCKET", INFLUX_BUCKET),
-    )
-    if not value
-]
-if _missing:
-    log.error("Missing required environment variables: %s", ", ".join(_missing))
-    sys.exit(1)
-
-client = InfluxDBClient(url=INFLUX_URL, token=INFLUX_TOKEN, org=INFLUX_ORG, timeout=10_000)
-write_api = client.write_api(
-    write_options=WriteOptions(batch_size=10, flush_interval=5_000)
-)
 
 
 # ── helpers ──────────────────────────────────────────────────────
@@ -145,8 +137,8 @@ def probe(ip: str, ipv6: bool = False) -> dict | None:
     }
 
 
-def write_result(ip: str, protocol: str, data: dict):
-    """Write probe result to InfluxDB."""
+def build_point(ip: str, protocol: str, data: dict, ts: int) -> Point:
+    """The cpe_latency point for one probe, timestamped ``ts`` (seconds)."""
     pt = (
         Point("cpe_latency")
         .tag("target", ip)
@@ -157,26 +149,93 @@ def write_result(ip: str, protocol: str, data: dict):
         .field("min", data["min"])
         .field("max", data["max"])
         .field("jitter", data["jitter"])
-        .time(int(time.time()), WritePrecision.S)
+        .time(ts, WritePrecision.S)
     )
 
     # Add individual pings (up to 50)
     for i, rtt in enumerate(data["pings"], 1):
         pt.field(f"ping{i}", rtt)
+    return pt
 
-    try:
-        write_api.write(bucket=INFLUX_BUCKET, record=pt)
+
+class CycleWriter:
+    """Writes each cycle's points in one request. Points a failed request
+    carried are kept and sent with the next cycle's while they are younger
+    than ``hold`` seconds, then dropped with an error; at most a few
+    cycles' points are ever held, so an InfluxDB that stays down costs no
+    growing backlog."""
+
+    def __init__(self, write, hold: int = HOLD_SECONDS):
+        self.write = write
+        self.hold = hold
+        self.held: list[tuple[int, Point]] = []
+
+    def __call__(self, points: list[tuple[int, Point]], now: float) -> bool:
+        kept = [(ts, pt) for ts, pt in self.held if ts >= now - self.hold]
+        if len(kept) < len(self.held):
+            log.error("InfluxDB write failed for %ds: %d CPE point(s) dropped",
+                      self.hold, len(self.held) - len(kept))
+        batch = kept + list(points)
+        if not batch:
+            self.held = []
+            return True
+        try:
+            self.write([pt for _, pt in batch])
+        except Exception as e:
+            log.error("InfluxDB write failed for %d CPE point(s), kept for the next "
+                      "cycle: %s", len(batch), e)
+            self.held = batch
+            return False
+        self.held = []
+        return True
+
+
+def run_cycle(state: dict, writer: CycleWriter, probe_fn=None, clock=time.time) -> int:
+    """Probe the CPE addresses in ``state`` and write their points in one
+    request; returns how many probes produced a point."""
+    probe_fn = probe_fn or probe
+    points = []
+    for key, protocol, ipv6 in (("ipv4", "ipv4", False), ("ipv6", "ipv6", True)):
+        ip = state.get(key)
+        if not ip:
+            continue
+        data = probe_fn(ip, ipv6=ipv6)
+        if not data:
+            continue
+        # Stamped when its probe finished, as when each point was written
+        # on its own.
+        ts = int(clock())
+        points.append((ts, build_point(ip, protocol, data, ts)))
         log.info(
             "CPE %s (%s): median=%.1fms loss=%.1f%% jitter=%.1fms [%d/%d]",
             ip, protocol, data["median"], data["loss"], data["jitter"],
             data["total"] - data["lost"], data["total"],
         )
-    except Exception as e:
-        log.error("InfluxDB write failed for %s: %s", ip, e)
+    writer(points, clock())
+    return len(points)
 
 
 # ── main loop ────────────────────────────────────────────────────
-def main():
+def main() -> int:
+    missing = [
+        name
+        for name, value in (
+            ("INFLUX_URL", INFLUX_URL),
+            ("INFLUX_TOKEN", INFLUX_TOKEN),
+            ("INFLUX_ORG", INFLUX_ORG),
+            ("INFLUX_BUCKET", INFLUX_BUCKET),
+        )
+        if not value
+    ]
+    if missing:
+        log.error("Missing required environment variables: %s", ", ".join(missing))
+        return 1
+
+    client = InfluxDBClient(url=INFLUX_URL, token=INFLUX_TOKEN, org=INFLUX_ORG,
+                            timeout=10_000)
+    write_api = client.write_api(write_options=SYNCHRONOUS)
+    writer = CycleWriter(lambda points: write_api.write(bucket=INFLUX_BUCKET, record=points))
+
     log.info(
         "Microcut detector started (rate=%d pps, window=%ds, total=%d pings/cycle)",
         PROBE_RATE, PROBE_WINDOW, TOTAL_PINGS,
@@ -202,15 +261,7 @@ def main():
             time.sleep(PROBE_WINDOW)
             continue
 
-        if ipv4:
-            data = probe(ipv4, ipv6=False)
-            if data:
-                write_result(ipv4, "ipv4", data)
-
-        if ipv6:
-            data = probe(ipv6, ipv6=True)
-            if data:
-                write_result(ipv6, "ipv6", data)
+        run_cycle(state, writer)
 
         # Idle until the next window. The cycle is PROBE_WINDOW of probing plus
         # PROBE_IDLE of quiet, so set CPE_PROBE_IDLE=0 to restore the old
@@ -222,4 +273,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
