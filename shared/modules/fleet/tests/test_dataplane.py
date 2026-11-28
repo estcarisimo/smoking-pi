@@ -1,0 +1,466 @@
+"""The node's data plane: the remote and the replication on its InfluxDB
+(created, left alone, repointed in place, torn down in order), what a
+heartbeat says about them, revocation, a node without InfluxDB, and the
+two tokens never showing anywhere."""
+
+import io
+import json
+import logging
+import random
+from email.message import Message
+
+import pytest
+from fakenodeinflux import ADMIN_TOKEN, BUCKET_ID, ORG_ID, FakeInflux, FakeStore
+from fakelead import LEAD, NODE, FakeLead, enrolled, now
+
+from fleet import agent, dataplane, forwarder, layout, nodeinflux, protocol, settings, statefile
+from fleet.forwarder import Nowhere, Route
+
+STORE_ID = "a5e1e000-0000-4000-8000-0000000000b1"
+STORE2_ID = "a5e1e000-0000-4000-8000-0000000000b2"
+WRITE_TOKEN = "SENTINEL-WRITE-TOKEN-7f3e"
+WRITE_TOKEN2 = "SENTINEL-WRITE-TOKEN-2222"
+CERT = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+ENV = {"SMOKING_PI_VERSION": "2.56.0", "COMPOSE_PROFILES": "influxdb,mcp,fleet",
+       "TSDB_TYPE": "influxdb", "INFLUX_TOKEN": ADMIN_TOKEN, "INFLUX_ORG": "smokeping",
+       "INFLUX_BUCKET": "smokeping", "INFLUX_URL": "http://influxdb:8086"}
+
+
+def store(store_id=STORE_ID, url=LEAD + "/fleet/store", org="f1fa537058857594",
+          bucket="9270c06460e70461", token=WRITE_TOKEN, size=None):
+    return protocol.StoreDescriptor(
+        store_id=store_id, url=url, org_id=org, bucket_id=bucket,
+        bucket_name=f"node-{NODE}", write_token=protocol.Secret(token), ca_pem=CERT,
+        max_queue_bytes=size)
+
+
+class Clock:
+    def __init__(self, offset=61.0):
+        self.t = now().timestamp() + offset
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, s):
+        self.t += s
+
+
+@pytest.fixture
+def paths(tmp_path):
+    return layout.node_paths(tmp_path / "state")
+
+
+def joined(paths, descriptor=None):
+    lead = FakeLead()
+    lead.serve_all(LEAD)
+    lead.serve_enroll(LEAD, store=descriptor)
+    return enrolled(paths, lead)
+
+
+def make(paths, lead, db, clock=None, env=ENV, up=None):
+    cfg = settings.load({"FLEET_NODE_ID": NODE})
+    return agent.Agent(cfg, paths, lead, clock=clock or Clock(), rng=random.Random(7),
+                       env=env, influx_http=db, upstream=up or FakeStore(),
+                       seed_sleep=lambda s: False)
+
+
+def enrollment(paths):
+    return statefile.read_object(paths.enrollment)
+
+
+# -- settings --------------------------------------------------------------------
+
+
+def test_data_settings_default_and_validate():
+    d = settings.load_data(ENV)
+    assert d.capable and d.queue_bytes == 256 << 20 and d.seed_bytes_per_second == 64 << 10
+    assert repr(d.token) == "Secret('<redacted>')" and ADMIN_TOKEN not in repr(d)
+    d = settings.load_data(dict(ENV, FLEET_SEED_KIBPS="8"))
+    assert d.seed_bytes_per_second == 8192
+    d = settings.load_data(dict(ENV, FLEET_SEED_KIBPS="lots"))
+    assert d.seed_bytes_per_second == 64 << 10 and d.problems == (
+        "FLEET_SEED_KIBPS: a whole number from 8 to 1048576",)
+    ch = settings.load_data(dict(ENV, TSDB_TYPE="clickhouse", COMPOSE_PROFILES="clickhouse"))
+    assert not ch.capable and "ClickHouse" in ch.why_not
+    assert not settings.load_data(dict(ENV, INFLUX_TOKEN="")).capable
+
+
+# -- the plane on its own --------------------------------------------------------------
+
+
+def plane(db, **env):
+    data = settings.load_data(dict(ENV, **env))
+    return dataplane.DataPlane(data, nodeinflux.Influx(data.influx_url, data.token, data.org,
+                                                   data.bucket, db), lambda: 1000.0)
+
+
+def store_dict(s):
+    d = protocol.redacted(s)
+    d.pop("write_token")
+    return d
+
+
+def test_applying_a_store_creates_a_remote_to_the_forwarder_and_a_replication():
+    db = FakeInflux()
+    out = plane(db).apply(store_dict(store()), protocol.Secret(WRITE_TOKEN))
+    assert out.kind == "created"
+    rem, rep = db.the_remote(), db.the_replication()
+    assert rem["name"] == rep["name"] == "smoking-pi-fleet"
+    assert rem["remoteURL"] == "http://fleet-agent:8186"
+    assert rem["remoteOrgID"] == "f1fa537058857594" and rem["orgID"] == ORG_ID
+    assert rem["remoteAPIToken"] == WRITE_TOKEN and rem["allowInsecureTLS"] is False
+    assert rep["remoteID"] == rem["id"] and rep["localBucketID"] == BUCKET_ID
+    assert rep["remoteBucketID"] == "9270c06460e70461"
+    assert rep["maxQueueSizeBytes"] == 256 << 20 and rep["dropNonRetryableData"] is False
+
+
+def test_the_descriptors_queue_size_wins_over_the_default():
+    db = FakeInflux()
+    plane(db).apply(store_dict(store(size=2 << 30)), protocol.Secret(WRITE_TOKEN))
+    assert db.the_replication()["maxQueueSizeBytes"] == 2 << 30
+
+
+def test_applying_again_changes_nothing_but_the_token_it_cannot_read_back():
+    db = FakeInflux()
+    p = plane(db)
+    p.apply(store_dict(store()), protocol.Secret(WRITE_TOKEN))
+    rep_id = db.the_replication()["id"]
+    db.calls.clear()
+    out = p.apply(store_dict(store()), protocol.Secret(WRITE_TOKEN))
+    assert out.kind == "unchanged" and out.replication_id == rep_id
+    assert not db.made("POST", "/api/v2/") and not db.made("DELETE", "/api/v2/")
+    assert [c.path for c in db.made("PATCH", "/api/v2/")] == [
+        "/api/v2/remotes/" + db.the_remote()["id"]]
+
+
+def test_a_new_store_repoints_in_place_and_keeps_the_queue():
+    db = FakeInflux()
+    p = plane(db)
+    p.apply(store_dict(store()), protocol.Secret(WRITE_TOKEN))
+    rep_id = db.the_replication()["id"]
+    db.the_replication()["remainingBytesToBeSynced"] = 5000  # queued for the old store
+    out = p.apply(store_dict(store(STORE2_ID, url="https://lead2.example/fleet/store",
+                                   org="2" * 16, bucket="3" * 16)),
+                  protocol.Secret(WRITE_TOKEN2))
+    assert out.kind == "updated"
+    assert not db.made("DELETE", "/api/v2/") and len(db.made("POST", "/api/v2/")) == 2
+    rep, rem = db.the_replication(), db.the_remote()
+    assert rep["id"] == rep_id and rep["remoteBucketID"] == "3" * 16
+    assert rep["remainingBytesToBeSynced"] == 5000
+    assert rem["remoteOrgID"] == "2" * 16 and rem["remoteAPIToken"] == WRITE_TOKEN2
+
+
+def test_a_store_on_this_same_influxdb_sets_nothing_up():
+    db = FakeInflux()
+    p = plane(db)
+    p.apply(store_dict(store()), protocol.Secret(WRITE_TOKEN))
+    out = p.apply(store_dict(store(org=ORG_ID)), protocol.Secret(WRITE_TOKEN))
+    assert out.kind == "local" and not db.remotes and not db.replications
+
+
+def test_teardown_deletes_the_replication_before_the_remote():
+    db = FakeInflux()
+    p = plane(db)
+    p.apply(store_dict(store()), protocol.Secret(WRITE_TOKEN))
+    db.calls.clear()
+    p.teardown()
+    assert [c.path.split("/")[3] for c in db.made("DELETE", "/api/v2/")] == [
+        "replications", "remotes"]
+    assert not db.remotes and not db.replications
+    p.teardown()  # nothing left: nothing to do, no error
+
+
+def test_replication_state_maps_influxdbs_fields_and_infers_a_full_queue():
+    db = FakeInflux()
+    p = plane(db)
+    p.apply(store_dict(store()), protocol.Secret(WRITE_TOKEN))
+    rep = db.the_replication()
+    rep.update(remainingBytesToBeSynced=1234, latestResponseCode=401,
+               latestErrorMessage="invalid response code 401,\nmust be 204: 401 Unauthorized")
+    seen = p.look()
+    st = p.state(STORE_ID, seen)
+    assert (st.remaining_bytes, st.latest_response_code, st.max_queue_bytes) == (
+        1234, 401, 256 << 20)
+    assert st.latest_error == "invalid response code 401, must be 204: 401 Unauthorized"
+    assert st.queue_full_seen is False and st.queue_full_last_at is None
+    rep["remainingBytesToBeSynced"] = (256 << 20) - (1 << 20)  # within 2 %
+    st = p.state(STORE_ID, p.look())
+    assert st.queue_full_seen is True and st.queue_full_last_at == "1970-01-01T00:16:40Z"
+    rep["remainingBytesToBeSynced"] = 0
+    st = p.state(STORE_ID, p.look())
+    assert st.queue_full_seen is False  # reported once, then reset
+    protocol.decode(protocol.ReplicationState, protocol.encode(st))  # valid on the wire
+
+
+def test_clean_error_keeps_one_line_of_at_most_512_characters():
+    assert dataplane.clean_error("") is None
+    assert dataplane.clean_error("a\x00b c") == "a b c"
+    assert len(dataplane.clean_error("x" * 2000)) == 512
+
+
+def test_influxdb_errors_are_literal_and_never_echo_a_body():
+    db = FakeInflux(fail={("POST", "/api/v2/remotes"): 422})
+    with pytest.raises(nodeinflux.InfluxError) as err:
+        plane(db).apply(store_dict(store()), protocol.Secret(WRITE_TOKEN))
+    assert err.value.status == 422 and "no" not in err.value.reason.split()
+    with pytest.raises(nodeinflux.InfluxError):
+        plane(FakeInflux(down=True)).look()
+
+
+# -- in the agent ----------------------------------------------------------------------
+
+
+def test_an_enrolled_node_with_a_store_replicates_and_says_so(paths):
+    lead = joined(paths, store())
+    db = FakeInflux()
+    a = make(paths, lead, db)
+    a.step()
+    e = enrollment(paths)
+    assert e["store"]["applied"] is True and e["store"]["local"] is False
+    assert isinstance(a._route, Route) and a._route.bucket_id == "9270c06460e70461"
+    assert a._route.targets[0] == LEAD + "/fleet/store"
+    assert a._route.tls.chain == paths.chain
+    db.the_replication().update(remainingBytesToBeSynced=77, latestResponseCode=204)
+    a.clock.advance(61)
+    a.step()
+    body = lead.to("/fleet/heartbeat")[-1].body
+    assert body["store_id"] == STORE_ID
+    assert body["replication"]["remaining_bytes"] == 77
+    assert body["replication"]["latest_response_code"] == 204
+    assert "replication" in body["inventory"]["capabilities"]
+    rep = a.report()
+    assert rep["data"]["applied"] is True and rep["data"]["replication"]["remaining_bytes"] == 77
+
+
+def test_a_restart_finds_everything_in_place(paths):
+    lead = joined(paths, store())
+    db = FakeInflux()
+    make(paths, lead, db).step()
+    db.calls.clear()
+    make(paths, lead, db).step()  # a new process: applied, so only looked at
+    assert not db.made("POST", "/api/v2/remotes") and not db.made("POST",
+                                                                  "/api/v2/replications")
+    assert not db.made("DELETE", "/api/v2/")
+
+
+def test_a_replication_lost_by_influxdb_is_set_up_again(paths):
+    lead = joined(paths, store())
+    db = FakeInflux()
+    a = make(paths, lead, db)
+    a.step()
+    db.replications.clear()
+    a.clock.advance(30)
+    a.step()
+    assert len(db.replications) == 1
+
+
+def test_repoint_directive_updates_in_place_and_reports_done(paths):
+    lead = joined(paths, store())
+    db = FakeInflux()
+    a = make(paths, lead, db)
+    a.step()
+    rep_id = db.the_replication()["id"]
+    lead.directives.append([{"id": "rp1", "type": "repoint_store",
+                             "store": protocol.encode(store(STORE2_ID, bucket="4" * 16,
+                                                            token=WRITE_TOKEN2))}])
+    a.clock.advance(61)
+    a.step()
+    assert db.the_replication()["id"] == rep_id
+    assert db.the_replication()["remoteBucketID"] == "4" * 16
+    assert enrollment(paths)["store"]["store_id"] == STORE2_ID
+    assert enrollment(paths)["store"]["applied"] is True
+    a.clock.advance(61)
+    a.step()
+    body = lead.to("/fleet/heartbeat")[-1].body
+    assert body["directive_results"] == [{"id": "rp1", "status": "done"}]
+    assert body["store_id"] == STORE2_ID
+
+
+def test_influxdb_away_fails_the_directive_and_retries_later_never_crashing(paths):
+    lead = joined(paths, store())
+    db = FakeInflux(down=True)
+    a = make(paths, lead, db)
+    a.tick()
+    assert enrollment(paths)["store"]["applied"] is False
+    assert isinstance(a._route, Nowhere)
+    assert "did not answer" in a.report()["data"]["error"]
+    assert lead.to("/fleet/heartbeat")  # the heartbeat went anyway
+    db.down = False
+    a.clock.advance(60)
+    a.step()
+    assert enrollment(paths)["store"]["applied"] is False  # not before the retry time
+    a.clock.advance(agent.DATA_RETRY_SECONDS)
+    a.step()
+    assert enrollment(paths)["store"]["applied"] is True and isinstance(a._route, Route)
+
+
+def test_no_store_yet_means_writes_stay_queued(paths):
+    lead = joined(paths)
+    a = make(paths, lead, FakeInflux())
+    a.step()
+    assert isinstance(a._route, Nowhere) and "no store" in a._route.why
+    body = lead.to("/fleet/heartbeat")[-1].body
+    assert "store_id" not in body and "replication" not in body
+
+
+def test_revoked_deletes_the_replication_then_the_remote_and_keeps_the_data(paths):
+    lead = joined(paths, store())
+    db = FakeInflux()
+    a = make(paths, lead, db)
+    a.step()
+    lead.directives.append([{"id": "r1", "type": "revoked", "reason": "operator"}])
+    db.calls.clear()
+    a.clock.advance(61)
+    a.step()
+    assert [c.path.split("/")[3] for c in db.made("DELETE", "/api/v2/")] == [
+        "replications", "remotes"]
+    assert not db.made("DELETE", "/api/v2/buckets")  # measurements untouched
+    assert isinstance(a._route, Nowhere) and "revoked" in a._route.why
+    assert enrollment(paths)["data_stopped"]
+    db.calls.clear()
+    a.clock.advance(3600)
+    a.step()
+    assert not db.made("DELETE", "/api/v2/")  # done once
+
+
+def test_revoked_while_influxdb_is_away_stops_the_replication_once_it_answers(paths):
+    lead = joined(paths, store())
+    db = FakeInflux()
+    a = make(paths, lead, db)
+    a.step()
+    db.down = True
+    lead.directives.append([{"id": "r1", "type": "revoked", "reason": "operator"}])
+    a.clock.advance(61)
+    a.step()
+    assert db.replications
+    db.down = False
+    a.clock.advance(agent.DATA_RETRY_SECONDS + 1)
+    a.step()
+    assert not db.replications and not db.remotes
+
+
+def test_a_lead_that_measures_sets_up_nothing_for_its_own_store(paths):
+    lead = joined(paths, store(org=ORG_ID))
+    db = FakeInflux()
+    a = make(paths, lead, db)
+    a.step()
+    assert not db.remotes and enrollment(paths)["store"]["local"] is True
+    assert isinstance(a._route, Nowhere) and "own InfluxDB" in a._route.why
+    a.clock.advance(61)
+    a.step()
+    assert "store_id" not in lead.to("/fleet/heartbeat")[-1].body
+
+
+def test_a_clickhouse_node_has_no_data_plane_and_says_so(paths):
+    lead = joined(paths, store())
+    env = dict(ENV, TSDB_TYPE="clickhouse", COMPOSE_PROFILES="clickhouse,fleet")
+    db = FakeInflux()
+    a = make(paths, lead, db, env=env)
+    lead.directives.append([{"id": "s1", "type": "start_seed", "since": "2026-10-01T00:00:00Z",
+                             "until": "2026-11-01T00:00:00Z", "max_bytes_per_second": 4096}])
+    a.step()
+    a.clock.advance(61)
+    a.step()
+    assert db.calls == []
+    body = lead.to("/fleet/heartbeat")[-1].body
+    assert "replication" not in body["inventory"]["capabilities"]
+    assert body["directive_results"] == [{"id": "s1", "status": "ignored"}]
+    assert a.report()["data"]["capable"] is False
+
+
+def test_neither_token_reaches_the_status_the_log_or_a_heartbeat(paths, caplog, tmp_path):
+    lead = joined(paths, store())
+    db = FakeInflux()
+    with caplog.at_level(logging.DEBUG):
+        a = make(paths, lead, db)
+        a.tick()
+        db.the_replication()["latestErrorMessage"] = "Post failed"
+        lead.directives.append([{"id": "rp1", "type": "repoint_store",
+                                 "store": protocol.encode(store(STORE2_ID, token=WRITE_TOKEN2))}])
+        a.clock.advance(61)
+        report, _ = a.tick()
+        a.clock.advance(61)
+        a.tick()
+    text = json.dumps(report) + caplog.text + json.dumps(enrollment(paths))
+    text += "".join(json.dumps(c.body) for c in lead.calls)
+    for secret in (WRITE_TOKEN, WRITE_TOKEN2, ADMIN_TOKEN):
+        assert secret not in text
+    # Formatted the way a handler would, every record of this run.
+    fmt = logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s")
+    for record in caplog.records:
+        assert all(s not in fmt.format(record) for s in (WRITE_TOKEN, ADMIN_TOKEN))
+    assert repr(a.data).count("<redacted>") == 1
+
+
+def test_the_forwarder_uses_the_route_the_agent_gives_it(paths):
+    lead = joined(paths, store())
+    up = FakeStore()
+    a = make(paths, lead, FakeInflux(), up=up)
+    a.step()
+    h = Message()
+    h["Content-Length"] = "3"
+    reply = a.forwarder.handle("POST", "/api/v2/write?precision=s", h, io.BytesIO(b"x 1").read)
+    assert reply.status == 204
+    assert up.sent[0].request_line[1] == (
+        "/fleet/store/api/v2/write?org=f1fa537058857594&bucket=9270c06460e70461&precision=s")
+    assert forwarder.WRITE_PATH in up.sent[0].request_line[1]
+
+
+def test_a_lead_refusing_the_writes_keeps_them_queued_and_heartbeats_at_once(paths):
+    lead = joined(paths, store())
+    up = FakeStore(status=403, headers={"X-Fleet-Refused": "revoked",
+                                        "Content-Type": "application/json"})
+    db = FakeInflux()
+    a = make(paths, lead, db, up=up)
+    a.step()
+    beats = len(lead.to("/fleet/heartbeat"))
+    h = Message()
+    h["Content-Length"] = "3"
+    reply = a.forwarder.handle("POST", "/api/v2/write", h, io.BytesIO(b"x 1").read)
+    # Not the 403: InfluxDB would retry it several times a second, forever.
+    assert reply.status == 503 and b"revoked" in reply.body
+    assert isinstance(a._route, Nowhere) and a.refused == "revoked"
+    # The very next turn asks the lead, which says revoked: replication gone.
+    lead.answer("POST", LEAD + "/fleet/heartbeat", 403,
+                protocol.encode(protocol.error("revoked", error_id="0123456789abcdef")[1]))
+    a.clock.advance(1)
+    a.step()
+    assert len(lead.to("/fleet/heartbeat")) == beats + 1
+    assert not db.replications and not db.remotes
+
+
+def test_other_lead_refusals_pass_through_as_they_came():
+    fw = forwarder.Forwarder(lambda: Route(("https://l/fleet/store",), None, "a" * 16,
+                                           "b" * 16),
+                             FakeStore(status=503, headers={"X-Fleet-Refused": "unavailable",
+                                                            "Retry-After": "30"}),
+                             on_refused=lambda code: pytest.fail("not a stop"))
+    h = Message()
+    h["Content-Length"] = "1"
+    reply = fw.handle("POST", "/api/v2/write", h, io.BytesIO(b"x").read)
+    assert reply.status == 503 and ("Retry-After", "30") in reply.headers
+
+
+def test_refused_but_heartbeat_fine_resumes_writes(paths):
+    lead = joined(paths, store())
+    a = make(paths, lead, FakeInflux(), up=FakeStore(
+        status=401, headers={"X-Fleet-Refused": "unauthenticated"}))
+    a.step()
+    h = Message()
+    h["Content-Length"] = "1"
+    a.forwarder.handle("POST", "/api/v2/write", h, io.BytesIO(b"x").read)
+    a.clock.advance(1)
+    a.step()
+    assert a.refused is None and isinstance(a._route, Route)
+
+
+@pytest.mark.parametrize("code,status", [("bad_request", 400), ("too_large", 413)])
+def test_a_write_the_lead_will_never_take_stays_queued_without_stopping(code, status):
+    fw = forwarder.Forwarder(lambda: Route(("https://l/fleet/store",), None, "a" * 16,
+                                           "b" * 16),
+                             FakeStore(status=status, headers={"X-Fleet-Refused": code}),
+                             on_refused=lambda c: pytest.fail("not a stop"))
+    h = Message()
+    h["Content-Length"] = "1"
+    reply = fw.handle("POST", "/api/v2/write", h, io.BytesIO(b"x").read)
+    assert reply.status == 503 and code.encode() in reply.body

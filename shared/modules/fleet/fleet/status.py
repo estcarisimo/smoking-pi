@@ -31,6 +31,9 @@ FIELDS = ("role", "state", "detail", "node_id", "node_name", "site_name", "lead_
           "lead_link", "site_id", "lead_in_use", "last_heartbeat", "next_heartbeat",
           "failures", "last_error", "cert_not_after", "renew_after", "revoked_at",
           "store_received",
+          # The data plane (fleet/agent.py data_report): the store as
+          # applied, the replication's queue, the forwarder, the seed.
+          "data",
           # The lead's non-secret facts (fleet/lead.py, lead_facts).
           "lead")
 

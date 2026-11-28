@@ -65,6 +65,14 @@ case "$*" in
     *"exec -T mdns python status.py --json"*) [ -n "${STUB_MDNS:-}" ] || exit 1; printf '%b' "$STUB_MDNS" ;;
     # The fleet agent's status (STUB_FLEET_AGENT; unset = not running).
     *"exec -T fleet-agent python -m fleet.status"*) [ -n "${STUB_FLEET_AGENT:-}" ] || exit 1; printf '%b' "$STUB_FLEET_AGENT" ;;
+    # Whether the agent runs (STUB_FLEET_AGENT_ID; unset = no), and its
+    # queue wait before a leave: stdout STUB_FLEET_DRAIN, exit
+    # STUB_FLEET_DRAIN_RC (unset = 0), a progress line on stderr.
+    *"ps -q --status running fleet-agent"*) printf '%b' "${STUB_FLEET_AGENT_ID:-}" ;;
+    *"exec -T fleet-agent python -m fleet.drain"*)
+        echo "  1.0 MiB still to send" >&2
+        printf '%s\n' "${STUB_FLEET_DRAIN:-}"
+        exit "${STUB_FLEET_DRAIN_RC:-0}" ;;
     # `fleet join` / `fleet leave` in a one-off agent container: stdin kept
     # in $DOCKER_LOG.fleet-stdin, the result STUB_FLEET_RESULT, the exit
     # status STUB_FLEET_RC (unset = 0).
@@ -5189,6 +5197,61 @@ assert d["fleet_id"] == "0b1e2f3a-0000-4000-8000-000000000001", d
     [ "$status" -eq 0 ]
     grep -qx 'FLEET_LEAD_URLS=https://a.example' "$SMOKING_PI_ENV_FILE"
     grep -qx 'COMPOSE_PROFILES=influxdb,fleet-lead' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "fleet leave: the running agent empties the queue first, bounded; what it saw is passed on" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://a.example\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_AGENT_ID=abc STUB_FLEET_DRAIN='{"drained": true, "remaining_bytes": 0, "replication": true}'
+    export STUB_FLEET_RESULT='{"left": true, "told_lead": true}'
+    run "$CLI" fleet leave --wait 60
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"still to send"* ]]
+    drain_line="$(grep -n 'python -m fleet.drain --timeout 60' "$DOCKER_LOG" | head -1 | cut -d: -f1)"
+    stop_line="$(grep -n 'stop fleet-agent' "$DOCKER_LOG" | head -1 | cut -d: -f1)"
+    [ -n "$drain_line" ] && [ "$drain_line" -lt "$stop_line" ]
+    compose_calls | grep -q 'python -m fleet.leave --drained'
+    # The wait ran out: the leave is told what is left, and refuses.
+    printf 'COMPOSE_PROFILES=influxdb,fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://a.example\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_DRAIN='{"drained": false, "remaining_bytes": 4096, "replication": true}' STUB_FLEET_DRAIN_RC=1
+    export STUB_FLEET_RESULT='{"left": false, "told_lead": false}' STUB_FLEET_RC=1
+    run "$CLI" fleet leave
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"did not empty in 900 s"* ]]
+    compose_calls | grep -q 'python -m fleet.leave --remaining 4096'
+    compose_calls | grep -q 'up -d fleet-agent'
+    # --force does not wait.
+    : > "$DOCKER_LOG"
+    export STUB_FLEET_RESULT='{"left": true, "told_lead": true}' STUB_FLEET_RC=0
+    run "$CLI" fleet leave --force
+    [ "$status" -eq 0 ]
+    if grep -q 'fleet.drain' "$DOCKER_LOG"; then false; fi
+    run "$CLI" fleet leave --wait soon
+    [ "$status" -eq 2 ]
+}
+
+@test "fleet status: what leaves the node, the queue and the seed" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://a.example\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "applied": true, "applied_at": "2026-11-27T12:00:00Z", "local": false, "replication": {"remaining_bytes": 3145728, "max_queue_bytes": 268435456, "latest_response_code": 0, "latest_error": "Post: EOF", "queue_full": false}, "seed": {"state": "running", "since": "2026-10-01T00:00:00Z", "until": "2026-11-27T12:00:00Z", "cursor": "2026-10-15T00:00:00Z", "bytes_sent": 1048576, "rate": 32768}}}'
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"store:      https://a.example/fleet/store (bucket node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b), replicating since 2026-11-27T12:00:00Z"* ]]
+    [[ "$output" == *"queue:      3.0 MiB waiting, limit 256.0 MiB; the store's last answer: none (the store cannot be reached)"* ]]
+    [[ "$output" == *"last error: Post: EOF"* ]]
+    [[ "$output" == *"seed:       running, 2026-10-01T00:00:00Z to 2026-11-27T12:00:00Z, copied up to 2026-10-15T00:00:00Z, 1.0 MiB sent at most 32.0 KiB/s"* ]]
+    run bash -c "'$CLI' fleet status --json 2>/dev/null"
+    echo "$output" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["data"]["replication"]["remaining_bytes"] == 3145728, d
+assert d["data"]["seed"]["state"] == "running", d
+'
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "data": {"capable": false, "why_not": "this node stores its measurements in ClickHouse"}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"data:       not sent: this node stores its measurements in ClickHouse"* ]]
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "data": {"capable": true, "store_id": null, "replication": {"remaining_bytes": 268000000, "max_queue_bytes": 268435456, "latest_response_code": 0, "queue_full": true}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"store:      none named by the lead yet"* ]]
+    [[ "$output" == *"QUEUE FULL"* ]]
 }
 
 @test "fleet status: once enrolled, the lead in use, heartbeats, the certificate, and revoked" {

@@ -20,6 +20,14 @@ privilege: the node's names, the software version and edition, the enabled
 profiles and the capabilities they imply. The doctor's counts, measurement
 freshness and the uplink interface are left out (absent, never invented)
 until the agent can read them (docs/fleet.md, "What a node reports").
+
+The data plane (docs/fleet.md, "Data: what a node sends") hangs off the
+same loop: the store the lead names is applied to the node's InfluxDB as a
+replication (fleet/dataplane.py), whose writes reach the lead through the
+forwarder thread (fleet/forwarder.py); its state goes out in every
+heartbeat, and a ``start_seed`` runs in the seed thread (fleet/seed.py).
+The loop gives the forwarder an immutable route each turn and never waits
+on either thread. A node without InfluxDB has no data plane, and says so.
 """
 
 from __future__ import annotations
@@ -35,7 +43,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from . import chain, nodekeys, nodestate, protocol, runner, settings, statefile, status
+from . import (chain, dataplane, forwarder, nodekeys, nodestate, protocol, runner, settings,
+               statefile, status)
+from .forwarder import Nowhere, Route
+from .nodeinflux import Influx, InfluxError
 from .layout import NodePaths, node_paths
 from .transport import BadAnswer, HttpsTransport, LeadError, Tls, Transport, TransportError
 from .transport import call as lead_call
@@ -62,6 +73,9 @@ FAILING_AFTER_SECONDS = 600
 MAX_PENDING_RESULTS = 64
 #: While failing, the same failure is logged again at most this often.
 RELOG_SECONDS = 3600
+#: The node's InfluxDB refused or did not answer a data-plane change: the
+#: next attempt is this much later.
+DATA_RETRY_SECONDS = 300
 
 #: The edition: the fleet profile exists only in Pro's compose file.
 EDITION = "pro"
@@ -198,11 +212,23 @@ def _report(cfg: settings.Settings, local: Local, **runtime: Any) -> dict:
         renew_after=iso(local.creds.renew_after()) if local.creds else None,
         revoked_at=revoked.get("at") if revoked else None,
         store_received=bool(store),
+        data=_data_facts(store),
         lead_link=("idle" if local.state in ("no_identity", "not_enrolled")
                 else "ok" if local.state == "enrolled" else "failing"),
     )
     values.update(runtime)
     return status.snapshot(**values)
+
+
+def _data_facts(store: dict | None) -> dict:
+    """The store as the enrollment says (no token); the agent adds the
+    live facts (replication, seed, forwarder) in :meth:`Agent.report`."""
+    return {"store_id": store.get("store_id") if store else None,
+            "store_url": store.get("url") if store else None,
+            "bucket_name": store.get("bucket_name") if store else None,
+            "applied": bool(store.get("applied")) if store else False,
+            "applied_at": store.get("applied_at") if store else None,
+            "local": bool(store.get("local")) if store else False}
 
 
 # ---------------------------------------------------------------------------
@@ -224,7 +250,9 @@ class Outcome:
 class Agent:
     def __init__(self, cfg: settings.Settings, paths: NodePaths | None = None,
                  transport: Transport | None = None, clock: Callable[[], float] = time.time,
-                 rng: random.Random | None = None, env: dict[str, str] | None = None):
+                 rng: random.Random | None = None, env: dict[str, str] | None = None,
+                 influx_http=None, upstream: forwarder.Upstream | None = None,
+                 seed_sleep: Callable[[float], bool] | None = None):
         self.cfg = cfg
         self.paths = paths or node_paths()
         self.transport = transport or HttpsTransport()
@@ -249,6 +277,28 @@ class Agent:
         self._said: dict[str, float] = {}
         self._state_said: str | None = None
         self._skew_said = False
+        # The data plane. ``_route`` is replaced, never mutated: the
+        # forwarder thread reads it without a lock.
+        self.data = settings.load_data(os.environ if env is None else env)
+        self._route: Route | Nowhere = Nowhere("the fleet agent is starting")
+        self.plane: dataplane.DataPlane | None = None
+        # The lead refused this node's writes ('revoked', 'unauthenticated'):
+        # set by the forwarder thread, read by the loop (a plain attribute).
+        self.refused: str | None = None
+        self.forwarder = forwarder.Forwarder(lambda: self._route, upstream, clock,
+                                             self._writes_refused)
+        self.seeder = None
+        if self.data.capable:
+            influx = Influx(self.data.influx_url, self.data.token, self.data.org,
+                            self.data.bucket, influx_http)
+            self.plane = dataplane.DataPlane(self.data, influx, clock)
+            from .seed import Seeder
+            self.seeder = Seeder(self.paths, influx, self.forwarder,
+                                 self.data.seed_bytes_per_second, clock, seed_sleep)
+        self.data_retry_at = 0.0
+        self.data_error: str | None = None
+        self.replication = None  # influx.Replication, last looked at
+        self.verified = False  # the replication was seen as applied, this run
 
     # -- logging, once per change ------------------------------------------------
 
@@ -301,6 +351,7 @@ class Agent:
         local = assess(self.cfg, self.paths, self._dt(now))
         self.local = local
         self._note_state(local)
+        self.data_step(now)
         if local.state != "enrolled":
             return status.TICK_SECONDS
         if self.stopped_until is not None:
@@ -309,6 +360,8 @@ class Agent:
             self.stopped_until = self.stop_code = None
         if self.next_attempt is None:
             self.next_attempt = self._first_heartbeat(local, now)
+        if self.refused is not None and self.failures == 0:
+            self.next_attempt = min(self.next_attempt, now)
         if now >= self.next_attempt:
             self._heartbeat(local, now)
         local = self.local
@@ -327,13 +380,17 @@ class Agent:
         shown = Local(state, local.line, local.problems, local.enrollment, local.endpoints,
                       local.creds)
         runtime: dict[str, Any] = {}
+        data = _data_facts(local.enrollment.get("store")
+                           if isinstance(local.enrollment.get("store"), dict) else None)
+        data.update(self.data_report())
+        runtime["data"] = data
         if local.state == "enrolled":
             now = self.clock()
             ref = self.last_ok if self.last_ok is not None else self.started
             grace = max(FAILING_AFTER_SECONDS,
                         3 * (self.interval or protocol.HEARTBEAT_DEFAULT))
             healthy = self.stopped_until is None and now - ref <= grace
-            runtime = dict(
+            runtime.update(
                 lead_link="ok" if healthy else "failing",
                 lead_in_use=self.in_use,
                 last_heartbeat=iso(self.last_ok) if self.last_ok is not None else None,
@@ -346,7 +403,7 @@ class Agent:
                         if self.stopped_until else None),
             )
         else:
-            runtime = dict(detail=local.line)
+            runtime.update(detail=local.line)
         return _report(self.cfg, shown, **runtime)
 
     def _dt(self, ts: float) -> datetime:
@@ -449,7 +506,7 @@ class Agent:
             protocol=protocol.PROTOCOL_MAX, protocol_min=protocol.PROTOCOL_MIN,
             node_id=self.cfg.node_id, instance_id=self.instance_id, sent_at=iso(now),
             lead_epoch=local.endpoints.epoch, inventory=self.inventory(),
-            directive_results=tuple(self.pending))
+            directive_results=tuple(self.pending), **self.data_heartbeat())
         out = self.exchange("/fleet/heartbeat", message, protocol.HeartbeatResponse)
         if out.kind == "ok":
             resp: protocol.HeartbeatResponse = out.response
@@ -465,7 +522,13 @@ class Agent:
             self.next_attempt = self.clock() + resp.next_heartbeat
             self.pending = []
             self._check_skew(resp.server_time)
+            refused, self.refused = self.refused, None
             self.apply(resp)
+            if refused is not None and self.local is not None and (
+                    self.local.state == "enrolled"):
+                log.warning("the lead refused this node's writes ('%s') but its heartbeat "
+                            "was answered; writes resume", refused)
+                self.data_step(self.clock())
             return
         self._failed(out, "heartbeat")
 
@@ -507,6 +570,8 @@ class Agent:
 
     def inventory(self) -> protocol.Inventory:
         caps = tuple(c for c in ("influxdb", "clickhouse") if c in self.profiles)
+        if self.data.capable:
+            caps += ("replication", "seed")
         return protocol.Inventory(node_name=self.cfg.node_name, site_name=self.cfg.site_name,
                                   version=self.version, edition=EDITION,
                                   profiles=self.profiles, capabilities=caps)
@@ -568,25 +633,35 @@ class Agent:
             ok, error_id = self._renew(local, now)
             self._result(d.id, "done" if ok else "failed", error_id)
         elif isinstance(d, protocol.RepointStore):
-            # The data plane is a later release: keep what was sent, say
-            # it was not applied ("ignored": the lead decides).
+            # Kept first (token in its 0600 file), then applied in place:
+            # the queue moves with the replication (fleet/dataplane.py).
             kept = nodestate.save_store(self.paths, local.enrollment, d.store,
                                         iso(self.clock()))
             if kept is not local.enrollment:
                 local.enrollment = kept
                 nodestate.write_enrollment(self.paths, kept)
-            log.info("directive %s: store %s kept, not applied (this release does not "
-                     "replicate)", d.id, d.store.store_id)
-            self._result(d.id, "ignored")
+                self.verified = False
+            if self.plane is None:
+                log.info("directive %s: store %s kept, not applied (%s)", d.id,
+                         d.store.store_id, self.data.why_not)
+                self._result(d.id, "ignored")
+                return
+            log.info("directive %s: replicating to store %s from now on", d.id,
+                     d.store.store_id)
+            ok, error_id = self.apply_store(self.clock(), force=True)
+            self._result(d.id, "done" if ok else "failed", error_id)
         elif isinstance(d, protocol.StartSeed):
             kept = nodestate.save_seed(local.enrollment, protocol.encode(d),
                                        iso(self.clock()))
             if kept is not local.enrollment:
                 local.enrollment = kept
                 nodestate.write_enrollment(self.paths, kept)
-            log.info("directive %s: history seed kept, not applied (this release does not "
-                     "replicate)", d.id)
-            self._result(d.id, "ignored")
+            if self.seeder is None:
+                log.info("directive %s: history seed not run (%s)", d.id, self.data.why_not)
+                self._result(d.id, "ignored")
+                return
+            self.seeder.request(d)
+            self._result(d.id, "done")
         else:  # a type DIRECTIVES knows but this agent does not handle
             self._result(d.id, "ignored")
 
@@ -611,6 +686,184 @@ class Agent:
                                local.problems, enrollment, local.endpoints, local.creds)
         self._state_said = "revoked"
         self.pending = []
+        self._route = Nowhere("this node was revoked from its fleet")
+        self.data_retry_at = 0.0
+        self.data_step(now)
+
+    # -- the data plane ----------------------------------------------------------
+
+    def _writes_refused(self, code: str) -> None:
+        """From the forwarder thread: the lead says this node may not write.
+        Writes stay queued, and the next turn heartbeats at once to learn
+        why (a revocation then stops the replication)."""
+        self.refused = code
+        self._route = Nowhere(f"the lead refused this node's writes ('{code}')")
+
+    def _data_failed(self, what: str, err: InfluxError, now: float) -> str:
+        error_id = protocol.new_error_id()
+        self.data_error = f"{what}: {err.reason} (error id {error_id})"
+        self.data_retry_at = now + DATA_RETRY_SECONDS
+        self._say(f"data:{what}:{err.reason}", "%s failed: %s (error id %s); trying again in "
+                  "%d min. The node measures as usual.", what, err.reason, error_id,
+                  DATA_RETRY_SECONDS // 60)
+        return error_id
+
+    def data_step(self, now: float) -> None:
+        """Bring the replication in line with the enrollment, look at it,
+        and give the forwarder its route. Never raises for InfluxDB."""
+        local = self.local
+        if local is None or self.plane is None:
+            self._route = Nowhere(self.data.why_not or "the fleet agent is starting")
+            return
+        if local.state == "revoked":
+            self._route = Nowhere("this node was revoked from its fleet")
+            if not local.enrollment.get("data_stopped") and now >= self.data_retry_at:
+                try:
+                    self.plane.teardown()
+                except InfluxError as err:
+                    self._data_failed("stopping the replication", err, now)
+                    return
+                self.replication, self.data_error = None, None
+                enrollment = dict(local.enrollment, data_stopped=iso(now))
+                try:
+                    nodestate.write_enrollment(self.paths, enrollment)
+                    local.enrollment = enrollment
+                except OSError:
+                    pass  # done again at the next start: deleting is idempotent
+                log.info("revoked: the replication to the fleet store is stopped and its "
+                         "queue dropped; every measurement stays on this node")
+            return
+        if local.state not in ("enrolled", "stopped"):
+            self._route = Nowhere({
+                "cert_expired": "this node's fleet certificate expired",
+            }.get(local.state, "this node is not in a fleet"))
+            return
+        if self.stopped_until is not None:
+            self._route = Nowhere(f"the lead stopped this node ('{self.stop_code}')")
+            return
+        if self.refused is not None:
+            self._route = Nowhere(f"the lead refused this node's writes ('{self.refused}')")
+            return
+        store = local.enrollment.get("store")
+        if not isinstance(store, dict):
+            self._route = Nowhere("the lead has named no store for this node yet")
+            return
+        if not (store.get("applied") and self.verified):
+            if now < self.data_retry_at:
+                self._route = Nowhere("the replication is not set up yet")
+                return
+            self.apply_store(now)
+            store = local.enrollment.get("store")
+            if not (isinstance(store, dict) and store.get("applied")):
+                self._route = Nowhere("the replication is not set up yet")
+                return
+        if store.get("local"):
+            self._route = Nowhere("the store is this node's own InfluxDB")
+            return
+        self._route = self._route_for(store, local)
+        try:
+            self.replication = self.plane.look()
+        except InfluxError as err:
+            self._data_failed("reading the replication", err, now)
+            return
+        if self.replication is None:
+            # Gone (a reset InfluxDB volume, a person): set it up again.
+            log.warning("the fleet replication is missing on the node's InfluxDB; setting "
+                        "it up again (anything it had queued is lost)")
+            self.verified = False
+            self.apply_store(now)
+
+    def _route_for(self, store: dict, local: Local) -> Route:
+        assert local.endpoints is not None
+        return Route(targets=forwarder.store_targets(str(store["url"]),
+                                                     self.lead_order(local.endpoints)),
+                     tls=self._tls(), org_id=str(store["org_id"]),
+                     bucket_id=str(store["bucket_id"]))
+
+    def apply_store(self, now: float, force: bool = False) -> tuple[bool, str | None]:
+        """Apply the enrollment's store to the node's InfluxDB (in place)
+        and record it applied. (ok, error id)."""
+        local = self.local
+        assert local is not None and self.plane is not None
+        store = local.enrollment.get("store")
+        if not isinstance(store, dict):
+            return False, None
+        if not force and now < self.data_retry_at:
+            return False, None
+        try:
+            token = protocol.Secret(self.paths.store_token.read_text().strip())
+        except OSError:
+            error_id = protocol.new_error_id()
+            self.data_error = f"the store's write token is missing (error id {error_id})"
+            log.error("the store's write token file is missing (error id %s); the lead must "
+                      "send the store again", error_id)
+            self.data_retry_at = now + DATA_RETRY_SECONDS
+            return False, error_id
+        try:
+            done = self.plane.apply(store, token)
+        except InfluxError as err:
+            return False, self._data_failed("setting up the replication", err, now)
+        applied = dict(store, applied=True, applied_at=iso(now), local=done.kind == "local")
+        enrollment = dict(local.enrollment, store=applied)
+        enrollment.pop("data_stopped", None)
+        try:
+            if applied != store:
+                nodestate.write_enrollment(self.paths, enrollment)
+        except OSError as err:
+            error_id = protocol.new_error_id()
+            log.error("the replication is set up but cannot be recorded (%s, error id %s)",
+                      type(err).__name__, error_id)
+            return False, error_id
+        local.enrollment = enrollment
+        self.verified, self.data_error, self.data_retry_at = True, None, 0.0
+        if done.kind == "local":
+            log.info("store %s is this node's own InfluxDB: nothing to replicate",
+                     store.get("store_id"))
+            self._route = Nowhere("the store is this node's own InfluxDB")
+        elif done.kind != "unchanged" or force:
+            log.info("replication to store %s (%s) %s; queue limit %d MiB",
+                     store.get("store_id"), store.get("bucket_name"), done.kind,
+                     self.plane.queue_bytes(store) >> 20)
+        if done.kind != "local" and local.endpoints is not None:
+            self._route = self._route_for(applied, local)
+        return True, None
+
+    def data_heartbeat(self) -> dict:
+        """The heartbeat's store_id, replication and seed (absent: null)."""
+        out: dict[str, Any] = {}
+        local = self.local
+        store = local.enrollment.get("store") if local is not None else None
+        if (self.plane is not None and isinstance(store, dict) and store.get("applied")
+                and not store.get("local") and protocol.valid_uuid(str(store.get("store_id")))):
+            out["store_id"] = store["store_id"]
+            if self.replication is not None:
+                out["replication"] = self.plane.state(store["store_id"], self.replication)
+        if self.seeder is not None:
+            seed = self.seeder.progress()
+            if seed is not None:
+                out["seed"] = seed
+        return out
+
+    def data_report(self) -> dict:
+        """What `fleet status` shows of the data plane (no secret)."""
+        out: dict[str, Any] = {"capable": self.data.capable, "why_not": self.data.why_not,
+                               "error": self.data_error,
+                               "route": None if isinstance(self._route, Route)
+                               else self._route.why}
+        rep = self.replication
+        if rep is not None and self.plane is not None:
+            out["replication"] = {
+                "remaining_bytes": rep.remaining_bytes, "max_queue_bytes": rep.max_queue_bytes,
+                "latest_response_code": rep.latest_response_code,
+                "latest_error": dataplane.clean_error(rep.latest_error),
+                "queue_full": dataplane.queue_full(rep.remaining_bytes, rep.max_queue_bytes),
+                "queue_full_last_at": (iso(self.plane.full_last_at)
+                                       if self.plane.full_last_at else None)}
+        out["forwarder"] = self.forwarder.stats.as_dict()
+        if out["forwarder"]["last_at"] is not None:
+            out["forwarder"]["last_at"] = iso(out["forwarder"]["last_at"])
+        out["seed"] = self.seeder.facts() if self.seeder is not None else None
+        return out
 
     # -- renewal -----------------------------------------------------------------
 
@@ -670,7 +923,22 @@ def main(argv: list[str] | None = None, *, stop: threading.Event | None = None,
         if not problem.startswith("FLEET_NODE_ID"):
             log.warning("setting ignored: %s", problem)
     agent = Agent(cfg, transport=transport)
+    for problem in agent.data.problems:
+        log.warning("setting ignored: %s", problem)
+    stop = stop or threading.Event()
+    if agent.plane is not None and agent.seeder is not None:
+        try:
+            forwarder.serve(agent.forwarder, port=settings.FORWARDER_PORT, stop=stop)
+        except OSError as err:
+            log.error("the forwarder cannot listen on port %d (%s): nothing replicated "
+                      "reaches the lead; the node measures as usual",
+                      settings.FORWARDER_PORT, type(err).__name__)
+        threading.Thread(target=agent.seeder.run, name="fleet-seed", daemon=True).start()
+    else:
+        log.info("no data plane on this node: %s", agent.data.why_not)
     runner.loop(agent.tick, stop=stop)
+    if agent.seeder is not None:
+        agent.seeder.stop()
     return 0
 
 

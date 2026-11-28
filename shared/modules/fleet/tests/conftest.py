@@ -24,6 +24,9 @@ SCRUB_ENV_VARS = [
     "FLEET_STORE_RETENTION_DAYS",
     "FLEET_STORE_QUEUE_MB",
     "FLEET_STORE_SEED_DAYS",
+    # The node's data plane (fleet/settings.py load_data).
+    "FLEET_SEED_KIBPS",
+    "COMPOSE_PROFILES",
 ]
 
 

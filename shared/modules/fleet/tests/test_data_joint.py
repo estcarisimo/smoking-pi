@@ -1,0 +1,163 @@
+"""The data plane end to end, in one process: the node's real forwarder
+streams a replication write into the lead's real store route
+(service.store_write, under the node's real certificate), which passes it
+to the lead's fake InfluxDB. No socket: the forwarder's upstream turns the
+request it would send into the WSGI call gunicorn would make."""
+
+import gzip
+import io
+from email.message import Message
+from urllib.parse import urlsplit
+
+import pytest
+from fakeinflux import ORG_ID, FakeInflux
+from leadkit import (LEAD_URL, NODE, Clock, FakeTLSSocket, attach_store, cfg, der_of,
+                     make_lead)
+from test_lead_store import LINES, join_node
+
+from fleet import admin, protocol, seed
+from fleet.forwarder import Forwarder, Route, store_targets
+from fleet.transport import Tls
+
+
+class _Resp:
+    def __init__(self, status, headers, body):
+        self.status, self._headers, self._body = status, headers, io.BytesIO(body)
+
+    def read(self, amt=None):
+        return self._body.read(amt)
+
+    def getheader(self, name, default=None):
+        for k, v in self._headers.items():
+            if k.lower() == name.lower():
+                return v
+        return default
+
+
+class _WsgiConn:
+    """http.client's request half, delivered to the lead's WSGI app as
+    gunicorn would: the TLS socket carries the node's certificate."""
+
+    def __init__(self, service, cert_pem):
+        self.service, self.cert_pem = service, cert_pem
+        self.headers, self.body = {}, io.BytesIO()
+
+    def putrequest(self, method, url, skip_host=False, skip_accept_encoding=False):
+        self.method, self.url = method, url
+
+    def putheader(self, header, *values):
+        self.headers[header.lower()] = values[0]
+
+    def endheaders(self):
+        pass
+
+    def send(self, data):
+        self.body.write(data)
+
+    def getresponse(self):
+        parts = urlsplit(self.url)
+        self.body.seek(0)
+        environ = {"REQUEST_METHOD": self.method, "PATH_INFO": parts.path,
+                   "QUERY_STRING": parts.query, "REMOTE_ADDR": "192.0.2.5",
+                   "CONTENT_LENGTH": self.headers.get("content-length", ""),
+                   "CONTENT_TYPE": self.headers.get("content-type", ""),
+                   "HTTP_USER_AGENT": self.headers.get("user-agent", ""),
+                   "wsgi.input": self.body,
+                   "gunicorn.socket": FakeTLSSocket(der_of(self.cert_pem))}
+        for name in ("authorization", "content-encoding"):
+            if name in self.headers:
+                environ["HTTP_" + name.upper().replace("-", "_")] = self.headers[name]
+        seen = {}
+
+        def start_response(status, headers):
+            seen["status"], seen["headers"] = int(status.split()[0]), dict(headers)
+
+        out = b"".join(self.service(environ, start_response))
+        return _Resp(seen["status"], seen["headers"], out)
+
+    def close(self):
+        pass
+
+
+class WsgiUpstream:
+    def __init__(self, service, cert_pem):
+        self.service, self.cert_pem = service, cert_pem
+        self.tried = []
+
+    def connect(self, base_url, tls):
+        self.tried.append(base_url)
+        return _WsgiConn(self.service, self.cert_pem), urlsplit(base_url).path.rstrip("/")
+
+
+@pytest.fixture
+def fleet(tmp_path):
+    clock = Clock()
+    paths, service = make_lead(tmp_path / "lead", clock=clock)
+    fake = FakeInflux()
+    attach_store(service, fake, clock=clock)
+    resp = join_node(service, paths)
+    refused = []
+    store = resp.store
+    route = Route(targets=store_targets(store.url, [LEAD_URL]), tls=Tls(root=None),
+                  org_id=store.org_id, bucket_id=store.bucket_id)
+    fw = Forwarder(lambda: route, WsgiUpstream(service, service._test_cert[NODE]),
+                   on_refused=refused.append)
+    return paths, service, fake, store, fw, refused
+
+
+def replicate(fw, token, body):
+    """What the node's InfluxDB sends its remote (the forwarder): spike
+    results/04, ``POST /api/v2/write?bucket=<id>&org=<id>``, gzip."""
+    h = Message()
+    h["Content-Length"] = str(len(body))
+    h["Content-Encoding"] = "gzip"
+    h["Authorization"] = "Token " + token
+    h["User-Agent"] = "influxdb-oss-replication"
+    return fw.handle("POST", "/api/v2/write?bucket=1111111111111111&org=2222222222222222",
+                     h, io.BytesIO(body).read)
+
+
+def test_a_replication_write_lands_in_the_nodes_bucket_byte_for_byte(fleet):
+    _paths, _service, fake, store, fw, refused = fleet
+    assert store.url == LEAD_URL + protocol.STORE_PATH
+    body = gzip.compress(LINES * 2000)
+    reply = replicate(fw, store.write_token.reveal(), body)
+    assert reply.status == 204 and not refused
+    sent = fake.writes[-1]
+    assert sent["body"] == body
+    # Whatever bucket the replication named, the node's own on the store.
+    assert sent["target"] == f"/api/v2/write?org={ORG_ID}&bucket={store.bucket_id}"
+    assert sent["headers"]["Authorization"] == "Token " + store.write_token.reveal()
+
+
+def test_a_wrong_token_is_influxdbs_answer_passed_back(fleet):
+    *_, fw, refused = fleet
+    reply = replicate(fw, "W" * 40, gzip.compress(LINES))
+    assert reply.status == 401 and not refused  # InfluxDB's, not the lead's
+
+
+def test_a_revoked_node_is_refused_and_keeps_its_queue(fleet):
+    paths, _service, fake, store, fw, refused = fleet
+    admin.revoke(paths, NODE, cfg())
+    writes = len(fake.writes)
+    reply = replicate(fw, store.write_token.reveal(), gzip.compress(LINES))
+    assert reply.status == 503 and refused == ["revoked"]
+    assert len(fake.writes) == writes
+
+
+def test_the_seed_goes_through_the_same_route(fleet, tmp_path):
+    _paths, _service, fake, store, fw, _refused = fleet
+    lines = list(seed.to_line_protocol(seed.lines_of(iter([(
+        "#datatype,string,long,dateTime:RFC3339,string,string,double\r\n"
+        "#group,false,false,false,true,true,false\r\n"
+        ",result,table,_time,_measurement,target,median\r\n"
+        ",_result,0,2026-11-01T00:05:00Z,latency,Google,0.0123\r\n").encode()]))))
+    body = gzip.compress("".join(lines).encode())
+    h = Message()
+    h["Content-Length"] = str(len(body))
+    h["Content-Encoding"] = "gzip"
+    h["Authorization"] = "Token " + store.write_token.reveal()
+    reply = fw.handle("POST", "/api/v2/write?precision=ns", h, io.BytesIO(body).read)
+    assert reply.status == 204
+    assert fake.writes[-1]["target"].endswith("&precision=ns")
+    assert gzip.decompress(fake.writes[-1]["body"]).startswith(b"latency,target=Google ")

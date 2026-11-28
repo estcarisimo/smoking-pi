@@ -34,17 +34,21 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      names, role (node, lead, both or none), the lead URLs,
                      whether the fleet agent is enrolled, and once it is: the
                      lead in use, the last heartbeat, the certificate's end,
-                     and a revoked, stopped or expired state; on a lead, what
-                     it serves.
+                     and a revoked, stopped or expired state; what leaves the
+                     node (the store, the replication queue, the history
+                     seed); on a lead, what it serves.
   fleet join         Join a fleet (Pro, docs/fleet.md): paste the join string
                      that 'fleet token' printed on the lead, or pipe it in --
                      never as an argument (it holds a token). Checks the lead's
                      root against it, makes this node's key here, enrolls,
                      records FLEET_LEAD_URLS and turns the fleet agent on.
-  fleet leave [--force]
-                     Leave the fleet: tell the lead, remove the key and
-                     certificate, turn the agent off. --force when no lead
-                     answers. The measurements and their history stay.
+  fleet leave [--force] [--wait SECONDS]
+                     Leave the fleet: wait (up to --wait, default 900 s) for
+                     what is queued for the fleet store to be sent, tell the
+                     lead, remove the replication, the key and certificate,
+                     turn the agent off. --force: no wait, and leave even
+                     when no lead answers. The measurements and their history
+                     stay.
   fleet init --url URL [--url URL...] [--name NAME]
                      Make this host a fleet's lead (Pro): create the fleet,
                      its CA (a root and this lead's intermediate) and node

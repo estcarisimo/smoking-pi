@@ -1,0 +1,242 @@
+"""The forwarder: InfluxDB's replication writes in, the lead's store out.
+Fidelity (gzip bytes, the token header, statuses back), only the write
+call, failover in lead order, the 503 that keeps data queued, bounded
+memory. No socket: the upstream is fake, the handler reads and writes
+byte buffers."""
+
+import gzip
+import io
+import os
+import threading
+from email.message import Message
+
+import pytest
+from fakenodeinflux import FakeStore
+
+from fleet import forwarder
+from fleet.forwarder import Forwarder, Nowhere, Route, store_targets
+from fleet.transport import Tls
+
+TLS = Tls(root=None)
+STORE = "https://lead.example:8443/fleet/store"
+ROUTE = Route(targets=(STORE, "https://lead2.example/fleet/store"), tls=TLS,
+              org_id="f1fa537058857594", bucket_id="9270c06460e70461")
+TOKEN = "SENTINEL-WRITE-TOKEN-7f3e"
+LP = b"latency,target=Google median=0.0123,loss=0,pings=10i 1764000000000000000\n"
+
+
+def headers(**h) -> Message:
+    m = Message()
+    for k, v in h.items():
+        m[k.replace("_", "-")] = v
+    return m
+
+
+def write(fw, body: bytes, gz=True, query="bucket=x&org=y&precision=ns", **extra):
+    h = headers(Content_Length=str(len(body)), Authorization="Token " + TOKEN,
+                Content_Type="text/plain; charset=utf-8", **extra)
+    if gz:
+        h["Content-Encoding"] = "gzip"
+    return fw.handle("POST", "/api/v2/write?" + query, h, io.BytesIO(body).read)
+
+
+def test_a_write_reaches_the_store_byte_for_byte_with_its_token():
+    store = FakeStore()
+    fw = Forwarder(lambda: ROUTE, store)
+    body = gzip.compress(LP * 100)
+    reply = write(fw, body)
+    assert reply.status == 204 and not reply.abort
+    (sent,) = store.sent
+    assert sent.body == body  # gzip untouched, never re-encoded
+    assert sent.header("Content-Encoding") == "gzip"
+    assert sent.header("Authorization") == "Token " + TOKEN
+    assert sent.header("Content-Length") == str(len(body))
+    method, url = sent.request_line
+    # Always this node's store bucket and org, whatever the request named.
+    assert method == "POST"
+    assert url == ("/fleet/store/api/v2/write?org=f1fa537058857594&bucket=9270c06460e70461"
+                   "&precision=ns")
+    assert store.conns[0].closed
+
+
+@pytest.mark.parametrize("status,hdrs,body", [
+    (204, {}, b""),
+    (401, {"Content-Type": "application/json"}, b'{"code":"unauthorized"}'),
+    (404, {"Content-Type": "application/json"}, b'{"code":"not found"}'),
+    (429, {"Retry-After": "17"}, b""),
+    (503, {"Retry-After": "30"}, b"busy"),
+    (500, {}, b"oops"),
+])
+def test_the_stores_answer_comes_back_as_it_is(status, hdrs, body):
+    fw = Forwarder(lambda: ROUTE, FakeStore(status=status, headers=hdrs, body=body))
+    reply = write(fw, gzip.compress(LP))
+    assert reply.status == status and reply.body == body
+    assert dict(reply.headers) == hdrs
+
+
+@pytest.mark.parametrize("method,target,expect", [
+    ("GET", "/api/v2/write", 405),
+    ("POST", "/api/v2/query", 404),
+    ("POST", "/api/v2/buckets", 404),
+    ("GET", "/health", 404),
+    ("POST", "/api/v2/write/../query", 404),
+])
+def test_only_the_write_call_is_accepted(method, target, expect):
+    store = FakeStore()
+    fw = Forwarder(lambda: ROUTE, store)
+    reply = fw.handle(method, target, headers(Content_Length="2"), io.BytesIO(b"{}").read)
+    assert reply.status == expect and store.tried == []
+
+
+def test_a_write_must_be_sized_and_plain_or_gzip():
+    store = FakeStore()
+    fw = Forwarder(lambda: ROUTE, store)
+    assert fw.handle("POST", "/api/v2/write", headers(), io.BytesIO(b"").read).status == 411
+    big = headers(Content_Length=str(forwarder.MAX_BODY_BYTES + 1))
+    assert fw.handle("POST", "/api/v2/write", big, io.BytesIO(b"").read).status == 413
+    assert write(fw, LP, gz=False, Content_Encoding="br").status == 415
+    assert store.tried == []
+
+
+def test_nowhere_to_send_keeps_the_data_queued_with_a_503():
+    store = FakeStore()
+    fw = Forwarder(lambda: Nowhere("this node was revoked from its fleet"), store)
+    reply = write(fw, gzip.compress(LP))
+    assert reply.status == 503
+    assert ("Retry-After", str(forwarder.RETRY_AFTER_NOWHERE)) in reply.headers
+    assert b"revoked" in reply.body and b"stays queued" in reply.body
+    assert store.tried == [] and fw.stats.as_dict()["refused"] == 1
+
+
+def test_a_store_that_cannot_be_reached_is_skipped_in_lead_order():
+    store = FakeStore(down={STORE})
+    fw = Forwarder(lambda: ROUTE, store)
+    assert write(fw, gzip.compress(LP)).status == 204
+    assert store.tried == [STORE, "https://lead2.example/fleet/store"]
+    assert fw.stats.as_dict()["last_store"] == "https://lead2.example/fleet/store"
+
+
+def test_no_store_at_all_is_a_network_failure_to_influxdb():
+    store = FakeStore(down=set(ROUTE.targets))
+    fw = Forwarder(lambda: ROUTE, store)
+    reply = write(fw, gzip.compress(LP))
+    # No answer: InfluxDB records latestResponseCode 0 and retries.
+    assert reply.abort and fw.stats.as_dict()["unreachable"] == 1
+
+
+def test_a_body_cut_on_either_side_is_never_answered():
+    body = os.urandom(3 * forwarder.CHUNK_BYTES)
+    assert len(body) > 2 * forwarder.CHUNK_BYTES
+    store = FakeStore(cut_after=1)
+    fw = Forwarder(lambda: ROUTE, store)
+    assert write(fw, body).abort
+    # InfluxDB itself went away mid-body: nothing is answered either.
+    fw = Forwarder(lambda: ROUTE, FakeStore())
+    h = headers(Content_Length=str(len(body) + 10), Content_Encoding="gzip")
+    assert fw.handle("POST", "/api/v2/write", h, io.BytesIO(body).read).abort
+
+
+def test_memory_stays_bounded_whatever_the_write_size():
+    size = 20 << 20
+    reads = []
+
+    def reader(n):
+        reads.append(n)
+        return b"x" * n
+
+    store = FakeStore()
+    fw = Forwarder(lambda: ROUTE, store)
+    reply = fw.handle("POST", "/api/v2/write",
+                      headers(Content_Length=str(size), Content_Encoding="gzip"), reader)
+    assert reply.status == 204
+    assert max(reads) <= forwarder.CHUNK_BYTES
+    assert max(len(p) for p in store.sent[0].pieces) <= forwarder.CHUNK_BYTES
+    assert sum(len(p) for p in store.sent[0].pieces) == size
+
+
+def test_more_writes_in_flight_than_allowed_are_told_to_come_back():
+    gate = threading.Event()
+    entered = threading.Semaphore(0)
+
+    class Slow(FakeStore):
+        def answer(self, sent):
+            entered.release()
+            gate.wait(5)
+            return 204, {}, b""
+
+    fw = Forwarder(lambda: ROUTE, Slow())
+    threads = [threading.Thread(target=write, args=(fw, LP), kwargs={"gz": False})
+               for _ in range(forwarder.MAX_CONCURRENT)]
+    for t in threads:
+        t.start()
+    for _ in threads:
+        assert entered.acquire(timeout=5)
+    reply = write(fw, LP, gz=False)
+    gate.set()
+    for t in threads:
+        t.join(5)
+    assert reply.status == 503
+    assert ("Retry-After", str(forwarder.RETRY_AFTER_BUSY)) in reply.headers
+
+
+def test_store_targets_follow_the_lead_order_only_for_a_store_on_a_lead():
+    leads = ["https://lead2.example", "https://lead.example:8443", "https://lead3.example/"]
+    assert store_targets("https://lead.example:8443/fleet/store/", leads) == (
+        "https://lead.example:8443/fleet/store", "https://lead2.example/fleet/store",
+        "https://lead3.example/fleet/store")
+    assert store_targets("https://store.elsewhere/x", leads) == ("https://store.elsewhere/x",)
+
+
+# -- the HTTP handler, on byte buffers --------------------------------------------
+
+
+class _Sock:
+    def __init__(self, data: bytes):
+        self.rfile = io.BytesIO(data)
+        self.wfile = io.BytesIO()
+
+    def makefile(self, mode, *a, **k):
+        return self.rfile if "r" in mode else self.wfile
+
+    def settimeout(self, t):
+        pass
+
+    def setsockopt(self, *a):
+        pass
+
+    def sendall(self, b):
+        self.wfile.write(b)
+
+
+def _serve_bytes(fw, raw: bytes) -> bytes:
+    handler = type("H", (forwarder.Handler,), {"forwarder": fw})
+    sock = _Sock(raw)
+    h = handler.__new__(handler)
+    h.request, h.client_address, h.server = sock, ("10.0.0.2", 1), None
+    h.connection = sock
+    h.rfile, h.wfile = sock.rfile, sock.wfile
+    h.close_connection = True
+    h.handle_one_request()
+    return sock.wfile.getvalue()
+
+
+def test_the_listener_speaks_http_and_closes_on_an_unread_body():
+    body = gzip.compress(LP)
+    raw = (b"POST /api/v2/write?org=a&bucket=b HTTP/1.1\r\nHost: fleet-agent:8186\r\n"
+           b"Authorization: Token " + TOKEN.encode() + b"\r\nContent-Encoding: gzip\r\n"
+           b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+    store = FakeStore()
+    out = _serve_bytes(Forwarder(lambda: ROUTE, store), raw)
+    assert out.startswith(b"HTTP/1.1 204")
+    assert store.sent[0].body == body
+    out = _serve_bytes(Forwarder(lambda: Nowhere("not in a fleet"), store), raw)
+    assert out.startswith(b"HTTP/1.1 503") and b"Retry-After: 60" in out
+    assert b"Connection: close" in out
+
+
+def test_a_cut_store_closes_the_connection_without_an_answer():
+    body = gzip.compress(LP)
+    raw = (b"POST /api/v2/write HTTP/1.1\r\nHost: x\r\nContent-Length: "
+           + str(len(body)).encode() + b"\r\n\r\n" + body)
+    out = _serve_bytes(Forwarder(lambda: ROUTE, FakeStore(down=set(ROUTE.targets))), raw)
+    assert out == b""

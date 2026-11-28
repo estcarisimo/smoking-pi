@@ -69,6 +69,11 @@ class NodePaths:
         loses it. 0600."""
         return self.root / "node" / "store-token"
 
+    @property
+    def seed(self) -> Path:
+        """The history seed's job and progress (fleet/seed.py); no secret."""
+        return self.root / "node" / "seed.json"
+
 
 @dataclass(frozen=True)
 class LeadPaths:

@@ -1,0 +1,187 @@
+"""The node's data plane: one InfluxDB replication from the measurement
+bucket to this node's bucket on the fleet store, through the forwarder.
+
+What it sets up, on the node's own InfluxDB (fleet/nodeinflux.py), both named
+``smoking-pi-fleet``:
+
+* a **remote** whose URL is the forwarder in the agent's container
+  (FORWARDER_URL), with the store's org id and this node's write token;
+* a **replication** from INFLUX_BUCKET to the store's bucket id, with a
+  queue of ``max_queue_bytes`` (the store descriptor's, else
+  256 MiB) and ``dropNonRetryableData`` off.
+
+Rules the spike (3b, 3e, 3g, 3k; docs/fleet.md) forces:
+
+* **Repoint in place.** A new store updates the remote and the replication
+  (PATCH); the queue belongs to the replication and moves with it. Delete
+  and create would discard it. The one exception: the local bucket itself
+  changed (a re-created INFLUX_BUCKET), which an update cannot express.
+* **Idempotent.** The objects are found by name; matching ones are left
+  alone, so a restart costs two GETs. The write token cannot be read back
+  (InfluxDB 2.9 shows it only at creation), so it is re-sent whenever the
+  store is applied, never compared.
+* **Stop means delete.** A revoked node retries 401/404 forever, several
+  times a second, until its replication is gone: teardown deletes the
+  replication, then the remote (InfluxDB refuses the reverse order).
+  Deleting discards the queue, which is why ``fleet leave`` waits for it
+  to drain first. The node's measurements are never touched.
+* **A store on this same InfluxDB** (a lead that measures, holding its own
+  data already) is "local": nothing is set up.
+* **A full queue drops the newest points**, and InfluxDB says so only in
+  its log. Without reading that log (a new privilege), the agent infers it:
+  ``remaining`` within 2 % (at least 1 MiB) of the queue's limit counts as
+  full (``queue_full_seen``). It can miss a queue that filled and drained
+  between two looks, and it is exactly what the log line means otherwise.
+"""
+
+from __future__ import annotations
+
+import logging
+import unicodedata
+from dataclasses import dataclass
+from typing import Callable
+
+from . import protocol, settings
+from .nodeinflux import Influx, InfluxError, Replication
+from .protocol import Secret
+
+log = logging.getLogger("fleet")
+
+FORWARDER_URL = f"http://fleet-agent:{settings.FORWARDER_PORT}"
+#: ``remaining`` this close to the limit counts as a full queue.
+FULL_MARGIN_MIN = 1 << 20
+FULL_MARGIN_FRACTION = 50  # 2 %
+MAX_ERROR_CHARS = 512
+
+
+@dataclass(frozen=True)
+class Applied:
+    """How applying a store ended: ``created``, ``updated``, ``unchanged``
+    (everything already as asked) or ``local`` (the store is this InfluxDB)."""
+
+    kind: str
+    replication_id: str | None = None
+
+
+def clean_error(text: str | None) -> str | None:
+    """InfluxDB's latestErrorMessage as the protocol's ``text``: one line,
+    no control or format character, at most 512 characters."""
+    if not text:
+        return None
+    out = "".join(" " if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") else c
+                  for c in text).strip()
+    if len(out) > MAX_ERROR_CHARS:
+        out = out[:MAX_ERROR_CHARS - 1] + "…"
+    return out or None
+
+
+def queue_full(remaining: int, limit: int) -> bool:
+    if limit <= 0:
+        return False
+    return remaining >= limit - max(FULL_MARGIN_MIN, limit // FULL_MARGIN_FRACTION)
+
+
+class DataPlane:
+    def __init__(self, data: settings.DataSettings, influx: Influx,
+                 clock: Callable[[], float]):
+        self.data = data
+        self.influx = influx
+        self.clock = clock
+        self.full_seen = False
+        self.full_last_at: float | None = None
+        self.last: Replication | None = None
+
+    def queue_bytes(self, store: dict) -> int:
+        size = store.get("max_queue_bytes")
+        if isinstance(size, int) and not isinstance(size, bool) and size >= 1 << 20:
+            return size
+        return self.data.queue_bytes
+
+    def is_local(self, store: dict) -> bool:
+        return str(store.get("org_id")) == self.influx.org_id()
+
+    def apply(self, store: dict, token: Secret) -> Applied:
+        """Make the remote and the replication say ``store``. Raises
+        InfluxError (nothing half-done is left that a retry cannot finish)."""
+        if self.is_local(store):
+            self.teardown()
+            return Applied("local")
+        org_id, bucket_id = str(store["org_id"]), str(store["bucket_id"])
+        size = self.queue_bytes(store)
+        kind = "unchanged"
+        remote = self.influx.find_remote()
+        if remote is None:
+            remote = self.influx.create_remote(FORWARDER_URL, org_id, token)
+            kind = "created"
+        else:
+            # Always: the token cannot be read back to compare.
+            self.influx.update_remote(remote.id, FORWARDER_URL, org_id, token)
+            if remote.remote_url != FORWARDER_URL or remote.remote_org_id != org_id:
+                kind = "updated"
+        rep = self.influx.find_replication()
+        local_bucket = self.influx.bucket_id()
+        if rep is not None and rep.local_bucket_id != local_bucket:
+            log.warning("the fleet replication reads a bucket that is no longer INFLUX_BUCKET; "
+                        "it is re-created (its queue, for the old bucket, is dropped)")
+            self.influx.delete_replication(rep.id)
+            rep = None
+        if rep is None:
+            rep = self.influx.create_replication(remote.id, bucket_id, size)
+            kind = "created"
+        elif (rep.remote_id, rep.remote_bucket_id, rep.max_queue_bytes) != (
+                remote.id, bucket_id, size):
+            self.influx.update_replication(rep.id, remote.id, bucket_id, size)
+            kind = "updated" if kind == "unchanged" else kind
+        return Applied(kind, rep.id)
+
+    def present(self) -> bool:
+        """Whether a replication of ours exists. Raises InfluxError."""
+        return self.influx.find_replication() is not None
+
+    def teardown(self) -> bool:
+        """Delete the replication, then the remote. True when nothing of
+        ours is left; raises InfluxError when InfluxDB cannot be asked."""
+        rep = self.influx.find_replication()
+        if rep is not None:
+            self.influx.delete_replication(rep.id)
+            log.info("fleet replication deleted (its queue with it)")
+        remote = self.influx.find_remote()
+        if remote is not None:
+            self.influx.delete_remote(remote.id)
+            log.info("fleet remote deleted")
+        self.last = None
+        return True
+
+    def look(self) -> Replication | None:
+        """Read the replication now; note a full queue. Raises InfluxError."""
+        rep = self.influx.find_replication()
+        self.last = rep
+        if rep is not None and queue_full(rep.remaining_bytes, rep.max_queue_bytes):
+            if not self.full_seen:
+                log.warning("the fleet replication queue is full (%d of %d bytes): InfluxDB "
+                            "drops the newest points until the store is reachable again",
+                            rep.remaining_bytes, rep.max_queue_bytes)
+            self.full_seen = True
+            self.full_last_at = self.clock()
+        return rep
+
+    def state(self, store_id: str, rep: Replication) -> protocol.ReplicationState:
+        """The heartbeat's ReplicationState; resets ``queue_full_seen``."""
+        seen, at = self.full_seen, self.full_last_at
+        self.full_seen = False
+        return protocol.ReplicationState(
+            store_id=store_id, remaining_bytes=min(rep.remaining_bytes, 2**53),
+            latest_response_code=rep.latest_response_code if rep.latest_response_code <= 599
+            else 0,
+            latest_error=clean_error(rep.latest_error), queue_full_seen=seen,
+            queue_full_last_at=_iso(at) if (seen and at is not None) else None,
+            max_queue_bytes=min(rep.max_queue_bytes, 2**53))
+
+
+def _iso(ts: float) -> str:
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+__all__ = ["DataPlane", "Applied", "FORWARDER_URL", "InfluxError", "clean_error",
+           "queue_full"]

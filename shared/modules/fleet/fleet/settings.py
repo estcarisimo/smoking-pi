@@ -10,8 +10,9 @@ import os
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from typing import Any
 
-from .protocol import valid_https_url, valid_name
+from .protocol import Secret, valid_https_url, valid_name
 
 #: Lead modes v1 implements. The protocol carries the mode as an open token,
 #: so `elected` (a later PR) needs no protocol change, only this list.
@@ -101,3 +102,76 @@ def load(env: dict[str, str] | None = None) -> Settings:
         mode = DEFAULT_LEAD_MODE
 
     return Settings(node_id, node_name, site_name, tuple(urls), mode, tuple(problems))
+
+
+# ---------------------------------------------------------------------------
+# The data plane (docs/fleet.md, "Data: what a node sends")
+# ---------------------------------------------------------------------------
+
+#: The replication queue when the lead's store descriptor names no size
+#: (the lead sends its FLEET_STORE_QUEUE_MB): 256 MiB, about two weeks of
+#: a Pi's measurements at today's write shape (one write per target, ~18
+#: MiB a day of queue), longer once the exporters batch. The queue lives in
+#: the node's InfluxDB volume and grows only while the store is unreachable.
+DEFAULT_QUEUE_MB = 256
+#: The node's ceiling on the history seed's pace when FLEET_SEED_KIBPS is
+#: empty, in KiB/s (the lead asks for its own rate; the lower one wins):
+#: half a megabit, so two months of history (~0.3-0.4 GiB) take under two
+#: hours and never crowd out the uplink.
+DEFAULT_SEED_KIBPS = 64
+#: The port the forwarder listens on inside the fleet-agent container, on
+#: the compose network only (nothing publishes it).
+FORWARDER_PORT = 8186
+DEFAULT_INFLUX_URL = "http://influxdb:8086"
+
+
+@dataclass(frozen=True)
+class DataSettings:
+    """What the node's data plane needs: its own InfluxDB (URL, org, bucket,
+    the admin token it is set up with) and the two limits. ``capable`` is
+    False on a node that does not run InfluxDB (ClickHouse-only): v1 has no
+    data plane there, and says so."""
+
+    capable: bool
+    influx_url: str
+    org: str
+    bucket: str
+    token: Any  # protocol.Secret
+    queue_bytes: int
+    seed_bytes_per_second: int
+    why_not: str | None = None
+    problems: tuple[str, ...] = field(default=())
+
+
+def _int_setting(env, name: str, default: int, low: int, high: int,
+                 problems: list[str]) -> int:
+    raw = (env.get(name) or "").strip()
+    if not raw:
+        return default
+    if not raw.isascii() or not raw.isdigit() or not low <= int(raw) <= high:
+        problems.append(f"{name}: a whole number from {low} to {high}")
+        return default
+    return int(raw)
+
+
+def load_data(env: dict[str, str] | None = None) -> DataSettings:
+    env = os.environ if env is None else env
+    problems: list[str] = []
+    seed_kib = _int_setting(env, "FLEET_SEED_KIBPS", DEFAULT_SEED_KIBPS, 8, 1 << 20, problems)
+    url = (env.get("INFLUX_URL") or "").strip() or DEFAULT_INFLUX_URL
+    org = (env.get("INFLUX_ORG") or "").strip()
+    bucket = (env.get("INFLUX_BUCKET") or "").strip()
+    token = (env.get("INFLUX_TOKEN") or "").strip()
+    profiles = {p.strip() for p in (env.get("COMPOSE_PROFILES") or "").split(",")}
+    why_not = None
+    if (env.get("TSDB_TYPE") or "influxdb").strip() != "influxdb" or "influxdb" not in profiles:
+        why_not = ("this node stores its measurements in ClickHouse, not InfluxDB: there is "
+                   "no data plane for it in this release")
+    elif not (org and bucket and token):
+        why_not = "INFLUX_ORG, INFLUX_BUCKET or INFLUX_TOKEN is empty"
+    elif not re.fullmatch(r"https?://[A-Za-z0-9.:\[\]_-]+(/[A-Za-z0-9._/-]*)?", url, re.ASCII):
+        why_not = "INFLUX_URL is not an http(s) URL"
+    return DataSettings(capable=why_not is None, influx_url=url.rstrip("/"), org=org,
+                        bucket=bucket, token=Secret(token), queue_bytes=DEFAULT_QUEUE_MB << 20,
+                        seed_bytes_per_second=seed_kib << 10, why_not=why_not,
+                        problems=tuple(problems))
