@@ -58,6 +58,20 @@ looked up locally, then ``common/asn.py``'s classification),
 cached next to the state file and bounded per round. A host with no IPv4
 answer is ``unknown``, an address on the LAN ``local``; neither is an
 error, and a later answer is a change like any other.
+
+WRITES (batched 2026-11): a cycle's points go to InfluxDB in as few
+requests as BATCH_LINES allows -- one per cycle with new rows -- instead of one
+request per RRD. The points themselves (measurement, tags, fields, second
+timestamps) are what they were. An RRD's state advances only once the
+request that carried its points succeeded, so a failed request costs what a
+failed per-RRD write did: those RRDs are fetched again next cycle (from
+their state, within MAX_BACKFILL), nothing is held in memory between
+cycles. A request InfluxDB rejects as malformed is retried one RRD at a
+time, so one bad RRD cannot hold back the others; any other failure (down,
+timing out, refusing the token) ends the cycle's writes, which the next
+cycle picks up. Under replication (Fleet) every local write request is its
+own queued entry and its own POST to the lead, so the request count, not
+the data, sets the wire and SD-card cost.
 """
 
 import glob
@@ -89,6 +103,14 @@ DEFAULT_STATE_FILE = "/tmp/rrd2influx_state.json"
 FIRST_RUN_LOOKBACK = 3600       # first run: start from now - 1 h
 MAX_BACKFILL = 24 * 3600        # never backfill more than 24 h
 WRITE_RETRIES = 3
+# Lines per write request. InfluxDB's own guidance is 5,000 lines per
+# request; a cycle at a 300 s step has a few hundred. One RRD's points are
+# never split across requests, so a request can exceed this only by one
+# RRD's backfill (at most MAX_BACKFILL / step rows).
+BATCH_LINES = 5000
+# Statuses that say the request itself was refused (a malformed line, too
+# large), not that InfluxDB is down or refusing us: worth isolating per RRD.
+REJECTED_STATUSES = (400, 413, 422)
 
 # Directories that hold DNS-probe RRDs (measurement dns_latency).
 DNS_DIRS = ("resolvers", "DNS_Resolvers")
@@ -296,25 +318,75 @@ def save_state(path: str, state: dict) -> None:
 
 
 # ───────────────────────── influx write ─────────────────────────
-def write_with_retry(write_api, bucket: str, points, retries: int = WRITE_RETRIES) -> bool:
-    """Write points with exponential backoff (1 s, 2 s, 4 s). Returns False
-    after the final attempt; the caller then leaves the state untouched so the
-    same window is re-fetched next cycle (bounded by MAX_BACKFILL)."""
+def rejected(exc) -> bool:
+    """Whether InfluxDB refused the request's content (see REJECTED_STATUSES)
+    rather than being unreachable, overloaded or refusing the token.
+    influxdb-client raises ``ApiException(http_resp=...)`` for every non-2xx
+    answer, which carries the HTTP status."""
+    return getattr(exc, "status", None) in REJECTED_STATUSES
+
+
+def write_batch(write_api, bucket: str, points, retries: int = WRITE_RETRIES):
+    """Write points with exponential backoff (1 s, 2 s, 4 s). Returns None
+    on success, or the last exception after the final attempt; the caller
+    then leaves the state untouched so the same window is re-fetched next
+    cycle (bounded by MAX_BACKFILL). A rejected request is not retried:
+    sending the same lines again cannot change the answer."""
     delay = 1.0
     for attempt in range(1, retries + 1):
         try:
             write_api.write(bucket=bucket, record=points)
-            return True
+            return None
         except Exception as exc:
-            if attempt < retries:
+            if attempt < retries and not rejected(exc):
                 logging.warning("Influx write failed (attempt %d/%d): %s — retrying in %.0fs",
                                 attempt, retries, exc, delay)
                 time.sleep(delay)
                 delay *= 2
             else:
-                logging.error("Influx write failed after %d attempts, dropping batch of %d points: %s",
-                              retries, len(points), exc)
-    return False
+                logging.error("Influx write of %d points failed after %d attempt(s), "
+                              "not written this cycle: %s", len(points), attempt, exc)
+                return exc
+    return None
+
+
+def write_with_retry(write_api, bucket: str, points, retries: int = WRITE_RETRIES) -> bool:
+    """:func:`write_batch` as a yes/no."""
+    return write_batch(write_api, bucket, points, retries) is None
+
+
+def flush(write_api, bucket: str, pending, state: dict) -> tuple[bool, int]:
+    """Write ``pending`` ([(rrd, points, last_ts)]) as one request and
+    advance each RRD's state on success. Returns (InfluxDB is taking
+    requests, points written). A rejected request is retried one RRD at a
+    time, once each, so only the bad RRD's state stays behind; a failure
+    that is not a rejection ends that too, as it ends the cycle."""
+    points = [p for _, pts, _ in pending for p in pts]
+    exc = write_batch(write_api, bucket, points)
+    if exc is None:
+        for rrd, _, last_ts in pending:
+            state[rrd] = last_ts
+        return True, len(points)
+    if not rejected(exc) or len(pending) == 1:
+        return rejected(exc), 0
+    logging.warning("Influx refused a batch of %d RRDs; writing them one at a time",
+                    len(pending))
+    # InfluxDB may have kept the valid lines of the refused request (a
+    # partial write). Writing them again here is harmless: a point with the
+    # same series and timestamp overwrites, it does not duplicate.
+    written = 0
+    for rrd, pts, last_ts in pending:
+        exc = write_batch(write_api, bucket, pts, retries=1)
+        if exc is None:
+            state[rrd] = last_ts
+            written += len(pts)
+        elif rejected(exc):
+            logging.warning("%s → not written (InfluxDB refused its points)", rrd)
+        else:
+            # Down or hanging mid-isolation: one request per remaining RRD
+            # would each wait out the timeout. They keep their state.
+            return False, written
+    return True, written
 
 
 # ───────────────────────── target hosts ─────────────────────────
@@ -579,7 +651,11 @@ def _rrd_changed_since(rrd_path: str, last_exported_ts: int) -> bool:
         return True
 
 
-def run_cycle(write_api, bucket: str, rrd_dir: str, state: dict, pings: int) -> None:
+def run_cycle(write_api, bucket: str, rrd_dir: str, state: dict, pings: int,
+              batch_lines: int = BATCH_LINES) -> int:
+    """Export every RRD with new rows; returns how many points were written.
+    The points are sent BATCH_LINES at a time (see WRITES in the module
+    docstring), so memory holds at most one request's worth plus one RRD."""
     now = int(time.time())
     rrd_files = glob.glob(os.path.join(rrd_dir, "**", "*.rrd"), recursive=True)
     logging.info("Processing %d RRD files...", len(rrd_files))
@@ -590,6 +666,9 @@ def run_cycle(write_api, bucket: str, rrd_dir: str, state: dict, pings: int) -> 
         del state[stale]
 
     exported = 0
+    requests = 0
+    pending = []    # [(rrd, points, last_ts)], written together
+    size = 0
     for rrd in rrd_files:
         try:
             start = state.get(rrd, now - FIRST_RUN_LOOKBACK)
@@ -610,16 +689,32 @@ def run_cycle(write_api, bucket: str, rrd_dir: str, state: dict, pings: int) -> 
             rows = [(ts, data) for ts, data in rows if start < ts <= now]
             points, last_ts = build_points(
                 rrd, rows, rrd_dir, pings_from_ds_names(ds_names, pings), step)
-            if not points:
-                continue
-            if write_with_retry(write_api, bucket, points):
-                state[rrd] = last_ts
-                exported += len(points)
         except subprocess.CalledProcessError as exc:
             logging.warning("%s → rrdtool fetch failed: %s", rrd, exc.stderr)
+            continue
         except Exception as exc:
             logging.warning("%s → %s", rrd, exc)
-    logging.info("Cycle complete: %d points exported", exported)
+            continue
+        if not points:
+            continue
+        if pending and size + len(points) > batch_lines:
+            up, written = flush(write_api, bucket, pending, state)
+            requests += 1
+            exported += written
+            pending, size = [], 0
+            if not up:
+                # InfluxDB is not taking writes: every RRD not yet written
+                # keeps its state and is fetched again next cycle.
+                logging.info("Cycle ended early: %d points exported in %d request(s)",
+                             exported, requests)
+                return exported
+        pending.append((rrd, points, last_ts))
+        size += len(points)
+    if pending:
+        exported += flush(write_api, bucket, pending, state)[1]
+        requests += 1
+    logging.info("Cycle complete: %d points exported in %d request(s)", exported, requests)
+    return exported
 
 
 def main() -> int:

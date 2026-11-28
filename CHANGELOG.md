@@ -122,6 +122,51 @@ version gets a matching GitHub release and git tag.
   ready, the commands are not), and the data plane: enrollment answers
   `store: null`, "no store yet", as the protocol already defines.
 
+### Changed
+
+- **The SmokePing exporter and the CPE microcut detector write a cycle in
+  one request.** `rrd2influx` sent one InfluxDB write per RRD, so at the
+  300 s step about 250 requests every five minutes (≈ 72,000 a day), and the
+  microcut detector's batching writer flushed every 5 s while its IPv4 and
+  IPv6 probes finish 10 s apart, so two requests per 30 s cycle (≈ 5,800 a
+  day). Locally that was only overhead, but with Fleet's InfluxDB
+  replication every local write request becomes its own queued entry, its
+  own fsync'd append on the SD card and its own POST to the lead, and the
+  Fleet spike measured the wire as almost all per-request HTTP (≈ 50 MiB/day
+  up per node at today's shape). While InfluxDB was down, the exporter also
+  spent three attempts and 3 s of backoff on *every* RRD before giving up,
+  some 12 minutes per cycle at 250 targets. Now:
+  - `rrd2influx` collects the cycle's points and sends them in requests of
+    up to 5,000 lines (one per 60 s cycle that has new rows; a 24 h backfill
+    takes a few), never splitting one RRD across requests. An RRD's state
+    advances only
+    when the request carrying its points succeeded, so a failure costs
+    what it did before: those RRDs are read again next cycle, within the
+    24 h backfill, and nothing is held in memory between cycles. A request
+    InfluxDB refuses as malformed (400/413/422) is not retried as is but
+    split one RRD per request, so one bad RRD cannot hold back the rest;
+    any other failure ends the cycle's writes after one request's retries,
+    including partway through that split;
+  - the microcut detector writes both points in one synchronous request at
+    the end of the cycle; a failed request is kept and resent with the next
+    cycle's points for 180 s (what the batching writer retried for), then
+    dropped with an error; a request InfluxDB refuses as malformed is
+    dropped at once. It is never retried inside a cycle, but it is
+    synchronous: an InfluxDB that does not answer costs up to the 10 s
+    timeout, which the default 20 s idle absorbs (an idle under 10 s
+    stretches the cycle by the rest). The IPv4 point reaches InfluxDB about 10 s later
+    than before (after the IPv6 probe), still well inside the alerter's
+    60 s round.
+
+  The points are the same: measurements, tags, fields, second timestamps
+  and precision. The tests prove it by running the per-RRD cycle this
+  replaced on the same RRDs and comparing the line protocol line for line.
+  The other writers already send one request per cycle (Wi-Fi link every
+  10 s, uplink traffic, netmeter and the measurement budget every 300 s,
+  public address and resolver identity every 15 min, the DNS wizard, the
+  pathmeter and inference passes, the alerter's incident history) and are
+  unchanged; ClickHouse mode already inserted in batches of 1,000 rows.
+
 ## [2.55.0] — 2026-11-26
 
 This release lets Target Detail say where on the path a destination's RTT
