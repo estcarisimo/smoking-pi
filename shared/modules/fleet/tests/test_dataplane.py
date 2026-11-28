@@ -528,3 +528,74 @@ def test_a_token_the_leads_influxdb_refuses_gets_replaced_and_writes_resume(path
     a.clock.advance(61)
     a.step()
     assert lead.to("/fleet/heartbeat")[-1].body["store_id"] == STORE_ID
+
+
+# -- the shapes real InfluxDB 2.9 answers (staging, 2026-11-29) ------------------------
+
+
+class _Fixed:
+    """Answers every GET of ``path`` with ``body`` (bytes), the rest as FakeInflux."""
+
+    def __init__(self, db, path, body):
+        self.db, self.path, self.body = db, path, body
+
+    def open(self, method, url, headers, data):
+        from fakenodeinflux import Resp
+        if method == "GET" and url.split("?")[0].endswith(self.path):
+            return Resp(200, self.body)
+        return self.db.open(method, url, headers, data)
+
+
+@pytest.mark.parametrize("path,key", [("/api/v2/remotes", "remotes"),
+                                      ("/api/v2/replications", "replications")])
+def test_an_empty_list_answered_as_null_is_an_empty_list(path, key):
+    # GET /api/v2/remotes?orgID=... -> 200 {"remotes": null} on a fresh node:
+    # every node's first join failed on it, forever.
+    data = settings.load_data(ENV)
+    ix = nodeinflux.Influx(data.influx_url, data.token, data.org, data.bucket,
+                           _Fixed(FakeInflux(), path, json.dumps({key: None}).encode()))
+    assert ix._list(path, key, {}) == []
+    assert (ix.find_remote() if key == "remotes" else ix.find_replication()) is None
+
+
+@pytest.mark.parametrize("body", [b"{}", b'{"remotes": "x"}', b"[]", b'{"remotes": {}}'])
+def test_a_list_answer_without_its_list_is_still_an_error(body):
+    data = settings.load_data(ENV)
+    ix = nodeinflux.Influx(data.influx_url, data.token, data.org, data.bucket,
+                           _Fixed(FakeInflux(), "/api/v2/remotes", body))
+    with pytest.raises(nodeinflux.InfluxError):
+        ix.find_remote()
+
+
+def test_items_without_a_string_id_are_skipped():
+    body = json.dumps({"remotes": [{"name": "smoking-pi-fleet"},
+                                   {"name": "smoking-pi-fleet", "id": 7}]}).encode()
+    data = settings.load_data(ENV)
+    ix = nodeinflux.Influx(data.influx_url, data.token, data.org, data.bucket,
+                           _Fixed(FakeInflux(), "/api/v2/remotes", body))
+    assert ix.find_remote() is None
+
+
+def test_a_fresh_node_sets_up_its_replication_on_influxdb_29s_answers(paths):
+    # The fake answers null for empty lists by default, as 2.9 does.
+    lead = joined(paths, store())
+    db = FakeInflux()
+    assert json.loads(db.open("GET", "http://influxdb:8086/api/v2/remotes?orgID=x&name="
+                              "smoking-pi-fleet", {"Authorization": "Token " + ADMIN_TOKEN},
+                              None).read()) == {"remotes": None}
+    a = make(paths, lead, db)
+    a.step()
+    assert enrollment(paths)["store"]["applied"] is True and len(db.replications) == 1
+    assert a.report()["data"]["error"] is None
+
+
+def test_a_replication_that_has_sent_nothing_has_no_response_fields():
+    rep = nodeinflux.Replication.from_api({
+        "id": "11b3836d751da000", "name": "smoking-pi-fleet", "remoteID": "r",
+        "localBucketID": "l", "remoteBucketID": "b", "maxQueueSizeBytes": 67108860,
+        "currentQueueSizeBytes": 0, "remainingBytesToBeSynced": 0,
+        "dropNonRetryableData": True})
+    assert rep.latest_response_code == 0 and rep.latest_error is None
+    assert rep.remaining_known and rep.remaining_bytes == 0
+    unknown = nodeinflux.Replication.from_api({"id": "x", "remainingBytesToBeSynced": None})
+    assert not unknown.remaining_known and unknown.max_queue_bytes == 0

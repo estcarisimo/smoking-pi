@@ -263,8 +263,9 @@ if enrolled:
             print(f"  data error: {data['error']}")
         if rep:
             code = rep.get("latest_response_code")
-            answer = (f"{code}" if code else "none (the store cannot be reached)") if (
-                isinstance(code, int)) else "?"
+            answer = ("?" if not isinstance(code, int) else f"{code}" if code
+                      else "none (the store cannot be reached)" if rep.get("latest_error")
+                      else "none yet (nothing sent so far)")
             print(f"  queue:      {size(rep.get('remaining_bytes'))} waiting, limit "
                   f"{size(rep.get('max_queue_bytes'))}; the store's last answer: {answer}")
             if rep.get("queue_full"):

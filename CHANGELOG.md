@@ -230,6 +230,24 @@ version gets a matching GitHub release and git tag.
   Not built: reading InfluxDB's log for a full queue (inferred instead);
   a data plane for ClickHouse nodes.
 
+### Fixed
+
+- **Fleet: no node could ever send data; an empty list from InfluxDB was
+  taken for a broken answer.** InfluxDB 2.9 answers an empty list as
+  `null` (`{"remotes": null}`), and the node agent required a list: on a
+  freshly joined node, which has no remote yet, setting up the replication
+  failed and was retried every 5 minutes forever, so nothing reached the
+  lead. Found on the staging Pi before any release. The node now reads a
+  `null` list as empty (a missing key or another type is still an error),
+  skips items without an id, and treats every replication number as
+  optional: a replication that has sent nothing has no last response, and
+  `fleet status` says "none yet" rather than "cannot be reached"; a queue
+  size InfluxDB does not report is "unknown", never "empty", so `fleet
+  leave` does not take it for a drained queue. The lead already read `null`
+  lists as empty. The test fakes of both now answer `null` for an empty
+  list, as InfluxDB does, so this class of mistake cannot come back
+  unseen.
+
 ### Changed
 
 - **The SmokePing exporter and the CPE microcut detector write a cycle in

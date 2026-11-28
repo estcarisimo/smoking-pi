@@ -45,6 +45,15 @@ def drain(influx: Influx, timeout: float, say: Callable[[str], None],
         rep = influx.find_replication()
         if rep is None:
             return {"drained": True, "remaining_bytes": 0, "replication": False}
+        if not rep.remaining_known:
+            line = "  the queue's size is not reported yet"
+            if line != said:
+                say(line)
+                said = line
+            if clock() >= deadline:
+                return {"drained": False, "remaining_bytes": None, "replication": True}
+            sleep(POLL_SECONDS)
+            continue
         if rep.remaining_bytes == 0:
             if first is not None:
                 say("The queue is empty: everything this node measured has reached the store.")
@@ -54,7 +63,7 @@ def drain(influx: Influx, timeout: float, say: Callable[[str], None],
         line = (f"  {human(rep.remaining_bytes)} still to send (of {human(first)}); "
                 f"the store's last answer: "
                 + (str(rep.latest_response_code) if rep.latest_response_code
-                   else "none (it cannot be reached)"))
+                   else "none (it cannot be reached)" if rep.latest_error else "none yet"))
         if line != said:
             say(line)
             said = line

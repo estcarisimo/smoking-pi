@@ -21,6 +21,13 @@ BUCKET_ID = "67a7b549c49679f4"
 ADMIN_TOKEN = "SENTINEL-ADMIN-TOKEN-9a1c"
 
 
+def _go(items: list) -> list | None:
+    """InfluxDB 2.9 is Go: an empty list is marshaled as ``null``, not
+    ``[]`` (``{"remotes": null}``; staging, 2026-11-29). The fake answers
+    the same, so no parser can assume a list."""
+    return items or None
+
+
 class Resp:
     def __init__(self, status: int, body: bytes = b"", chunks: list[bytes] | None = None):
         self.status = status
@@ -95,9 +102,9 @@ class FakeInflux:
         if (method, path) == ("GET", "/api/v2/buckets"):
             return self._json(200, {"buckets": [{"id": BUCKET_ID, "name": "smokeping"}]})
         if (method, path) == ("GET", "/api/v2/remotes"):
-            return self._json(200, {"remotes": [
+            return self._json(200, {"remotes": _go([
                 {k: v for k, v in r.items() if k != "remoteAPIToken"}
-                for r in self.remotes.values() if r["name"] == query.get("name")]})
+                for r in self.remotes.values() if r["name"] == query.get("name")])})
         if (method, path) == ("POST", "/api/v2/remotes"):
             rid = self._id()
             self.remotes[rid] = dict(data, id=rid)
@@ -117,13 +124,15 @@ class FakeInflux:
                 del self.remotes[rid]
                 return Resp(204)
         if (method, path) == ("GET", "/api/v2/replications"):
-            return self._json(200, {"replications": [
-                r for r in self.replications.values() if r["name"] == query.get("name")]})
+            return self._json(200, {"replications": _go([
+                r for r in self.replications.values() if r["name"] == query.get("name")])})
         if (method, path) == ("POST", "/api/v2/replications"):
             rid = self._id()
+            # As 2.9 creates it (spike results/04): nothing sent yet, so no
+            # latestResponseCode and no latestErrorMessage.
             self.replications[rid] = dict(
                 data, id=rid, currentQueueSizeBytes=0, remainingBytesToBeSynced=0,
-                latestResponseCode=0, latestErrorMessage="", remoteBucketName="")
+                remoteBucketName="")
             return self._json(201, self.replications[rid])
         if path.startswith("/api/v2/replications/"):
             rid = path.rsplit("/", 1)[1]

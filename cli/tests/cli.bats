@@ -5255,6 +5255,8 @@ assert d["data"]["seed"]["state"] == "running", d
     run "$CLI" fleet status
     [[ "$output" == *"store:      none named by the lead yet"* ]]
     [[ "$output" == *"QUEUE FULL"* ]]
+    # A replication that has sent nothing yet is not a store that cannot be reached.
+    [[ "$output" == *"last answer: none yet (nothing sent so far)"* ]]
 }
 
 @test "fleet status: once enrolled, the lead in use, heartbeats, the certificate, and revoked" {

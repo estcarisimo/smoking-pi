@@ -119,12 +119,21 @@ class Replication:
     latest_response_code: int
     latest_error: str | None
     drop_non_retryable: bool = False
+    #: Whether InfluxDB said how much is left (``remainingBytesToBeSynced``);
+    #: False is "unknown", never "empty".
+    remaining_known: bool = True
 
     @classmethod
     def from_api(cls, d: dict) -> "Replication":
-        def num(key: str) -> int:
+        # Every number is optional: a replication that never sent anything
+        # has no latestResponseCode or latestErrorMessage; an absent number
+        # reads 0, except "how much is left", which is kept unknown.
+        def known(key: str) -> bool:
             v = d.get(key)
-            return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+            return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+        def num(key: str) -> int:
+            return d[key] if known(key) else 0
         err = d.get("latestErrorMessage")
         return cls(id=str(d.get("id", "")), remote_id=str(d.get("remoteID", "")),
                    local_bucket_id=str(d.get("localBucketID", "")),
@@ -134,7 +143,8 @@ class Replication:
                    remaining_bytes=num("remainingBytesToBeSynced"),
                    latest_response_code=num("latestResponseCode"),
                    latest_error=err if isinstance(err, str) and err else None,
-                   drop_non_retryable=d.get("dropNonRetryableData") is True)
+                   drop_non_retryable=d.get("dropNonRetryableData") is True,
+                   remaining_known=known("remainingBytesToBeSynced"))
 
 
 @dataclass(frozen=True)
@@ -212,11 +222,20 @@ class Influx:
                               resp.status) from None
 
     def _list(self, path: str, key: str, query: dict[str, str]) -> list[dict]:
+        """The items of a list answer. InfluxDB 2.9 (Go) answers an empty
+        list as ``null`` (``{"remotes": null}``), which is an empty list
+        here; only a missing key or another type is an error. Items without
+        a string id are skipped."""
         out = self.call("GET", path, query)
-        items = out.get(key) if isinstance(out, dict) else None
+        if not isinstance(out, dict) or key not in out:
+            raise InfluxError("the node's InfluxDB answered a list without its items")
+        items = out[key]
+        if items is None:
+            return []
         if not isinstance(items, list):
             raise InfluxError("the node's InfluxDB answered a list without its items")
-        return [i for i in items if isinstance(i, dict)]
+        return [i for i in items
+                if isinstance(i, dict) and isinstance(i.get("id"), str) and i["id"]]
 
     # -- ids ----------------------------------------------------------------------
 

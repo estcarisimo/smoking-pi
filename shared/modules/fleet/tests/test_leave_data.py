@@ -152,7 +152,8 @@ def test_drain_waits_for_zero_and_shows_progress(paths):
 
 def test_drain_gives_up_at_the_timeout(paths):
     _, db = replicating(paths)
-    db.the_replication().update(remainingBytesToBeSynced=1000, latestResponseCode=0)
+    db.the_replication().update(remainingBytesToBeSynced=1000, latestResponseCode=0,
+                                latestErrorMessage="Post: EOF")
     clock = Clock()
     out, err = io.StringIO(), io.StringIO()
     code = drain.main(["--timeout", "10"], stdout=out, stderr=err, influx=ix(db),
@@ -208,3 +209,25 @@ def test_told_the_lead_but_influxdb_away_says_where_things_stand(paths):
     assert code == 1 and result == {"left": False, "told_lead": True}
     assert "already has this node as left" in err and "fleet leave' again" in err
     assert paths.enrollment.exists()
+
+
+def test_an_unreported_queue_size_is_unknown_not_empty(paths):
+    lead, db = replicating(paths)
+    del db.the_replication()["remainingBytesToBeSynced"]
+    code, result, err = run_leave(paths, lead, db)
+    assert code == 1 and "does not say how much is queued" in err and db.replications
+    clock = Clock()
+    out = io.StringIO()
+    code = drain.main(["--timeout", "4"], stdout=out, stderr=io.StringIO(), influx=ix(db),
+                      sleep=clock.sleep, clock=clock)
+    assert code == 1 and json.loads(out.getvalue())["drained"] is False
+
+
+def test_drain_says_none_yet_for_a_replication_that_has_sent_nothing(paths):
+    _, db = replicating(paths)
+    db.the_replication()["remainingBytesToBeSynced"] = 10
+    clock = Clock()
+    err = io.StringIO()
+    drain.main(["--timeout", "0"], stdout=io.StringIO(), stderr=err, influx=ix(db),
+               sleep=clock.sleep, clock=clock)
+    assert "last answer: none yet" in err.getvalue()
