@@ -14,9 +14,10 @@ its own history, whatever happens to the lead.
     **node's side**: `smoking-pi fleet join`, heartbeats, certificate
     renewal and `smoking-pi fleet leave` ([On a node](#on-a-node)), and the
     **lead's store**: a bucket and a write token per node, and the route
-    that takes their writes ([Data: what the lead stores](#data-what-the-lead-stores)).
-    Nodes of this release keep the store they are given but do **not**
-    replicate into it yet. See
+    that takes their writes ([Data: what the lead stores](#data-what-the-lead-stores)),
+    and the **node's data plane**: a node replicates its measurements to
+    the lead and copies its history there
+    ([Data: what a node sends](#data-what-a-node-sends)). See
     [What is not built yet](#what-is-not-built-yet).
 
 Fleet is part of the **Pro** edition. Basic and Standard have no fleet agent:
@@ -240,11 +241,11 @@ privilege, and leaves the rest absent rather than guessing:
 | node and site names | yes | `FLEET_NODE_NAME`, `FLEET_SITE_NAME` |
 | software version | yes | the release the command runs (`SMOKING_PI_VERSION`; `dev` from a source checkout) |
 | edition | yes | `pro` (the only edition with Fleet) |
-| profiles, capabilities | yes | `COMPOSE_PROFILES`; `influxdb` or `clickhouse` as capability |
+| profiles, capabilities | yes | `COMPOSE_PROFILES`; `influxdb` or `clickhouse` as capability, plus `replication` and `seed` on a node that can send its data (InfluxDB) |
 | last doctor's counts | not yet | needs the doctor's results where the agent can read them |
 | measuring (freshness) | not yet | needs config-manager's answer or the RRD files |
 | uplink interface | not yet | needs the host's routing table |
-| replication, seed | not yet | the data plane is not built |
+| replication, seed | yes | the node's InfluxDB (queued bytes, the store's last answer) and the history copy's progress: [Data: what a node sends](#data-what-a-node-sends) |
 | results of the last directives | yes | the agent |
 
 ### Directives
@@ -254,7 +255,8 @@ privilege, and leaves the rest absent rather than guessing:
 | `revoked` | stops for good (below). Overrides the rest of the response. |
 | `lead_endpoints` | replaces the lead list, kept in the agent's volume, if its epoch is higher; reported `done`, or `ignored` when not higher. |
 | `renew_now` | renews the certificate at once: `done` or `failed`. Within 15 minutes of a failed renewal it answers `failed` without asking the lead again, so a lead that keeps asking cannot make the node generate a key on every heartbeat. |
-| `repoint_store`, `start_seed` | keeps what it received (the store's token in its own 0600 file; nothing is rewritten when the lead repeats the same one) and reports `ignored`: the data plane is a later release, and the lead decides. |
+| `repoint_store` | replicates to that store from now on: updates the node's replication **in place** (whatever is queued goes to the new store); `done`, or `failed` with an error id when the node's InfluxDB did not take it (the agent tries again every 5 minutes). `ignored` on a node without InfluxDB. |
+| `start_seed` | starts copying the history in that time range ([The history seed](#the-history-seed)); `done` once accepted, the progress then rides every heartbeat. `ignored` on a node without InfluxDB. |
 | a type it does not know | `ignored`; one whose arguments fail validation, `invalid`; one without an id is dropped and logged. |
 
 ### Certificates
@@ -314,15 +316,233 @@ agent exit or restart in a loop:
 smoking-pi fleet leave
 ```
 
-The command stops the agent, tells the lead (`/fleet/leave`, over mTLS),
+The command first lets the running agent send what is still queued for the
+lead ([Leaving, with data](#leaving-with-data)), then stops the agent, tells the lead (`/fleet/leave`, over mTLS),
 removes the key, certificate, root and enrollment from the agent's volume,
 turns the agent off and clears `FLEET_LEAD_URLS` (kept on a host that is
-also the lead). If no lead answers, nothing is removed and the agent goes
-back to work; `--force` leaves anyway, and the lead keeps listing the node
+also the lead), and removes the replication from the node's InfluxDB.
+If no lead answers, nothing is removed and the agent goes back to work; `--force` leaves anyway, and the lead keeps listing the node
 as active until its operator revokes it (`smoking-pi fleet revoke NODE`;
 revoked and left nodes stay in `fleet nodes`). A revoked node leaves without asking the
 lead. Leaving never touches the measurements or their history, and the node
 id stays: it belongs to the installation.
+
+## Data: what a node sends
+
+Once a node has joined, it sends the lead **a copy of its measurements**,
+so the lead can show every node together. The node keeps everything it had:
+its own InfluxDB, its own dashboards, its own full history. Nothing here is
+in the measurement path: if the lead, the network or the agent stops, the
+node measures and stores exactly as a standalone one, and catches up later.
+
+There is nothing to turn on. `smoking-pi fleet join` gives the node a store
+(the lead's address and a token for this node's bucket there) and the
+agent does the rest within a minute; `smoking-pi fleet status` shows it.
+
+### What leaves the node, and what never does
+
+| Leaves the node | Never leaves it |
+| --- | --- |
+| Every point written to the node's measurement bucket (`INFLUX_BUCKET`) from the moment it joined: latencies, losses, DNS and HTTP timings, Wi-Fi link, CPE, traffic counters, alerts' records: whatever the node stores, exactly as stored, with no tag added | The InfluxDB operator token, the node's private key, the env file, any password |
+| Once, on the lead's request: the history from before it joined (by default the last 30 days) | Grafana, PostgreSQL (targets, settings, alert rules), logs, the DNS observer's queries |
+| Every heartbeat: a few facts about the replication (bytes queued, the lead's last answer, the history copy's progress) | Deletions: deleting data on the node does **not** delete the lead's copy, and the lead's retention is its own |
+
+What the agent holds to do this: the stack's **InfluxDB operator token**
+(`INFLUX_TOKEN`, the same one every Pro service that writes InfluxDB gets),
+which can read and change everything in the node's InfluxDB. It uses it
+only to set up and watch the replication and to read history for the
+seed; it never sends it anywhere. It sits in the same container as the
+node's private key and the forwarder's listener (which takes only
+InfluxDB's write call, on the compose network). A narrower token for the
+agent is planned, not built.
+
+The data goes to **one place**: this node's own bucket on the lead
+(`node-<node_id>`), with a token that can write that bucket and nothing
+else. It travels over the same mutual TLS as the heartbeats, to the lead's
+one port; it is never readable by other nodes.
+
+### How it travels
+
+```text
+node's InfluxDB ──replication──▶ forwarder ──mutual TLS──▶ lead :8443/fleet/store ──▶ lead's InfluxDB
+ (queues while away)             (in the fleet-agent        (checks the node's          (bucket node-<id>,
+                                  container, port 8186,       certificate, then          checks the token)
+                                  compose network only)       passes the write on)
+```
+
+1. The agent sets up **InfluxDB's own replication** on the node's InfluxDB:
+   a *remote* and a *replication*, both named `smoking-pi-fleet`, from the
+   measurement bucket to the node's bucket on the lead. It does this with
+   the stack's operator token, over the compose network; **the `influxdb`
+   service itself is not changed or restarted**.
+2. The replication sends each new write to the **forwarder**, a small
+   listener in the `fleet-agent` container (`http://fleet-agent:8186`,
+   reachable only from the stack's own network; nothing publishes it).
+3. The forwarder passes the write, untouched, to the lead over mutual TLS
+   with the node's certificate, trying the leads in the agent's order, and
+   gives InfluxDB the lead's answer. InfluxDB decides what to retry.
+4. While the lead cannot be reached, InfluxDB **keeps the writes in a
+   queue** on the node's disk and sends them, in order, once it can.
+
+### When the lead or the network is away
+
+Nothing is lost while the queue has room. The queue is 256 MiB by default
+(the lead's `FLEET_STORE_QUEUE_MB` sets it for every node), on the node's
+InfluxDB volume:
+
+| A Pi at today's write rate | Lasts |
+| --- | --- |
+| queue of 256 MiB | about **two weeks** without the lead (longer once the exporters write once per cycle) |
+| catching up after a 10-minute cut | seconds |
+
+When the queue is full, InfluxDB **keeps the oldest points and drops the
+newest** for the lead (the node's own copy is untouched: the gap is only
+in the lead's copy). InfluxDB says so only in its own log; the agent
+infers it from a queue within 2 % of its limit, and `fleet status` shows
+`QUEUE FULL`. The lead can fill such a gap later with a history copy.
+
+### What happens to a write the lead does not take
+
+The node never drops a write on its own: everything below either reaches
+the lead or stays in the node's queue. Answers the **lead itself** makes
+carry `X-Fleet-Refused`; anything else is the lead's InfluxDB, passed on.
+
+| Answer | Means | What happens on the node |
+| --- | --- | --- |
+| `204` | stored | nothing more to do |
+| no answer, or the connection cut mid-write | network, TLS, the lead restarting | InfluxDB sends the whole write again (its retries, then the next new point); a lead that cannot be reached at all is skipped for the next in the list |
+| lead `unavailable` (503, `Retry-After`) | the lead's InfluxDB is away, no store for this node yet, or too many writes at once | passed on: InfluxDB waits `Retry-After`, then retries |
+| lead `bad_request` (400) | a body cut short on the way (transient), or a write that is not this node's (a real rejection) | kept queued, retried every 15 s; `fleet status` shows `refused: … ('bad_request')` while it lasts. A cut transfer passes at the next try; a real rejection keeps showing, and costs one try per 15 s, never data |
+| lead `too_large` (413) | a write over 32 MiB (InfluxDB's batches are far smaller) | kept queued, retried every 60 s, shown in `fleet status` |
+| lead `revoked` (403) | the node is out of the fleet | kept queued, and the agent asks the lead at once; the revocation then **deletes the replication** ([Revoked](#revoked)) |
+| lead `unauthenticated` (401) | the lead does not accept this node's certificate (expired, not its fleet's) | kept queued, the agent asks the lead at once; `fleet status` says why |
+| lead `internal` (500), or a code this agent does not know | the lead failed | passed on: InfluxDB retries |
+| InfluxDB `429` / `5xx` | the lead's InfluxDB is busy or failing | passed on: InfluxDB retries (after `Retry-After` when given) |
+| InfluxDB `401` / `403` / `404` | the write token or the bucket is gone on the lead | kept queued, retried every 60 s (passed on, InfluxDB would retry it several times a second, forever: the Fleet spike, 3g); the next heartbeat reports no store, so the lead sends a **new token**, applied in place, and the queue drains. `fleet status` shows `token:` meanwhile |
+| InfluxDB `400` / `422` | the lead's InfluxDB rejected the points themselves (malformed; `422` is a partial write whose valid points are stored) | answered `400`, which the replication drops (`dropNonRetryableData` is on for this reason): **that one batch is missing from the lead's copy**, never from the node. Held instead, it would block every later write behind it until the queue filled. Counted, and shown in `fleet status` (`rejected:`) and the agent's log |
+
+Every write goes with its size (`Content-Length`, never chunked) and at
+most 32 MiB. Opening the connection to a lead waits at most 8 s (20 s for
+all of them in turn), then the lead's answer up to 45 s. The lead takes **four
+writes at once from all its nodes together**: with many nodes, or several
+seeding, "busy" (`unavailable`, retry in 5 s) is normal and costs nothing. The history seed sends batches of half a megabyte before
+compression and waits when the lead says `unavailable`: for its
+`Retry-After`, or from one minute doubling to fifteen.
+
+Two InfluxDB habits worth knowing:
+
+- After InfluxDB restarts, it resends its queue only **once the next point
+  is written**. On a measuring node that is seconds; until then
+  `fleet status` may show the error from before the restart.
+- While the lead is away InfluxDB retries often and logs each attempt
+  (Docker keeps its log at 30 MiB).
+
+### The history seed
+
+Replication only carries what is written after it exists. For what the
+node measured **before** it joined (or while it was out of the fleet), the
+lead asks once for a **history copy** (`start_seed`): by default the last
+`FLEET_STORE_SEED_DAYS` days (30).
+
+- The agent reads the node's bucket **one hour at a time**, turns it back
+  into points, and sends them gzip-compressed through the same forwarder
+  and the same mutual TLS. Memory stays small (half a megabyte at a time).
+- It is **paced**: at most the lower of what the lead asks (64 KiB/s) and
+  `FLEET_SEED_KIBPS` on the node (64 KiB/s, half a megabit). A Pi's month
+  is roughly 0.15–0.2 GiB: under an hour. It counts toward the node's
+  measurement budget like any other upload; lower `FLEET_SEED_KIBPS`
+  (`smoking-pi config set FLEET_SEED_KIBPS 16`) on a thin uplink.
+- It **resumes**: the hour reached is saved, so a restart, a reboot or a
+  lead outage continues from there. A point sent twice is still one point
+  on the lead (same series, same time), so overlaps never duplicate.
+
+| Seed state in `fleet status` | Means |
+| --- | --- |
+| `pending` | accepted, waiting for the store to be set up |
+| `running` | copying; `copied up to` moves forward hour by hour |
+| `paused` | the lead or the node's InfluxDB is away; it continues by itself |
+| `done` | the whole range is on the lead |
+| `failed` | the lead or InfluxDB refused something a retry cannot fix; the error id is in the agent's log (`smoking-pi logs fleet-agent`). The lead decides whether to ask again. |
+
+### Reading `fleet status`
+
+```bash
+smoking-pi fleet status
+```
+
+```text
+  store:      https://lead.example:8443/fleet/store (bucket node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b), replicating since 2026-11-27T12:00:00Z
+  queue:      3.0 MiB waiting, limit 256.0 MiB; the store's last answer: 204
+  seed:       running, 2026-10-28T12:00:00Z to 2026-11-27T12:00:00Z, copied up to 2026-11-10T00:00:00Z, 41.5 MiB sent at most 64.0 KiB/s
+```
+
+| Line | What it tells you |
+| --- | --- |
+| `store` | where the data goes, and since when. `none named by the lead yet`: the lead has no store (its InfluxDB is away, or it runs ClickHouse); `received, not set up yet`: the node's InfluxDB has not taken the replication (see `data error`); `this host's own InfluxDB`: a lead that measures sends nothing to itself |
+| `queue` | bytes waiting for the lead, and the lead's last answer: `204` is fine; `none (the store cannot be reached)` is a network or TLS failure; `503` is the lead asking to wait |
+| `last error` | InfluxDB's own words about the last failed send |
+| `QUEUE FULL` | see above |
+| `seed` | the history copy, as in the table above |
+| `data:  not sent` | this node has no data plane, and why (a ClickHouse install) |
+
+`smoking-pi fleet status --json` has the same under `data`: `store_id`,
+`store_url`, `applied`, `applied_at`, `local`, `replication`
+(`remaining_bytes`, `max_queue_bytes`, `latest_response_code`,
+`latest_error`, `queue_full`), `seed`, `forwarder` (writes passed on, kept
+queued, unreachable; the last status) and `error`.
+
+### Leaving, with data
+
+```bash
+smoking-pi fleet leave            # waits up to 15 minutes for the queue
+smoking-pi fleet leave --wait 3600
+smoking-pi fleet leave --force    # no wait
+```
+
+Removing the replication **throws away its queue** (InfluxDB has no pause),
+so `fleet leave` first waits for the running agent to send everything
+queued, showing what is left:
+
+```text
+Sending what is still queued for the fleet store first (at most 900 s; --force skips this).
+  2.1 MiB still to send (of 2.1 MiB); the store's last answer: 204
+The queue is empty: everything this node measured has reached the store.
+Left fleet 0b1e2f3a-0000-4000-8000-000000000001: the lead was told, and the key and certificate are removed.
+This installation is standalone again. Its measurements and history are untouched.
+```
+
+Then it tells the lead, removes the replication and the remote from the
+node's InfluxDB, and removes the credentials. If the queue does not empty in
+time (the lead is down), **nothing is removed** and the node stays in the
+fleet: try again later, or `--force` to leave now; what was still queued is
+dropped from the queue (it stays in the node's own data, and a re-join
+copies the gap). **Leaving never deletes a measurement on the node.**
+
+**Joining again** sets everything up anew, and the lead asks for a copy of
+the gap since the node left.
+
+### Revoked
+
+When the lead revokes a node, its writes are refused at once. The agent
+learns it on the next refused write or heartbeat, and **deletes the
+replication and the remote** from the node's InfluxDB (otherwise InfluxDB
+would retry the dead token several times a second, forever). What was
+queued is dropped; the node's own data stays, and it measures on as a
+standalone node. `smoking-pi fleet leave` clears the rest.
+
+### Troubleshooting
+
+| You see | Likely cause | What to do |
+| --- | --- | --- |
+| `store: none named by the lead yet` for more than a few minutes | the lead's InfluxDB is away, or the lead runs ClickHouse | `smoking-pi fleet status` on the lead (`store:` line) |
+| `data error: … refused INFLUX_TOKEN (401)` | the env file's `INFLUX_TOKEN` is not the node's InfluxDB operator token | `smoking-pi doctor`; the token the stack was set up with must be in the env file |
+| `queue:` growing, last answer `none (the store cannot be reached)` | the node cannot reach the lead's port | from the node: `curl -sk https://<lead>:8443/fleet/root` must answer; check the lead's firewall and `FLEET_LEAD_PORT` |
+| `refused:` line, or `last error` says "the lead refused this node's writes" | the lead refuses this node: revoked, its certificate, or a write that is not this node's (the code is in quotes; [the table above](#what-happens-to-a-write-the-lead-does-not-take)) | `smoking-pi fleet status` on both ends; a revoked node leaves and joins again |
+| `token:` line (the lead's InfluxDB refused this node's token or bucket) | the token was deleted on the lead, or the bucket | usually nothing: the lead sends a new token within 15 minutes and the queue drains. If it stays: `smoking-pi fleet nodes` on the lead; as a last resort `smoking-pi fleet leave`, then a new join |
+| `rejected:` line | the lead's InfluxDB refused some batches as invalid points; they are missing from the lead's copy only | look up the error id in `smoking-pi logs fleet-agent`, and the lead's InfluxDB log for why; the points are still on the node. Report it: it is a bug somewhere, not something to fix by hand |
+| `QUEUE FULL` | the lead has been unreachable for days | fix the link; ask the lead's operator for a history copy of the gap |
+| seed `failed` | a refusal a retry cannot fix | `smoking-pi logs fleet-agent`, search for the error id |
+| `data: not sent: … ClickHouse` | Fleet's data plane is InfluxDB replication | nothing to do: the node still heartbeats |
 
 ## Data: what the lead stores
 
@@ -330,12 +550,7 @@ The lead keeps a copy of every node's measurements, so it can show them
 together. Each node still keeps its own full history; the lead's copy is
 in addition, never instead.
 
-!!! note "Where this stands"
-    The lead's side is built: it creates each node's bucket and token,
-    hands them over, and takes the writes. The node's side (setting up the
-    replication and copying its history) comes in the next release; until
-    then a node keeps what the lead gave it and sends no data, and
-    `fleet nodes` shows it as `token sent`.
+The node's side of the same path is [Data: what a node sends](#data-what-a-node-sends).
 
 ### Where a node's data lands
 
@@ -602,7 +817,8 @@ not exist yet.
 | --- | --- | --- |
 | Join token | nowhere on the node: read by `fleet join` from the terminal or stdin (never an argument), passed on stdin to the enrollment, sent once; the lead keeps its SHA-256 only | arguments, the environment, the env file, logs, `repr`, status |
 | Node private key | `fleet-agent-state`: `node/key.pem`, mode 0600 | any message |
-| Store write token | `fleet-agent-state`: `node/store-token`, 0600; and InfluxDB's remote | logs, status, heartbeat |
+| Store write token | `fleet-agent-state`: `node/store-token`, 0600; and the node's InfluxDB, inside the `smoking-pi-fleet` remote (it never shows it back) | logs, status, heartbeat, `seed.json` |
+| InfluxDB operator token (node side) | the env file (`INFLUX_TOKEN`), passed to `fleet-agent` to set up and watch the replication and read the history | logs, status, any message |
 | Root key | the lead that ran the fleet's creation, `lead/ca/root-key.pem`, 0600, until `fleet ca offline-root` moves it to a file you keep | any message |
 | Intermediate key | `fleet-lead-state`: `lead/ca/intermediate-key.pem`, 0600 | any message |
 | Lead TLS key | `fleet-lead-state`: `lead/tls/server-key.pem`, 0600 | any message |
@@ -1097,10 +1313,11 @@ explains each.
 | `FLEET_STORE_RETENTION_DAYS` | `365` | On the lead: days a node's data is kept in its bucket; `0` keeps it forever. Applied to every node bucket when the lead restarts. |
 | `FLEET_STORE_QUEUE_MB` | `256` | On the lead: the replication queue, in MiB, each node is told to keep for the lead while it is unreachable. |
 | `FLEET_STORE_SEED_DAYS` | `30` | On the lead: days of history a node copies when it first replicates; `0` copies none. |
+| `FLEET_SEED_KIBPS` | `64` | On a node: the most bandwidth the history copy may use, in KiB/s; the lower of this and the lead's request wins. |
 
-The lead also reads the stack's own InfluxDB settings (`TSDB_TYPE`,
-`INFLUX_TOKEN`, `INFLUX_ORG`, `INFLUX_BUCKET`), passed to it by the
-compose file; there is nothing to set for them.
+The lead and the node agent also read the stack's own InfluxDB settings
+(`TSDB_TYPE`, `INFLUX_TOKEN`, `INFLUX_ORG`, `INFLUX_BUCKET`), passed to them
+by the compose file; there is nothing to set for them.
 
 ## What is not built yet
 
@@ -1119,10 +1336,11 @@ Stated plainly, so nothing here is mistaken for a feature:
   it, so a new root means every node joins again.
 - **Resolving a `conflict` node** other than by revoking it, and deleting
   nodes from the registry (revoked and left nodes stay listed).
-- **The node's side of the data plane**: setting up the replication (to a
-  forwarder in the fleet agent), forwarding writes to the store route, and
-  the history copy. Until then a node keeps the store the lead gave it and
-  reports `ignored` to `repoint_store` and `start_seed`.
+- **A node on ClickHouse sends no data** (Fleet's data plane is InfluxDB
+  replication); it joins and heartbeats.
+- **A full queue is inferred**, not read: InfluxDB reports it only in its
+  log, which the agent does not read; a queue that filled and emptied
+  between two looks (one a minute) goes unseen.
 - **Showing the nodes' data on the lead** (dashboards over the node
   buckets).
 - **Re-asking for a history copy** that failed: the lead asks once per

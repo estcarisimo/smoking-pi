@@ -10,9 +10,12 @@ up to date, and ``fleet leave`` removes. Paths are :mod:`fleet.layout`'s.
   lead_mode), replaced by a ``lead_endpoints`` directive of a higher epoch
 * ``heartbeat_interval``: the enroll response's, for the first heartbeat
 * ``store``: the StoreDescriptor received, without its token (that one is
-  in ``store-token``), and ``applied: false``: this release does not
-  replicate (docs/fleet.md)
-* ``seed_requested``: the last ``start_seed`` received, not applied either
+  in ``store-token``), and ``applied``: false until the agent has set up
+  the replication on the node's InfluxDB (fleet/dataplane.py), then true
+  with ``applied_at`` and ``local`` (the store is this node's own InfluxDB,
+  so nothing was set up)
+* ``seed_requested``: the last ``start_seed`` received (its progress is in
+  ``seed.json``, fleet/seed.py)
 * ``revoked``: ``{"at", "reason"}`` once the lead said so; only a new join
   (after ``fleet leave``) undoes it
 
@@ -119,15 +122,16 @@ def store_dict(store: protocol.StoreDescriptor, received_at: str) -> dict:
 def _same(a: object, b: dict) -> bool:
     if not isinstance(a, dict):
         return False
-    drop = ("received_at", "id")  # the same request under a new directive id
+    # The same request under a new directive id, or already applied.
+    drop = ("received_at", "id", "applied", "applied_at", "local")
     return ({k: v for k, v in a.items() if k not in drop}
             == {k: v for k, v in b.items() if k not in drop})
 
 
 def save_store(paths: NodePaths, enrollment: dict, store: protocol.StoreDescriptor,
                received_at: str) -> dict:
-    """Keep a store descriptor for the data plane (a later release): the
-    token in its 0600 file, the rest in the enrollment. Returns the
+    """Keep a store descriptor for the data plane: the token in its 0600
+    file, the rest in the enrollment, ``applied: false`` when it changed. Returns the
     enrollment to write, or ``enrollment`` itself (the same object) when
     nothing changed: a lead repeating its directive costs no SD-card write."""
     data = store_dict(store, received_at)

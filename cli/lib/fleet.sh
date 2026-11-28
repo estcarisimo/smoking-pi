@@ -125,6 +125,8 @@ link = {k: agent.get(k) for k in ("lead_link", "lead_in_use", "last_heartbeat",
                                   "next_heartbeat", "failures", "last_error",
                                   "cert_not_after", "renew_after", "revoked_at",
                                   "detail", "site_id", "store_received")}
+# The data plane (fleet/agent.py data_report): read the same way.
+data = agent.get("data") if isinstance(agent.get("data"), dict) else {}
 agent_urls = agent.get("lead_urls") if isinstance(agent.get("lead_urls"), list) else None
 out = {
     "node_id": e["FLEET_ID"],
@@ -151,6 +153,9 @@ out = {
     "renew_after": link["renew_after"],
     "revoked_at": link["revoked_at"],
     "store_received": link["store_received"],
+    # What leaves this node: the store as applied, the replication's
+    # queue, the history seed (docs/fleet.md, "Data: what a node sends").
+    "data": data if enrolled else None,
 }
 # The lead side: what its own status file says (fleet/lead.py).
 try:
@@ -232,6 +237,66 @@ if enrolled:
               " (the node keeps measuring on its own)")
     if link["cert_not_after"]:
         print(f"  cert until: {link['cert_not_after']} (renews from {link['renew_after']})")
+    def size(n):
+        if not isinstance(n, int):
+            return "?"
+        for unit, b in (("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)):
+            if n >= b:
+                return f"{n / b:.1f} {unit}"
+        return f"{n} bytes"
+    rep = data.get("replication") if isinstance(data.get("replication"), dict) else None
+    seed = data.get("seed") if isinstance(data.get("seed"), dict) else None
+    if data and data.get("capable") is False:
+        print(f"  data:       not sent: {data.get('why_not') or '?'}")
+    elif data:
+        if not data.get("store_id"):
+            store_text = "none named by the lead yet (nothing leaves this node)"
+        elif data.get("local"):
+            store_text = "this host's own InfluxDB: nothing to send"
+        elif data.get("applied"):
+            store_text = (f"{data.get('store_url') or '?'} (bucket {data.get('bucket_name') or '?'}),"
+                          f" replicating since {data.get('applied_at') or '?'}")
+        else:
+            store_text = "received, not set up yet"
+        print(f"  store:      {store_text}")
+        if data.get("error"):
+            print(f"  data error: {data['error']}")
+        if rep:
+            code = rep.get("latest_response_code")
+            answer = (f"{code}" if code else "none (the store cannot be reached)") if (
+                isinstance(code, int)) else "?"
+            print(f"  queue:      {size(rep.get('remaining_bytes'))} waiting, limit "
+                  f"{size(rep.get('max_queue_bytes'))}; the store's last answer: {answer}")
+            if rep.get("queue_full"):
+                print("  QUEUE FULL: the newest measurements are not kept for the store until "
+                      "it is reachable (they stay on this node)")
+            if rep.get("latest_error") and code != 204:
+                print(f"  last error: {rep['latest_error']}")
+        fwd = data.get("forwarder") if isinstance(data.get("forwarder"), dict) else {}
+        if data.get("token_refused"):
+            print(f"  token:      the lead's InfluxDB refused this node's token or bucket "
+                  f"(HTTP {data['token_refused']}); writes stay queued, and the lead is asked "
+                  "for a new token")
+        if fwd.get("rejected"):
+            print(f"  rejected:   {fwd['rejected']} batch(es) the lead's InfluxDB refused as "
+                  f"invalid points, last at {fwd.get('rejected_last_at') or '?'}: missing from "
+                  "the lead's copy, still on this node (smoking-pi logs fleet-agent)")
+        if fwd.get("last_refused"):
+            print(f"  refused:    the lead last refused this node's writes "
+                  f"('{fwd['last_refused']}') at {fwd.get('last_refused_at') or '?'}; "
+                  "they stay queued here")
+        if seed:
+            state = seed.get("state")
+            text = (f"{state}, {seed.get('since')} to {seed.get('until')}, copied up to "
+                    f"{seed.get('cursor') or seed.get('since')}, {size(seed.get('bytes_sent'))} "
+                    f"sent at most {size(seed.get('rate'))}/s")
+            if seed.get("rejected_batches"):
+                text += f", {seed['rejected_batches']} batch(es) rejected"
+            if state == "failed":
+                text += f" (error id {seed.get('error_id') or '?'}: {seed.get('detail') or '?'})"
+            elif state in ("paused", "pending") and seed.get("detail"):
+                text += f" ({seed['detail']})"
+            print(f"  seed:       {text}")
 elif agent_state in ("off", "not_running", "not_enrolled"):
     print(f"Join a fleet: {cli} fleet join (paste the join string '{cli} fleet token' "
           "printed on the lead).")
@@ -331,7 +396,7 @@ fleet, node, lead, until = d["fleet_id"], d["node_id"], d["lead_in_use"], d["not
 print(f"Joined fleet {fleet} as node {node}, through {lead}.")
 print(f"Its certificate is valid until {until} and renews by itself.")
 if d.get("store_received"):
-    print("The lead named a store to replicate to; this release keeps it but does not replicate yet.")
+    print("The lead named a store: the agent sets up the replication to it once it starts.")
 ')"
     echo "$summary"
     env_set FLEET_LEAD_URLS "$urls"
@@ -345,20 +410,45 @@ if d.get("store_received"):
 }
 
 fleet_leave() {
-    local force=() out rc=0 was_on=0
+    local force=() wait=900 out rc=0 was_on=0 drained=() drain_out="" drc=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --force) force=(--force); shift ;;
+            --wait)
+                [[ "${2:-}" =~ ^[0-9]+$ ]] || { echo "--wait takes whole seconds" >&2; return 2; }
+                wait="$2"; shift 2 ;;
             -h|--help) command_help fleet; return 0 ;;
             *) echo "unknown option $1" >&2; return 2 ;;
         esac
     done
-    # The agent and the leave never write the enrollment at the same time.
     if profile_on fleet; then
         was_on=1
+        # Removing the replication drops its queue, and only the running
+        # agent sends it (its forwarder): wait for it to empty first,
+        # bounded, with progress on the terminal (fleet/drain.py).
+        if [ "${#force[@]}" -eq 0 ] \
+            && [ -n "$(compose ps -q --status running fleet-agent 2>/dev/null)" ]; then
+            echo "Sending what is still queued for the fleet store first (at most ${wait} s; --force skips this)."
+            drain_out="$(compose exec -T fleet-agent python -m fleet.drain --timeout "$wait")" || drc=$?
+            # What the wait saw, passed on: --drained, or --remaining BYTES.
+            read -r -a drained <<<"$(FLEET_OUT="$drain_out" python3 -c '
+import json, os
+try:
+    d = json.loads(os.environ["FLEET_OUT"])
+except ValueError:
+    d = {}
+r = d.get("remaining_bytes")
+if d.get("drained"):
+    print("--drained")
+elif isinstance(r, int) and not isinstance(r, bool) and r >= 0:
+    print("--remaining", r)
+' 2>/dev/null)"
+            [ "$drc" -eq 0 ] || echo "The queue did not empty in ${wait} s." >&2
+        fi
+        # The agent and the leave never write the enrollment at the same time.
         compose stop fleet-agent >/dev/null 2>&1 || true
     fi
-    out="$(fleet_run leave "${force[@]}" </dev/null)" || rc=$?
+    out="$(fleet_run leave "${force[@]}" "${drained[@]}" </dev/null)" || rc=$?
     if [ "$rc" -ne 0 ]; then
         # Still enrolled: the agent goes back to work.
         [ "$was_on" = 0 ] || compose up -d fleet-agent >/dev/null 2>&1 || true

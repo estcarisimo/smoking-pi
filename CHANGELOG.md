@@ -177,6 +177,58 @@ version gets a matching GitHub release and git tag.
   the history copy) comes next, so nodes of this release keep their store
   without sending data; showing the nodes' data on the lead; re-asking for
   a history copy that failed.
+- **Fleet, the node's data plane: a node sends its measurements to the
+  lead, and its history.** A node held a store but sent nothing, so the
+  lead's buckets stayed empty and a fleet still meant looking at each Pi on
+  its own. Done carelessly, this is where a node's `influxdb` gets
+  reconfigured and restarted (a gap in months of history), where an outage
+  quietly loses data, where leaving throws away what was queued, or where a
+  revoked node hammers the lead forever. This adds the node's side
+  (docs/fleet.md, "Data: what a node sends"):
+  - the agent sets up **InfluxDB's own replication** on the node (a remote
+    and a replication named `smoking-pi-fleet`) from the measurement bucket
+    to the node's bucket on the lead, through the stack's API with the
+    operator token; **the `influxdb` service is not changed or restarted**.
+    It is idempotent across restarts, set up again if InfluxDB loses it, and
+    a new store (`repoint_store`) **updates it in place**, so whatever is
+    queued goes to the new store. A lead that measures sends nothing to its
+    own store; a ClickHouse node has no data plane and says so;
+  - a **forwarder** in the `fleet-agent` container (port 8186, compose
+    network only) takes each replication write and streams it, byte for
+    byte, to the lead's store route over the node's mutual TLS, failing
+    over in lead order, with bounded memory (64 KiB pieces, four writes at
+    most in flight). With nowhere to send (no store, revoked) it answers
+    503 so InfluxDB keeps the data queued. Every answer has a stated fate
+    (docs/fleet.md, "What happens to a write the lead does not take"): a
+    lead refusal, or the lead's InfluxDB refusing the node's token or
+    bucket, is held (503, one try a minute) instead of retried several times
+    a second forever; `revoked` makes the agent heartbeat at once and delete
+    the replication; a refused token makes it ask the lead for a new one,
+    applied in place; a batch the lead's InfluxDB rejects as invalid points
+    is skipped (the replication runs with `dropNonRetryableData`), counted
+    and shown, rather than blocking the queue. Connecting waits 8 s per lead
+    and 20 s in all, and at most 16 connections are served at once;
+  - every heartbeat carries the replication's state (bytes queued, the
+    store's last answer and error, the queue's limit) and whether the queue
+    was **full**, which InfluxDB says only in its log (when full it drops
+    the newest points): the agent infers it from the queue at its limit,
+    and keeps saying so until a heartbeat carrying it is answered;
+  - the **history seed** (`start_seed`) copies the node's past to the lead,
+    one hour at a time, streamed (half a megabyte in memory), gzip, through
+    the same forwarder, paced to the lower of the lead's rate and the new
+    `FLEET_SEED_KIBPS` (64 KiB/s), resuming from the hour reached after a
+    restart, backing off on a busy lead; a rejected batch is skipped and
+    counted; states pending, running, paused, done, failed (with an error
+    id);
+  - **`smoking-pi fleet leave`** waits (up to `--wait`, 15 minutes by
+    default, with progress) for the queue to empty, since deleting a
+    replication discards it; then tells the lead, removes the replication
+    and the remote, then the credentials. A queue that does not empty
+    removes nothing unless `--force`. Local measurements are never touched;
+  - **`smoking-pi fleet status`** shows the store, the queue, the store's
+    last answer and the seed (`--json`: under `data`).
+  Not built: reading InfluxDB's log for a full queue (inferred instead);
+  a data plane for ClickHouse nodes.
 
 ### Changed
 
