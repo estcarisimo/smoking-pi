@@ -2,7 +2,12 @@
 
 Nodes, the certificates issued to them, the instance ids seen per node (for
 "Two installations, one node id"), sites, join tokens (SHA-256 only, single
-use, expiring), failed-token attempts (lockout), and the lead list's epoch.
+use, expiring), failed-token attempts (lockout), the lead list's epoch, and
+(schema 2) each node's place in the store: its bucket, the InfluxDB id of
+its current write token (never the token: InfluxDB shows it only once, and
+it goes to the node), the history seed asked for, and the replication and
+seed states the node last reported. Schema 1 is migrated in place when the
+lead opens the file (:meth:`Registry.migrate`).
 
 One connection per call, WAL, ``BEGIN IMMEDIATE`` around every
 read-then-write: the HTTP service's threads and the admin command (run in
@@ -25,7 +30,9 @@ from pathlib import Path
 
 from .protocol import INSTANCE_MEMORY_SECONDS
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+#: Schemas this code opens (and migrates to SCHEMA_VERSION).
+KNOWN_SCHEMAS = ("1", "2")
 
 #: Join tokens: default and longest life, in seconds.
 TOKEN_TTL_DEFAULT = 15 * 60
@@ -91,6 +98,41 @@ CREATE TABLE IF NOT EXISTS tokens (
 CREATE TABLE IF NOT EXISTS token_failures (source TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS token_failures_at ON token_failures(at);
 """
+
+#: Schema 2: the store. Added to a schema 1 file by migrate(), in one
+#: transaction; a fresh registry gets it the same way.
+_SCHEMA_2 = """
+CREATE TABLE IF NOT EXISTS node_stores (
+    node_id TEXT PRIMARY KEY REFERENCES nodes(node_id),
+    bucket_id TEXT NOT NULL,
+    bucket_name TEXT NOT NULL,
+    org_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    auth_id TEXT,
+    token_issued_at INTEGER,
+    token_via TEXT,
+    repoint_directive TEXT,
+    repoint_result TEXT,
+    seed_wanted INTEGER NOT NULL DEFAULT 0,
+    seed_since INTEGER,
+    seed_until INTEGER,
+    seed_directive TEXT,
+    seed_sent_at INTEGER,
+    seed_result TEXT,
+    closed_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS token_deletions (
+    auth_id TEXT PRIMARY KEY, node_id TEXT NOT NULL, since INTEGER NOT NULL);
+"""
+_NODE_COLUMNS_2 = (("reported_store_id", "TEXT"), ("replication", "TEXT"),
+                   ("replication_at", "INTEGER"), ("seed_report", "TEXT"),
+                   ("seed_report_at", "INTEGER"))
+
+#: node_stores columns update_store() may set (a literal list: column
+#: names never come from a caller's string).
+STORE_COLUMNS = ("bucket_id", "bucket_name", "org_id", "created_at", "seed_wanted",
+                 "seed_since", "seed_until", "seed_directive", "seed_sent_at", "seed_result",
+                 "repoint_result", "closed_at")
 
 
 class RegistryError(ValueError):
@@ -178,8 +220,29 @@ class Registry:
         with self._db() as conn:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(_SCHEMA)
-            conn.execute("INSERT OR IGNORE INTO meta VALUES ('schema', ?)",
+            conn.execute("INSERT OR IGNORE INTO meta VALUES ('schema', '1')")
+        self.migrate()
+
+    def migrate(self) -> bool:
+        """Bring a known older schema to SCHEMA_VERSION, in one transaction
+        (two processes may open the file at once: the second finds it
+        done). True when something changed."""
+        with self._db(write=True) as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
+            if row is None or row["value"] not in KNOWN_SCHEMAS:
+                raise RegistryUnreadable()
+            if row["value"] == str(SCHEMA_VERSION):
+                return False
+            for statement in _SCHEMA_2.split(";"):
+                if statement.strip():
+                    conn.execute(statement)
+            have = {r["name"] for r in conn.execute("PRAGMA table_info(nodes)")}
+            for name, kind in _NODE_COLUMNS_2:
+                if name not in have:
+                    conn.execute(f"ALTER TABLE nodes ADD COLUMN {name} {kind}")
+            conn.execute("UPDATE meta SET value = ? WHERE key = 'schema'",
                          (str(SCHEMA_VERSION),))
+        return True
 
     def check(self) -> None:
         """Raise a :class:`RegistryError` subclass when the file is not this
@@ -191,7 +254,7 @@ class Registry:
                 row = conn.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
         except sqlite3.DatabaseError:
             raise RegistryUnreadable() from None
-        if row is None or row["value"] != str(SCHEMA_VERSION):
+        if row is None or row["value"] not in KNOWN_SCHEMAS:
             raise RegistryUnreadable()
 
     # -- lead list epoch ----------------------------------------------------
@@ -309,7 +372,9 @@ class Registry:
                     "UPDATE nodes SET node_name = ?, name_by_operator = ?, site_id = ?,"
                     " site_by_operator = ?, state = 'active', state_reason = NULL,"
                     " state_at = ?, enrolled_at = ?, last_seen = ?, instance_id = ?,"
-                    " version = ?, edition = ?, lead_epoch = 0, last_heartbeat = NULL"
+                    " version = ?, edition = ?, lead_epoch = 0, last_heartbeat = NULL,"
+                    " reported_store_id = NULL, replication = NULL, replication_at = NULL,"
+                    " seed_report = NULL, seed_report_at = NULL"
                     " WHERE node_id = ?", values)
             else:
                 conn.execute(
@@ -423,9 +488,15 @@ class Registry:
     # -- heartbeat, leave, revoke ------------------------------------------
 
     def heartbeat(self, node_id: str, *, node_name: str, site_name: str, version: str,
-                  edition: str, lead_epoch: int, summary: dict) -> bool:
+                  edition: str, lead_epoch: int, summary: dict,
+                  store_id: str | None = None, replication: dict | None = None,
+                  seed: dict | None = None) -> bool:
         """Record a heartbeat; False (nothing recorded) when the node is no
-        longer active: revoked or left since the request was checked."""
+        longer active: revoked or left since the request was checked.
+
+        ``store_id`` is what the node reports replicating to (None: none);
+        ``replication`` and ``seed``, when given, replace the last ones
+        reported (a heartbeat without them keeps those, with their time)."""
         now = self.now()
         with self._db(write=True) as conn:
             node = conn.execute("SELECT name_by_operator, site_by_operator, state FROM nodes"
@@ -433,9 +504,18 @@ class Registry:
             if node is None or node["state"] != "active":
                 return False
             conn.execute("UPDATE nodes SET last_seen = ?, version = ?, edition = ?,"
-                         " lead_epoch = ?, last_heartbeat = ? WHERE node_id = ?",
+                         " lead_epoch = ?, last_heartbeat = ?, reported_store_id = ?"
+                         " WHERE node_id = ?",
                          (now, version, edition, lead_epoch,
-                          json.dumps(summary, sort_keys=True), node_id))
+                          json.dumps(summary, sort_keys=True), store_id, node_id))
+            if replication is not None:
+                conn.execute("UPDATE nodes SET replication = ?, replication_at = ?"
+                             " WHERE node_id = ?",
+                             (json.dumps(replication, sort_keys=True), now, node_id))
+            if seed is not None:
+                conn.execute("UPDATE nodes SET seed_report = ?, seed_report_at = ?"
+                             " WHERE node_id = ?",
+                             (json.dumps(seed, sort_keys=True), now, node_id))
             if not node["name_by_operator"]:
                 conn.execute("UPDATE nodes SET node_name = ? WHERE node_id = ?",
                              (node_name, node_id))
@@ -462,6 +542,146 @@ class Registry:
                 return False
             conn.execute("UPDATE certs SET revoked = 1 WHERE node_id = ?", (node_id,))
         return cur.rowcount == 1
+
+    def set_labels(self, node_id: str, name: str | None = None, site: str | None = None,
+                   reset: bool = False) -> dict | None:
+        """The operator's labels: a name and/or a site that win over what
+        the node proposes in its heartbeats. ``reset`` hands both back to
+        the node (its next heartbeat sets them). The node row, or None."""
+        with self._db(write=True) as conn:
+            if conn.execute("SELECT 1 FROM nodes WHERE node_id = ?",
+                            (node_id,)).fetchone() is None:
+                return None
+            if reset:
+                conn.execute("UPDATE nodes SET name_by_operator = 0, site_by_operator = 0"
+                             " WHERE node_id = ?", (node_id,))
+            if name is not None:
+                conn.execute("UPDATE nodes SET node_name = ?, name_by_operator = 1"
+                             " WHERE node_id = ?", (name, node_id))
+            if site is not None:
+                conn.execute("UPDATE nodes SET site_id = ?, site_by_operator = 1"
+                             " WHERE node_id = ?", (self._site(conn, site), node_id))
+        return self.node(node_id)
+
+    # -- the store (schema 2) ----------------------------------------------
+
+    def store_id(self) -> str:
+        """This lead's store id (created once): what a node reports when it
+        replicates here. A different one means another store (repoint)."""
+        with self._db(write=True) as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key = 'store_id'").fetchone()
+            if row is not None:
+                return row["value"]
+            value = str(uuid.uuid4())
+            conn.execute("INSERT INTO meta VALUES ('store_id', ?)", (value,))
+        return value
+
+    def node_store(self, node_id: str) -> dict | None:
+        with self._db() as conn:
+            row = conn.execute("SELECT * FROM node_stores WHERE node_id = ?",
+                               (node_id,)).fetchone()
+        return dict(row) if row else None
+
+    def node_stores(self) -> dict[str, dict]:
+        with self._db() as conn:
+            rows = conn.execute("SELECT * FROM node_stores").fetchall()
+        return {r["node_id"]: dict(r) for r in rows}
+
+    def update_store(self, node_id: str, **fields) -> None:
+        """Insert or update the node's store row with these columns (of
+        STORE_COLUMNS; inserting needs bucket_id, bucket_name, org_id)."""
+        if not set(fields) <= set(STORE_COLUMNS):
+            raise ValueError("not a store column")
+        names = [n for n in STORE_COLUMNS if n in fields]
+        with self._db(write=True) as conn:
+            exists = conn.execute("SELECT 1 FROM node_stores WHERE node_id = ?",
+                                  (node_id,)).fetchone()
+            if exists:
+                if names:
+                    conn.execute("UPDATE node_stores SET "
+                                 + ", ".join(f"{n} = ?" for n in names)
+                                 + " WHERE node_id = ?",
+                                 [fields[n] for n in names] + [node_id])
+            else:
+                values = dict(fields)
+                values.setdefault("created_at", self.now())
+                names = [n for n in STORE_COLUMNS if n in values]
+                conn.execute("INSERT INTO node_stores (node_id, " + ", ".join(names)
+                             + ") VALUES (?" + ", ?" * len(names) + ")",
+                             [node_id] + [values[n] for n in names])
+
+    def set_token(self, node_id: str, auth_id: str, via: str,
+                  directive: str | None = None) -> bool:
+        """Record a newly created write token (its authorization id) as the
+        node's current one, in one transaction with the check that the node
+        is still active: a revoke that landed meanwhile wins (False, nothing
+        recorded: the caller deletes the token it just made). The token it
+        replaces is queued for deletion (token_deletions)."""
+        now = self.now()
+        with self._db(write=True) as conn:
+            node = conn.execute("SELECT state FROM nodes WHERE node_id = ?",
+                                (node_id,)).fetchone()
+            row = conn.execute("SELECT auth_id FROM node_stores WHERE node_id = ?",
+                               (node_id,)).fetchone()
+            if node is None or node["state"] != "active" or row is None:
+                return False
+            if row["auth_id"] and row["auth_id"] != auth_id:
+                conn.execute("INSERT OR IGNORE INTO token_deletions VALUES (?, ?, ?)",
+                             (row["auth_id"], node_id, now))
+            conn.execute("UPDATE node_stores SET auth_id = ?, token_issued_at = ?,"
+                         " token_via = ?, repoint_directive = ?, repoint_result = NULL,"
+                         " closed_at = NULL WHERE node_id = ?",
+                         (auth_id, now, via, directive, node_id))
+        return True
+
+    def close_store(self, node_id: str) -> bool:
+        """Revoke or leave: the node's write token is queued for deletion
+        and the data plane marked closed (its bucket and data stay). True
+        when there was a token to close."""
+        now = self.now()
+        with self._db(write=True) as conn:
+            row = conn.execute("SELECT auth_id FROM node_stores WHERE node_id = ?",
+                               (node_id,)).fetchone()
+            if row is None:
+                return False
+            if row["auth_id"]:
+                conn.execute("INSERT OR IGNORE INTO token_deletions VALUES (?, ?, ?)",
+                             (row["auth_id"], node_id, now))
+            conn.execute("UPDATE node_stores SET auth_id = NULL, closed_at ="
+                         " COALESCE(closed_at, ?), repoint_directive = NULL"
+                         " WHERE node_id = ?", (now, node_id))
+        return bool(row["auth_id"])
+
+    def token_deletions(self) -> list[str]:
+        with self._db() as conn:
+            rows = conn.execute("SELECT auth_id FROM token_deletions ORDER BY since").fetchall()
+        return [r["auth_id"] for r in rows]
+
+    def token_deleted(self, auth_id: str) -> None:
+        with self._db(write=True) as conn:
+            conn.execute("DELETE FROM token_deletions WHERE auth_id = ?", (auth_id,))
+
+    def forget_store_if_inactive(self, node_id: str, delete) -> str:
+        """Delete a node's data, all or nothing, in one transaction with the
+        check that the node is not active (a rejoin that lands meanwhile
+        wins): ``delete(row)`` deletes the bucket (it may raise, which
+        changes nothing here), then the row goes and its token, if any, is
+        queued for deletion. ``deleted``, ``active`` or ``none``."""
+        with self._db(write=True) as conn:
+            node = conn.execute("SELECT state FROM nodes WHERE node_id = ?",
+                                (node_id,)).fetchone()
+            if node is None or node["state"] == "active":
+                return "active"
+            row = conn.execute("SELECT * FROM node_stores WHERE node_id = ?",
+                               (node_id,)).fetchone()
+            if row is None:
+                return "none"
+            delete(dict(row))
+            if row["auth_id"]:
+                conn.execute("INSERT OR IGNORE INTO token_deletions VALUES (?, ?, ?)",
+                             (row["auth_id"], node_id, self.now()))
+            conn.execute("DELETE FROM node_stores WHERE node_id = ?", (node_id,))
+        return "deleted"
 
     def find(self, ref: str) -> list[dict]:
         """Nodes matching a reference: the whole id, a prefix of at least 8

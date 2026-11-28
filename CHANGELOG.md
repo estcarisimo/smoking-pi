@@ -121,6 +121,62 @@ version gets a matching GitHub release and git tag.
   lead role or adding a second lead (the CA layout and signing step are
   ready, the commands are not), and the data plane: enrollment answers
   `store: null`, "no store yet", as the protocol already defines.
+- **Fleet, the lead's store: where the nodes' data lands.** A lead could
+  enroll nodes and hear their heartbeats, but had nowhere to put their
+  measurements, so a fleet was a list of names, not a place to see several
+  networks together. Done carelessly, this is where one node's credential
+  writes over another's history, where a revoked node keeps writing, or
+  where the lead's database gets opened to the internet. This adds the
+  lead's side of the data plane (docs/fleet.md, "Data: what the lead
+  stores"):
+  - each node gets **its own bucket** on the lead's InfluxDB,
+    `node-<node_id>`, and a **write-only token for that bucket alone**,
+    handed over once in the enrollment answer (InfluxDB 2.9 shows a token
+    only when it creates it; the lead keeps only InfluxDB's id for it). A
+    node enrolled before, or while InfluxDB was away, gets them from a
+    later heartbeat (`repoint_store`, at most every 15 minutes, only to a
+    node that says it can replicate). Once a node replicates, the lead asks
+    it once to copy its history (`start_seed`, `FLEET_STORE_SEED_DAYS`, 30
+    by default; after a rejoin, only the gap). Nothing local is tagged: the
+    bucket is the attribution;
+  - a **store route** on the lead's existing HTTPS port takes the nodes'
+    writes: only from an active node's client certificate, only InfluxDB's
+    write call, only into that node's bucket and org, every check made
+    before a byte of the body is read; the body then streams unchanged
+    (gzip included) with the node's token to the lead's InfluxDB, whose
+    answer comes back as it was. The lead's own refusals carry
+    `X-Fleet-Refused` (a revoked node gets `revoked`, which tells its agent
+    to stop); an InfluxDB that is down is a retryable 503. A node's body
+    is read with a 15 s per-read and 120 s total limit (gunicorn's gthread
+    worker reads with no timeout, so one stalled node could otherwise hold
+    a write slot until restart), a gzip body may inflate to 256 MiB at
+    most, and InfluxDB gets 30 s per write. A revoked node's refusals are
+    logged once a minute, not at its retry rate; a token a crash left
+    untracked is deleted within the hour;
+  - **revoke and leave** refuse the node's writes at once and delete its
+    token; **its data stays** until `smoking-pi fleet delete-data NODE`,
+    which asks for the node's name first (`--yes` for scripts) and refuses
+    an active node. Retention is the lead's: `FLEET_STORE_RETENTION_DAYS`
+    (365; 0 keeps everything), applied to every node bucket at restart;
+  - **`smoking-pi fleet label NODE --name … --site …`** sets the names the
+    lead shows, which win over what the node proposes (`--reset` hands them
+    back); `fleet token --name/--site` set the same labels up front;
+  - **`smoking-pi fleet nodes`** shows where each node's data is
+    (`replicating`, `token sent`, `closed (kept)`…), and lists a lead that
+    also measures first, with its own local bucket as its data (it never
+    replicates to itself); `--json` adds the bucket name and id and the
+    replication and history-copy states each node last reported;
+  - a lead on **ClickHouse** has no store and says so in `fleet status`;
+    nodes still enroll and heartbeat. A lead whose InfluxDB is down keeps
+    serving and catches up;
+  - new settings `FLEET_STORE_RETENTION_DAYS`, `FLEET_STORE_QUEUE_MB` (256:
+    the queue each node keeps while the lead is away) and
+    `FLEET_STORE_SEED_DAYS`; the `fleet-lead` service now gets the stack's
+    InfluxDB settings. The lead's registry moves to schema 2 in place.
+  Not built: the node's side (replicating into the store, the forwarder,
+  the history copy) comes next, so nodes of this release keep their store
+  without sending data; showing the nodes' data on the lead; re-asking for
+  a history copy that failed.
 
 ### Changed
 

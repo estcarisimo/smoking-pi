@@ -55,11 +55,22 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      (single use; --ttl up to 24h). --name/--site: file the
                      node under these names whatever it calls itself.
   fleet nodes [--json]
-                     On the lead: the enrolled nodes, their state, when each
-                     was last heard from, version and certificate expiry.
+                     On the lead: the nodes (this lead too, when it measures),
+                     their state, when each was last heard from, version,
+                     where their data is (bucket, replicating or not) and
+                     certificate expiry. --json adds the last replication and
+                     history-seed state each node reported.
+  fleet label NODE [--name NAME] [--site SITE] [--reset]
+                     On the lead: the name and site shown for a node, which
+                     win over what the node calls itself; --reset gives them
+                     back to the node.
   fleet revoke NODE  On the lead: cut a node off (its id, 8+ characters of it,
-                     or its name). Its next heartbeat is told to stop; only a
-                     new join string brings it back.
+                     or its name). Its writes are refused at once and its next
+                     heartbeat is told to stop; its data stays. Only a new
+                     join string brings it back.
+  fleet delete-data NODE [--yes]
+                     On the lead: delete everything a revoked or departed
+                     node sent (its bucket). Asks for the node's name first.
   fleet ca status | offline-root FILE | restore-root FILE
                      On the lead: the fleet CA; move the root key to FILE (0600)
                      and off the lead once the copy is checked, or put it back.

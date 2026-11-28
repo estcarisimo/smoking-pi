@@ -1,4 +1,4 @@
-"""The lead's HTTP service: the five routes of :mod:`fleet.protocol`, as WSGI.
+"""The lead's HTTP service: the routes of :mod:`fleet.protocol`, as WSGI.
 
 ``GET /fleet/root`` and ``POST /fleet/enroll`` need no client certificate
 (enrollment is authenticated by the join token); heartbeat, renew and leave
@@ -6,7 +6,12 @@ need one: verified against the fleet root in the TLS handshake (gunicorn,
 ``ssl.CERT_OPTIONAL``, see :mod:`fleet.server`), then looked up here, on
 every request, by its SHA-256 in the registry, where revocation lives.
 
-Every answer that is not 2xx is a protocol ``ErrorResponse`` whose message
+The store route (:meth:`LeadService.store_write`) is the data plane: a
+node's replication writes, forwarded by its agent over the same mTLS,
+passed on to the lead's InfluxDB (:mod:`fleet.store`).
+
+Every answer that is not 2xx is a protocol ``ErrorResponse`` (except what
+InfluxDB answers on the store route, passed on as it came) whose message
 is the code's fixed sentence (``protocol.error``); what went wrong is logged
 under the response's ``error_id``, as a literal string. Nothing a node sent
 is echoed into a log except ids the protocol validated, and the join token
@@ -16,18 +21,25 @@ only ever exists here as a ``Secret``.
 from __future__ import annotations
 
 import datetime as dt
+import http.client
 import json
 import logging
+import re
 import secrets
+import socket
+import threading
 import time
+import zlib
 from dataclasses import dataclass
 from typing import Any, Callable
+from urllib.parse import parse_qs
 
 from cryptography import x509
 
 from . import pki, protocol
 from . import registry as registry_mod
 from .registry import Registry
+from .store import Store
 
 log = logging.getLogger("fleet.lead")
 
@@ -36,10 +48,40 @@ log = logging.getLogger("fleet.lead")
 #: of the lifetime (30 days left), so this is the backstop.
 RENEW_NUDGE = dt.timedelta(days=20)
 
-_REASONS = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
-            409: "Conflict", 413: "Content Too Large", 421: "Misdirected Request",
+_REASONS = {200: "OK", 204: "No Content", 400: "Bad Request", 401: "Unauthorized",
+            403: "Forbidden", 404: "Not Found", 409: "Conflict", 413: "Content Too Large",
+            421: "Misdirected Request", 422: "Unprocessable Entity",
             429: "Too Many Requests", 500: "Internal Server Error",
-            503: "Service Unavailable"}
+            502: "Bad Gateway", 503: "Service Unavailable", 504: "Gateway Timeout"}
+
+#: Store writes passed to InfluxDB at once; one more is answered
+#: ``unavailable`` (retried by the node), so writes never take every thread
+#: the heartbeats need.
+STORE_CONCURRENCY = 4
+#: Reading the node's body: at most this many seconds waiting for the next
+#: bytes, and this many for the whole body. gunicorn's gthread worker reads
+#: from a blocking socket with no timeout, so without these a node that
+#: sends its headers and stalls would hold a STORE_CONCURRENCY slot (and a
+#: thread) until the lead restarts. (InfluxDB's side: store.WRITE_TIMEOUT.)
+STORE_READ_TIMEOUT = 15
+STORE_BODY_DEADLINE = 120
+#: What a store refusal of each kind asks the node to wait, seconds.
+STORE_RETRY_AFTER = {"busy": 5, "influx": 10, "stalled": 10, "no_store": 300}
+#: The most a gzip body may inflate to (InfluxDB is not relied on to bound
+#: it); counted as the body streams through, never held in memory.
+MAX_STORE_DECODED_BYTES = 256 * 1024 * 1024
+#: Bytes read from the node, and sent on, at a time.
+STORE_CHUNK = 64 * 1024
+#: The answer headers of InfluxDB passed back to the node (the replication
+#: reads the status, and Retry-After on 429/503).
+STORE_PASSED_HEADERS = ("Content-Type", "Retry-After", "X-Platform-Error-Code",
+                        "X-Influxdb-Version", "X-Influxdb-Build")
+#: A refusal of one kind for one node is logged once per this many seconds
+#: (a revoked node's replication retries several times a second).
+STORE_LOG_EVERY = 60
+_PRECISIONS = ("ns", "us", "ms", "s")
+_AUTH = re.compile(r"Token [A-Za-z0-9_=+/.-]{16,256}", re.ASCII)
+_QUERY_KEYS = {"bucket", "org", "orgID", "precision"}
 
 
 class Refused(Exception):
@@ -68,6 +110,34 @@ def peer_cert_der(environ: dict) -> bytes | None:
     return der or None
 
 
+class _Inflation:
+    """Counts what a gzip stream inflates to, chunk by chunk, holding at
+    most STORE_CHUNK of the output; members after the first counted too.
+    ``valid`` turns False on bytes that are not gzip (InfluxDB then refuses
+    the write itself)."""
+
+    def __init__(self):
+        self._d = zlib.decompressobj(wbits=31)
+        self.total = 0
+        self.valid = True
+
+    def feed(self, chunk: bytes) -> None:
+        data = chunk
+        try:
+            while data and self.total <= MAX_STORE_DECODED_BYTES:
+                out = self._d.decompress(data, STORE_CHUNK)
+                self.total += len(out)
+                if self._d.unconsumed_tail:
+                    data = self._d.unconsumed_tail
+                elif self._d.eof:
+                    data = self._d.unused_data
+                    self._d = zlib.decompressobj(wbits=31)
+                else:
+                    data = b""
+        except zlib.error:
+            self.valid = False
+
+
 def directive_id() -> str:
     return "d-" + secrets.token_hex(6)
 
@@ -87,13 +157,17 @@ class LeadService:
     def __init__(self, fleet: Fleet, ca: pki.CA, registry: Registry,
                  lead_urls: tuple[str, ...], lead_mode: str,
                  heartbeat_interval: int = protocol.HEARTBEAT_DEFAULT,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time, store: Store | None = None):
         if not lead_urls:
             raise ValueError("a lead needs at least one URL")
         self.fleet = fleet
         self.ca = ca
         self.registry = registry
         self.clock = clock
+        self.store = store
+        self._store_slots = threading.BoundedSemaphore(STORE_CONCURRENCY)
+        self._store_logged: dict[tuple[str, str], float] = {}
+        self.monotonic = time.monotonic
         self.heartbeat_interval = heartbeat_interval
         self.intermediate_sha256 = pki.fingerprint(ca.intermediate)
         epoch = registry.lead_epoch(tuple(lead_urls), lead_mode)
@@ -112,6 +186,8 @@ class LeadService:
     def __call__(self, environ: dict, start_response):
         method = environ.get("REQUEST_METHOD", "")
         path = environ.get("PATH_INFO", "")
+        if path == protocol.STORE_WRITE_PATH:
+            return self.store_write(environ, start_response)
         handler = self.routes.get((method, path))
         route = path if handler else "?"
         version = protocol.PROTOCOL_MAX
@@ -261,9 +337,10 @@ class LeadService:
             site_id=row["site_id"], cert_chain=self.ca.chain(leaf),
             not_after=pki.rfc3339(pki.not_after(leaf)), lead_endpoints=self.endpoints,
             heartbeat_interval=self.heartbeat_interval,
-            # The data plane is not built yet: "null until the lead has a
-            # store" (protocol.EnrollResponse.store).
-            store=None)
+            # Null for the lead itself (its data is its local bucket), for
+            # a lead without a store, or when InfluxDB fails right now (a
+            # heartbeat brings it later).
+            store=self.store.for_enroll(req.node_id) if self.store else None)
 
     def _invalid_token(self, source: str, version: int, detail: str):
         """Refuse an invalid token: token_invalid, or rate_limited once this
@@ -302,7 +379,8 @@ class LeadService:
         if not self.registry.heartbeat(
                 req.node_id, node_name=inv.node_name, site_name=inv.site_name,
                 version=inv.version, edition=inv.edition, lead_epoch=req.lead_epoch,
-                summary=summary):
+                summary=summary, store_id=req.store_id,
+                replication=summary.get("replication"), seed=summary.get("seed")):
             # Revoked (or left) between the checks above and this write.
             now = self.registry.node(req.node_id) or {}
             return 200, protocol.HeartbeatResponse(
@@ -320,6 +398,8 @@ class LeadService:
             # Near expiry, or issued by another lead's intermediate (the
             # role moved): a certificate from this lead's own.
             directives.append(protocol.RenewNow(id=directive_id()))
+        if self.store is not None:
+            directives.extend(self.store.on_heartbeat(req.node_id, req, directive_id))
         return 200, protocol.HeartbeatResponse(
             protocol=version, server_time=self._server_time(),
             next_heartbeat=self.heartbeat_interval, directives=tuple(directives))
@@ -378,4 +458,213 @@ class LeadService:
                           _version=version)
         log.info("node %s left the fleet (queue drained: %s, %d bytes left)", req.node_id,
                  "yes" if req.drained else "no", req.remaining_bytes)
+        if self.store is not None:
+            self.store.close(req.node_id)
         return 200, protocol.LeaveResponse(protocol=version, state="left")
+
+    # -- the store route -----------------------------------------------------
+
+    def store_write(self, environ: dict, start_response):
+        """``POST /fleet/store/api/v2/write``: one replication write of the
+        node whose certificate this is, into its own bucket, passed to the
+        lead's InfluxDB. Everything is checked before a byte of the body is
+        read; the body then streams through untouched."""
+        who: dict = {}
+        try:
+            target, headers, length = self._store_admit(environ, who)
+            if not self._store_slots.acquire(blocking=False):
+                raise Refused("unavailable", "store writes at their limit",
+                              retry_after=STORE_RETRY_AFTER["busy"])
+            try:
+                status, out_headers, body = self._store_forward(
+                    environ, target, headers, length)
+            finally:
+                self._store_slots.release()
+        except Refused as r:
+            status, body_obj = protocol.error(r.code, **r.extra)
+            self._store_log(who.get("node_id", "?"), r, body_obj.error_id)
+            body = protocol.encode_json(body_obj).encode()
+            out_headers = [("Content-Type", "application/json"),
+                           (protocol.STORE_REFUSED_HEADER, r.code)]
+            if r.extra.get("retry_after"):
+                out_headers.append(("Retry-After", str(r.extra["retry_after"])))
+        except Exception:
+            error_id = protocol.new_error_id()
+            log.exception("store write: internal error (error_id %s)", error_id)
+            status, body_obj = protocol.error("internal", error_id=error_id)
+            body = protocol.encode_json(body_obj).encode()
+            out_headers = [("Content-Type", "application/json"),
+                           (protocol.STORE_REFUSED_HEADER, "internal")]
+        if status != 204:
+            out_headers.append(("Content-Length", str(len(body))))
+        out_headers.append(("Cache-Control", "no-store"))
+        start_response(f"{status} {_REASONS.get(status, 'Status')}", out_headers)
+        return [body] if status != 204 else []
+
+    def _store_log(self, node_id: str, r: Refused, error_id: str) -> None:
+        """A refusal, logged once per STORE_LOG_EVERY per (node, code)."""
+        now = time.monotonic()
+        key = (node_id, r.code)
+        if now - self._store_logged.get(key, -STORE_LOG_EVERY) < STORE_LOG_EVERY:
+            return
+        if len(self._store_logged) > 10000:
+            self._store_logged.clear()
+        self._store_logged[key] = now
+        log.warning("store write from node %s: %s, %s (error_id %s; the same refusal for "
+                    "this node is logged at most once a minute)", node_id, r.code, r.detail,
+                    error_id)
+
+    def _store_admit(self, environ: dict, who: dict) -> tuple[str, dict, int]:
+        """(InfluxDB path and query, headers to send, body length), or
+        Refused. ``who["node_id"]`` is set once the certificate names one."""
+        if environ.get("REQUEST_METHOD") != "POST":
+            raise Refused("bad_request", "store route: not POST",
+                          reasons=("method: POST only",))
+        der = peer_cert_der(environ)
+        if der is None:
+            raise Refused("unauthenticated", "store write without a client certificate")
+        record = self.registry.cert(pki.der_fingerprint(der))
+        if record is None:
+            raise Refused("unauthenticated", "store write with a certificate not issued here")
+        node_id = who["node_id"] = record.node_id
+        node = self.registry.node(node_id)
+        if record.revoked or node is None or node["state"] in ("revoked", "left"):
+            raise Refused("revoked", f"store write from revoked or departed node {node_id}")
+        if node["state"] != "active":
+            raise Refused("revoked", f"store write from node {node_id} in state conflict")
+        if record.not_after <= self.clock():
+            raise Refused("unauthenticated", f"store write from node {node_id} with an "
+                          "expired certificate")
+        store = self.store
+        if store is None or not store.configured or store.is_lead_self(node_id):
+            raise Refused("unavailable", f"store write from node {node_id}: this lead has "
+                          "no store for it", retry_after=STORE_RETRY_AFTER["no_store"])
+        row = self.registry.node_store(node_id)
+        if row is None or not row.get("auth_id"):
+            raise Refused("unavailable", f"store write from node {node_id}: its bucket or "
+                          "token is not ready", retry_after=STORE_RETRY_AFTER["no_store"])
+        try:
+            query = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True,
+                             strict_parsing=True, max_num_fields=8)
+        except ValueError:
+            raise Refused("bad_request", "store write: unreadable query",
+                          reasons=("query: unreadable",)) from None
+        reasons = []
+        if not set(query) <= _QUERY_KEYS or any(len(v) != 1 for v in query.values()):
+            reasons.append("query: bucket, org (or orgID) and precision, once each")
+        org = (query.get("orgID") or query.get("org") or [""])[0]
+        if "org" in query and "orgID" in query:
+            reasons.append("query: org or orgID, not both")
+        if org not in (row["org_id"], store.cfg.org):
+            reasons.append("query: org is not this store's")
+        if (query.get("bucket") or [""])[0] not in (row["bucket_id"], row["bucket_name"]):
+            reasons.append("query: bucket is not this node's")
+        asked = (query.get("precision") or [""])[0]
+        # The literal from the list, never the request's own string.
+        precision = next((p for p in _PRECISIONS if p == asked), "")
+        if asked and not precision:
+            reasons.append("query: precision is one of ns, us, ms, s")
+        auth = environ.get("HTTP_AUTHORIZATION", "")
+        if not _AUTH.fullmatch(auth):
+            reasons.append("Authorization: Token and the node's write token")
+        encoding = environ.get("HTTP_CONTENT_ENCODING", "").strip().lower()
+        if encoding not in ("", "identity", "gzip"):
+            reasons.append("Content-Encoding: gzip or none")
+        try:
+            length = int(environ.get("CONTENT_LENGTH") or "")
+        except ValueError:
+            length = -1
+        if length < 0:
+            reasons.append("Content-Length: required")
+        if reasons:
+            raise Refused("bad_request", f"store write from node {node_id} refused: "
+                          + "; ".join(reasons), reasons=tuple(reasons))
+        if length > protocol.MAX_STORE_BODY_BYTES:
+            raise Refused("too_large", f"store write from node {node_id} over the limit")
+        # The query sent on is built here from the registry's ids, never
+        # copied from the request.
+        target = (f"/api/v2/write?org={row['org_id']}&bucket={row['bucket_id']}"
+                  + (f"&precision={precision}" if precision else ""))
+        headers = {"Authorization": auth, "Content-Length": str(length),
+                   "Content-Type": (environ.get("CONTENT_TYPE")
+                                    or "text/plain; charset=utf-8")[:100],
+                   "User-Agent": (environ.get("HTTP_USER_AGENT") or "fleet-lead")[:100]}
+        if encoding == "gzip":
+            headers["Content-Encoding"] = "gzip"
+        return target, headers, length
+
+    def _store_forward(self, environ: dict, target: str, headers: dict,
+                       length: int) -> tuple[int, list, bytes]:
+        """Stream the body to InfluxDB and return its answer. Refused
+        ``unavailable`` when InfluxDB cannot be reached or the node's body
+        stalls (the node retries), ``too_large`` when a gzip body inflates
+        past MAX_STORE_DECODED_BYTES, ``bad_request`` when it is shorter
+        than its Content-Length. Any refusal after the first byte went to
+        InfluxDB closes that connection before the body is complete, so
+        InfluxDB writes nothing of it."""
+        source = environ["wsgi.input"]
+        client = environ.get("gunicorn.socket")
+        timeouts = hasattr(client, "settimeout") and hasattr(client, "gettimeout")
+        prior = client.gettimeout() if timeouts else None
+        inflate = _Inflation() if headers.get("Content-Encoding") == "gzip" else None
+        deadline = self.monotonic() + STORE_BODY_DEADLINE
+        conn = self.store.connect()
+        try:
+            try:
+                conn.putrequest("POST", target, skip_accept_encoding=True)
+                for name, value in headers.items():
+                    conn.putheader(name, value)
+                conn.endheaders()
+            except (OSError, http.client.HTTPException):
+                raise Refused("unavailable", "store write: InfluxDB did not answer",
+                              retry_after=STORE_RETRY_AFTER["influx"]) from None
+            left = length
+            while left > 0:
+                remaining = deadline - self.monotonic()
+                if remaining <= 0:
+                    raise Refused("unavailable", "store write: the node's body took longer "
+                                  f"than {STORE_BODY_DEADLINE} s",
+                                  retry_after=STORE_RETRY_AFTER["stalled"])
+                if timeouts:
+                    client.settimeout(min(STORE_READ_TIMEOUT, remaining))
+                try:
+                    chunk = source.read(min(STORE_CHUNK, left))
+                except (socket.timeout, TimeoutError, OSError):
+                    raise Refused("unavailable", "store write: the node's body stalled",
+                                  retry_after=STORE_RETRY_AFTER["stalled"]) from None
+                if not chunk:
+                    # The node went away mid-body.
+                    raise Refused("bad_request", "store write: body shorter than its "
+                                  "Content-Length", reasons=("body: truncated",))
+                if inflate is not None:
+                    inflate.feed(chunk)
+                    if not inflate.valid:
+                        inflate = None  # not gzip after all: InfluxDB says so
+                    elif inflate.total > MAX_STORE_DECODED_BYTES:
+                        raise Refused("too_large", "store write: gzip body inflates past "
+                                      "the limit")
+                try:
+                    conn.send(chunk)
+                except (OSError, http.client.HTTPException):
+                    raise Refused("unavailable", "store write: InfluxDB did not answer",
+                                  retry_after=STORE_RETRY_AFTER["influx"]) from None
+                left -= len(chunk)
+            try:
+                resp = conn.getresponse()
+                body = resp.read(256 * 1024)
+            except (OSError, http.client.HTTPException):
+                raise Refused("unavailable", "store write: InfluxDB did not answer",
+                              retry_after=STORE_RETRY_AFTER["influx"]) from None
+        finally:
+            conn.close()
+            if timeouts:
+                try:
+                    client.settimeout(prior)
+                except OSError:
+                    pass
+        out = []
+        for name in STORE_PASSED_HEADERS:
+            value = resp.getheader(name)
+            if value:
+                out.append((name, value[:200]))
+        return resp.status, out, body

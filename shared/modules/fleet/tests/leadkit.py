@@ -141,3 +141,58 @@ def heartbeat_body(node_id=NODE, instance=INSTANCE, epoch=1, **inventory):
     inv.update(inventory)
     return {"protocol": 1, "protocol_min": 1, "node_id": node_id, "instance_id": instance,
             "sent_at": "2027-01-15T08:00:00Z", "lead_epoch": epoch, "inventory": inv}
+
+
+# -- the store -------------------------------------------------------------------
+
+STORE_ENV = {"TSDB_TYPE": "influxdb", "INFLUX_URL": "http://influxdb:8086",
+             "INFLUX_ORG": "smokeping", "INFLUX_BUCKET": "smokeping"}
+
+
+def attach_store(service, fake, env=None, lead_node_id=None, clock=None):
+    """Give ``service`` a store on the fake InfluxDB ``fake``; returns it."""
+    from fakeinflux import ADMIN_TOKEN
+
+    from fleet import pki, store as store_mod
+    from fleet.influx import Influx
+
+    values = dict(STORE_ENV, INFLUX_TOKEN=ADMIN_TOKEN)
+    values.update(env or {})
+    scfg = store_mod.load_config(values)
+    s = store_mod.Store(scfg, service.registry, root_pem=pki.cert_pem(service.ca.root),
+                        url=store_mod.store_url(service.endpoints.current),
+                        lead_node_id=lead_node_id,
+                        influx=Influx(fake.send), connect=fake.connect,
+                        clock=clock or service.clock)
+    service.store = s
+    return s
+
+
+def store_write(service, cert_pem, body: bytes, query: str, *, method="POST",
+                path=None, token: str | None = None, encoding="gzip",
+                length: str | None = None, extra: dict | None = None):
+    """(status, headers, raw body, the input stream) of one store write,
+    shaped like InfluxDB replication's POST (Fleet spike results/)."""
+    stream = io.BytesIO(body)
+    environ = {
+        "REQUEST_METHOD": method, "PATH_INFO": path or protocol.STORE_WRITE_PATH,
+        "QUERY_STRING": query, "REMOTE_ADDR": "192.0.2.5",
+        "CONTENT_LENGTH": length if length is not None else str(len(body)),
+        "CONTENT_TYPE": "text/plain; charset=utf-8",
+        "HTTP_USER_AGENT": "influxdb-oss-replication",
+        "wsgi.input": stream,
+        "gunicorn.socket": FakeTLSSocket(der_of(cert_pem) if cert_pem else None),
+    }
+    if token is not None:
+        environ["HTTP_AUTHORIZATION"] = "Token " + token
+    if encoding:
+        environ["HTTP_CONTENT_ENCODING"] = encoding
+    environ.update(extra or {})
+    seen = {}
+
+    def start_response(status, headers):
+        seen["status"] = int(status.split()[0])
+        seen["headers"] = dict(headers)
+
+    out = b"".join(service(environ, start_response))
+    return seen["status"], seen["headers"], out, stream
