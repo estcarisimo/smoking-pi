@@ -223,6 +223,18 @@ class Influx:
             raise InfluxRefused(201)
         return auth_id, Secret(token)
 
+    def list_tokens(self, org_id: str) -> list[tuple[str, str]]:
+        """(authorization id, description) of the org's authorizations;
+        never the tokens (2.9 does not show them anyway)."""
+        data = _json(self._call("GET", f"/api/v2/authorizations?orgID={org_id}", None,
+                                (200,)))
+        out = []
+        for a in data.get("authorizations") or []:
+            if isinstance(a, dict) and valid_id(a.get("id")):
+                description = a.get("description")
+                out.append((a["id"], description if isinstance(description, str) else ""))
+        return out
+
     def delete_token(self, auth_id: str) -> bool:
         """True when deleted now, False when it was already gone."""
         return self._call("DELETE", f"/api/v2/authorizations/{auth_id}", None,

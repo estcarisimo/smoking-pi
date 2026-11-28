@@ -71,6 +71,24 @@ SEED_OVERLAP_SECONDS = 3600
 #: How often a store that is not ready asks InfluxDB again.
 RETRY_SECONDS = 60
 
+#: Seconds InfluxDB has to take one node write and answer it (connect and
+#: each read). Longer than a management call (influx.TIMEOUT, 10 s): a
+#: large batch on a Pi's SD card can take a while, and answering 503 while
+#: InfluxDB still commits only makes the node send the same batch again.
+WRITE_TIMEOUT = 30
+
+#: Every write token the lead creates is described with this prefix and
+#: the store id, so housekeeping finds one a crash left untracked
+#: (created in InfluxDB, never recorded in the registry) and deletes it.
+TOKEN_DESCRIPTION = "smoking-pi fleet store {store_id}: node {node_id}"
+
+#: How often housekeeping looks for untracked write tokens.
+RECONCILE_SECONDS = 3600
+
+
+class NotANodeBucket(Exception):
+    """A store row whose bucket is not ``node-<node_id>``: never deleted."""
+
 
 def bucket_name(node_id: str) -> str:
     return f"node-{node_id}"
@@ -159,6 +177,7 @@ class Store:
         self._store_id: str | None = None
         self._lock = threading.Lock()
         self._checked_at = 0.0
+        self._reconciled_at: float | None = None
         if cfg.backend != "influxdb":
             self.state, self.detail = "off", (
                 "this lead's time-series backend is ClickHouse; Fleet's data plane is "
@@ -172,7 +191,7 @@ class Store:
         self.influx = influx if influx is not None else (
             Influx(http_sender(cfg.url, cfg.token)) if configured else None)
         self.connect = connect if connect is not None else (
-            connector(cfg.url) if configured else None)
+            connector(cfg.url, WRITE_TIMEOUT) if configured else None)
 
     # -- state --------------------------------------------------------------
 
@@ -286,7 +305,7 @@ class Store:
             try:
                 auth_id, token = self.influx.create_write_token(
                     row["org_id"], row["bucket_id"],
-                    f"smoking-pi fleet: node {node_id} writes {row['bucket_name']}")
+                    TOKEN_DESCRIPTION.format(store_id=self.store_id(), node_id=node_id))
             except InfluxError as err:
                 self._failed(err)
                 raise
@@ -410,6 +429,38 @@ class Store:
                         "not be deleted yet; retried every minute", left)
         return left
 
+    def reconcile_tokens(self, force: bool = False) -> int:
+        """Delete this store's write tokens that the registry does not
+        track: one created just before a crash, before the registry
+        recorded it, would otherwise stay valid with no one to delete it.
+        Holds the issuing lock, so a token being issued right now is never
+        taken for one. At most every RECONCILE_SECONDS unless ``force``;
+        how many were deleted."""
+        now = self.clock()
+        if not force and self._reconciled_at is not None and \
+                now - self._reconciled_at < RECONCILE_SECONDS:
+            return 0
+        prefix = TOKEN_DESCRIPTION.format(store_id=self.store_id(), node_id="")
+        deleted = 0
+        with self._lock:
+            try:
+                tokens = self.influx.list_tokens(self.org_id())
+            except InfluxError as err:
+                self._failed(err)
+                return 0
+            tracked = {row["auth_id"] for row in self.registry.node_stores().values()
+                       if row.get("auth_id")}
+            tracked.update(self.registry.token_deletions())
+            for auth_id, description in tokens:
+                if description.startswith(prefix) and auth_id not in tracked:
+                    if self._delete_token(auth_id):
+                        deleted += 1
+        self._reconciled_at = now
+        if deleted:
+            log.warning("deleted %d write token(s) the registry did not track (left by "
+                        "an interrupted issue)", deleted)
+        return deleted
+
     def apply_retention(self) -> int:
         """FLEET_STORE_RETENTION_DAYS on every node bucket (a change takes
         effect when the lead restarts, which a setting change does). The
@@ -430,21 +481,27 @@ class Store:
                      else "forever")
         return changed
 
-    def delete_data(self, node_id: str) -> bool:
-        """Delete the node's bucket and everything in it, and forget it.
-        True when a bucket was deleted now."""
-        row = self.registry.node_store(node_id)
-        if row is None:
-            return False
-        self.close(node_id)
+    def delete_data(self, node_id: str) -> str:
+        """Delete the node's bucket and everything in it, and forget it:
+        ``deleted``, ``active`` (it is active again: nothing deleted) or
+        ``none``. Only ever a ``node-<node_id>`` bucket: a row naming
+        anything else raises NotANodeBucket and nothing is deleted."""
+        expected = bucket_name(node_id)
+
+        def drop(row: dict) -> None:
+            if row["bucket_name"] != expected:
+                raise NotANodeBucket()
+            self.influx.delete_bucket(row["bucket_id"])
+
         try:
-            deleted = self.influx.delete_bucket(row["bucket_id"])
+            outcome = self.registry.forget_store_if_inactive(node_id, drop)
         except InfluxError as err:
             self._failed(err)
             raise
-        self.registry.forget_store(node_id)
-        log.info("deleted bucket %s of node %s", row["bucket_name"], node_id)
-        return deleted
+        if outcome == "deleted":
+            log.info("deleted bucket %s of node %s", expected, node_id)
+            self.flush_deletions()
+        return outcome
 
     def local_bucket_id(self) -> str | None:
         """The id of this host's own bucket (INFLUX_BUCKET), for the lead's

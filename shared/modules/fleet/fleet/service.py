@@ -26,8 +26,10 @@ import json
 import logging
 import re
 import secrets
+import socket
 import threading
 import time
+import zlib
 from dataclasses import dataclass
 from typing import Any, Callable
 from urllib.parse import parse_qs
@@ -56,10 +58,18 @@ _REASONS = {200: "OK", 204: "No Content", 400: "Bad Request", 401: "Unauthorized
 #: ``unavailable`` (retried by the node), so writes never take every thread
 #: the heartbeats need.
 STORE_CONCURRENCY = 4
-#: Seconds for InfluxDB to take a write and answer it.
-STORE_TIMEOUT = 30
+#: Reading the node's body: at most this many seconds waiting for the next
+#: bytes, and this many for the whole body. gunicorn's gthread worker reads
+#: from a blocking socket with no timeout, so without these a node that
+#: sends its headers and stalls would hold a STORE_CONCURRENCY slot (and a
+#: thread) until the lead restarts. (InfluxDB's side: store.WRITE_TIMEOUT.)
+STORE_READ_TIMEOUT = 15
+STORE_BODY_DEADLINE = 120
 #: What a store refusal of each kind asks the node to wait, seconds.
-STORE_RETRY_AFTER = {"busy": 5, "influx": 10, "no_store": 300}
+STORE_RETRY_AFTER = {"busy": 5, "influx": 10, "stalled": 10, "no_store": 300}
+#: The most a gzip body may inflate to (InfluxDB is not relied on to bound
+#: it); counted as the body streams through, never held in memory.
+MAX_STORE_DECODED_BYTES = 256 * 1024 * 1024
 #: Bytes read from the node, and sent on, at a time.
 STORE_CHUNK = 64 * 1024
 #: The answer headers of InfluxDB passed back to the node (the replication
@@ -100,6 +110,34 @@ def peer_cert_der(environ: dict) -> bytes | None:
     return der or None
 
 
+class _Inflation:
+    """Counts what a gzip stream inflates to, chunk by chunk, holding at
+    most STORE_CHUNK of the output; members after the first counted too.
+    ``valid`` turns False on bytes that are not gzip (InfluxDB then refuses
+    the write itself)."""
+
+    def __init__(self):
+        self._d = zlib.decompressobj(wbits=31)
+        self.total = 0
+        self.valid = True
+
+    def feed(self, chunk: bytes) -> None:
+        data = chunk
+        try:
+            while data and self.total <= MAX_STORE_DECODED_BYTES:
+                out = self._d.decompress(data, STORE_CHUNK)
+                self.total += len(out)
+                if self._d.unconsumed_tail:
+                    data = self._d.unconsumed_tail
+                elif self._d.eof:
+                    data = self._d.unused_data
+                    self._d = zlib.decompressobj(wbits=31)
+                else:
+                    data = b""
+        except zlib.error:
+            self.valid = False
+
+
 def directive_id() -> str:
     return "d-" + secrets.token_hex(6)
 
@@ -129,6 +167,7 @@ class LeadService:
         self.store = store
         self._store_slots = threading.BoundedSemaphore(STORE_CONCURRENCY)
         self._store_logged: dict[tuple[str, str], float] = {}
+        self.monotonic = time.monotonic
         self.heartbeat_interval = heartbeat_interval
         self.intermediate_sha256 = pki.fingerprint(ca.intermediate)
         epoch = registry.lead_epoch(tuple(lead_urls), lead_mode)
@@ -556,9 +595,19 @@ class LeadService:
 
     def _store_forward(self, environ: dict, target: str, headers: dict,
                        length: int) -> tuple[int, list, bytes]:
-        """Stream the body to InfluxDB and return its answer, or Refused
-        ``unavailable`` when InfluxDB cannot be reached (the node retries)."""
+        """Stream the body to InfluxDB and return its answer. Refused
+        ``unavailable`` when InfluxDB cannot be reached or the node's body
+        stalls (the node retries), ``too_large`` when a gzip body inflates
+        past MAX_STORE_DECODED_BYTES, ``bad_request`` when it is shorter
+        than its Content-Length. Any refusal after the first byte went to
+        InfluxDB closes that connection before the body is complete, so
+        InfluxDB writes nothing of it."""
         source = environ["wsgi.input"]
+        client = environ.get("gunicorn.socket")
+        timeouts = hasattr(client, "settimeout") and hasattr(client, "gettimeout")
+        prior = client.gettimeout() if timeouts else None
+        inflate = _Inflation() if headers.get("Content-Encoding") == "gzip" else None
+        deadline = self.monotonic() + STORE_BODY_DEADLINE
         conn = self.store.connect()
         try:
             try:
@@ -566,17 +615,41 @@ class LeadService:
                 for name, value in headers.items():
                     conn.putheader(name, value)
                 conn.endheaders()
-                left = length
-                while left > 0:
+            except (OSError, http.client.HTTPException):
+                raise Refused("unavailable", "store write: InfluxDB did not answer",
+                              retry_after=STORE_RETRY_AFTER["influx"]) from None
+            left = length
+            while left > 0:
+                remaining = deadline - self.monotonic()
+                if remaining <= 0:
+                    raise Refused("unavailable", "store write: the node's body took longer "
+                                  f"than {STORE_BODY_DEADLINE} s",
+                                  retry_after=STORE_RETRY_AFTER["stalled"])
+                if timeouts:
+                    client.settimeout(min(STORE_READ_TIMEOUT, remaining))
+                try:
                     chunk = source.read(min(STORE_CHUNK, left))
-                    if not chunk:
-                        # The node went away mid-body: InfluxDB gets the
-                        # connection closed under an incomplete body and
-                        # writes nothing of it.
-                        raise Refused("bad_request", "store write: body shorter than its "
-                                      "Content-Length", reasons=("body: truncated",))
+                except (socket.timeout, TimeoutError, OSError):
+                    raise Refused("unavailable", "store write: the node's body stalled",
+                                  retry_after=STORE_RETRY_AFTER["stalled"]) from None
+                if not chunk:
+                    # The node went away mid-body.
+                    raise Refused("bad_request", "store write: body shorter than its "
+                                  "Content-Length", reasons=("body: truncated",))
+                if inflate is not None:
+                    inflate.feed(chunk)
+                    if not inflate.valid:
+                        inflate = None  # not gzip after all: InfluxDB says so
+                    elif inflate.total > MAX_STORE_DECODED_BYTES:
+                        raise Refused("too_large", "store write: gzip body inflates past "
+                                      "the limit")
+                try:
                     conn.send(chunk)
-                    left -= len(chunk)
+                except (OSError, http.client.HTTPException):
+                    raise Refused("unavailable", "store write: InfluxDB did not answer",
+                                  retry_after=STORE_RETRY_AFTER["influx"]) from None
+                left -= len(chunk)
+            try:
                 resp = conn.getresponse()
                 body = resp.read(256 * 1024)
             except (OSError, http.client.HTTPException):
@@ -584,6 +657,11 @@ class LeadService:
                               retry_after=STORE_RETRY_AFTER["influx"]) from None
         finally:
             conn.close()
+            if timeouts:
+                try:
+                    client.settimeout(prior)
+                except OSError:
+                    pass
         out = []
         for name in STORE_PASSED_HEADERS:
             value = resp.getheader(name)

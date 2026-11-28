@@ -163,8 +163,9 @@ def housekeeping(report: dict, paths: LeadPaths, ca: pki.CA, lead_id: str,
     """Runs in the serving worker: the status file every tick (the
     healthcheck reads it), the server certificate every hour, and the
     store's chores (asking InfluxDB again when it was away, deleting the
-    write tokens of revoked or departed nodes, the node buckets' retention
-    once InfluxDB answers). Never raises: a failed round is logged by type
+    write tokens of revoked or departed nodes and, hourly, any token a
+    crash left untracked, the node buckets' retention once InfluxDB
+    answers). Never raises: a failed round is logged by type
     and retried."""
     report = dict(report, started=time.time(), protocol=protocol.PROTOCOL_MAX)
     last_cert_check = time.monotonic()
@@ -177,6 +178,7 @@ def housekeeping(report: dict, paths: LeadPaths, ca: pki.CA, lead_id: str,
                         store.apply_retention()
                         retention_applied = store.state == "ready"
                     store.flush_deletions()
+                    store.reconcile_tokens()
         except Exception as err:  # the store must never stop the status
             log.warning("store housekeeping failed (%s)", type(err).__name__)
         try:

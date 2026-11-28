@@ -605,6 +605,7 @@ The **DATA** column:
 | Value | Means |
 | --- | --- |
 | `local bucket` | this lead itself: its data is its own bucket (`INFLUX_BUCKET`), not a copy |
+| `local (unconfirmed)` | this lead itself, but its InfluxDB did not answer, or has no bucket by that name |
 | `replicating` | the node's last heartbeat says it replicates to this lead |
 | `token sent` | the node has its bucket and token, and does not replicate yet (an older node, or one still setting up). A node that says it can replicate but does not report this store gets a fresh token, at most every 15 minutes. |
 | `pending` | the bucket exists, no token yet (the lead's InfluxDB was away when the node joined; the next heartbeat brings it) |
@@ -613,12 +614,14 @@ The **DATA** column:
 
 `smoking-pi fleet nodes --json` prints one object per node, for scripts and
 the views to come: `node_id`, `node_name`, `site_name` (and
-`name_set_by`/`site_set_by`: `operator` or `node`), `state`, `last_seen`,
-`version`, `is_lead`, and
+`name_set_by`/`site_set_by`: `operator` or `node`), `state` (`active`,
+`revoked`, `left`, `conflict`; `null` for a lead whose own agent has not
+joined its fleet, which is listed all the same), `last_seen`, `version`,
+`is_lead` (`true` for this lead's own installation), and
 
 | Field | What |
 | --- | --- |
-| `data` | `location` (`bucket`, `local` or null), `state` (the DATA column), `bucket_name`, `bucket_id`, `token_issued_at`, `closed_at` |
+| `data` | `location` (`bucket`, `local` or null), `state` (the DATA column: `local`, `unknown`, `replicating`, `token_sent`, `pending`, `closed`, `none`), `bucket_name`, `bucket_id`, `token_issued_at`, `closed_at` |
 | `replication` | the replication state the node last reported (bytes queued, last response code and error, whether its queue overflowed) with `reported_at` |
 | `seed` | the history copy's progress as the node last reported it, with `reported_at` |
 | `seed_requested` | what the lead asked for: `since`, `until`, `sent_at`, and the node's `result` |
@@ -647,7 +650,8 @@ node even joins. The bucket name never changes: it is the node id.
   deleting its own data does not delete the lead's copy.
 - **Revoking a node** (`smoking-pi fleet revoke NODE`) refuses its writes
   at once (by its certificate) and deletes its write token. **Its data
-  stays.**
+  stays.** (A token the lead created just before a crash, and never
+  recorded, is found and deleted within the hour.)
 - **A node leaving** (`smoking-pi fleet leave` on the node) does the same:
   token deleted, data kept.
 - **Joining again** with a new join string reuses the same bucket, with a
@@ -666,7 +670,9 @@ node even joins. The bucket name never changes: it is the node id.
   ```
 
   `--yes` skips the question (for scripts). An active node is refused:
-  revoke it first.
+  revoke it first. The check is made again in the same transaction as the
+  delete, so a node that rejoins while you type keeps its data, and only a
+  bucket named `node-<node_id>` can ever be deleted this way.
 
 ### A lead that also measures
 
@@ -805,7 +811,7 @@ not exist yet.
 | Lead TLS key | `fleet-lead-state`: `lead/tls/server-key.pem`, 0600 | any message |
 | Join tokens | the lead's registry (`lead/registry.db`, 0600), as SHA-256 only | logs, status |
 | Store write token (lead side) | nowhere on the lead: InfluxDB keeps it hashed and shows it only when created; the lead hands it to the node in the same exchange and keeps only InfluxDB's id for it, to delete it | the registry, logs, status, `fleet nodes` |
-| InfluxDB operator token | the env file (`INFLUX_TOKEN`), passed to `fleet-lead` as to every service that writes InfluxDB; it creates and deletes buckets and tokens | logs, status, any message |
+| InfluxDB operator token | the env file (`INFLUX_TOKEN`), passed to `fleet-lead` as to every service that writes InfluxDB; it creates and deletes buckets and tokens. **The `fleet-lead` container holds it, so whoever takes over that container is InfluxDB's administrator on the lead host**: every node's data and the lead's own. It is the one service exposed to nodes, which is why it runs with no capability, a read-only root, and refuses everything but the routes above | logs, status, any message |
 
 `fleet/layout.py` is the one list of these paths. The protocol types the two
 secrets that do travel (`Secret`): their `repr` and `str` are redacted, a
@@ -848,11 +854,18 @@ replication makes to `<store url>/api/v2/write?…`, where the store URL is
   id or name), `org` or `orgID` (the store's org id or name), optionally
   `precision` (`ns`, `us`, `ms`, `s`), each once, nothing else;
 - requires `Authorization: Token …`, `Content-Length`, and a
-  `Content-Encoding` of `gzip` or none, and a body of at most 32 MiB;
+  `Content-Encoding` of `gzip` or none, and a body of at most 32 MiB as
+  sent; a gzip body may inflate to at most 256 MiB, which the lead counts
+  as the body streams through (decompressing it, holding none of it), so
+  the bound does not depend on InfluxDB;
+- reads the body with a 15 s limit for each read and 120 s for the whole
+  body, so a node that stalls mid-body cannot hold one of the four write
+  slots;
 - checks all of that **before reading the body**, then streams the body,
   byte for byte (gzip included), with the node's `Authorization` header, to
   its InfluxDB's `/api/v2/write`, under a query it builds itself from the
-  registry's ids;
+  registry's ids, and gives InfluxDB 30 s to take it and answer (the
+  lead's own management calls get 10 s);
 - passes InfluxDB's answer back as it came: status, body, `Content-Type`,
   `Retry-After` and `X-Platform-Error-Code`. InfluxDB's replication retries
   every failure except 204 forever (the Fleet spike: even 401 and 404), so
@@ -866,8 +879,8 @@ What the lead refuses itself is an `ErrorResponse` carrying the header
 | `revoked` | 403 | the node is revoked or left (or in conflict) | keeps the write queued (answers its InfluxDB 503, retry in 60 s), heartbeats at once; the revocation it learns there deletes the replication |
 | `unauthenticated` | 401 | no certificate, one not issued here, or expired | the same; the heartbeat says why (an expired certificate, a stop) |
 | `bad_request` | 400 | anything but this node's write call (another node's bucket, another org, a query key or encoding not listed, no `Content-Length`, a body shorter than it says) | keeps it queued (503, retry in 15 s: a cut transfer passes next time) and logs |
-| `too_large` | 413 | a body over 32 MiB | the same |
-| `unavailable` | 503, `Retry-After` | the lead has no store for this node yet (300 s), its InfluxDB does not answer (10 s), or four writes are already in flight (5 s) | passes it on: InfluxDB retries after `Retry-After` |
+| `too_large` | 413 | a body over 32 MiB, or a gzip body inflating past 256 MiB | the same |
+| `unavailable` | 503, `Retry-After` | the lead has no store for this node yet (300 s), its InfluxDB does not answer (10 s), the node's body stalled or took over 120 s (10 s), or four writes are already in flight (5 s) | passes it on: InfluxDB retries after `Retry-After` |
 
 A refusal of one kind for one node is logged once a minute at most: a
 revoked node's replication retries several times a second.

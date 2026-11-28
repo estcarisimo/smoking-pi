@@ -98,6 +98,10 @@ class FakeInflux:
                                "description": body["description"]}
             # 2.9: the token is in this answer, and nowhere else afterwards.
             return Answer(201, json.dumps({"id": aid, "token": token}).encode())
+        if method == "GET" and url.path == "/api/v2/authorizations":
+            items = [{"id": aid, "description": a["description"], "token": ""}
+                     for aid, a in self.auths.items()]
+            return Answer(200, json.dumps({"authorizations": items}).encode())
         if method == "DELETE" and url.path.startswith("/api/v2/authorizations/"):
             aid = url.path.rsplit("/", 1)[1]
             return Answer(204 if self.auths.pop(aid, None) else 404, b"")
