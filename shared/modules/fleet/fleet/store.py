@@ -52,7 +52,9 @@ log = logging.getLogger("fleet.store")
 STATES = ("off", "unconfigured", "unreachable", "ready")
 
 DEFAULT_INFLUX_URL = "http://influxdb:8086"
-DEFAULT_RETENTION_DAYS = 365
+#: 0: nothing on the lead expires unless its operator sets a number of days
+#: (the maintainer's decision, 2026-11-29: "I do not want to lose my data").
+DEFAULT_RETENTION_DAYS = 0
 DEFAULT_QUEUE_MB = 256
 DEFAULT_SEED_DAYS = 30
 

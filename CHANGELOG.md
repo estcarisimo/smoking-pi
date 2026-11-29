@@ -156,8 +156,11 @@ version gets a matching GitHub release and git tag.
   - **revoke and leave** refuse the node's writes at once and delete its
     token; **its data stays** until `smoking-pi fleet delete-data NODE`,
     which asks for the node's name first (`--yes` for scripts) and refuses
-    an active node. Retention is the lead's: `FLEET_STORE_RETENTION_DAYS`
-    (365; 0 keeps everything), applied to every node bucket at restart;
+    an active node. Retention is the lead's: `FLEET_STORE_RETENTION_DAYS`,
+    **by default `0`: the lead keeps every node's data forever** (the
+    maintainer's decision: no one's history is lost by a default); a number
+    of days is applied to every node bucket at restart, and lowering it
+    deletes the older data on the lead, never on a node;
   - **`smoking-pi fleet label NODE --name … --site …`** sets the names the
     lead shows, which win over what the node proposes (`--reset` hands them
     back); `fleet token --name/--site` set the same labels up front;

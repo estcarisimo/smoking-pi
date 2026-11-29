@@ -52,6 +52,8 @@ class FakeInflux:
         self.connections: list["FakeConn"] = []
         # Line protocol written per bucket name, and the Flux queries asked.
         self.lines: dict[str, list[str]] = {}
+        # PATCH /api/v2/buckets bodies, in order.
+        self.patches: list[dict] = []
         self.queries: list[str] = []
         # (fake, flux) -> Answer, for a query; None answers no rows.
         self.query_answer = None
@@ -85,8 +87,9 @@ class FakeInflux:
             found = self.bucket_named(q.get("name", ""))
             items = [] if found is None else [{
                 "id": found[0], "name": found[1]["name"], "orgID": ORG_ID,
-                "retentionRules": ([{"type": "expire", "everySeconds": found[1]["retention"]}]
-                                   if found[1]["retention"] else [])}]
+                # 2.9 lists an infinite bucket with an expire rule of 0 s.
+                "retentionRules": [{"type": "expire", "everySeconds": found[1]["retention"],
+                                    "shardGroupDurationSeconds": 604800}]}]
             return Answer(200, json.dumps({"buckets": _go(items)}).encode())
         if method == "POST" and url.path == "/api/v2/buckets":
             if self.before_bucket_create:
@@ -103,8 +106,13 @@ class FakeInflux:
             bid = url.path.rsplit("/", 1)[1]
             if bid not in self.buckets:
                 return Answer(404, b"{}")
+            # An empty or absent list is "no change" here (the reading the
+            # lead must not rely on): only an explicit rule changes it, and
+            # everySeconds 0 is infinite, as InfluxDB's API defines it.
             rules = body.get("retentionRules") or []
-            self.buckets[bid]["retention"] = rules[0]["everySeconds"] if rules else 0
+            if rules:
+                self.buckets[bid]["retention"] = rules[0]["everySeconds"]
+            self.patches.append(body)
             return Answer(200, b"{}")
         if method == "DELETE" and url.path.startswith("/api/v2/buckets/"):
             bid = url.path.rsplit("/", 1)[1]

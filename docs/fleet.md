@@ -642,7 +642,7 @@ step; amd64, so take them as orders of magnitude for a Pi):
 
 | What | Per node | Notes |
 | --- | --- | --- |
-| Lead disk | about 5 MiB a day, 1.7 GiB a year | an upper bound: the spike's values were random, real latency series compress better. 10 nodes for a year with the default retention: about 17 GiB. |
+| Lead disk | about 5 MiB a day: **1.7 GiB more every year** | growth, not a ceiling: by default the lead keeps everything, so the store grows for as long as nodes send (10 nodes: about 17 GiB a year). An upper bound on the rate: the spike's values were random, real latency series compress better. A small disk: set a limit ([Keeping and deleting data](#keeping-and-deleting-data)). |
 | Node uplink | about 50 MiB a day up, 10 MiB down | almost all of it per-request HTTP overhead; the exporters writing once per cycle instead of once per target cuts it several times. Counted in the node's measurement budget. |
 | History copy | 30 days: about 0.15–0.2 GiB, under an hour | once, when the node first replicates (and the gap after it rejoins). |
 | Node queue | up to `FLEET_STORE_QUEUE_MB` (256 MiB) on the node's disk | while the lead is unreachable: about two weeks at today's write rate. When it is full the node drops the **newest** points, and only its log says so. |
@@ -706,11 +706,33 @@ node even joins. The bucket name never changes: it is the node id.
 
 ### Keeping and deleting data
 
-- **Retention** is the lead's: `FLEET_STORE_RETENTION_DAYS` (365 by
-  default; 0 keeps everything). Change it with
-  `smoking-pi config set FLEET_STORE_RETENTION_DAYS 730`; it applies to
-  every node bucket when the lead restarts, which the command does. A node
-  deleting its own data does not delete the lead's copy.
+- **Nothing on the lead expires by default.** `FLEET_STORE_RETENTION_DAYS`
+  is `0`, which keeps every node's data, and the node directory, forever.
+  Data leaves the lead only when you delete it (`fleet delete-data`, below)
+  or when you set a number of days. The cost is disk: about 1.7 GiB more
+  per node every year ([What it costs](#what-it-costs)); `df -h` on the lead
+  tells you how long yours lasts.
+- **A limit, for a small disk**:
+
+  ```bash
+  smoking-pi config set FLEET_STORE_RETENTION_DAYS 730
+  ```
+
+  The command restarts the lead, which applies it to every node bucket and
+  to the `fleet` directory bucket. From then on, data older than that many
+  days is deleted from the lead, continuously.
+
+!!! danger "Lowering the retention deletes data on the lead"
+    This setting is the one way Fleet loses data by itself. When the lead
+    restarts with a number of days (or fewer days than before), InfluxDB
+    deletes, **on the lead**, every point of every node bucket older than
+    that, and it cannot be undone. **Nothing is deleted on any node**: each
+    node keeps its own full history, and a history copy can bring a gap
+    back to the lead only for as far back as the node still has it. Going
+    back to `0` keeps everything from then on; it does not bring back what
+    was already deleted.
+
+- A node deleting its own data does not delete the lead's copy.
 - **Revoking a node** (`smoking-pi fleet revoke NODE`) refuses its writes
   at once (by its certificate) and deletes its write token. **Its data
   stays.** (A token the lead created just before a crash, and never
@@ -961,9 +983,10 @@ node whose data was deleted (`fleet delete-data`) leaves the pickers; it
 stays listed in **Fleet – Nodes** (revoked and left nodes stay in the
 registry), with Data `-`.
 
-The `fleet` bucket keeps the lead's retention (`FLEET_STORE_RETENTION_DAYS`,
-365 days by default), so the directory is also a history: when a node went
-silent, when its queue filled. `fleet delete-data` never touches it.
+The `fleet` bucket follows the lead's retention (`FLEET_STORE_RETENTION_DAYS`:
+by default it keeps everything), so the directory is also a history: when a
+node went silent, when its queue filled. It is small (a few points per node
+per minute). `fleet delete-data` never touches it.
 
 **Cost**, by design: the views read the `fleet` bucket, a few points per
 node per minute, never every node's bucket at once; the lead's queries into
@@ -1600,7 +1623,7 @@ explains each.
 | `FLEET_LEAD_URLS` | empty | The leads' https base URLs, comma-separated, in order. On a node, `fleet join` writes it and `fleet leave` clears it; once joined, the agent follows the list the lead gives and tries these after it. On the lead: where nodes reach it (`fleet init --url`; `fleet leave` keeps it there); its certificate names these hosts. |
 | `FLEET_LEAD_MODE` | `node` | On the lead: `node` (it measures too) or `dedicated`. |
 | `FLEET_LEAD_PORT` | `8443` | On the lead: the host port nodes connect to. |
-| `FLEET_STORE_RETENTION_DAYS` | `365` | On the lead: days a node's data is kept in its bucket; `0` keeps it forever. Applied to every node bucket, and to the node directory (`fleet` bucket), when the lead restarts. |
+| `FLEET_STORE_RETENTION_DAYS` | `0` | On the lead: days a node's data is kept in its bucket; `0` (the default) keeps it forever. Applied to every node bucket, and to the node directory (`fleet` bucket), when the lead restarts: **lowering it deletes the older data on the lead** (never on a node) ([Keeping and deleting data](#keeping-and-deleting-data)). |
 | `FLEET_STORE_QUEUE_MB` | `256` | On the lead: the replication queue, in MiB, each node is told to keep for the lead while it is unreachable. |
 | `FLEET_STORE_SEED_DAYS` | `30` | On the lead: days of history a node copies when it first replicates; `0` copies none. |
 | `FLEET_SEED_KIBPS` | `64` | On a node: the most bandwidth the history copy may use, in KiB/s; the lower of this and the lead's request wins. |

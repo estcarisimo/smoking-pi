@@ -367,7 +367,22 @@ def test_retention_follows_the_store(lead):
     d = make_directory(service, fake, clock)
     d.tick()
     bucket = next(b for b in fake.buckets.values() if b["name"] == BUCKET)
-    assert bucket["retention"] == service.store.cfg.retention_seconds
+    assert service.store.cfg.retention_seconds == 0  # the default: keep forever
+    assert bucket["retention"] == 0
+
+
+def test_the_directory_bucket_follows_a_change_both_ways(lead):
+    clock, paths, service, fake = lead
+    attach_store(service, fake, env={"FLEET_STORE_RETENTION_DAYS": "90"}, clock=clock)
+    service.store.check(force=True)
+    make_directory(service, fake, clock).tick()
+    bucket = next(b for b in fake.buckets.values() if b["name"] == BUCKET)
+    assert bucket["retention"] == 90 * 86400
+    attach_store(service, fake, env={"FLEET_STORE_RETENTION_DAYS": "0"}, clock=clock)
+    service.store.check(force=True)
+    make_directory(service, fake, clock).tick()
+    assert bucket["retention"] == 0
+    assert fake.patches[-1] == {"retentionRules": [{"type": "expire", "everySeconds": 0}]}
 
 
 def test_influx_away_is_logged_and_retried(lead, caplog):

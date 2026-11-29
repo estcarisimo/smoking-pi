@@ -193,8 +193,17 @@ def _retention(rules: Any) -> int:
 
 
 def _rules(retention_seconds: int) -> list[dict]:
+    """A new bucket's rules: none is InfluxDB's infinite retention."""
     return ([{"type": "expire", "everySeconds": retention_seconds}]
             if retention_seconds > 0 else [])
+
+
+def _update_rules(retention_seconds: int) -> list[dict]:
+    """An existing bucket's rules. Infinite is said explicitly
+    (``everySeconds: 0``, which InfluxDB's API defines as infinite): an
+    empty list may be read as "no change" by a PATCH, which would leave an
+    old expiry in place."""
+    return [{"type": "expire", "everySeconds": max(retention_seconds, 0)}]
 
 
 class Influx:
@@ -253,7 +262,7 @@ class Influx:
 
     def set_retention(self, bucket_id: str, retention_seconds: int) -> None:
         self._call("PATCH", f"/api/v2/buckets/{bucket_id}",
-                   {"retentionRules": _rules(retention_seconds)}, (200,))
+                   {"retentionRules": _update_rules(retention_seconds)}, (200,))
 
     def delete_bucket(self, bucket_id: str) -> bool:
         """True when deleted now, False when it was already gone."""
