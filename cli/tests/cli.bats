@@ -82,8 +82,10 @@ case "$*" in
     *"run --rm --no-deps -T fleet-agent python -m fleet."*)
         cat >> "$DOCKER_LOG.fleet-stdin"
         # Ctrl-C as a terminal sends it: to the whole foreground group.
+        # Through python3, not the shell's kill: this stub runs under /bin/sh,
+        # dash on Ubuntu, whose kill takes no "--" before a negative pid.
         if [ -n "${STUB_FLEET_INT:-}" ]; then
-            kill -INT -- "-$(ps -o pgid= -p $$ | tr -d ' ')"; sleep 1
+            python3 -c 'import os, signal; os.killpg(os.getpgid(0), signal.SIGINT)'; sleep 1
         fi
         printf '%s\n' "${STUB_FLEET_RESULT:-}"
         exit "${STUB_FLEET_RC:-0}" ;;
