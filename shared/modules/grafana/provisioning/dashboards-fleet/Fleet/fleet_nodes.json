@@ -66,7 +66,7 @@
     {
       "type": "stat",
       "title": "Nodes",
-      "description": "How many nodes are in each state, from the newest directory row. silent: active, but no heartbeat for 5 minutes.",
+      "description": "How many nodes are in each state, from the newest directory row; every row of the table is counted, the lead's own under \"this lead\" (or active, once its agent joined). silent: active, but no heartbeat for 5 minutes.",
       "datasource": {
         "type": "influxdb",
         "uid": "influxdb"
@@ -93,7 +93,6 @@
       },
       "fieldConfig": {
         "defaults": {
-          "displayName": "${__field.labels.state}",
           "color": {
             "mode": "fixed",
             "fixedColor": "text"
@@ -108,7 +107,7 @@
             "type": "influxdb",
             "uid": "influxdb"
           },
-          "query": "from(bucket: \"fleet\") |> range(start: -5m)\n  |> filter(fn: (r) => r._measurement == \"fleet_node\" and r._field == \"state\")\n  |> last()\n  |> group()\n  |> map(fn: (r) => ({state: if r._value == \"not_joined\" then \"this lead\" else r._value, n: 1}))\n  |> group(columns: [\"state\"])\n  |> sum(column: \"n\")\n  |> rename(columns: {n: \"_value\"})"
+          "query": "from(bucket: \"fleet\") |> range(start: -5m)\n  |> filter(fn: (r) => r._measurement == \"fleet_node\" and r._field == \"state\")\n  |> last()\n  |> group()\n  |> map(fn: (r) => ({row: \"nodes\", state: if r._value == \"not_joined\" then \"this lead\" else r._value, n: 1}))\n  |> group(columns: [\"state\"])\n  |> sum(column: \"n\")\n  |> group()\n  |> pivot(rowKey: [\"row\"], columnKey: [\"state\"], valueColumn: \"n\")\n  |> drop(columns: [\"row\"])"
         }
       ],
       "id": 2
@@ -251,6 +250,10 @@
               "options": "Views"
             },
             "properties": [
+              {
+                "id": "custom.width",
+                "value": 110
+              },
               {
                 "id": "links",
                 "value": [

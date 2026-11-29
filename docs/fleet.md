@@ -861,10 +861,19 @@ One row per node, by name; the lead's own row, when it measures, says
 | **Median latency**, **Loss** | the node's headline quality over the selected range (below); *no recent data* until its first summary in the range |
 | **Views** | **Overview**: that node's Overview or Target detail on this lead (pick either from the link). Empty for a node whose data is not here (deleted, or never sent) |
 
-Above the table, **Nodes** counts them by state, and **Directory written**
-says how long ago the lead last wrote its node directory (every minute):
-older than a few minutes means the `fleet-lead` service is not running, or
-the lead's InfluxDB refused the write (`smoking-pi logs fleet-lead`).
+Above the table, **Nodes** counts every row by state (the lead's own as
+**this lead**), and **Directory written** says how long ago the lead last
+wrote its node directory (every minute): older than a few minutes means the
+`fleet-lead` service is not running, or the lead's InfluxDB refused the
+write. On the lead, `smoking-pi fleet status` says the same in its
+`directory:` line, and when one of the lead's queries into a node bucket
+fails, which one, for how many nodes, and the error id to look up in
+`smoking-pi logs fleet-lead` (logged once when it starts failing and once
+when it works again):
+
+```text
+  directory:  targets failing for 2 node(s): the Fleet views lack it (error id 3f9a1c2e7b4d; smoking-pi logs fleet-lead)
+```
 
 Below it, **Median latency per node** and **Loss per node** draw each node's
 5-minute summary on one axis: a jump on one node is that node's network, on
@@ -900,7 +909,8 @@ What it looks like:
 One destination seen from every node that measures it: pick a **Layer**
 (ICMP, TCP handshake, HTTP, DNS) and a **Target**, and see its latency and
 its loss with one line per node, on the same axes, named by the node's name.
-**Who measures `<target>`** lists those nodes, their site, state and **probe
+**Who measures `<target>`** lists those nodes, their site, state (the lead's
+own as **this lead**) and **probe
 step** ("not reported" when the node's exporter did not record it).
 
 - The **Target** picker offers every target some node measured in the last
@@ -910,7 +920,9 @@ step** ("not reported" when the node's exporter did not record it).
   A target only one node has is one line: there is nothing to compare it
   with, and the table says who.
 - It draws **up to 8 nodes** at once, the first eight by name; pick fewer
-  under **Nodes** to choose which. It is designed for fleets of a handful to
+  under **Nodes** to choose which. Each node's line has its own style
+  (solid, dashed, dotted, then the same with points), so two nodes with
+  nearly the same values do not hide each other. It is designed for fleets of a handful to
   a few dozen nodes and a few hundred targets each.
 - **Different probe steps**: each node probes at its own step (the table
   says which, e.g. 300 s and 60 s). Every line is reduced to the same

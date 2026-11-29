@@ -296,7 +296,7 @@ def nodes_table() -> dict:
                 # Only a node whose data is here has views: the others' cell is
                 # empty, so there is nothing to click (an empty var-node would
                 # open the Overview on no bucket).
-                _override("Views", ("links", [
+                _override("Views", ("custom.width", 110), ("links", [
                     {"title": "Overview of ${__data.fields.Name}",
                      "url": "/d/fleet-node-overview-v1?var-node=${__data.fields.Bucket}"
                             "&${__url_time_range}"},
@@ -404,15 +404,19 @@ DIRECTORY_AGE = (
     ' _field: "directory"}))\n'
     '  |> keep(columns: ["_value", "_field"])')
 
+# One row, one column per state ("this lead" for a measuring lead whose agent
+# never joined): one frame, so the stat shows every state the table has.
 STATE_COUNTS = (
     f'from(bucket: "{DIRECTORY}") |> range(start: -5m)\n'
     '  |> filter(fn: (r) => r._measurement == "fleet_node" and r._field == "state")\n'
     '  |> last()\n'
     '  |> group()\n'
-    '  |> map(fn: (r) => ({state: if r._value == "not_joined" then "this lead" else r._value, n: 1}))\n'
+    '  |> map(fn: (r) => ({row: "nodes", state: if r._value == "not_joined" then "this lead" else r._value, n: 1}))\n'
     '  |> group(columns: ["state"])\n'
     '  |> sum(column: "n")\n'
-    '  |> rename(columns: {n: "_value"})')
+    '  |> group()\n'
+    '  |> pivot(rowKey: ["row"], columnKey: ["state"], valueColumn: "n")\n'
+    '  |> drop(columns: ["row"])')
 
 
 def nodes_dashboard() -> dict:
@@ -423,9 +427,11 @@ def nodes_dashboard() -> dict:
              "Overview, or [compare one destination across nodes](/d/fleet-compare-v1). "
              "Each node's own Grafana is unchanged and keeps its full history.",
              {"h": 4, "w": 12, "x": 0, "y": 0}),
-        stat("Nodes", "How many nodes are in each state, from the newest directory row. "
-             "silent: active, but no heartbeat for 5 minutes.", STATE_COUNTS,
-             {"h": 4, "w": 8, "x": 12, "y": 0}, displayName="${__field.labels.state}",
+        stat("Nodes", "How many nodes are in each state, from the newest directory row; "
+             "every row of the table is counted, the lead's own under \"this lead\" "
+             "(or active, once its agent joined). silent: active, but no heartbeat for "
+             "5 minutes.", STATE_COUNTS,
+             {"h": 4, "w": 8, "x": 12, "y": 0},
              color={"mode": "fixed", "fixedColor": "text"}),
         stat("Directory written", "Seconds since the lead last wrote its node directory "
              "(every minute). Older than a few minutes: the fleet-lead service is not "
@@ -574,7 +580,8 @@ WHO_MEASURES = (
     '  |> group()\n'
     '  |> join.left(right: names, on: (l, r) => l.node_id == r.node_id,\n'
     '      as: (l, r) => ({Node: if exists r.name then r.name else l.node_id,'
-    ' Site: if exists r.site then r.site else "", State: if exists r.state then r.state else "",'
+    ' Site: if exists r.site then r.site else "",'
+    ' State: if not exists r.state then "" else if r.state == "not_joined" then "this lead" else r.state,'
     ' Step: if exists l.step then l.step else -1, Category: l.category}))\n'
     '  |> sort(columns: ["Node"])')
 
@@ -584,6 +591,26 @@ CATEGORY_QUERY = (
     '  |> group()\n'
     '  |> distinct(column: "category")\n'
     '  |> sort()')
+
+
+#: Each slot's line style, so two nodes with near-identical values stay
+#: apart: solid, dashed, dotted, then the same with points.
+_SLOT_STYLES = [
+    {"fill": "solid"}, {"fill": "dash", "dash": [10, 10]}, {"fill": "dot", "dash": [0, 10]},
+]
+
+
+def _slot_overrides() -> list[dict]:
+    out = []
+    for i in range(1, SLOTS + 1):
+        props = [{"id": "custom.lineStyle", "value": _SLOT_STYLES[(i - 1) % 3]},
+                 {"id": "custom.lineWidth", "value": 2 if (i - 1) % 3 == 0 else 1}]
+        if i > 3:
+            props.append({"id": "custom.showPoints", "value": "always"})
+            props.append({"id": "custom.pointSize", "value": 3 + (i - 4) // 3})
+        out.append({"matcher": {"id": "byFrameRefID", "options": chr(ord("A") + i - 1)},
+                    "properties": props})
+    return out
 
 
 def compare_dashboard() -> dict:
@@ -619,6 +646,8 @@ def compare_dashboard() -> dict:
                 "indexByName": {"Node": 0, "Site": 1, "State": 2, "Step": 3, "Category": 4},
                 "renameByName": {"Step": "Probe step"}}}],
             "fieldConfig": {"defaults": {"custom": {"align": "auto"}}, "overrides": [
+                _override("State", ("custom.cellOptions", {"type": "color-text"}),
+                          ("mappings", STATE_COLORS)),
                 _override("Probe step", ("unit", "s"),
                           ("mappings", [{"type": "value", "options": {
                               "-1": {"text": "not reported", "color": "text"}}}]))]},
@@ -643,6 +672,8 @@ def compare_dashboard() -> dict:
     ]
     for i, panel in enumerate(panels, start=1):
         panel["id"] = i
+    for panel in panels[1:3]:
+        panel["fieldConfig"]["overrides"] = _slot_overrides()
     variables = [
         {"type": "custom", "name": "layer", "label": "Layer",
          "query": ", ".join(f"{t} : {m}" for t, m in LAYERS),

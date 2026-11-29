@@ -712,7 +712,8 @@ def test_status_shows_the_store(lead_store):
                       store=service.store)
     facts = status.read(paths.root)["lead"]["store"]
     assert facts == {"state": "ready", "detail": "InfluxDB answers", "retention_days": 0,
-                     "queue_mb": 256, "seed_days": 30, "url": LEAD_URL + "/fleet/store"}
+                     "queue_mb": 256, "seed_days": 30, "url": LEAD_URL + "/fleet/store",
+                     "directory": None}
 
 
 # -- review fixes: stalls, inflation, timeouts, untracked tokens, delete race ---------

@@ -56,6 +56,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .influx import Influx, InfluxError, InfluxUnreachable, http_sender
+from .protocol import new_error_id
 
 log = logging.getLogger("fleet.directory")
 
@@ -97,10 +98,17 @@ _BUCKET_RE = re.compile(r"node-[0-9a-f-]{36}|[A-Za-z0-9_.-]{1,64}", re.ASCII)
 
 # The node buckets' queries. ``{bucket}`` is a bucket name this lead made
 # (node-<uuid>) or its own INFLUX_BUCKET, checked against _BUCKET_RE.
+#
+# Types: Flux refuses to merge tables whose _value types differ ("schema
+# collision": staging, 2026-11-29, a ``step`` int beside a ``median``
+# float). Every query below that ungroups (``group()``) fields of more than
+# one type first makes them one type (``toFloat()``), or drops ``_value``
+# before it.
 QUALITY_FLUX = """from(bucket: "{bucket}")
   |> range(start: -""" + QUALITY_WINDOW + """)
   |> filter(fn: (r) => r._measurement == "latency" and (r._field == "median" or r._field == "loss") and r.category != "dns_wizard")
   |> last()
+  |> toFloat()
   |> group()
   |> keep(columns: ["_time", "_field", "_value", "target", "category"])"""
 
@@ -108,9 +116,9 @@ FRESHNESS_FLUX = """from(bucket: "{bucket}")
   |> range(start: -{days}d)
   |> filter(fn: (r) => r._measurement == "latency" and r._field == "median")
   |> last()
+  |> keep(columns: ["_time"])
   |> group()
-  |> max(column: "_time")
-  |> keep(columns: ["_time"])"""
+  |> max(column: "_time")"""
 
 # Keyed on the median (always written); the probe's step rides along when
 # the exporter knew it (rrd2influx writes ``step`` only then).
@@ -118,6 +126,7 @@ TARGETS_FLUX = """from(bucket: "{bucket}")
   |> range(start: -2h)
   |> filter(fn: (r) => (r._measurement == "latency" or r._measurement == "tcp_latency" or r._measurement == "http_latency" or r._measurement == "dns_latency") and (r._field == "median" or r._field == "step"))
   |> last()
+  |> toFloat()
   |> group()
   |> keep(columns: ["_measurement", "_field", "_value", "target", "category"])"""
 
@@ -386,11 +395,48 @@ class Directory:
     _targets_due: dict[str, float] = field(default_factory=dict)
     _seed_state: dict[str, str | None] = field(default_factory=dict)
     _freshness: dict[str, tuple[int | None, float]] = field(default_factory=dict)
+    #: (round, node id or "-") -> the error id logged when it began failing.
+    _failing: dict[tuple[str, str], str] = field(default_factory=dict)
+    _written_at: float | None = None
 
     def __post_init__(self):
         if self.influx is None and self.store.configured:
             self.influx = Influx(http_sender(self.store.cfg.url, self.store.cfg.token,
                                              max_bytes=QUERY_MAX_BYTES))
+
+    # -- failures: logged once when they start and once when they end ----------
+
+    def _failed(self, round_: str, node_id: str, status: int) -> None:
+        key = (round_, node_id)
+        if key in self._failing:
+            return
+        error_id = new_error_id()
+        self._failing[key] = error_id
+        log.warning("node directory: the %s %s failed (InfluxDB answered %s); error id %s; "
+                    "logged once until it works again", round_,
+                    "write" if node_id == "-" else f"query for node {node_id}",
+                    status, error_id)
+        self._publish()
+
+    def _worked(self, round_: str, node_id: str) -> None:
+        error_id = self._failing.pop((round_, node_id), None)
+        if error_id is not None:
+            log.info("node directory: the %s %s works again (error id %s)", round_,
+                     "write" if node_id == "-" else f"query for node {node_id}", error_id)
+            self._publish()
+
+    def facts(self) -> dict:
+        """What `fleet status` shows about the directory (lead.store.directory)."""
+        failing = sorted({r for r, _n in self._failing})
+        return {"state": "failing" if failing else ("ok" if self._written_at else "starting"),
+                "failing": failing,
+                "nodes_failing": len({n for _r, n in self._failing if n != "-"}),
+                "error_ids": sorted(set(self._failing.values())),
+                "written_at": int(self._written_at) if self._written_at else None}
+
+    def _publish(self) -> None:
+        # Read by the status thread through the store (Store.facts).
+        self.store.directory_facts = self.facts()
 
     def ensure_bucket(self, org_id: str) -> None:
         """The ``fleet`` bucket, with the store's retention. Done at the
@@ -450,29 +496,37 @@ class Directory:
             self.influx.write_lines(org_id, BUCKET, lines)
             for schedule, node_id, due in done:
                 schedule[node_id] = due
+            self._written_at = now
+            self._worked("directory", "-")
         except InfluxError as err:
             # Looked up again next time (the bucket too); nothing above was
             # marked done, so the round is repeated in full.
             self._bucket_ready = False
-            log.warning("node directory not written (InfluxDB answered %s)", err.status)
+            self._failed("directory", "-", err.status)
+        self._publish()
         self._next_nodes = now + NODE_SECONDS
 
-    def _query(self, org_id: str, flux: str) -> list[dict[str, str]] | None:
+    def _query(self, org_id: str, flux: str, round_: str,
+               node_id: str) -> list[dict[str, str]] | None:
         """Rows, or None when InfluxDB refused this one query (a bucket
-        deleted meanwhile, say). An InfluxDB that does not answer ends the
-        round (InfluxUnreachable is raised on)."""
+        deleted meanwhile, a query it rejects): logged at WARNING with an
+        error id when it starts failing, and shown in `fleet status`. An
+        InfluxDB that does not answer ends the round (InfluxUnreachable is
+        raised on)."""
         try:
-            return self.influx.query(org_id, flux)
+            rows = self.influx.query(org_id, flux)
         except InfluxUnreachable:
             raise
         except InfluxError as err:
-            log.info("directory query failed (InfluxDB answered %s)", err.status)
+            self._failed(round_, node_id, err.status)
             return None
+        self._worked(round_, node_id)
+        return rows
 
     def _quality(self, org_id: str, node_id: str, bucket: str, stamp: int,
                  now: float) -> tuple[bool, list[str]]:
         """(whether the window had measurements, the lines to write)."""
-        rows = self._query(org_id, QUALITY_FLUX.format(bucket=bucket))
+        rows = self._query(org_id, QUALITY_FLUX.format(bucket=bucket), "quality", node_id)
         if rows is None:
             return False, []
         fields, newest = quality(rows)
@@ -497,7 +551,8 @@ class Directory:
         if at and now - at < FRESHNESS_RECHECK:
             return known
         rows = self._query(org_id, FRESHNESS_FLUX.format(bucket=bucket,
-                                                         days=FRESHNESS_LOOKBACK_DAYS))
+                                                         days=FRESHNESS_LOOKBACK_DAYS),
+                           "freshness", node_id)
         newest = None
         for row in rows or []:
             at_row = _rfc_epoch(row.get("_time"))
@@ -508,6 +563,6 @@ class Directory:
         return newest
 
     def _targets(self, org_id: str, node_id: str, bucket: str, stamp: int) -> list[str]:
-        rows = self._query(org_id, TARGETS_FLUX.format(bucket=bucket))
+        rows = self._query(org_id, TARGETS_FLUX.format(bucket=bucket), "targets", node_id)
         return [line for point in target_points(node_id, rows or [])
                 if (line := point.line(stamp))]

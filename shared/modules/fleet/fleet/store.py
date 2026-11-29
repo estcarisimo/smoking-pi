@@ -180,6 +180,8 @@ class Store:
         self._lock = threading.Lock()
         self._checked_at = 0.0
         self._reconciled_at: float | None = None
+        #: The node directory's facts, set by its thread (Directory._publish).
+        self.directory_facts: dict | None = None
         if cfg.backend != "influxdb":
             self.state, self.detail = "off", (
                 "this lead's time-series backend is ClickHouse; Fleet's data plane is "
@@ -257,7 +259,9 @@ class Store:
         return {"state": self.state, "detail": self.detail,
                 "retention_days": self.cfg.retention_days,
                 "queue_mb": self.cfg.queue_bytes >> 20, "seed_days": self.cfg.seed_days,
-                "url": self.url or None}
+                "url": self.url or None,
+                # The node directory's state (fleet/directory.py sets it).
+                "directory": self.directory_facts}
 
     # -- buckets and tokens --------------------------------------------------
 

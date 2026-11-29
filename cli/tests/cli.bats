@@ -5523,6 +5523,12 @@ assert d["lead"]["port"] == 9443 and d["lead"]["root_key_online"] is True, d
     export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {"active": 2}, "store": {"state": "ready", "retention_days": 365}}}'
     run "$CLI" fleet status
     [[ "$output" == *"store:      ready: each node in its own bucket node-<id>, kept 365 days"* ]]
+    [[ "$output" != *"directory:"* ]]
+    # The node directory, when it fails: which round, how many nodes, the error id.
+    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {"active": 2}, "store": {"state": "ready", "retention_days": 0, "directory": {"state": "failing", "failing": ["targets"], "nodes_failing": 2, "error_ids": ["abc123"]}}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"kept forever"* ]]
+    [[ "$output" == *"directory:  targets failing for 2 node(s): the Fleet views lack it (error id abc123; smoking-pi logs fleet-lead)"* ]]
     run bash -c "'$CLI' fleet status --json 2>/dev/null"
     echo "$output" | python3 -c 'import json,sys; assert json.load(sys.stdin)["lead"]["store"]["state"] == "ready"'
     export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {}, "store": {"state": "off", "retention_days": 365}}}'

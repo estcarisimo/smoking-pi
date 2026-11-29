@@ -299,7 +299,7 @@ def test_an_unreachable_influxdb_ends_the_round_and_nothing_is_marked_done(lead,
     with caplog.at_level(logging.WARNING, logger="fleet.directory"):
         d.tick()
     assert len(asked) == 1  # not one timeout per node
-    assert "node directory not written" in caplog.text
+    assert "the directory write failed (InfluxDB answered 0)" in caplog.text
     d.influx = Influx(fake.send)
     clock.advance(60)
     d.tick()
@@ -399,7 +399,7 @@ def test_influx_away_is_logged_and_retried(lead, caplog):
     d.influx = Influx(refuse_writes)
     with caplog.at_level(logging.WARNING, logger="fleet.directory"):
         d.tick()
-    assert "node directory not written" in caplog.text
+    assert "the directory write failed (InfluxDB answered 503)" in caplog.text
     assert "unavailable" not in caplog.text  # never what InfluxDB said
     d.influx = Influx(fake.send)
     clock.advance(60)
@@ -469,3 +469,59 @@ def test_the_directory_has_its_own_thread_and_survives_failing(lead, caplog):
     # The status is housekeeping's, which no longer runs the directory.
     import inspect
     assert "directory" not in inspect.signature(lead_mod.housekeeping).parameters
+
+
+def test_every_query_the_lead_runs_makes_one_type_before_it_ungroups():
+    """Flux refuses to merge tables whose _value types differ (staging,
+    2026-11-29: TARGETS_FLUX's int step beside its float median). No test
+    here can run Flux, so this reads each query the lead runs: a group()
+    must come after toFloat(), or after a keep() that drops _value."""
+    queries = {n: getattr(directory, n) for n in dir(directory) if n.endswith("_FLUX")}
+    assert set(queries) == {"QUALITY_FLUX", "FRESHNESS_FLUX", "TARGETS_FLUX"}
+    for name, flux in queries.items():
+        before = flux[:flux.index("|> group()")]
+        last_keep = before.rfind("keep(columns:")
+        drops_value = last_keep >= 0 and '"_value"' not in before[last_keep:]
+        assert "|> toFloat()" in before or drops_value, name
+
+
+def test_targets_without_a_step_are_listed_and_steps_parse_from_floats():
+    rows = parse_csv(flux_csv(["_measurement", "_field", "_value", "target", "category"], [
+        # toFloat() makes the step a float: 300.0 is still 300 s.
+        ["latency", "median", "0.012", "Google", "topsites"],
+        ["latency", "step", "300", "Google", "topsites"],
+        ["latency", "median", "0.020", "NoStep", "topsites"]]))
+    out = {p.tags["target"]: p.fields for p in directory.target_points("n", rows)}
+    assert out == {"Google": {"measured": True, "step": 300},
+                   "NoStep": {"measured": True}}
+
+
+def test_a_failing_query_is_warned_once_with_an_error_id_and_shown_in_status(lead, caplog):
+    clock, paths, service, fake = lead
+    join_node(service, paths, NODE)
+
+    def refuse_targets(f, flux):
+        if "-2h" in flux:
+            return Answer(400, b'{"code":"invalid","message":"schema collision"}')
+        return Answer(200, b"\r\n")
+
+    fake.query_answer = refuse_targets
+    d = make_directory(service, fake, clock)
+    with caplog.at_level(logging.INFO, logger="fleet.directory"):
+        d.tick()
+        clock.advance(300)
+        d.tick()
+    warned = [r for r in caplog.records if "targets query for node" in r.getMessage()]
+    assert len(warned) == 1 and warned[0].levelno == logging.WARNING
+    assert NODE in warned[0].getMessage() and "error id" in warned[0].getMessage()
+    assert "schema collision" not in caplog.text  # never what InfluxDB said
+    facts = service.store.facts()["directory"]
+    assert facts["state"] == "failing" and facts["failing"] == ["targets"]
+    assert facts["nodes_failing"] == 1 and len(facts["error_ids"]) == 1
+    fake.query_answer = None
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="fleet.directory"):
+        clock.advance(300)
+        d.tick()
+    assert "works again" in caplog.text
+    assert service.store.facts()["directory"]["state"] == "ok"

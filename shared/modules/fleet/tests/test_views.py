@@ -298,3 +298,18 @@ def test_the_lead_row_says_this_lead_and_only_nodes_with_data_have_views():
     overrides = {o["matcher"]["options"]: o for o in table["fieldConfig"]["overrides"]}
     assert "links" not in json.dumps(overrides.get("Name", {}))
     assert 'Views: if l.bucket != \\"\\" then \\"Overview\\" else \\"\\"' in text
+
+
+def test_compare_names_the_lead_and_keeps_near_identical_lines_apart():
+    compare = _dashboards()["fleet_compare.json"]
+    who = next(p for p in compare["panels"] if p["title"].startswith("Who measures"))
+    assert 'r.state == \"not_joined\" then \"this lead\"' in who["targets"][0]["query"]
+    latency = compare["panels"][1]
+    styles = [json.dumps(o["properties"]) for o in latency["fieldConfig"]["overrides"]]
+    assert len(styles) == len(set(styles)) == len(latency["targets"])
+
+
+def test_the_nodes_stat_counts_every_row_in_one_frame():
+    stat = next(p for p in _dashboards()["fleet_nodes.json"]["panels"] if p["title"] == "Nodes")
+    query = stat["targets"][0]["query"]
+    assert 'then "this lead"' in query and 'pivot(rowKey: ["row"], columnKey: ["state"]' in query

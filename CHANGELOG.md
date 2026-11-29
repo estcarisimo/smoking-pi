@@ -252,7 +252,8 @@ version gets a matching GitHub release and git tag.
     with nothing yet is asked again within minutes, and again when its
     history copy finishes. It runs on its own thread (a slow InfluxDB never
     delays the lead's status) and creates the `fleet` bucket as the lead
-    starts. The views read this small bucket, never every node's at once.
+    starts; a query that fails is logged once, with an error id, and shown
+    in `smoking-pi fleet status` (`directory:`). The views read this small bucket, never every node's at once.
     No plugin, no new datasource, no new port;
   - **Fleet – Nodes** (one row per node: state, last heartbeat, version,
     data, queue, freshness, latency and loss over the range; charts per
