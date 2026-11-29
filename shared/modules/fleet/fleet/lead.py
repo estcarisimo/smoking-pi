@@ -29,6 +29,7 @@ import time
 
 from . import pki, protocol, runner, settings, statefile, status
 from . import store as store_mod
+from .directory import Directory
 from .layout import LeadPaths, lead_paths
 from .protocol import valid_uuid
 from .registry import (REGISTRY_PROBLEMS, Registry, RegistryError, RegistryMissing,
@@ -165,7 +166,8 @@ def housekeeping(report: dict, paths: LeadPaths, ca: pki.CA, lead_id: str,
     store's chores (asking InfluxDB again when it was away, deleting the
     write tokens of revoked or departed nodes and, hourly, any token a
     crash left untracked, the node buckets' retention once InfluxDB
-    answers). Never raises: a failed round is logged by type
+    answers). The node directory has its own thread (directory_loop), so
+    a slow InfluxDB never delays the status file. Never raises: a failed round is logged by type
     and retried."""
     report = dict(report, started=time.time(), protocol=protocol.PROTOCOL_MAX)
     last_cert_check = time.monotonic()
@@ -192,6 +194,25 @@ def housekeeping(report: dict, paths: LeadPaths, ca: pki.CA, lead_id: str,
                          paths.root)
         except Exception as err:  # keep serving; the healthcheck will tell
             log.warning("housekeeping failed (%s)", type(err).__name__)
+        if stop.wait(tick):
+            return
+
+
+#: How often the directory thread looks whether something is due.
+DIRECTORY_TICK_SECONDS = 5
+
+
+def directory_loop(directory: Directory, store: store_mod.Store, stop: threading.Event,
+                   tick: float = DIRECTORY_TICK_SECONDS) -> None:
+    """The node directory the lead's Grafana reads (fleet/directory.py),
+    on its own thread: its first round runs as the lead starts (creating
+    the ``fleet`` bucket), then whatever is due. Never raises."""
+    while True:
+        try:
+            if store.configured and store.check() == "ready":
+                directory.tick()
+        except Exception as err:  # the directory must never stop the lead
+            log.warning("node directory failed (%s)", type(err).__name__)
         if stop.wait(tick):
             return
 
@@ -236,11 +257,17 @@ def main() -> int:
     service, ca, registry, fleet, hosts = build(cfg, paths)
     log.info("%s (lead list epoch %d)", line, service.endpoints.epoch)
 
+    from .admin import node_views
+
     def worker_started(_worker) -> None:
+        store = service.store
+        directory = Directory(store, views=lambda: node_views(registry, cfg, store))
         threading.Thread(target=housekeeping, name="fleet-housekeeping", daemon=True,
                          args=(report, paths, ca, fleet.lead_id, hosts, registry,
                                threading.Event()),
-                         kwargs={"store": service.store}).start()
+                         kwargs={"store": store}).start()
+        threading.Thread(target=directory_loop, name="fleet-directory", daemon=True,
+                         args=(directory, store, threading.Event())).start()
 
     server.serve(service, paths, worker_started)
     return 0

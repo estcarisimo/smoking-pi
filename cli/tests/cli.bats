@@ -22,6 +22,7 @@ setup() {
     # scripts it calls, and CITATION.cff for `version`.
     mkdir -p "$STUB_HOME/editions/pro" "$STUB_HOME/editions/basic" "$STUB_HOME/shared/modules/doctor"
     cp "$REPO/editions/pro/docker-compose.yml" "$REPO/editions/pro/docker-compose.clickhouse.yml" \
+       "$REPO/editions/pro/docker-compose.fleet-lead.yml" \
        "$REPO/editions/pro/docker-compose.packaged.yml" "$STUB_HOME/editions/pro/"
     printf '#!/bin/sh\necho SETUP "$@" >> "%s"\necho SETUP_INSTALL=$SMOKING_PI_INSTALL >> "%s"\nprintf "COMPOSE_PROFILES=%%s\\n" "${2:-influxdb}" > "$SMOKING_PI_ENV_FILE"\n' "$DOCKER_LOG" "$DOCKER_LOG" > "$STUB_HOME/editions/pro/setup.sh"
     mkdir -p "$STUB_HOME/shared/scripts"
@@ -200,6 +201,29 @@ fail_docker_on() {
     [ "$status" -eq 0 ]
     run compose_calls
     [[ "$output" == *"-f docker-compose.yml -f docker-compose.clickhouse.yml -f docker-compose.packaged.yml up -d"* ]]
+}
+
+@test "only the fleet-lead profile adds the Fleet views overlay, before packaged mode's override" {
+    # A node (fleet) and a standalone install: no overlay, Grafana untouched.
+    printf 'COMPOSE_PROFILES=influxdb,fleet\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" up
+    [ "$status" -eq 0 ]
+    run compose_calls
+    [[ "$output" != *"fleet-lead.yml"* ]]
+    : > "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=influxdb,fleet,fleet-lead\n' > "$SMOKING_PI_ENV_FILE"
+    SMOKING_PI_PACKAGED=1 run "$CLI" up
+    [ "$status" -eq 0 ]
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.yml -f docker-compose.fleet-lead.yml -f docker-compose.packaged.yml up -d"* ]]
+    # A ClickHouse lead has no store and no Fleet folder: Grafana is left alone.
+    : > "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=clickhouse,fleet,fleet-lead\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" up
+    [ "$status" -eq 0 ]
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.clickhouse.yml"* ]]
+    [[ "$output" != *"fleet-lead.yml"* ]]
 }
 
 @test "paths reports development mode and the never-published dev image tag" {
@@ -5499,6 +5523,12 @@ assert d["lead"]["port"] == 9443 and d["lead"]["root_key_online"] is True, d
     export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {"active": 2}, "store": {"state": "ready", "retention_days": 365}}}'
     run "$CLI" fleet status
     [[ "$output" == *"store:      ready: each node in its own bucket node-<id>, kept 365 days"* ]]
+    [[ "$output" != *"directory:"* ]]
+    # The node directory, when it fails: which round, how many nodes, the error id.
+    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {"active": 2}, "store": {"state": "ready", "retention_days": 0, "directory": {"state": "failing", "failing": ["targets"], "nodes_failing": 2, "error_ids": ["abc123"]}}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"kept forever"* ]]
+    [[ "$output" == *"directory:  targets failing for 2 node(s): the Fleet views lack it (error id abc123; smoking-pi logs fleet-lead)"* ]]
     run bash -c "'$CLI' fleet status --json 2>/dev/null"
     echo "$output" | python3 -c 'import json,sys; assert json.load(sys.stdin)["lead"]["store"]["state"] == "ready"'
     export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {}, "store": {"state": "off", "retention_days": 365}}}'

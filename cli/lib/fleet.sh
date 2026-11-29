@@ -343,6 +343,18 @@ if lead is not None:
         if store.get("state") == "ready":
             print(f"  store:      ready: each node in its own bucket node-<id>, kept {kept} "
                   f"({cli} fleet nodes)")
+            # The node directory the Fleet views read (docs/fleet.md, "Seeing the fleet").
+            directory = store.get("directory") or {}
+            if directory.get("state") == "failing":
+                ids = ", ".join(directory.get("error_ids") or []) or "see its log"
+                nodes = directory.get("nodes_failing") or 0
+                print(f"  directory:  {', '.join(directory.get('failing') or [])} failing"
+                      + (f" for {nodes} node(s)" if nodes else "")
+                      + f": the Fleet views lack it (error id {ids}; {cli} logs fleet-lead)")
+            elif directory.get("state") == "ok":
+                print("  directory:  written every minute for the Fleet views (Grafana, folder Fleet)")
+            elif directory.get("state") == "starting":
+                print("  directory:  starting (first write within a minute)")
         elif store.get("state") == "off":
             print("  store:      none: this lead runs ClickHouse, and Fleet's data plane is "
                   "InfluxDB (nodes enroll and heartbeat; no data is collected)")

@@ -176,7 +176,7 @@ Everything is Compose, run by `smoking-pi`. Optional services are behind profile
 | `mcp` | MCP server on `127.0.0.1:8090` | `smoking-pi enable mcp`, then `connect` or `openclaw` |
 | `inference` | Experimental congestion and degradation detectors | `smoking-pi enable inference`; see [docs/inference.md](docs/inference.md) |
 | `pathmeter` | Experimental hourly traceroute to every destination, on Target Detail | `smoking-pi enable pathmeter`; see [docs/path.md](docs/path.md) |
-| `fleet`, `fleet-lead` | In progress: the Fleet node agent and lead (several Pis reporting to one); this release only gives the installation its identity | `smoking-pi fleet status`; see [docs/fleet.md](docs/fleet.md) |
+| `fleet`, `fleet-lead` | In progress: the Fleet node agent and lead (several Pis reporting to one). The lead's Grafana gets a **Fleet** folder (every node, one destination compared across nodes, each node's Overview and Target Detail) | `smoking-pi fleet status`; see [docs/fleet.md](docs/fleet.md) |
 | `dns` | DNS observer (AdGuard Home) on port 53, for the router to forward the house's DNS to | `smoking-pi dns enable`; see [docs/dns-observer.md](docs/dns-observer.md) |
 
 ```bash

@@ -318,6 +318,10 @@ def _apply_regex(options: list[str], pattern: str) -> list[str]:
     if match:
         pattern, letters = match.groups()
         flags = re.IGNORECASE if "i" in letters else 0
+    # JavaScript's named groups, (?<value>...) and (?<text>...): Grafana
+    # takes the value from ``value`` (the Fleet views' node pickers split
+    # "<bucket>|<name>" so). Python spells them (?P<...>).
+    pattern = re.sub(r"\(\?<([A-Za-z_]\w*)>", r"(?P<\1>", pattern)
     try:
         compiled = re.compile(pattern, flags)
     except re.error:
@@ -326,7 +330,12 @@ def _apply_regex(options: list[str], pattern: str) -> list[str]:
     for option in options:
         found = compiled.search(option)
         if found:
-            value = found.group(1) if compiled.groups else option
+            if "value" in compiled.groupindex:
+                value = found.group("value")
+            elif "text" in compiled.groupindex:
+                value = found.group("text")
+            else:
+                value = found.group(1) if compiled.groups else option
             if value is not None:
                 kept.append(value)
     return kept
@@ -377,6 +386,8 @@ class _Run:
         self.default_ds: str | None = None
         self.ds_by_name: dict[str, str] = {}
         self.ds_type: dict[str, str] = {}
+        # Fleet dashboards with nothing to show yet: (dashboard, variable).
+        self.fleet_waiting: list[tuple[str, str]] = []
 
     def remaining(self) -> float:
         return self.deadline - self.clock()
@@ -499,6 +510,26 @@ def _attempt(run: _Run, query: dict, start_ms: int, end_ms: int):
     return "ok", answer
 
 
+def _custom_options(raw: str) -> list[str]:
+    """A custom variable's values: comma-separated, each either a value or
+    Grafana's ``text : value`` (the Fleet Compare's Layer picker)."""
+    out = []
+    for option in raw.split(","):
+        option = option.strip()
+        if not option:
+            continue
+        out.append(option.split(" : ", 1)[1].strip() if " : " in option else option)
+    return out
+
+
+#: The bucket a fleet lead's node directory lives in (fleet/directory.py).
+_FLEET_BUCKET_MISSING = re.compile(r'could not find bucket \\?"fleet\\?"|bucket "fleet" not found')
+
+
+def _is_fleet(dash: dict) -> bool:
+    return "fleet" in (dash.get("tags") or [])
+
+
 def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
                      fails: list, warns: list, empty: list) -> None:
     title = dash.get("title") or dash.get("uid") or "<untitled>"
@@ -528,7 +559,7 @@ def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
             if current == "$__all" and variable.get("includeAll") and variable.get("allValue"):
                 values[name] = AllValue(variable["allValue"])
             elif kind == "custom" and isinstance(raw, str):
-                options = [o.strip() for o in raw.split(",") if o.strip()]
+                options = _custom_options(raw)
                 values[name] = str(current) if current in options else (options[0] if options else "")
             elif kind in ("textbox", "constant"):
                 values[name] = str(current) if current not in (None, "") else str(raw or "")
@@ -536,6 +567,10 @@ def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
                 values[name] = str(current or raw.split(",")[0].strip())
             else:
                 values[name] = "" if current is None else str(current)
+            continue
+        if _uses(variable.get("query"), unresolved):
+            # It depends on a variable already reported: one finding is enough.
+            unresolved.add(name)
             continue
         ds_uid = run.datasource_uid(variable.get("datasource"))
         if not ds_uid:
@@ -556,6 +591,9 @@ def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
             if outcome == "timeout":
                 warns.append(Finding(f"variable ${name}: no answer in {detail:.0f} s",
                                      where=title))
+            elif _is_fleet(dash) and _FLEET_BUCKET_MISSING.search(str(detail)):
+                # A lead's first seconds: the directory bucket is not there yet.
+                run.fleet_waiting.append((title, name))
             else:
                 fails.append(Finding(f"variable ${name}: query fails: {detail}", where=title))
             continue
@@ -565,6 +603,12 @@ def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
         # whatever the query offers (none, on a fresh install, is fine).
         if current == "$__all" and variable.get("includeAll") and variable.get("allValue"):
             values[name] = AllValue(variable["allValue"])
+            continue
+        if not options and _is_fleet(dash):
+            # A lead with no node whose data is here yet (or a node that
+            # just joined): nothing to pick is the truth, not a fault.
+            unresolved.add(name)
+            run.fleet_waiting.append((title, name))
             continue
         if not options:
             unresolved.add(name)
@@ -608,6 +652,10 @@ def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
                 warns.append(Finding(f"{where}: no answer in {detail:.0f} s", where=title))
                 continue
             ran = True
+            if outcome == "error" and _is_fleet(dash) \
+                    and _FLEET_BUCKET_MISSING.search(str(detail)):
+                run.fleet_waiting.append((title, "the fleet bucket"))
+                continue
             if outcome == "error":
                 errored = True
                 fails.append(Finding(f"{where}: query fails: {detail}", where=title))
@@ -774,6 +822,13 @@ def _check_all(run: _Run, repo, env, started, now, timezone, budget) -> CheckRes
                              "provisioning failed: `smoking-pi logs grafana`)"))
     elif provisioned and run.queries == 0 and not run.stopped:
         warns.append(Finding("no query was run: nothing was checked"))
+    if run.fleet_waiting:
+        waiting = sorted({f"{t} (${v})" if not v.startswith("the ") else f"{t} ({v})"
+                          for t, v in run.fleet_waiting})
+        warns.append(Finding(
+            "Fleet: no node with data on this lead yet, so these offer nothing to show "
+            "(they fill in within minutes of a node's first data; a dedicated lead with "
+            "no node stays so): " + ", ".join(waiting)))
     empty_count = sum(len(panels) for _, _, panels in empty)
     for title, label, panels in empty:
         shown = ", ".join(repr(p) for p in panels[:EMPTY_SHOWN])
@@ -813,13 +868,19 @@ def _repo_tree(repo, env: dict[str, str]):
     provisioning = getattr(repo, "provisioning", None)
     if provisioning is None or not pathlib.Path(provisioning).is_dir():
         return None
-    tree = ("dashboards-clickhouse" if env.get("TSDB_TYPE", "influxdb") == "clickhouse"
-            else "dashboards")
-    dashboards, _ = sources.load_dashboards(pathlib.Path(provisioning), tree)
+    clickhouse = env.get("TSDB_TYPE", "influxdb") == "clickhouse"
+    trees = ["dashboards-clickhouse" if clickhouse else "dashboards"]
+    # A fleet lead on InfluxDB also provisions the Fleet tree (its compose
+    # overlay sets FLEET_VIEWS); nothing else does.
+    profiles = {p.strip() for p in env.get("COMPOSE_PROFILES", "").split(",")}
+    if not clickhouse and "fleet-lead" in profiles:
+        trees.append("dashboards-fleet")
     out = []
-    for dashboard in dashboards:
-        uid = dashboard.data.get("uid")
-        if isinstance(uid, str) and uid:
-            out.append((f"{tree}/{dashboard.path.relative_to(pathlib.Path(provisioning) / tree)}",
-                        uid))
+    for tree in trees:
+        dashboards, _ = sources.load_dashboards(pathlib.Path(provisioning), tree)
+        for dashboard in dashboards:
+            uid = dashboard.data.get("uid")
+            if isinstance(uid, str) and uid:
+                rel = dashboard.path.relative_to(pathlib.Path(provisioning) / tree)
+                out.append((f"{tree}/{rel}", uid))
     return out

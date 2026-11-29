@@ -29,6 +29,7 @@ from pathlib import Path
 
 from . import pki, protocol, settings
 from . import store as store_mod
+from .directory import DATA_TEXT as _DATA_TEXT
 from .influx import InfluxError
 from .layout import LeadPaths, lead_paths
 from .lead import make_store, open_state, read_fleet
@@ -275,6 +276,13 @@ def nodes(paths: LeadPaths, cfg: settings.Settings,
           store: store_mod.Store | None = None) -> list[dict]:
     _fleet, ca, registry = _loaded(paths)
     store = store or make_store(cfg, ca, registry)
+    return node_views(registry, cfg, store)
+
+
+def node_views(registry: Registry, cfg: settings.Settings,
+               store: store_mod.Store) -> list[dict]:
+    """Every node as `fleet nodes --json` shows it, this lead first when it
+    measures (also what the lead's node directory writes: fleet/directory.py)."""
     now = time.time()
     rows = registry.node_stores()
     store_id = registry.store_id()
@@ -286,8 +294,6 @@ def nodes(paths: LeadPaths, cfg: settings.Settings,
     return views
 
 
-_DATA_TEXT = {"local": "local bucket", "unknown": "local (unconfirmed)", "replicating": "replicating", "token_sent": "token sent",
-              "pending": "pending", "closed": "closed (kept)", "none": "-"}
 
 
 def nodes_text(views: list[dict], now: float) -> str:

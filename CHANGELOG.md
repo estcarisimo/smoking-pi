@@ -156,8 +156,11 @@ version gets a matching GitHub release and git tag.
   - **revoke and leave** refuse the node's writes at once and delete its
     token; **its data stays** until `smoking-pi fleet delete-data NODE`,
     which asks for the node's name first (`--yes` for scripts) and refuses
-    an active node. Retention is the lead's: `FLEET_STORE_RETENTION_DAYS`
-    (365; 0 keeps everything), applied to every node bucket at restart;
+    an active node. Retention is the lead's: `FLEET_STORE_RETENTION_DAYS`,
+    **by default `0`: the lead keeps every node's data forever** (the
+    maintainer's decision: no one's history is lost by a default); a number
+    of days is applied to every node bucket at restart, and lowering it
+    deletes the older data on the lead, never on a node;
   - **`smoking-pi fleet label NODE --name … --site …`** sets the names the
     lead shows, which win over what the node proposes (`--reset` hands them
     back); `fleet token --name/--site` set the same labels up front;
@@ -229,6 +232,52 @@ version gets a matching GitHub release and git tag.
     last answer and the seed (`--json`: under `data`).
   Not built: reading InfluxDB's log for a full queue (inferred instead);
   a data plane for ClickHouse nodes.
+- **Fleet, the lead's views: a Fleet folder in the lead's Grafana.** Nodes'
+  data reached the lead, but nothing showed it: every node was still looked
+  at on its own Grafana, and the lead's copy (in buckets named by node id,
+  with names only in the lead's registry) was invisible. Done carelessly,
+  this is where a standalone install's Grafana gains a folder, a datasource
+  or a restart it never asked for, where hand-copied dashboards drift from
+  the standalone ones, or where a Flux query over every node's bucket
+  freezes a Pi. This adds (docs/fleet.md, "Seeing the fleet"):
+  - the lead's **node directory**: every minute the lead writes each node's
+    name, site, state (silent included), version, data state (replicating,
+    seeding with progress, queue full…) and its newest point's time into a
+    bucket of its own, `fleet`, on its InfluxDB (`fleet_node`, tagged by node
+    id only, so a rename starts no series and shows within a minute); every
+    5 minutes a headline per node and per category (`fleet_quality`,
+    `fleet_category`: median latency across its ICMP targets, mean loss),
+    and hourly who measures which target (`fleet_target`, with the probe
+    step when known), each from one bounded query on one node bucket; a node
+    with nothing yet is asked again within minutes, and again when its
+    history copy finishes. It runs on its own thread (a slow InfluxDB never
+    delays the lead's status) and creates the `fleet` bucket as the lead
+    starts; a query that fails is logged once, with an error id, and shown
+    in `smoking-pi fleet status` (`directory:`). The views read this small bucket, never every node's at once.
+    No plugin, no new datasource, no new port;
+  - **Fleet – Nodes** (one row per node: state, last heartbeat, version,
+    data, queue, freshness, latency and loss over the range; charts per
+    node) and **Fleet – Compare** (one destination and layer, one line per
+    node on the same axes, up to eight at once, with each node's probe step;
+    one category across nodes);
+  - **Fleet – Node overview** and **Fleet – Node target detail**, the
+    standalone Overview and Target Detail for a picked node, **generated**
+    from them (`shared/scripts/build-fleet-dashboards.py`; a test fails on a
+    stale copy), every query on the picked node's bucket;
+  - **a lead only**: the folder is provisioned from `dashboards-fleet/`,
+    outside the scanned tree, and only when `docker-compose.fleet-lead.yml`
+    (added by the command with the `fleet-lead` profile alone) sets
+    `FLEET_VIEWS=on` for the grafana entrypoint. A standalone install or a
+    node renders exactly the same Grafana service as before and is never
+    restarted for it; turning the lead on restarts Grafana once and says so.
+    A ClickHouse lead has no store, gets no folder and no restart;
+  - the doctor checks the Fleet tree like the InfluxDB one (and, on a lead,
+    that Grafana provisions it), reads Grafana's named-group variable
+    regexes (`(?<value>…)`) and `text : value` custom variables as Grafana
+    does, and says "Fleet: no node with data on this lead yet" (a warning)
+    instead of failing a lead that has nothing to show yet.
+  Not built: a consensus signal across nodes, decoupled planes (both
+  documented under "Later").
 
 ### Fixed
 

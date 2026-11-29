@@ -20,6 +20,15 @@ ORG_ID = "0123456789abcdef"
 ADMIN_TOKEN = "ADMIN-TOKEN-SENTINEL-1234567890"
 
 
+def flux_csv(header: list[str], rows: list[list[str]]) -> bytes:
+    """A Flux answer as InfluxDB 2.9 writes it with ``annotations: []`` and
+    ``header: true``: an empty first column, ``result`` and ``table``,
+    ``\\r\\n`` line ends, a blank line after each table."""
+    lines = [",result,table," + ",".join(header)]
+    lines += [",_result,0," + ",".join(row) for row in rows]
+    return ("\r\n".join(lines) + "\r\n\r\n").encode()
+
+
 def _go(items: list) -> list | None:
     """InfluxDB 2.9 is Go: an empty list is marshaled as ``null``, not
     ``[]`` (the staging Pi, 2026-11-28 UTC). The fake answers the same, so no parser
@@ -41,6 +50,13 @@ class FakeInflux:
         # Called before a bucket POST is answered (to stage a race).
         self.before_bucket_create = None
         self.connections: list["FakeConn"] = []
+        # Line protocol written per bucket name, and the Flux queries asked.
+        self.lines: dict[str, list[str]] = {}
+        # PATCH /api/v2/buckets bodies, in order.
+        self.patches: list[dict] = []
+        self.queries: list[str] = []
+        # (fake, flux) -> Answer, for a query; None answers no rows.
+        self.query_answer = None
 
     def new_id(self) -> str:
         return format(next(self._ids), "016x")
@@ -71,8 +87,9 @@ class FakeInflux:
             found = self.bucket_named(q.get("name", ""))
             items = [] if found is None else [{
                 "id": found[0], "name": found[1]["name"], "orgID": ORG_ID,
-                "retentionRules": ([{"type": "expire", "everySeconds": found[1]["retention"]}]
-                                   if found[1]["retention"] else [])}]
+                # 2.9 lists an infinite bucket with an expire rule of 0 s.
+                "retentionRules": [{"type": "expire", "everySeconds": found[1]["retention"],
+                                    "shardGroupDurationSeconds": 604800}]}]
             return Answer(200, json.dumps({"buckets": _go(items)}).encode())
         if method == "POST" and url.path == "/api/v2/buckets":
             if self.before_bucket_create:
@@ -89,8 +106,13 @@ class FakeInflux:
             bid = url.path.rsplit("/", 1)[1]
             if bid not in self.buckets:
                 return Answer(404, b"{}")
+            # An empty or absent list is "no change" here (the reading the
+            # lead must not rely on): only an explicit rule changes it, and
+            # everySeconds 0 is infinite, as InfluxDB's API defines it.
             rules = body.get("retentionRules") or []
-            self.buckets[bid]["retention"] = rules[0]["everySeconds"] if rules else 0
+            if rules:
+                self.buckets[bid]["retention"] = rules[0]["everySeconds"]
+            self.patches.append(body)
             return Answer(200, b"{}")
         if method == "DELETE" and url.path.startswith("/api/v2/buckets/"):
             bid = url.path.rsplit("/", 1)[1]
@@ -109,6 +131,28 @@ class FakeInflux:
             items = [{"id": aid, "description": a["description"], "token": ""}
                      for aid, a in self.auths.items()]
             return Answer(200, json.dumps({"authorizations": _go(items)}).encode())
+        if method == "POST" and url.path == "/api/v2/write":
+            # The directory's writes (line protocol, operator token).
+            from fleet.influx import LineProtocol
+
+            assert isinstance(body, LineProtocol)
+            if q.get("orgID") != ORG_ID:
+                return Answer(404, b'{"code":"not found","message":"organization not found"}')
+            if self.bucket_named(q.get("bucket", "")) is None:
+                return Answer(404, b'{"code":"not found","message":"bucket not found"}')
+            self.lines.setdefault(q["bucket"], []).extend(body.text.splitlines())
+            return Answer(204, b"")
+        if method == "POST" and url.path == "/api/v2/query":
+            from fleet.influx import FluxQuery
+
+            assert isinstance(body, FluxQuery)
+            assert body.request()["dialect"] == {"header": True, "annotations": [],
+                                                 "delimiter": ","}
+            self.queries.append(body.flux)
+            if self.query_answer is not None:
+                return self.query_answer(self, body.flux)
+            # No rows: InfluxDB 2.9 answers 200 with a lone line end.
+            return Answer(200, b"\r\n")
         if method == "DELETE" and url.path.startswith("/api/v2/authorizations/"):
             aid = url.path.rsplit("/", 1)[1]
             return Answer(204 if self.auths.pop(aid, None) else 404, b"")

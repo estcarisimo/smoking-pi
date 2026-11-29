@@ -89,7 +89,7 @@ def test_enrollment_delivers_a_bucket_and_a_write_only_token_for_it(lead_store):
     assert store.max_queue_bytes == 256 << 20
     assert store.store_id == service.registry.store_id()
     bucket = fake.buckets[store.bucket_id]
-    assert bucket == {"name": f"node-{NODE}", "retention": 365 * 86400}
+    assert bucket == {"name": f"node-{NODE}", "retention": 0}  # kept forever by default
     # One token, write-only, for that bucket alone; the lead keeps its id.
     (auth_id, auth), = fake.auths.items()
     assert auth["bucket"] == store.bucket_id
@@ -186,7 +186,7 @@ def test_unconfigured_store_from_the_environment(monkeypatch, tmp_path):
     assert service.store.state == "unconfigured"
     s = store_mod.load_config({"FLEET_STORE_RETENTION_DAYS": "x",
                                "FLEET_STORE_SEED_DAYS": "-1", "INFLUX_URL": "ftp://h"})
-    assert s.retention_days == 365 and s.seed_days == 30
+    assert s.retention_days == 0 and s.seed_days == 30
     assert sorted(p.split(":")[0] for p in s.problems) == [
         "FLEET_STORE_RETENTION_DAYS", "FLEET_STORE_SEED_DAYS", "INFLUX_URL"]
 
@@ -405,13 +405,31 @@ def test_a_revoke_landing_during_issue_wins(lead_store):
     assert fake.auths == {}
 
 
-def test_retention_follows_the_setting(lead_store):
+def test_by_default_a_new_node_bucket_keeps_everything(lead_store):
+    # The maintainer's decision (2026-11-29): nothing on the lead expires
+    # unless its operator sets a number of days.
     _clock, paths, service, fake = lead_store
+    assert store_mod.load_config({}).retention_days == 0
     join_node(service, paths)
     bucket_id = service.registry.node_store(NODE)["bucket_id"]
+    assert fake.buckets[bucket_id]["retention"] == 0
+    assert service.store.apply_retention() == 0  # already infinite: no PATCH
+    assert fake.patches == []
+
+
+def test_retention_follows_the_setting(lead_store):
+    _clock, paths, service, fake = lead_store
+    attach_store(service, fake, env={"FLEET_STORE_RETENTION_DAYS": "30"})
+    service.store.check(force=True)
+    join_node(service, paths)
+    bucket_id = service.registry.node_store(NODE)["bucket_id"]
+    assert fake.buckets[bucket_id]["retention"] == 30 * 86400
+    # Back to 0 on an EXISTING bucket: said explicitly (everySeconds 0), so
+    # an InfluxDB that reads an empty list as "no change" still keeps it all.
     attach_store(service, fake, env={"FLEET_STORE_RETENTION_DAYS": "0"})
     assert service.store.ready()
     assert service.store.apply_retention() == 1
+    assert fake.patches[-1] == {"retentionRules": [{"type": "expire", "everySeconds": 0}]}
     assert fake.buckets[bucket_id]["retention"] == 0
     assert service.store.apply_retention() == 0
 
@@ -693,8 +711,9 @@ def test_status_shows_the_store(lead_store):
                       service.fleet.lead_id, ["lead.example"], service.registry, _stopped(),
                       store=service.store)
     facts = status.read(paths.root)["lead"]["store"]
-    assert facts == {"state": "ready", "detail": "InfluxDB answers", "retention_days": 365,
-                     "queue_mb": 256, "seed_days": 30, "url": LEAD_URL + "/fleet/store"}
+    assert facts == {"state": "ready", "detail": "InfluxDB answers", "retention_days": 0,
+                     "queue_mb": 256, "seed_days": 30, "url": LEAD_URL + "/fleet/store",
+                     "directory": None}
 
 
 # -- review fixes: stalls, inflation, timeouts, untracked tokens, delete race ---------

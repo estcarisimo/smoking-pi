@@ -17,7 +17,10 @@ its own history, whatever happens to the lead.
     that takes their writes ([Data: what the lead stores](#data-what-the-lead-stores)),
     and the **node's data plane**: a node replicates its measurements to
     the lead and copies its history there
-    ([Data: what a node sends](#data-what-a-node-sends)). See
+    ([Data: what a node sends](#data-what-a-node-sends)), and the **lead's
+    views**: a Fleet folder in the lead's Grafana with every node, one
+    destination compared across nodes, and each node's Overview and Target
+    Detail ([Seeing the fleet](#seeing-the-fleet)). See
     [What is not built yet](#what-is-not-built-yet).
 
 Fleet is part of the **Pro** edition. Basic and Standard have no fleet agent:
@@ -639,7 +642,7 @@ step; amd64, so take them as orders of magnitude for a Pi):
 
 | What | Per node | Notes |
 | --- | --- | --- |
-| Lead disk | about 5 MiB a day, 1.7 GiB a year | an upper bound: the spike's values were random, real latency series compress better. 10 nodes for a year with the default retention: about 17 GiB. |
+| Lead disk | about 5 MiB a day: **1.7 GiB more every year** | growth, not a ceiling: by default the lead keeps everything, so the store grows for as long as nodes send (10 nodes: about 17 GiB a year). An upper bound on the rate: the spike's values were random, real latency series compress better. A small disk: set a limit ([Keeping and deleting data](#keeping-and-deleting-data)). |
 | Node uplink | about 50 MiB a day up, 10 MiB down | almost all of it per-request HTTP overhead; the exporters writing once per cycle instead of once per target cuts it several times. Counted in the node's measurement budget. |
 | History copy | 30 days: about 0.15–0.2 GiB, under an hour | once, when the node first replicates (and the gap after it rejoins). |
 | Node queue | up to `FLEET_STORE_QUEUE_MB` (256 MiB) on the node's disk | while the lead is unreachable: about two weeks at today's write rate. When it is full the node drops the **newest** points, and only its log says so. |
@@ -671,8 +674,9 @@ The **DATA** column:
 | `closed (kept)` | revoked or left: no token, writes refused, data kept |
 | `-` | no data on this lead (no store, or its data was deleted) |
 
-`smoking-pi fleet nodes --json` prints one object per node, for scripts and
-the views to come: `node_id`, `node_name`, `site_name` (and
+`smoking-pi fleet nodes --json` prints one object per node, for scripts
+(the lead's Grafana reads the same through its node directory:
+[Seeing the fleet](#seeing-the-fleet)): `node_id`, `node_name`, `site_name` (and
 `name_set_by`/`site_set_by`: `operator` or `node`), `state` (`active`,
 `revoked`, `left`, `conflict`; `null` for a lead whose own agent has not
 joined its fleet, which is listed all the same), `last_seen`, `version`,
@@ -702,11 +706,33 @@ node even joins. The bucket name never changes: it is the node id.
 
 ### Keeping and deleting data
 
-- **Retention** is the lead's: `FLEET_STORE_RETENTION_DAYS` (365 by
-  default; 0 keeps everything). Change it with
-  `smoking-pi config set FLEET_STORE_RETENTION_DAYS 730`; it applies to
-  every node bucket when the lead restarts, which the command does. A node
-  deleting its own data does not delete the lead's copy.
+- **Nothing on the lead expires by default.** `FLEET_STORE_RETENTION_DAYS`
+  is `0`, which keeps every node's data, and the node directory, forever.
+  Data leaves the lead only when you delete it (`fleet delete-data`, below)
+  or when you set a number of days. The cost is disk: about 1.7 GiB more
+  per node every year ([What it costs](#what-it-costs)); `df -h` on the lead
+  tells you how long yours lasts.
+- **A limit, for a small disk**:
+
+  ```bash
+  smoking-pi config set FLEET_STORE_RETENTION_DAYS 730
+  ```
+
+  The command restarts the lead, which applies it to every node bucket and
+  to the `fleet` directory bucket. From then on, data older than that many
+  days is deleted from the lead, continuously.
+
+!!! danger "Lowering the retention deletes data on the lead"
+    This setting is the one way Fleet loses data by itself. When the lead
+    restarts with a number of days (or fewer days than before), InfluxDB
+    deletes, **on the lead**, every point of every node bucket older than
+    that, and it cannot be undone. **Nothing is deleted on any node**: each
+    node keeps its own full history, and a history copy can bring a gap
+    back to the lead only for as far back as the node still has it. Going
+    back to `0` keeps everything from then on; it does not bring back what
+    was already deleted.
+
+- A node deleting its own data does not delete the lead's copy.
 - **Revoking a node** (`smoking-pi fleet revoke NODE`) refuses its writes
   at once (by its certificate) and deletes its write token. **Its data
   stays.** (A token the lead created just before a crash, and never
@@ -760,6 +786,259 @@ gets its store from a later heartbeat. Writes are answered "try again"
 wait in the node's queue. `fleet status`
 shows `store: unreachable` until InfluxDB answers; the lead asks again every
 minute.
+
+## Seeing the fleet
+
+The lead's Grafana has a **Fleet** folder: every node on one page, one
+destination compared across nodes, and each node's own Overview and Target
+Detail, read from the copy of its data on this lead. It appears on the
+lead only, and only when the lead runs InfluxDB.
+
+| Where you look | What you see |
+| --- | --- |
+| The lead's Grafana, folder **Fleet** | **Fleet – Nodes**, **Fleet – Compare**, **Fleet – Node overview**, **Fleet – Node target detail** |
+| Each node's own Grafana (`http://<node>:3000`) | exactly what it showed before it joined: its own dashboards over its own full history. Joining a fleet changes nothing there |
+| A standalone installation, or a node that is not a lead | no Fleet folder, no new datasource, no new bucket, no change to any dashboard |
+
+On a lead that also measures (`FLEET_LEAD_MODE=node`), the lead itself is one
+of the nodes, read from its own bucket.
+
+### Bringing the views up
+
+There is nothing to turn on beyond the lead itself:
+
+```bash
+smoking-pi fleet init --url https://192.168.1.10:8443 --name "Home fleet"
+```
+
+Turning the lead on (`fleet init`, or `smoking-pi enable fleet-lead`) applies
+the profiles to the whole stack, and **restarts Grafana once** to add the
+Fleet folder; the command says so (a ClickHouse lead's Grafana is left
+alone: it gets no folder). From the lead's start, it writes its **node
+directory** every minute (the `fleet` bucket is created in its first
+seconds), and the views fill in as nodes join:
+
+1. Open the lead's Grafana (`http://192.168.1.10:3000`), folder **Fleet**.
+2. **Fleet – Nodes** lists the lead at once (when it measures), and each node
+   within a minute of its first heartbeat.
+3. A node's data appears once it replicates (`DATA` says `replicating`); its
+   history arrives with the history copy (`seeding 42 %`). Its latency and
+   loss, and its targets in **Fleet – Compare**, follow within a few minutes
+   of its first measurements reaching the lead, and again as soon as its
+   history copy finishes.
+
+**What an empty lead shows.** A dedicated lead before its first node, or any
+lead in its first minutes: **Fleet – Nodes** lists only the lead (or
+nothing, on a dedicated lead), latency and loss say *no recent data*, the
+node pickers and **Fleet – Compare**'s target picker offer nothing, and
+`smoking-pi doctor --live` warns once, "Fleet: no node with data on this lead
+yet". None of this is a fault; it fills in as nodes send data.
+
+Turning the lead off (`smoking-pi disable fleet-lead`) restarts Grafana again
+without the Fleet provider. If the **Fleet** folder or its dashboards stay
+listed afterwards, delete the folder in Grafana: nothing else uses it.
+
+<!-- TODO(image, optional: the section reads without it): fleet-nodes.png — the whole "Fleet – Nodes" dashboard on a
+lead with two nodes, last 24 h: the Nodes table (the lead's row, State
+"this lead", and one replicating node, ideally one seeding), the state
+counts and "Directory written" stats, and the latency/loss per node
+charts. Invented names and sites only. -->
+
+### Fleet – Nodes
+
+One row per node, by name; the lead's own row, when it measures, says
+**this lead** (or `active (this lead)` once its own agent joined the fleet):
+
+| Column | What it says |
+| --- | --- |
+| **Name**, **Site** | what this lead shows: yours if you set them (`smoking-pi fleet label`), else what the node calls itself |
+| **State** | `active`; **`silent`** (active, but no heartbeat for 5 minutes: the node is off, or cannot reach the lead); `revoked`; `left`; `conflict` (two installations with one node id: [Two installations, one node id](#two-installations-one-node-id)); **this lead** for the lead's own installation |
+| **Last heartbeat** | how long ago the node last reported |
+| **Version** | the Smoking Pi release the node runs |
+| **Data** | where its measurements stand on this lead: `replicating`, **`seeding 42 %`** (the history copy, with its progress), `seed paused`, `replicating, seed failed`, **`queue full`** (the node's queue for this lead overflowed: the lead's copy has a gap; [When the lead or the network is away](#when-the-lead-or-the-network-is-away)), `token sent`, `pending`, `closed (kept)`, `local bucket` for the lead itself |
+| **Queue on the node** | bytes waiting on the node for this lead (as its last heartbeat said) |
+| **Newest point** | the age of the newest ICMP measurement in the node's bucket here: how fresh the lead's copy is. Orange past 15 minutes, red past an hour |
+| **Median latency**, **Loss** | the node's headline quality over the selected range (below); *no recent data* until its first summary in the range |
+| **Views** | **Overview**: that node's Overview or Target detail on this lead (pick either from the link). Empty for a node whose data is not here (deleted, or never sent) |
+
+Above the table, **Nodes** counts every row by state (the lead's own as
+**this lead**), and **Directory written** says how long ago the lead last
+wrote its node directory (every minute): older than a few minutes means the
+`fleet-lead` service is not running, or the lead's InfluxDB refused the
+write. On the lead, `smoking-pi fleet status` says the same in its
+`directory:` line, and when one of the lead's queries into a node bucket
+fails, which one, for how many nodes, and the error id to look up in
+`smoking-pi logs fleet-lead` (logged once when it starts failing and once
+when it works again):
+
+```text
+  directory:  targets failing for 2 node(s): the Fleet views lack it (error id 3f9a1c2e7b4d; smoking-pi logs fleet-lead)
+```
+
+Below it, **Median latency per node** and **Loss per node** draw each node's
+5-minute summary on one axis: a jump on one node is that node's network, on
+every node the destinations. **Queued on each node for this lead** shows
+each node's replication queue over time: a line that climbs is a node that
+cannot deliver.
+
+What "headline quality" is: every 5 minutes the lead reads each node's
+latest ICMP measurement per target within the last 30 minutes (a node's
+newest point reaches the lead up to about 15 minutes late: its probe step,
+its exporter's cycle, replication), the DNS wizard's targets left out, and
+writes the **median across targets of their medians** and the **mean of
+their loss**. Over a range, the table shows the median and the mean of those
+summaries. It is a summary of what the node sees, not a measurement of its
+own: a node that measures different targets from another one has a
+different headline. The summaries begin when the lead began writing them:
+the history a node copies to the lead fills its own views (**Views**), not
+these lines, and a new lead's charts start empty.
+
+What it looks like:
+
+- a node that went **silent**: State `silent`, Last heartbeat growing,
+  Newest point growing too (nothing arrives), its line stops in the charts;
+- a node **seeding**: Data `seeding 42 %`, the percentage moving within the
+  hour; its Overview fills backwards as the copy goes;
+- a node whose **queue is full**: Data `queue full` in red, its queue line
+  flat at its limit, and a gap in its charts here (not on the node: its own
+  Grafana is complete). Fix the link; the lead's operator can ask for a
+  history copy of the gap later.
+
+### Fleet – Compare
+
+One destination seen from every node that measures it: pick a **Layer**
+(ICMP, TCP handshake, HTTP, DNS) and a **Target**, and see its latency and
+its loss with one line per node, on the same axes, named by the node's name.
+**Who measures `<target>`** lists those nodes, their site, state (the lead's
+own as **this lead**) and **probe
+step** ("not reported" when the node's exporter did not record it).
+
+- The **Target** picker offers every target some node measured in the last
+  three hours (the lead lists each node's targets hourly, and every five
+  minutes while it has none); **Nodes** offers only the nodes that measure
+  the chosen one.
+  A target only one node has is one line: there is nothing to compare it
+  with, and the table says who.
+- It draws **up to 8 nodes** at once, the first eight by name; pick fewer
+  under **Nodes** to choose which. Each node's line has its own style
+  (solid, dashed, dotted, then the same with points), so two nodes with
+  nearly the same values do not hide each other. It is designed for fleets of a handful to
+  a few dozen nodes and a few hundred targets each.
+- **Different probe steps**: each node probes at its own step (the table
+  says which, e.g. 300 s and 60 s). Every line is reduced to the same
+  windows (the median of each window, the mean for loss), so they line up,
+  but a node at a shorter step has more samples per window, and shows more of
+  its short spikes. Compare shapes and levels, not the count of spikes.
+- The same name is not always the same server: a CDN or an anycast
+  destination answers each node from an edge near it, so two nodes "on
+  Google" may measure two different machines.
+
+**One category across nodes**, below: the same 5-minute summary as the
+Nodes view, per category of targets (Top sites, Netflix, DNS resolvers…, the
+InfluxDB category names `topsites`, `netflix`, `dns`), one line per node.
+Nodes may measure different targets within a category.
+
+![Fleet – Compare: Google over ICMP from two nodes, one line each on the same axes, the "Who measures Google" table with each probe step, and the category section](img/fleet-compare.png)
+
+*Fleet – Compare on a lead with two nodes: one destination, one line per node (the second dashed), and who measures it at which step.*
+
+### A node's own views, on the lead
+
+**Fleet – Node overview** and **Fleet – Node target detail** are the
+[Overview](public-address.md) and [Target Detail](target-detail.md) of a
+standalone install, for the node picked under **Node** (by name and site;
+the lead's own install is one of them). Every panel reads that node's bucket
+on this lead, so it shows what reached the lead: from when the node joined,
+plus the history copy. Links stay between the two (a target in the Overview
+opens its Target Detail, for the same node); links to dashboards a node has
+only at home are left out. For everything else, and the full history, open
+the node's own Grafana.
+
+**What the lead can see about a node.** Everything the node measures,
+including what its Overview shows about where it is connected: its uplink,
+its Wi-Fi network, its **public address, its network (ISP) and its
+approximate location**. That is the point (the lead shows each node's
+connection), and it is also why a fleet is for installations of one person
+or organization: whoever reads the lead's Grafana reads every node's
+address and place.
+
+The two are **generated** from the standalone dashboards
+(`shared/scripts/build-fleet-dashboards.py`), never maintained by hand: a
+change to the Overview or Target Detail reaches the lead's copies at the
+next release, and a test fails until they are regenerated. For maintainers,
+`shared/scripts/check-fleet-flux.py` runs every query of the four Fleet
+dashboards and every query the lead runs itself against a real InfluxDB 2
+(`--fixture` on a throwaway one; read-only on a lead), since no unit test
+can run Flux.
+
+![Fleet – Node overview for the node "Cabin · Lake": where it is connected, right now, and over the selected range, read from its bucket on the lead](img/fleet-node-overview.png)
+
+*Fleet – Node overview for one node, from its data on the lead (the public address, network and location shown are invented for this picture).*
+
+### How names and states get there
+
+The names, sites and states live in the lead's registry; the measurements
+live in InfluxDB buckets named by node id (`node-<node_id>`). The lead
+joins the two by writing a small **node directory** into a bucket of its
+own, `fleet`, on its InfluxDB, every minute:
+
+| Measurement | Written | What it holds |
+| --- | --- | --- |
+| `fleet_node` | every minute, one point per node | name, site, state, last heartbeat, version, data state, queue, history copy progress, the newest point's time, and which bucket holds its data |
+| `fleet_quality` | every 5 minutes per node with data here (every minute while it has none in the last 30 minutes) | the headline: median latency across its ICMP targets, mean loss, how many targets |
+| `fleet_category` | with it | the same per category of targets |
+| `fleet_target` | every hour per node (every 5 minutes while it has none) | which targets each node measures, per layer (`layer` is the measurement: `latency`, `tcp_latency`, `http_latency`, `dns_latency`), with the probe step when known |
+
+Every point is tagged with the node id only: a name is a field, so renaming
+a node never starts a new series, and the views show the new name within a
+minute (`smoking-pi fleet label …`). The pickers read only the last minutes
+of the directory, so a renamed node never lingers under its old name, and a
+node whose data was deleted (`fleet delete-data`) leaves the pickers; it
+stays listed in **Fleet – Nodes** (revoked and left nodes stay in the
+registry), with Data `-`.
+
+The `fleet` bucket follows the lead's retention (`FLEET_STORE_RETENTION_DAYS`:
+by default it keeps everything), so the directory is also a history: when a
+node went silent, when its queue filled. It is small (a few points per node
+per minute). `fleet delete-data` never touches it.
+
+**Cost**, by design: the views read the `fleet` bucket, a few points per
+node per minute, never every node's bucket at once; the lead's queries into
+the node buckets are bounded (the last 30 minutes every 5 minutes, the last
+2 hours every hour, one node at a time), on a thread of their own, so a slow
+InfluxDB never delays the lead's heartbeat answers or its health; a round
+stops at the first InfluxDB that does not answer and is tried again a
+minute later. Fleet – Compare reads one target
+from at most eight node buckets. The per-node views read one node's bucket,
+as the node's own Grafana reads its own.
+
+### Limits
+
+- **InfluxDB only.** A lead on ClickHouse has no store, so no Fleet folder
+  ([A lead on ClickHouse](#a-lead-on-clickhouse)); its nodes still appear in
+  `smoking-pi fleet nodes`.
+- **Compare draws 8 nodes at a time**; Fleet – Nodes has no such limit.
+- **Headline quality is ICMP**, and starts when the lead runs this release:
+  the history copy brings a node's past measurements, not past summaries,
+  so Fleet – Nodes' charts begin when the lead began writing them (the
+  per-node views read the measurements themselves and show the whole copy).
+  The summaries are not rebuilt from the past: that would read every node's
+  whole history once, for charts the per-node views already draw.
+- **The directory is the lead's view**: it is as fresh as the lead's last
+  write (a minute) and the node's last heartbeat. When the `fleet-lead`
+  service stops, the table empties within five minutes and **Directory
+  written** turns red; the data in the node buckets is untouched.
+
+### Later (documented, not built)
+
+- **A consensus signal across nodes.** When every node sees congestion
+  toward the same destination at the same time, the cause is more likely
+  the destination's side than any one home's: a stronger indicator than one
+  probe's. The views already put the lines side by side; a detector that
+  says so is not built.
+- **Decoupled planes.** Grafana and the store on a separate machine (a
+  VPS), with every Pi only collecting and sending. Today the lead is a
+  Smoking Pi installation; the store and the views move with it.
 
 ## Security model
 
@@ -1358,7 +1637,7 @@ explains each.
 | `FLEET_LEAD_URLS` | empty | The leads' https base URLs, comma-separated, in order. On a node, `fleet join` writes it and `fleet leave` clears it; once joined, the agent follows the list the lead gives and tries these after it. On the lead: where nodes reach it (`fleet init --url`; `fleet leave` keeps it there); its certificate names these hosts. |
 | `FLEET_LEAD_MODE` | `node` | On the lead: `node` (it measures too) or `dedicated`. |
 | `FLEET_LEAD_PORT` | `8443` | On the lead: the host port nodes connect to. |
-| `FLEET_STORE_RETENTION_DAYS` | `365` | On the lead: days a node's data is kept in its bucket; `0` keeps it forever. Applied to every node bucket when the lead restarts. |
+| `FLEET_STORE_RETENTION_DAYS` | `0` | On the lead: days a node's data is kept in its bucket; `0` (the default) keeps it forever. Applied to every node bucket, and to the node directory (`fleet` bucket), when the lead restarts: **lowering it deletes the older data on the lead** (never on a node) ([Keeping and deleting data](#keeping-and-deleting-data)). |
 | `FLEET_STORE_QUEUE_MB` | `256` | On the lead: the replication queue, in MiB, each node is told to keep for the lead while it is unreachable. |
 | `FLEET_STORE_SEED_DAYS` | `30` | On the lead: days of history a node copies when it first replicates; `0` copies none. |
 | `FLEET_SEED_KIBPS` | `64` | On a node: the most bandwidth the history copy may use, in KiB/s; the lower of this and the lead's request wins. |
@@ -1392,8 +1671,8 @@ Stated plainly, so nothing here is mistaken for a feature:
 - **A full queue is inferred**, not read: InfluxDB reports it only in its
   log, which the agent does not read; a queue that filled and emptied
   between two looks (one a minute) goes unseen.
-- **Showing the nodes' data on the lead** (dashboards over the node
-  buckets).
+- **Fleet views on a ClickHouse lead**, a **consensus signal** across
+  nodes and **decoupled planes** ([Later](#later-documented-not-built)).
 - **Re-asking for a history copy** that failed: the lead asks once per
   bucket (and once after a rejoin); a failed copy is shown in
   `fleet nodes --json` but not retried.

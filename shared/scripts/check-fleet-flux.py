@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+"""Run every Flux query of the Fleet views against a real InfluxDB 2.
+
+Maintainer tool (docs/fleet.md, "Seeing the fleet"). No unit test can run
+Flux, and three staging rounds of PR #479 were spent on queries that only
+InfluxDB itself refuses (a schema collision, a pivot row key dropped by
+sum()). This runs, in one go:
+
+- every query the lead runs itself (fleet/directory.py: quality,
+  freshness, targets), on every node bucket;
+- every query of the four Fleet dashboards (panels, annotations, and the
+  variables, resolved in order as Grafana does), with the Compare view's
+  node selection set to all nodes, one node and none.
+
+Two modes:
+
+    INFLUX_TOKEN=... python3 shared/scripts/check-fleet-flux.py --fixture
+        On a THROWAWAY InfluxDB 2.9 (never a real lead: it refuses when a
+        ``fleet`` bucket exists): creates the ``fleet`` bucket, two node
+        buckets and the lead's ``smokeping`` bucket when absent, writes a
+        small fixture with the awkward cases (a lone lead with no queue,
+        seed or last-heartbeat fields; a node with no data yet; a node
+        whose points have no ``step``; names in Spanish and Japanese), runs
+        everything, and deletes the buckets it created.
+
+    INFLUX_TOKEN=... python3 shared/scripts/check-fleet-flux.py
+        Read-only, on a lead as it is: runs everything, writes nothing.
+
+--url (default http://127.0.0.1:8086) and --org (default smokeping) say
+where. The token is read from INFLUX_TOKEN, never an argument. Exit 0 when
+every query ran, 1 when one failed (each failure is listed with
+InfluxDB's message), 2 on usage or connection errors.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "shared/modules/fleet"))
+
+from fleet import directory  # noqa: E402  (standard library only)
+
+FLEET_DASHBOARDS = ROOT / "shared/modules/grafana/provisioning/dashboards-fleet/Fleet"
+NODE_A = "node-5a1d0c2e-1111-4222-8333-444455556666"
+NODE_B = "node-7b2e1d3f-2222-4333-8444-555566667777"
+LOCAL = "smokeping"
+
+#: What Grafana sends as v.* when it runs a panel.
+GRAFANA_V = {"v.timeRangeStart": "-24h", "v.timeRangeStop": "now()",
+             "v.windowPeriod": "5m"}
+
+# ---------------------------------------------------------------------------
+# HTTP (one seam: request(method, path, body, content_type) -> (status, text))
+# ---------------------------------------------------------------------------
+
+
+class Client:
+    def __init__(self, url: str, token: str, org: str):
+        self.url = url.rstrip("/")
+        self.token = token
+        self.org = org
+
+    def request(self, method: str, path: str, body: bytes | None = None,
+                content_type: str = "application/json") -> tuple[int, str]:
+        req = urllib.request.Request(self.url + path, data=body, method=method, headers={
+            "Authorization": "Token " + self.token, "Content-Type": content_type,
+            "Accept": "application/csv, application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as err:
+            return err.code, err.read().decode("utf-8", "replace")
+
+    def query(self, flux: str) -> tuple[str | None, list[dict[str, str]]]:
+        """(error, rows)."""
+        body = json.dumps({"query": flux, "type": "flux", "dialect": {
+            "header": True, "annotations": [], "delimiter": ","}}).encode()
+        status, text = self.request("POST", "/api/v2/query?org="
+                                    + urllib.parse.quote(self.org), body)
+        if status != 200:
+            try:
+                return json.loads(text).get("message") or text[:300], []
+            except ValueError:
+                return f"HTTP {status}: {text[:300]}", []
+        from fleet.influx import parse_csv
+        rows = parse_csv(text.encode())
+        for row in rows:
+            if "error" in row and "_value" not in row:
+                return row["error"], []
+        return None, rows
+
+
+# ---------------------------------------------------------------------------
+# The fixture
+# ---------------------------------------------------------------------------
+
+
+def fixture_lines(now: int) -> dict[str, list[str]]:
+    """bucket -> line protocol. NODE_B has a bucket and no measurement."""
+    P = directory.Point
+    lead_id, a_id, b_id = ("0b1e2f3a-5c6d-4e7f-8a9b-0c1d2e3f4a5b",
+                           NODE_A[5:], NODE_B[5:])
+    fleet: list[str] = []
+    for k in range(0, 6):
+        at = now - k * 60
+        # A lone lead: no queue, seed or last_seen fields at all.
+        fleet.append(P("fleet_node").tag("node_id", lead_id).field("name", "Lead Pi")
+                     .field("site", "Home").field("label", "Lead Pi · Home")
+                     .field("entry", f"{LOCAL}|Lead Pi · Home").field("bucket", LOCAL)
+                     .field("state", "not_joined").field("state_text", "this lead")
+                     .field("is_lead", True)
+                     .field("data_state", "local").field("data_text", "local bucket")
+                     .field("newest_point", now - 120).line(at))
+        fleet.append(P("fleet_node").tag("node_id", a_id).field("name", "Cabaña Ñandú")
+                     .field("site", "Río").field("label", "Cabaña Ñandú · Río")
+                     .field("entry", f"{NODE_A}|Cabaña Ñandú · Río").field("bucket", NODE_A)
+                     .field("state", "active").field("state_text", "active")
+                     .field("is_lead", False).field("last_seen", now - 30).field("version", "2.56.0")
+                     .field("data_state", "replicating").field("data_text", "replicating")
+                     .field("queue_bytes", 3 << 20).field("queue_max_bytes", 256 << 20)
+                     .field("queue_full", False).field("last_code", 204)
+                     .field("seed_state", "done").field("seed_progress", 1.0)
+                     .field("newest_point", now - 300).line(at))
+        fleet.append(P("fleet_node").tag("node_id", b_id).field("name", "東京 Pi")
+                     .field("site", "日本").field("label", "東京 Pi · 日本")
+                     .field("entry", f"{NODE_B}|東京 Pi · 日本").field("bucket", NODE_B)
+                     .field("state", "active").field("state_text", "active")
+                     .field("is_lead", False).field("last_seen", now - 40).field("data_state", "token_sent")
+                     .field("data_text", "token sent").line(at))
+    for k in range(0, 24):
+        at = now - k * 300
+        for node_id, latency in ((lead_id, 0.0088), (a_id, 0.0091)):
+            fleet.append(P("fleet_quality").tag("node_id", node_id).field("latency", latency)
+                         .field("loss", 0.0).field("targets", 2).line(at))
+            fleet.append(P("fleet_category").tag("node_id", node_id)
+                         .tag("category", "topsites").field("latency", latency)
+                         .field("loss", 0.0).field("targets", 2).line(at))
+        fleet.append(P("fleet_quality").tag("node_id", b_id).field("targets", 0).line(at))
+    for node_id, step in ((lead_id, 300), (a_id, None)):
+        for layer, target in (("latency", "Google"), ("http_latency", "Google_h2")):
+            fleet.append(P("fleet_target").tag("node_id", node_id).tag("layer", layer)
+                         .tag("target", target).tag("category", "topsites")
+                         .field("measured", True).field("step", step).line(now - 600))
+
+    def node_points(with_step: bool) -> list[str]:
+        out = []
+        for k in range(0, 24):
+            at = now - k * 300
+            for measurement, target, value in (("latency", "Google", 0.009),
+                                               ("latency", "Quad9", 0.012),
+                                               ("http_latency", "Google_h2", 0.08),
+                                               ("dns_latency", "Quad9", 0.02)):
+                pt = (P(measurement).tag("target", target).tag("category", "topsites")
+                      .tag("probe_type", "fping").field("median", value)
+                      .field("loss", 0.0).field("pings", 10))
+                if with_step:
+                    pt.field("step", 300)
+                out.append(pt.line(at))
+        return out
+
+    return {"fleet": [line for line in fleet if line], LOCAL: node_points(True),
+            NODE_A: node_points(False), NODE_B: []}
+
+
+def _org_id(client: Client) -> str:
+    status, text = client.request("GET", "/api/v2/orgs?org=" + urllib.parse.quote(client.org))
+    orgs = (json.loads(text).get("orgs") or []) if status == 200 else []
+    if not orgs:
+        raise SystemExit(f"organization {client.org!r} not found (HTTP {status})")
+    return orgs[0]["id"]
+
+
+def _bucket_id(client: Client, org_id: str, name: str) -> str | None:
+    status, text = client.request("GET", f"/api/v2/buckets?orgID={org_id}&name="
+                                  + urllib.parse.quote(name))
+    for b in (json.loads(text).get("buckets") or []) if status == 200 else []:
+        if b.get("name") == name:
+            return b["id"]
+    return None
+
+
+def load_fixture(client: Client) -> list[str]:
+    """Create and fill the buckets; the ids of those created (to delete)."""
+    org_id = _org_id(client)
+    if _bucket_id(client, org_id, "fleet"):
+        raise SystemExit("a 'fleet' bucket exists: this looks like a real lead. --fixture is "
+                         "for a throwaway InfluxDB; run without it to check read-only.")
+    created = []
+    now = int(time.time())
+    for bucket, lines in fixture_lines(now).items():
+        bid = _bucket_id(client, org_id, bucket)
+        if bid is None:
+            status, text = client.request("POST", "/api/v2/buckets", json.dumps(
+                {"orgID": org_id, "name": bucket, "retentionRules": []}).encode())
+            if status not in (200, 201):
+                raise SystemExit(f"could not create bucket {bucket} (HTTP {status})")
+            created.append(json.loads(text)["id"])
+        if lines:
+            status, text = client.request(
+                "POST", f"/api/v2/write?orgID={org_id}&bucket={urllib.parse.quote(bucket)}"
+                "&precision=s", ("\n".join(lines) + "\n").encode(), "text/plain; charset=utf-8")
+            if status != 204:
+                raise SystemExit(f"could not write the fixture to {bucket}: HTTP {status} {text}")
+    return created
+
+
+def drop_buckets(client: Client, ids: list[str]) -> None:
+    for bid in ids:
+        client.request("DELETE", f"/api/v2/buckets/{bid}")
+
+
+# ---------------------------------------------------------------------------
+# Grafana's part: variables and substitution
+# ---------------------------------------------------------------------------
+
+_VAR = re.compile(r"\$\{([A-Za-z0-9_]+)(?::([A-Za-z0-9_]+))?\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def substitute(text: str, values: dict[str, list[tuple[str, str]]]) -> str:
+    """Grafana's ${x}, ${x:csv|json|text|raw} and $x, for these values
+    ((value, text) pairs; several for a multi-value variable)."""
+    def one(match):
+        name = match.group(1) or match.group(3)
+        fmt = match.group(2)
+        if name not in values:
+            return match.group(0)
+        picked = values[name]
+        if fmt == "text":
+            return " + ".join(t for _v, t in picked)
+        if fmt == "json":
+            return json.dumps([v for v, _t in picked])
+        if fmt == "csv":
+            return ",".join(v for v, _t in picked)
+        return picked[0][0] if picked else ""
+    text = _VAR.sub(one, text)
+    for key, value in GRAFANA_V.items():
+        text = text.replace(key, value)
+    return text
+
+
+def apply_regex(raw: list[str], pattern: str) -> list[tuple[str, str]]:
+    if not pattern:
+        return [(v, v) for v in raw]
+    body = pattern[1:pattern.rindex("/")] if pattern.startswith("/") else pattern
+    compiled = re.compile(re.sub(r"\(\?<([A-Za-z_]\w*)>", r"(?P<\1>", body))
+    out = []
+    for value in raw:
+        found = compiled.search(value)
+        if not found:
+            continue
+        groups = compiled.groupindex
+        v = found.group("value") if "value" in groups else (
+            found.group(1) if compiled.groups else value)
+        t = found.group("text") if "text" in groups else v
+        out.append((v, t))
+    return out
+
+
+def iter_queries(dash: dict):
+    """(where, flux) of every panel target and annotation."""
+    for panel in dash.get("panels") or []:
+        for each in [panel] + (panel.get("panels") or []):
+            for target in each.get("targets") or []:
+                if isinstance(target, dict) and target.get("query"):
+                    yield f"{each.get('title')!r} ({target.get('refId')})", target["query"]
+    for ann in (dash.get("annotations") or {}).get("list") or []:
+        query = (ann.get("target") or {}).get("query") if isinstance(ann, dict) else None
+        if query:
+            yield f"annotation {ann.get('name')!r}", query
+
+
+# ---------------------------------------------------------------------------
+
+
+class Report:
+    def __init__(self):
+        self.ran = 0
+        self.failed: list[str] = []
+        self.lines: list[str] = []
+
+    def record(self, where: str, error: str | None, rows: int) -> None:
+        self.ran += 1
+        if error:
+            self.failed.append(f"FAIL {where}: {error}")
+        self.lines.append(f"{'FAIL' if error else 'ok  '} {where}"
+                          + (f": {error}" if error else f" ({rows} rows)"))
+
+
+def run_lead_queries(client: Client, report: Report, buckets: list[str]) -> None:
+    for name in ("QUALITY_FLUX", "FRESHNESS_FLUX", "TARGETS_FLUX"):
+        for bucket in buckets:
+            flux = getattr(directory, name).format(
+                bucket=bucket, days=directory.FRESHNESS_LOOKBACK_DAYS)
+            error, rows = client.query(flux)
+            report.record(f"lead {name} on {bucket}", error, len(rows))
+
+
+def run_dashboard(client: Client, report: Report, dash: dict, selection: str) -> None:
+    title = dash.get("title")
+    now_ms = int(time.time() * 1000)
+    # Grafana's own variables, for the dashboard's default range (24 h).
+    values: dict[str, list[tuple[str, str]]] = {
+        name: [(value, value)] for name, value in (
+            ("__timezone", "UTC"), ("__from", str(now_ms - 86400000)), ("__to", str(now_ms)),
+            ("__interval", "5m"), ("__interval_ms", "300000"),
+            ("__dashboard", dash.get("uid") or ""))}
+    for var in (dash.get("templating") or {}).get("list") or []:
+        name = var["name"]
+        if var.get("type") == "custom":
+            values[name] = [(o["value"], o["text"]) for o in var.get("options") or []][:1]
+            continue
+        error, rows = client.query(substitute(var["query"], values))
+        report.record(f"{title} [{selection}] variable ${name}", error, len(rows))
+        options = apply_regex([r.get("_value", "") for r in rows], var.get("regex") or "")
+        if var.get("multi"):
+            values[name] = {"all": options, "one": options[:1], "none": []}[selection]
+        else:
+            values[name] = options[:1]
+    for where, query in iter_queries(dash):
+        error, rows = client.query(substitute(query, values))
+        report.record(f"{title} [{selection}] {where}", error, len(rows))
+
+
+def check(client: Client, buckets: list[str]) -> Report:
+    report = Report()
+    run_lead_queries(client, report, buckets)
+    for path in sorted(FLEET_DASHBOARDS.glob("*.json")):
+        dash = json.loads(path.read_text())
+        multi = any(v.get("multi") for v in (dash.get("templating") or {}).get("list") or [])
+        for selection in (("all", "one", "none") if multi else ("all",)):
+            run_dashboard(client, report, dash, selection)
+    return report
+
+
+def main(argv: list[str] | None = None, client: Client | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--url", default="http://127.0.0.1:8086")
+    parser.add_argument("--org", default="smokeping")
+    parser.add_argument("--fixture", action="store_true",
+                        help="load (and afterwards delete) the fixture: a throwaway InfluxDB only")
+    parser.add_argument("--quiet", action="store_true", help="list failures only")
+    args = parser.parse_args(argv)
+    if client is None:
+        token = os.environ.get("INFLUX_TOKEN", "")
+        if not token:
+            print("INFLUX_TOKEN is not set (the token is never an argument)", file=sys.stderr)
+            return 2
+        client = Client(args.url, token, args.org)
+    created: list[str] = []
+    try:
+        if args.fixture:
+            created = load_fixture(client)
+            buckets = [LOCAL, NODE_A, NODE_B]
+        else:
+            error, rows = client.query(
+                'from(bucket: "fleet") |> range(start: -10m) |> filter(fn: (r) => '
+                'r._measurement == "fleet_node" and r._field == "bucket") |> last() '
+                '|> group() |> keep(columns: ["_value"])')
+            if error:
+                print(f"cannot read the fleet bucket: {error}", file=sys.stderr)
+                return 2
+            buckets = sorted({r["_value"] for r in rows if r.get("_value")})
+        report = check(client, buckets)
+    except urllib.error.URLError as err:
+        print(f"InfluxDB did not answer at {args.url} ({type(err).__name__})", file=sys.stderr)
+        return 2
+    finally:
+        if created:
+            drop_buckets(client, created)
+    for line in (report.failed if args.quiet else report.lines):
+        print(line)
+    print(f"{report.ran} queries, {len(report.failed)} failed")
+    return 1 if report.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

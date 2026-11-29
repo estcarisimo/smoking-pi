@@ -1,0 +1,22 @@
+# The Fleet folder: the lead's views over every node (docs/fleet.md,
+# "Seeing the fleet"). Loaded ONLY on a lead: this directory sits outside
+# the scanned providers directory (provisioning/dashboards), and the grafana
+# entrypoint copies this provider into its provisioning tree only when
+# FLEET_VIEWS is on, which docker-compose.fleet-lead.yml sets (the smoking-pi
+# command adds that file when the fleet-lead profile is on). A standalone
+# install or a node never reads it: no Fleet folder, no change to its
+# dashboards.
+#
+# The JSON under Fleet/ is generated (shared/scripts/build-fleet-dashboards.py):
+# edit the generator or the standalone dashboards, never the files.
+apiVersion: 1
+
+providers:
+  - name: Fleet
+    type: file
+    disableDeletion: false
+    allowUiUpdates: false
+    updateIntervalSeconds: 300
+    options:
+      path: /etc/grafana/provisioning/dashboards-fleet
+      foldersFromFilesStructure: true
