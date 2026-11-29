@@ -20,7 +20,9 @@ HTTP status as an attribute (an int).
 
 from __future__ import annotations
 
+import csv
 import http.client
+import io
 import json
 import re
 from dataclasses import dataclass
@@ -95,29 +97,78 @@ def connector(url: str, timeout: float = TIMEOUT) -> Callable[[], http.client.HT
     return connect
 
 
-def http_sender(url: str, token: Secret, timeout: float = TIMEOUT):
-    """``send`` for :class:`Influx` over real HTTP(S)."""
+def http_sender(url: str, token: Secret, timeout: float = TIMEOUT,
+                max_bytes: int = MAX_ANSWER_BYTES):
+    """``send`` for :class:`Influx` over real HTTP(S). A dict body is sent
+    as JSON, a :class:`LineProtocol` body as InfluxDB's line protocol. An
+    answer longer than ``max_bytes`` is a failure (InfluxRefused), never
+    read as a shorter one."""
     connect = connector(url, timeout)
 
-    def send(method: str, path: str, body: dict | None) -> Answer:
+    def send(method: str, path: str, body) -> Answer:
         conn = connect()
         try:
-            payload = None if body is None else json.dumps(body).encode()
             headers = {"Authorization": "Token " + token.reveal(),
                        "Accept": "application/json"}
-            if payload is not None:
+            if isinstance(body, LineProtocol):
+                payload = body.text.encode()
+                headers["Content-Type"] = "text/plain; charset=utf-8"
+            elif isinstance(body, FluxQuery):
+                payload = json.dumps(body.request()).encode()
                 headers["Content-Type"] = "application/json"
+                headers["Accept"] = "application/csv"
+            else:
+                payload = None if body is None else json.dumps(body).encode()
+                if payload is not None:
+                    headers["Content-Type"] = "application/json"
             try:
                 conn.request(method, path, body=payload, headers=headers)
                 resp = conn.getresponse()
-                data = resp.read(MAX_ANSWER_BYTES)
+                data = resp.read(max_bytes + 1)
             except (OSError, http.client.HTTPException):
                 raise InfluxUnreachable() from None
+            if len(data) > max_bytes:
+                raise InfluxRefused(resp.status)
             return Answer(resp.status, data)
         finally:
             conn.close()
 
     return send
+
+
+@dataclass(frozen=True)
+class LineProtocol:
+    """A write's body: points in InfluxDB's line protocol, one per line."""
+    text: str
+
+
+@dataclass(frozen=True)
+class FluxQuery:
+    """A query's body: Flux, answered as CSV with one header row per table
+    and no annotations."""
+    flux: str
+
+    def request(self) -> dict:
+        return {"query": self.flux, "type": "flux",
+                "dialect": {"header": True, "annotations": [], "delimiter": ","}}
+
+
+def parse_csv(body: bytes) -> list[dict[str, str]]:
+    """The rows of a Flux CSV answer (no annotations), as dicts keyed by the
+    header. InfluxDB writes one header per table schema, a blank line
+    between them, ``\r\n`` line ends, and an empty body (or a lone line
+    end) for no rows. The first column (the annotation column) is empty."""
+    rows: list[dict[str, str]] = []
+    header: list[str] | None = None
+    for line in csv.reader(io.StringIO(body.decode("utf-8", "replace"))):
+        if not line or all(cell == "" for cell in line):
+            header = None
+            continue
+        if header is None:
+            header = line
+            continue
+        rows.append({k: v for k, v in zip(header, line) if k})
+    return rows
 
 
 def _json(answer: Answer) -> dict:
@@ -149,7 +200,7 @@ def _rules(retention_seconds: int) -> list[dict]:
 class Influx:
     """The management calls, on an all-access (operator) token."""
 
-    def __init__(self, send: Callable[[str, str, dict | None], Answer]):
+    def __init__(self, send: Callable[[str, str, Any], Answer]):
         self.send = send
 
     def _call(self, method: str, path: str, body: dict | None, ok: tuple[int, ...]) -> Answer:
@@ -234,6 +285,19 @@ class Influx:
                 description = a.get("description")
                 out.append((a["id"], description if isinstance(description, str) else ""))
         return out
+
+    def write_lines(self, org_id: str, bucket: str, lines: list[str]) -> None:
+        """Write points (line protocol, seconds precision) to a bucket of
+        this org. InfluxDB answers 204."""
+        if not lines:
+            return
+        self._call("POST", f"/api/v2/write?orgID={org_id}&bucket={quote(bucket, safe='')}"
+                   "&precision=s", LineProtocol("\n".join(lines) + "\n"), (204,))
+
+    def query(self, org_id: str, flux: str) -> list[dict[str, str]]:
+        """Run a Flux query; its rows (every table's, in order)."""
+        return parse_csv(self._call("POST", f"/api/v2/query?orgID={org_id}",
+                                    FluxQuery(flux), (200,)).body)
 
     def delete_token(self, auth_id: str) -> bool:
         """True when deleted now, False when it was already gone."""

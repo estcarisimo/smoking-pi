@@ -77,7 +77,7 @@ case "$TSDB_TYPE" in
         for extra in /etc/grafana/provisioning/*/; do
             name="$(basename "$extra")"
             case "$name" in
-                datasources|dashboards|dashboards-clickhouse) continue ;;
+                datasources|dashboards|dashboards-clickhouse|dashboards-fleet) continue ;;
             esac
             cp -r "$extra" "$ACTIVE_PROV/$name"
         done
@@ -108,6 +108,44 @@ elif [ -w "$ACTIVE_DIR" ]; then
     cp "$AVAILABLE_DIR/$datasource_file" "$ACTIVE_DIR/$datasource_file"
 else
     echo "grafana-entrypoint: $ACTIVE_DIR is read-only (bind mount) — all datasource files in it will be provisioned; isDefault is resolved in the YAML files themselves"
+fi
+
+# The Fleet folder (docs/fleet.md, "Seeing the fleet"), on a lead only:
+# docker-compose.fleet-lead.yml sets FLEET_VIEWS=on, and nothing else does.
+# Off (every standalone install, every node), none of this runs and Grafana
+# reads /etc/grafana/provisioning exactly as before. On, the same tree is
+# rebuilt writable (as ClickHouse mode does: provisioning/dashboards is a
+# read-only bind mount, so a provider cannot be added in place) with one more
+# dashboard provider. Its dashboards read the node buckets of this host's
+# InfluxDB: a ClickHouse lead has no store, so it gets no Fleet folder.
+FLEET_PROV_SRC="/etc/grafana/provisioning/dashboards-fleet/dashboard.yaml"
+if [ "${FLEET_VIEWS:-}" = "on" ]; then
+    if [ "$TSDB_TYPE" = clickhouse ]; then
+        echo "grafana-entrypoint: FLEET_VIEWS is on, but this lead runs ClickHouse (no fleet store): no Fleet folder"
+    elif [ ! -f "$FLEET_PROV_SRC" ]; then
+        echo "grafana-entrypoint: WARNING — FLEET_VIEWS is on but $FLEET_PROV_SRC is missing; no Fleet folder" >&2
+    else
+        echo "grafana-entrypoint: fleet lead — adding the Fleet dashboard provider in $ACTIVE_PROV"
+        rm -rf "$ACTIVE_PROV"
+        mkdir -p "$ACTIVE_PROV"
+        for extra in /etc/grafana/provisioning/*/; do
+            name="$(basename "$extra")"
+            case "$name" in
+                dashboards-clickhouse|dashboards-fleet) continue ;;
+                # Only the provider file: its path still points at the
+                # dashboards in /etc/grafana/provisioning, so the JSON (and
+                # its bind mount on a clone) is read where it always was.
+                dashboards) mkdir -p "$ACTIVE_PROV/dashboards"
+                            cp "$extra"dashboard.yaml "$ACTIVE_PROV/dashboards/" ;;
+                # Datasources too, as the selection above left them (every
+                # file of a read-only mount; the selected one otherwise): the
+                # lead's datasources are the same as before it led.
+                *) cp -r "$extra" "$ACTIVE_PROV/$name" ;;
+            esac
+        done
+        cp "$FLEET_PROV_SRC" "$ACTIVE_PROV/dashboards/fleet-dashboards.yaml"
+        export GF_PATHS_PROVISIONING="$ACTIVE_PROV"
+    fi
 fi
 
 # Re-apply the admin password on an existing database. On first boot Grafana

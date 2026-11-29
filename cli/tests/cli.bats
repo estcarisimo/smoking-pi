@@ -22,6 +22,7 @@ setup() {
     # scripts it calls, and CITATION.cff for `version`.
     mkdir -p "$STUB_HOME/editions/pro" "$STUB_HOME/editions/basic" "$STUB_HOME/shared/modules/doctor"
     cp "$REPO/editions/pro/docker-compose.yml" "$REPO/editions/pro/docker-compose.clickhouse.yml" \
+       "$REPO/editions/pro/docker-compose.fleet-lead.yml" \
        "$REPO/editions/pro/docker-compose.packaged.yml" "$STUB_HOME/editions/pro/"
     printf '#!/bin/sh\necho SETUP "$@" >> "%s"\necho SETUP_INSTALL=$SMOKING_PI_INSTALL >> "%s"\nprintf "COMPOSE_PROFILES=%%s\\n" "${2:-influxdb}" > "$SMOKING_PI_ENV_FILE"\n' "$DOCKER_LOG" "$DOCKER_LOG" > "$STUB_HOME/editions/pro/setup.sh"
     mkdir -p "$STUB_HOME/shared/scripts"
@@ -200,6 +201,21 @@ fail_docker_on() {
     [ "$status" -eq 0 ]
     run compose_calls
     [[ "$output" == *"-f docker-compose.yml -f docker-compose.clickhouse.yml -f docker-compose.packaged.yml up -d"* ]]
+}
+
+@test "only the fleet-lead profile adds the Fleet views overlay, before packaged mode's override" {
+    # A node (fleet) and a standalone install: no overlay, Grafana untouched.
+    printf 'COMPOSE_PROFILES=influxdb,fleet\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" up
+    [ "$status" -eq 0 ]
+    run compose_calls
+    [[ "$output" != *"fleet-lead.yml"* ]]
+    : > "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=influxdb,fleet,fleet-lead\n' > "$SMOKING_PI_ENV_FILE"
+    SMOKING_PI_PACKAGED=1 run "$CLI" up
+    [ "$status" -eq 0 ]
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.yml -f docker-compose.fleet-lead.yml -f docker-compose.packaged.yml up -d"* ]]
 }
 
 @test "paths reports development mode and the never-published dev image tag" {

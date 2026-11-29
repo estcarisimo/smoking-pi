@@ -579,3 +579,32 @@ def test_a_custom_all_value_is_sent_when_saved_on_all():
     assert res.status is Status.OK, res.findings
     assert 'names for "__all"' in g.queries
     assert g.queries[-1] == "r.target =~ /^(.*)$/"
+
+
+def test_a_fleet_lead_also_compares_the_fleet_tree(tmp_path):
+    # docs/fleet.md, "Seeing the fleet": a lead on InfluxDB provisions the
+    # Fleet tree beside the standalone one; a node or a standalone does not.
+    repo = _repo_with(tmp_path, "dashboards", ["a"])
+    _repo_with(tmp_path, "dashboards-fleet", ["fleet-nodes-v1"])
+    env = tmp_path / "env"
+    env.write_text("COMPOSE_PROFILES=influxdb,fleet\n")
+    res = _run(FakeGrafana({"a": _dash("a", [_panel("P", "q")])}), repo=repo, env_file=env)
+    assert res.status is Status.OK, res.findings
+    env.write_text("COMPOSE_PROFILES=influxdb,fleet,fleet-lead\n")
+    res = _run(FakeGrafana({"a": _dash("a", [_panel("P", "q")])}), repo=repo, env_file=env)
+    assert [f.message.split(" is not")[0] for f in res.findings] == [
+        "dashboards-fleet/Folder/fleet-nodes-v1.json (uid fleet-nodes-v1)"]
+    # A ClickHouse lead has no store, and no Fleet folder.
+    _repo_with(tmp_path, "dashboards-clickhouse", ["a"])
+    env.write_text("TSDB_TYPE=clickhouse\nCOMPOSE_PROFILES=clickhouse,fleet-lead\n")
+    res = _run(FakeGrafana({"a": _dash("a", [_panel("P", "q")])}), repo=repo, env_file=env)
+    assert res.status is Status.OK, res.findings
+
+
+def test_named_groups_pick_the_value_as_grafana_does():
+    # The Fleet views' node picker: "<bucket>|<name> · <site>" shows the
+    # name and sends the bucket.
+    regex = "/^(?<value>[^|]+)\\|(?<text>.*)$/"
+    assert dq._apply_regex(["node-6f1c|Kitchen Pi · Home", "fleet|", "smokeping|Lead · Home"],
+                           regex) == ["node-6f1c", "fleet", "smokeping"]
+    assert dq._apply_regex(["a|b"], "/(?<text>[^|]+)\\|/") == ["a"]

@@ -29,6 +29,7 @@ import time
 
 from . import pki, protocol, runner, settings, statefile, status
 from . import store as store_mod
+from .directory import Directory
 from .layout import LeadPaths, lead_paths
 from .protocol import valid_uuid
 from .registry import (REGISTRY_PROBLEMS, Registry, RegistryError, RegistryMissing,
@@ -159,13 +160,15 @@ def describe(cfg: settings.Settings, paths=None) -> tuple[dict, str]:
 def housekeeping(report: dict, paths: LeadPaths, ca: pki.CA, lead_id: str,
                  hosts: list[str], registry: Registry, stop: threading.Event,
                  tick: float = status.TICK_SECONDS,
-                 store: store_mod.Store | None = None) -> None:
+                 store: store_mod.Store | None = None,
+                 directory: Directory | None = None) -> None:
     """Runs in the serving worker: the status file every tick (the
     healthcheck reads it), the server certificate every hour, and the
     store's chores (asking InfluxDB again when it was away, deleting the
     write tokens of revoked or departed nodes and, hourly, any token a
     crash left untracked, the node buckets' retention once InfluxDB
-    answers). Never raises: a failed round is logged by type
+    answers, and the node directory the lead's Grafana reads:
+    fleet/directory.py). Never raises: a failed round is logged by type
     and retried."""
     report = dict(report, started=time.time(), protocol=protocol.PROTOCOL_MAX)
     last_cert_check = time.monotonic()
@@ -181,6 +184,11 @@ def housekeeping(report: dict, paths: LeadPaths, ca: pki.CA, lead_id: str,
                     store.reconcile_tokens()
         except Exception as err:  # the store must never stop the status
             log.warning("store housekeeping failed (%s)", type(err).__name__)
+        try:
+            if directory is not None and store is not None and store.state == "ready":
+                directory.tick()
+        except Exception as err:  # nor must the directory
+            log.warning("node directory failed (%s)", type(err).__name__)
         try:
             if time.monotonic() - last_cert_check >= SERVER_CERT_CHECK_SECONDS:
                 last_cert_check = time.monotonic()
@@ -236,11 +244,15 @@ def main() -> int:
     service, ca, registry, fleet, hosts = build(cfg, paths)
     log.info("%s (lead list epoch %d)", line, service.endpoints.epoch)
 
+    from .admin import node_views
+
     def worker_started(_worker) -> None:
+        store = service.store
+        directory = Directory(store, views=lambda: node_views(registry, cfg, store))
         threading.Thread(target=housekeeping, name="fleet-housekeeping", daemon=True,
                          args=(report, paths, ca, fleet.lead_id, hosts, registry,
                                threading.Event()),
-                         kwargs={"store": service.store}).start()
+                         kwargs={"store": store, "directory": directory}).start()
 
     server.serve(service, paths, worker_started)
     return 0

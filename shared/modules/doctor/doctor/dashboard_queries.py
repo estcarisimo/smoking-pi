@@ -318,6 +318,10 @@ def _apply_regex(options: list[str], pattern: str) -> list[str]:
     if match:
         pattern, letters = match.groups()
         flags = re.IGNORECASE if "i" in letters else 0
+    # JavaScript's named groups, (?<value>...) and (?<text>...): Grafana
+    # takes the value from ``value`` (the Fleet views' node pickers split
+    # "<bucket>|<name>" so). Python spells them (?P<...>).
+    pattern = re.sub(r"\(\?<([A-Za-z_]\w*)>", r"(?P<\1>", pattern)
     try:
         compiled = re.compile(pattern, flags)
     except re.error:
@@ -326,7 +330,12 @@ def _apply_regex(options: list[str], pattern: str) -> list[str]:
     for option in options:
         found = compiled.search(option)
         if found:
-            value = found.group(1) if compiled.groups else option
+            if "value" in compiled.groupindex:
+                value = found.group("value")
+            elif "text" in compiled.groupindex:
+                value = found.group("text")
+            else:
+                value = found.group(1) if compiled.groups else option
             if value is not None:
                 kept.append(value)
     return kept
@@ -813,13 +822,19 @@ def _repo_tree(repo, env: dict[str, str]):
     provisioning = getattr(repo, "provisioning", None)
     if provisioning is None or not pathlib.Path(provisioning).is_dir():
         return None
-    tree = ("dashboards-clickhouse" if env.get("TSDB_TYPE", "influxdb") == "clickhouse"
-            else "dashboards")
-    dashboards, _ = sources.load_dashboards(pathlib.Path(provisioning), tree)
+    clickhouse = env.get("TSDB_TYPE", "influxdb") == "clickhouse"
+    trees = ["dashboards-clickhouse" if clickhouse else "dashboards"]
+    # A fleet lead on InfluxDB also provisions the Fleet tree (its compose
+    # overlay sets FLEET_VIEWS); nothing else does.
+    profiles = {p.strip() for p in env.get("COMPOSE_PROFILES", "").split(",")}
+    if not clickhouse and "fleet-lead" in profiles:
+        trees.append("dashboards-fleet")
     out = []
-    for dashboard in dashboards:
-        uid = dashboard.data.get("uid")
-        if isinstance(uid, str) and uid:
-            out.append((f"{tree}/{dashboard.path.relative_to(pathlib.Path(provisioning) / tree)}",
-                        uid))
+    for tree in trees:
+        dashboards, _ = sources.load_dashboards(pathlib.Path(provisioning), tree)
+        for dashboard in dashboards:
+            uid = dashboard.data.get("uid")
+            if isinstance(uid, str) and uid:
+                rel = dashboard.path.relative_to(pathlib.Path(provisioning) / tree)
+                out.append((f"{tree}/{rel}", uid))
     return out

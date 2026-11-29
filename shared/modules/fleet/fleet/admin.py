@@ -275,6 +275,13 @@ def nodes(paths: LeadPaths, cfg: settings.Settings,
           store: store_mod.Store | None = None) -> list[dict]:
     _fleet, ca, registry = _loaded(paths)
     store = store or make_store(cfg, ca, registry)
+    return node_views(registry, cfg, store)
+
+
+def node_views(registry: Registry, cfg: settings.Settings,
+               store: store_mod.Store) -> list[dict]:
+    """Every node as `fleet nodes --json` shows it, this lead first when it
+    measures (also what the lead's node directory writes: fleet/directory.py)."""
     now = time.time()
     rows = registry.node_stores()
     store_id = registry.store_id()

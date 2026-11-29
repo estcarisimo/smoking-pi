@@ -426,8 +426,10 @@ It **fails** on a query that errors (a Flux compile or runtime error, an
 SQL error, with Grafana's message), a variable whose query errors or offers
 no value at all (every panel using it opens empty), a `/d/<uid>` link to a
 dashboard this Grafana does not have, and a dashboard of the repository's
-tree (the InfluxDB one, or the ClickHouse one when `TSDB_TYPE=clickhouse`)
-that Grafana does not provision. It **warns** on a query with no answer in
+tree (the InfluxDB one, or the ClickHouse one when `TSDB_TYPE=clickhouse`,
+plus the Fleet one on a fleet lead: [Seeing the fleet](fleet.md#seeing-the-fleet))
+that Grafana does not provision. A variable whose regex names its value
+(`(?<value>…)`, as the Fleet node pickers do) is read as Grafana reads it. It **warns** on a query with no answer in
 ten seconds, on running out of the two-minute budget, and with the list of
 panels that returned no rows: many are empty by design, so they are listed,
 not failed; panels inside a collapsed row and panels that set their own

@@ -1,0 +1,476 @@
+"""The lead's node directory: what the lead's Grafana needs to show the
+fleet (docs/fleet.md, "Seeing the fleet").
+
+Names, sites, states and data states live in the lead's registry (SQLite);
+measurements live in InfluxDB buckets named by node id. Grafana reads only
+InfluxDB, so the lead writes a small directory into a bucket of its own
+(:data:`BUCKET`) on the same InfluxDB, with the operator token it already
+holds for the store. No plugin, no new port, and the directory keeps its
+own history (when a node went silent, when its queue filled).
+
+Four measurements, all tagged with ``node_id`` (the bucket is by node id;
+names are fields, so a rename never starts a new series):
+
+``fleet_node``, every :data:`NODE_SECONDS` for every node of the registry
+(and the lead itself when it measures): what ``smoking-pi fleet nodes``
+shows, plus ``entry`` (``<bucket>|<name> · <site>``, what the dashboards'
+node pickers split into value and text; empty when the lead holds no data
+for the node), ``data_text`` (one phrase for the DATA column: ``queue
+full``, ``seeding 42 %``…) and ``newest_point`` (the newest ICMP
+measurement in the node's bucket, Unix seconds). A label set with
+``smoking-pi fleet label`` shows at the next write, within a minute.
+
+``fleet_quality``, every :data:`QUALITY_SECONDS` for every node whose data
+is on this lead: ``latency`` (seconds: the median, across its ICMP targets,
+of each target's latest median), ``loss`` (0-1: their mean) and
+``targets``. One bounded query per node (the last 15 minutes, ``last()``),
+so the Nodes view reads one small bucket instead of every node's.
+
+``fleet_category``, with it: the same per category of targets (the
+InfluxDB tag's vocabulary: ``topsites``, ``netflix``, ``dns``…), for the
+Compare view's category panels.
+
+``fleet_target``, every :data:`TARGET_SECONDS`: one point per node and
+target it measured in the last two hours, tagged ``layer`` (icmp, tcp,
+http, dns), ``target`` and ``category``, with the probe's ``step``: who
+measures what, for the Compare view's pickers and its "who measures this
+target" table.
+
+Never raises into housekeeping: a failed round is logged by type and
+retried at the next tick. Nothing here runs on a node, or on a lead whose
+store is not ready (ClickHouse, InfluxDB away).
+"""
+
+from __future__ import annotations
+
+import calendar
+import logging
+import math
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from .influx import Influx, InfluxError, http_sender
+
+log = logging.getLogger("fleet.directory")
+
+#: The directory's bucket on the lead's InfluxDB. Not ``node-…``: no node
+#: can be named so, and `fleet delete-data` never deletes it.
+BUCKET = "fleet"
+
+#: How often each measurement is written (seconds).
+NODE_SECONDS = 60
+QUALITY_SECONDS = 300
+TARGET_SECONDS = 3600
+
+#: A node whose newest ICMP point is older than the quality window is
+#: looked up again over this many days, at most once per FRESHNESS_RECHECK.
+FRESHNESS_LOOKBACK_DAYS = 7
+FRESHNESS_RECHECK = 1800
+
+#: A query answer is read up to this size (a node's targets, a few
+#: hundred rows); a longer one is a failure, never a shorter answer.
+QUERY_MAX_BYTES = 2 * 1024 * 1024
+
+#: The measurement of each layer, and the layer's name in fleet_target.
+LAYERS = {"latency": "icmp", "tcp_latency": "tcp", "http_latency": "http",
+          "dns_latency": "dns"}
+
+#: Shown in the DATA column (docs/fleet.md, "Seeing where each node stands").
+DATA_TEXT = {"local": "local bucket", "unknown": "local (unconfirmed)",
+             "replicating": "replicating", "token_sent": "token sent", "pending": "pending",
+             "closed": "closed (kept)", "none": "-"}
+
+_BUCKET_RE = re.compile(r"node-[0-9a-f-]{36}|[A-Za-z0-9_.-]{1,64}", re.ASCII)
+
+# The node buckets' queries. ``{bucket}`` is a bucket name this lead made
+# (node-<uuid>) or its own INFLUX_BUCKET, checked against _BUCKET_RE.
+QUALITY_FLUX = """from(bucket: "{bucket}")
+  |> range(start: -15m)
+  |> filter(fn: (r) => r._measurement == "latency" and (r._field == "median" or r._field == "loss") and r.category != "dns_wizard")
+  |> last()
+  |> group()
+  |> keep(columns: ["_time", "_field", "_value", "target", "category"])"""
+
+FRESHNESS_FLUX = """from(bucket: "{bucket}")
+  |> range(start: -{days}d)
+  |> filter(fn: (r) => r._measurement == "latency" and r._field == "median")
+  |> last()
+  |> group()
+  |> max(column: "_time")
+  |> keep(columns: ["_time"])"""
+
+TARGETS_FLUX = """from(bucket: "{bucket}")
+  |> range(start: -2h)
+  |> filter(fn: (r) => (r._measurement == "latency" or r._measurement == "tcp_latency" or r._measurement == "http_latency" or r._measurement == "dns_latency") and r._field == "step")
+  |> last()
+  |> group()
+  |> keep(columns: ["_measurement", "_value", "target", "category"])"""
+
+
+# ---------------------------------------------------------------------------
+# Points
+# ---------------------------------------------------------------------------
+
+
+def _escape_key(text: str) -> str:
+    return re.sub(r"([,= \\])", r"\\\1", text)
+
+
+def _escape_string(text: str) -> str:
+    return text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+
+
+class Point:
+    """One point in InfluxDB's line protocol (seconds). A field that is
+    None is left out (InfluxDB has no null); a measurement with no field
+    is not written at all."""
+
+    def __init__(self, measurement: str):
+        self.measurement = measurement
+        self.tags: dict[str, str] = {}
+        self.fields: dict[str, Any] = {}
+
+    def tag(self, key: str, value: str) -> "Point":
+        if value:
+            self.tags[key] = value
+        return self
+
+    def field(self, key: str, value: Any) -> "Point":
+        if value is not None and not (isinstance(value, float) and not math.isfinite(value)):
+            self.fields[key] = value
+        return self
+
+    def line(self, at: int) -> str | None:
+        if not self.fields:
+            return None
+        head = _escape_key(self.measurement) + "".join(
+            f",{_escape_key(k)}={_escape_key(v)}" for k, v in sorted(self.tags.items()))
+        parts = []
+        for key, value in self.fields.items():
+            if isinstance(value, bool):
+                text = "true" if value else "false"
+            elif isinstance(value, int):
+                text = f"{value}i"
+            elif isinstance(value, float):
+                text = repr(value)
+            else:
+                text = '"' + _escape_string(str(value)) + '"'
+            parts.append(f"{_escape_key(key)}={text}")
+        return f"{head} {','.join(parts)} {at}"
+
+
+# ---------------------------------------------------------------------------
+# What a node's row says
+# ---------------------------------------------------------------------------
+
+
+def _epoch(text: Any) -> int | None:
+    if not isinstance(text, str) or not text:
+        return None
+    try:
+        return calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ"))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _rfc_epoch(text: Any) -> int | None:
+    """RFC 3339 (InfluxDB's _time, with or without fractions) to Unix s."""
+    if not isinstance(text, str) or len(text) < 20:
+        return None
+    return _epoch(text[:19] + "Z")
+
+
+def state_word(view: dict) -> str:
+    """active, silent (active, not heard from in five heartbeats), revoked,
+    left, conflict, or not_joined (the lead itself, whose agent never
+    joined: it measures all the same)."""
+    state = view.get("state")
+    if state is None:
+        return "not_joined"
+    if state == "active" and view.get("stale"):
+        return "silent"
+    return str(state)
+
+
+def seed_progress(seed: dict | None) -> float | None:
+    """0-1: how much of the history copy's range is on the lead."""
+    if not seed:
+        return None
+    if seed.get("state") == "done":
+        return 1.0
+    since, until, cursor = (_epoch(seed.get(k)) for k in ("since", "until", "cursor"))
+    if since is None or until is None or until <= since:
+        return None
+    if cursor is None:
+        return 0.0
+    return max(0.0, min(1.0, (cursor - since) / (until - since)))
+
+
+def data_text(view: dict) -> str:
+    """The DATA column in one phrase: a full queue and a history copy in
+    progress say so before the data state does."""
+    data = view.get("data") or {}
+    state = data.get("state") or "none"
+    replication = view.get("replication") or {}
+    seed = view.get("seed") or {}
+    if state in ("replicating", "token_sent") and replication.get("queue_full_seen"):
+        return "queue full"
+    if state in ("replicating", "token_sent") and seed.get("state") in (
+            "pending", "running", "paused"):
+        progress = seed_progress(seed)
+        pct = "" if progress is None else f" {int(progress * 100)} %"
+        return ("seed paused" if seed["state"] == "paused" else "seeding") + pct
+    if state in ("replicating", "token_sent") and seed.get("state") == "failed":
+        return DATA_TEXT[state] + ", seed failed"
+    return DATA_TEXT.get(state, state)
+
+
+def label(view: dict) -> str:
+    name = str(view.get("node_name") or view.get("node_id") or "?")
+    site = view.get("site_name")
+    return f"{name} · {site}" if site else name
+
+
+def bucket_of(view: dict) -> str | None:
+    """The bucket holding this node's data on the lead, if any: its
+    ``node-`` bucket (kept after revoke or leave), or the lead's own."""
+    data = view.get("data") or {}
+    name = data.get("bucket_name")
+    if not name or data.get("state") in ("none",):
+        return None
+    if not _BUCKET_RE.fullmatch(str(name)):
+        return None
+    return str(name)
+
+
+def node_point(view: dict, freshness: int | None) -> Point:
+    replication = view.get("replication") or {}
+    seed = view.get("seed") or {}
+    data = view.get("data") or {}
+    bucket = bucket_of(view)
+    return (Point("fleet_node").tag("node_id", str(view["node_id"]))
+            .field("name", str(view.get("node_name") or ""))
+            .field("site", str(view.get("site_name") or ""))
+            .field("label", label(view))
+            .field("entry", f"{bucket}|{label(view)}" if bucket else "")
+            .field("bucket", bucket or "")
+            .field("state", state_word(view))
+            .field("is_lead", bool(view.get("is_lead")))
+            .field("last_seen", _epoch(view.get("last_seen")))
+            .field("version", view.get("version") or None)
+            .field("data_state", str(data.get("state") or "none"))
+            .field("data_text", data_text(view))
+            .field("queue_bytes", _int(replication.get("remaining_bytes")))
+            .field("queue_max_bytes", _int(replication.get("max_queue_bytes")))
+            .field("queue_full", bool(replication.get("queue_full_seen"))
+                   if replication else None)
+            .field("last_code", _int(replication.get("latest_response_code")))
+            .field("seed_state", seed.get("state") or None)
+            .field("seed_progress", seed_progress(seed))
+            .field("newest_point", freshness))
+
+
+def _int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _float(text: Any) -> float | None:
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
+
+
+def _summary(rows: list[dict[str, str]]) -> dict[str, Any]:
+    medians = [v for r in rows if r.get("_field") == "median"
+               for v in [_float(r.get("_value"))] if v is not None]
+    losses = [v for r in rows if r.get("_field") == "loss"
+              for v in [_float(r.get("_value"))] if v is not None]
+    fields: dict[str, Any] = {"targets": len({r.get("target") for r in rows
+                                              if _float(r.get("_value")) is not None})}
+    if medians:
+        fields["latency"] = _median(medians)
+    if losses:
+        fields["loss"] = sum(losses) / len(losses)
+    return fields
+
+
+def quality(rows: list[dict[str, str]]) -> tuple[dict[str, Any], int | None]:
+    """(fleet_quality fields, newest point) from QUALITY_FLUX's rows."""
+    newest = None
+    for row in rows:
+        at = _rfc_epoch(row.get("_time"))
+        if at is not None and (newest is None or at > newest):
+            newest = at
+    return _summary(rows), newest
+
+
+def by_category(rows: list[dict[str, str]]) -> dict[str, dict[str, Any]]:
+    """category -> the same summary as fleet_quality, over its targets
+    (the InfluxDB tag's vocabulary: topsites, netflix, dns...)."""
+    groups: dict[str, list[dict[str, str]]] = {}
+    for row in rows:
+        groups.setdefault(row.get("category") or "unknown", []).append(row)
+    return {category: _summary(group) for category, group in sorted(groups.items())}
+
+
+def target_points(node_id: str, rows: list[dict[str, str]]) -> list[Point]:
+    out = []
+    for row in rows:
+        layer = LAYERS.get(row.get("_measurement", ""))
+        target = row.get("target") or ""
+        if layer is None or not target:
+            continue
+        step = _float(row.get("_value"))
+        out.append(Point("fleet_target").tag("node_id", node_id).tag("layer", layer)
+                   .tag("target", target).tag("category", row.get("category") or "unknown")
+                   .field("step", int(step) if step is not None else None)
+                   .field("measured", True))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# The writer
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Directory:
+    """Writes the directory; :meth:`tick` is called by the lead's
+    housekeeping every few seconds and does what is due."""
+
+    store: Any
+    views: Callable[[], list[dict]]
+    influx: Influx | None = None
+    clock: Callable[[], float] = time.time
+    _bucket_ready: bool = False
+    _due: dict[str, float] = field(default_factory=dict)
+    _freshness: dict[str, tuple[int | None, float]] = field(default_factory=dict)
+
+    def __post_init__(self):
+        if self.influx is None and self.store.configured:
+            self.influx = Influx(http_sender(self.store.cfg.url, self.store.cfg.token,
+                                             max_bytes=QUERY_MAX_BYTES))
+
+    def _is_due(self, what: str, now: float) -> bool:
+        return now >= self._due.get(what, 0.0)
+
+    def _done(self, what: str, every: int, now: float) -> None:
+        self._due[what] = now + every
+
+    def ensure_bucket(self, org_id: str) -> None:
+        if self._bucket_ready:
+            return
+        bucket, _created = self.influx.ensure_bucket(org_id, BUCKET,
+                                                     self.store.cfg.retention_seconds)
+        if bucket.retention_seconds != self.store.cfg.retention_seconds:
+            self.influx.set_retention(bucket.id, self.store.cfg.retention_seconds)
+        self._bucket_ready = True
+
+    def tick(self) -> None:
+        """Write what is due. Only on a lead whose store is ready."""
+        if self.influx is None or self.store.state != "ready":
+            return
+        now = self.clock()
+        if not self._is_due("node", now):
+            return
+        try:
+            org_id = self.store.org_id()
+            self.ensure_bucket(org_id)
+            views = self.views()
+            stamp = int(now)
+            lines: list[str] = []
+            if self._is_due("quality", now):
+                lines += self._quality(org_id, views, stamp, now)
+                self._done("quality", QUALITY_SECONDS, now)
+            if self._is_due("targets", now):
+                lines += self._targets(org_id, views, stamp)
+                self._done("targets", TARGET_SECONDS, now)
+            for view in views:
+                fresh = self._freshness.get(str(view["node_id"]), (None, 0.0))[0]
+                line = node_point(view, fresh).line(stamp)
+                if line:
+                    lines.append(line)
+            self.influx.write_lines(org_id, BUCKET, lines)
+            self._done("node", NODE_SECONDS, now)
+        except InfluxError as err:
+            # The store notices InfluxDB going away itself; try again at
+            # the next tick (the bucket is looked up again too).
+            self._bucket_ready = False
+            log.warning("node directory not written (InfluxDB answered %s)", err.status)
+            self._done("node", NODE_SECONDS, now)
+
+    def _query(self, org_id: str, flux: str) -> list[dict[str, str]] | None:
+        try:
+            return self.influx.query(org_id, flux)
+        except InfluxError as err:
+            log.info("directory query failed (InfluxDB answered %s)", err.status)
+            return None
+
+    def _quality(self, org_id: str, views: list[dict], stamp: int, now: float) -> list[str]:
+        lines = []
+        for view in views:
+            bucket = bucket_of(view)
+            if bucket is None:
+                continue
+            node_id = str(view["node_id"])
+            rows = self._query(org_id, QUALITY_FLUX.format(bucket=bucket))
+            if rows is None:
+                continue
+            fields, newest = quality(rows)
+            if newest is None:
+                newest = self._lookback(org_id, node_id, bucket, now)
+            else:
+                self._freshness[node_id] = (newest, now)
+            point = Point("fleet_quality").tag("node_id", node_id)
+            for key, value in fields.items():
+                point.field(key, value)
+            categories = []
+            for category, summary in by_category(rows).items():
+                cpoint = (Point("fleet_category").tag("node_id", node_id)
+                          .tag("category", category))
+                for key, value in summary.items():
+                    cpoint.field(key, value)
+                categories.append(cpoint)
+            for each in [point] + categories:
+                line = each.line(stamp)
+                if line:
+                    lines.append(line)
+        return lines
+
+    def _lookback(self, org_id: str, node_id: str, bucket: str, now: float) -> int | None:
+        known, at = self._freshness.get(node_id, (None, 0.0))
+        if at and now - at < FRESHNESS_RECHECK:
+            return known
+        rows = self._query(org_id, FRESHNESS_FLUX.format(bucket=bucket,
+                                                         days=FRESHNESS_LOOKBACK_DAYS))
+        newest = None
+        for row in rows or []:
+            at_row = _rfc_epoch(row.get("_time"))
+            if at_row is not None and (newest is None or at_row > newest):
+                newest = at_row
+        if rows is not None:
+            self._freshness[node_id] = (newest, now)
+        return newest
+
+    def _targets(self, org_id: str, views: list[dict], stamp: int) -> list[str]:
+        lines = []
+        for view in views:
+            bucket = bucket_of(view)
+            if bucket is None:
+                continue
+            rows = self._query(org_id, TARGETS_FLUX.format(bucket=bucket))
+            for point in target_points(str(view["node_id"]), rows or []):
+                line = point.line(stamp)
+                if line:
+                    lines.append(line)
+        return lines

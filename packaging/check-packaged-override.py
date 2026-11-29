@@ -9,7 +9,11 @@ compares: the packaged stack must keep every mount of the base stack except
 bind mounts whose source lies under ``shared/modules`` (the code the images
 already carry), and must add none.
 
-Usage: check-packaged-override.py <edition dir> [--env-file PATH]
+An overlay the command adds before the packaged file (``--overlay
+docker-compose.fleet-lead.yml``, the Fleet views' development mount) is
+rendered in both stacks, so its code mounts must be dropped too.
+
+Usage: check-packaged-override.py <edition dir> [--env-file PATH] [--overlay FILE]...
 Exit 0 when they agree; 1 with the differences listed otherwise.
 """
 
@@ -62,11 +66,14 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("edition", type=Path)
     ap.add_argument("--env-file")
+    ap.add_argument("--overlay", action="append", default=[],
+                    help="a compose file the command adds before the packaged one")
     args = ap.parse_args()
 
-    base = mounts(render(args.edition, ["docker-compose.yml"], args.env_file))
+    files = ["docker-compose.yml", *args.overlay]
+    base = mounts(render(args.edition, files, args.env_file))
     packaged = mounts(
-        render(args.edition, ["docker-compose.yml", "docker-compose.packaged.yml"], args.env_file)
+        render(args.edition, [*files, "docker-compose.packaged.yml"], args.env_file)
     )
 
     problems: list[str] = []

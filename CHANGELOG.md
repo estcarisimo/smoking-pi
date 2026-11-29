@@ -229,6 +229,46 @@ version gets a matching GitHub release and git tag.
     last answer and the seed (`--json`: under `data`).
   Not built: reading InfluxDB's log for a full queue (inferred instead);
   a data plane for ClickHouse nodes.
+- **Fleet, the lead's views: a Fleet folder in the lead's Grafana.** Nodes'
+  data reached the lead, but nothing showed it: every node was still looked
+  at on its own Grafana, and the lead's copy (in buckets named by node id,
+  with names only in the lead's registry) was invisible. Done carelessly,
+  this is where a standalone install's Grafana gains a folder, a datasource
+  or a restart it never asked for, where hand-copied dashboards drift from
+  the standalone ones, or where a Flux query over every node's bucket
+  freezes a Pi. This adds (docs/fleet.md, "Seeing the fleet"):
+  - the lead's **node directory**: every minute the lead writes each node's
+    name, site, state (silent included), version, data state (replicating,
+    seeding with progress, queue full…) and its newest point's time into a
+    bucket of its own, `fleet`, on its InfluxDB (`fleet_node`, tagged by node
+    id only, so a rename starts no series and shows within a minute); every
+    5 minutes a headline per node and per category (`fleet_quality`,
+    `fleet_category`: median latency across its ICMP targets, mean loss),
+    and hourly who measures which target at which step (`fleet_target`), each
+    from one bounded query on one node bucket. The views read this small
+    bucket, never every node's at once. No plugin, no new datasource, no new
+    port;
+  - **Fleet – Nodes** (one row per node: state, last heartbeat, version,
+    data, queue, freshness, latency and loss over the range; charts per
+    node) and **Fleet – Compare** (one destination and layer, one line per
+    node on the same axes, up to eight at once, with each node's probe step;
+    one category across nodes);
+  - **Fleet – Node overview** and **Fleet – Node target detail**, the
+    standalone Overview and Target Detail for a picked node, **generated**
+    from them (`shared/scripts/build-fleet-dashboards.py`; a test fails on a
+    stale copy), every query on the picked node's bucket;
+  - **a lead only**: the folder is provisioned from `dashboards-fleet/`,
+    outside the scanned tree, and only when `docker-compose.fleet-lead.yml`
+    (added by the command with the `fleet-lead` profile alone) sets
+    `FLEET_VIEWS=on` for the grafana entrypoint. A standalone install or a
+    node renders exactly the same Grafana service as before and is never
+    restarted for it; turning the lead on restarts Grafana once and says so.
+    A ClickHouse lead has no store and gets no folder;
+  - the doctor checks the Fleet tree like the InfluxDB one (and, on a lead,
+    that Grafana provisions it), and reads Grafana's named-group variable
+    regexes (`(?<value>…)`) as Grafana does.
+  Not built: a consensus signal across nodes, decoupled planes (both
+  documented under "Later").
 
 ### Fixed
 

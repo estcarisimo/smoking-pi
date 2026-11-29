@@ -156,6 +156,12 @@ jobs:
             # The ClickHouse overlay re-adds its init mount; packaged last wins.
             COMPOSE_PROFILES=clickhouse docker compose -f docker-compose.yml -f docker-compose.clickhouse.yml -f docker-compose.packaged.yml config \
               | { ! grep -q 'clickhouse/init'; } || { echo "packaged override must come last"; exit 1; }
+            # A lead's overlay (the Fleet views) adds a dashboards mount: packaged drops it too.
+            COMPOSE_PROFILES=influxdb,fleet,fleet-lead python3 ../../packaging/check-packaged-override.py . \
+              --overlay docker-compose.fleet-lead.yml
+            # ...and only the overlay names the Fleet tree: a non-lead's Grafana is unchanged.
+            ! COMPOSE_PROFILES=influxdb,fleet docker compose config | grep -q 'dashboards-fleet\|FLEET_VIEWS' \
+              || { echo "the Fleet views leak into a non-lead's Grafana"; exit 1; }
           fi
       - name: Images agree across compose, Dockerfiles and the release matrix (pro only)
         if: matrix.edition == 'pro'
