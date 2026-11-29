@@ -98,19 +98,47 @@ DEPLOYED_PACKAGES = {
     "fleet": ("fleet", ("fleet-agent", "fleet-lead"), "/app/fleet", "/app/common"),
 }
 
-# Compose stamps this on every container it creates.
+# Compose stamps these on every container it creates.
 COMPOSE_SERVICE_LABEL = "com.docker.compose.service"
+COMPOSE_PROJECT_LABEL = "com.docker.compose.project"
+
+# The Compose project of this installation, as `smoking-pi doctor` resolves
+# it (cli/lib/core.sh run_doctor: Compose's own answer, so a
+# COMPOSE_PROJECT_NAME in the env file is honored). Unset when the doctor is
+# run by hand: then the service label alone, as before.
+PROJECT_ENV = "SMOKING_PI_COMPOSE_PROJECT"
 
 # Shared package copied into those images alongside the module's own source.
 COMMON_DIR = "common"
 
 
+def service_filters(service: str, project: str | None) -> list[str]:
+    """`docker ps` filters for one service of this installation.
+
+    The service label alone is not an identity: another Compose project on
+    the same host with an ``influxdb`` service matched too, and whichever the
+    daemon listed first won (staging, v2.56.0-rc.1: monitor-radio read the
+    other project's InfluxDB and reported a false skip). With the project
+    unknown, the service label alone, as before.
+    """
+    filters = ["--filter", f"label={COMPOSE_SERVICE_LABEL}={service}"]
+    if project:
+        filters += ["--filter", f"label={COMPOSE_PROJECT_LABEL}={project}"]
+    return filters
+
+
 class Docker:
     """Thin wrapper so the checks can be tested without a daemon."""
 
-    def __init__(self, binary: str = "docker", timeout: int = 30):
+    def __init__(self, binary: str = "docker", timeout: int = 30,
+                 project: str | None = None):
         self.binary = binary
         self.timeout = timeout
+        self.project = (project if project is not None
+                        else os.environ.get(PROJECT_ENV, "")).strip() or None
+
+    def service_filters(self, service: str) -> list[str]:
+        return service_filters(service, self.project)
 
     def available(self) -> bool:
         return shutil.which(self.binary) is not None
@@ -157,13 +185,7 @@ class Docker:
         ``<project>-<service>-1`` keeps this working under any project name.
         """
         code, out = self.run(
-            [
-                "ps",
-                "--filter",
-                f"label={COMPOSE_SERVICE_LABEL}={service}",
-                "--format",
-                "{{.Names}}",
-            ]
+            ["ps", *self.service_filters(service), "--format", "{{.Names}}"]
         )
         if code != 0:
             return None
@@ -770,8 +792,8 @@ def check_targets_measured(docker: Docker | None = None, repo=None) -> CheckResu
         if body is None:
             # Not running is not "nothing to check": a SmokePing that exited
             # (Basic's entrypoint exits on a bad targets.yaml) measures nothing.
-            code, out = docker.run(["ps", "-a", "--filter",
-                                    f"label={COMPOSE_SERVICE_LABEL}=smokeping",
+            filters = service_filters("smokeping", getattr(docker, "project", None))
+            code, out = docker.run(["ps", "-a", *filters,
                                     "--format", "{{.Names}} {{.Status}}"])
             if code == 0 and out.strip():
                 return result(name, [Finding(

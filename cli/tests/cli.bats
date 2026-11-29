@@ -89,6 +89,14 @@ case "$*" in
         fi
         printf '%s\n' "${STUB_FLEET_RESULT:-}"
         exit "${STUB_FLEET_RC:-0}" ;;
+    # The fleet agent's volume: there when STUB_FLEET_VOLUME is set, or
+    # once a one-off agent container ran (it creates it); whether it holds
+    # an enrollment (STUB_FLEET_ENROLLED; unset = no).
+    *"volume ls -q "*"com.docker.compose.volume=fleet-agent-state"*)
+        if [ -n "${STUB_FLEET_VOLUME:-}" ] || [ -f "$DOCKER_LOG.fleet-stdin" ]; then
+            echo pro_fleet-agent-state
+        fi ;;
+    *"fleet-agent python -c"*) [ -n "${STUB_FLEET_ENROLLED:-}" ] && echo enrolled || echo no ;;
     # The fleet lead: its status (STUB_FLEET_LEAD; unset = not running),
     # whether it runs (STUB_FLEET_LEAD_ID; unset = no), and its admin
     # command: stdout STUB_FLEET_ADMIN_OUT, stderr STUB_FLEET_ADMIN_ERR,
@@ -6002,4 +6010,228 @@ os.execvp("bash", ["bash", "-c", sys.argv[1]])' "$1"
         [[ "$shown" == *"$line"* ]] || { echo "not shown: $line"; false; }
     done <<< "$docs"
     [[ "$shown" == *"alerts' records"* ]]
+}
+
+# --- fleet: the v2.56.0-rc.1 staging frictions ----------------------------------
+
+@test "fleet init --url takes what install's --fleet-url takes, checked before anything runs" {
+    fleet_lib
+    export STUB_FLEET_ADMIN_OUT="$FLEET_MADE"
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_LEAD_PORT=9443\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet init --url 192.168.1.10 --url lead.example --url lead.example:7000 \
+        --url 2001:db8::10 --url https://pi.example:8443
+    [ "$status" -eq 0 ]
+    want='https://192.168.1.10:9443,https://lead.example:9443,https://lead.example:7000,https://[2001:db8::10]:9443,https://pi.example:8443'
+    compose_calls | grep -qF -- "-e FLEET_LEAD_URLS=$want fleet-lead python -m fleet.admin init"
+    # Quoted in the env file: an IPv6 address's brackets are not plain characters.
+    grep -qxF "FLEET_LEAD_URLS='$want'" "$SMOKING_PI_ENV_FILE"
+    # Not an address the probes can use: refused before any container runs
+    # (no image pulled, no node id created).
+    printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"; : > "$DOCKER_LOG"
+    for bad in 'fe80::1' 'http://lead.example' 'lead.example/x?y=1'; do
+        run "$CLI" fleet init --url "$bad"
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"--url $bad: not an address other probes can use"* ]]
+    done
+    if grep -q 'fleet.admin' "$DOCKER_LOG"; then false; fi
+    if grep -q '^FLEET_' "$SMOKING_PI_ENV_FILE"; then false; fi
+}
+
+@test "fleet join and install's join: no 'join a fleet' hint once joined; enable fleet says it only when not joined" {
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_RESULT="$FLEET_JOINED"
+    run bash -c "printf 'spfleet1_abc\n' | '$CLI' fleet join"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Joined fleet"* ]]
+    [[ "$output" != *"idles until"* ]]
+    [[ "$output" != *"fleet join'"* ]]
+    # enable fleet on a node that joined before (disabled meanwhile).
+    run "$CLI" disable fleet
+    run "$CLI" enable fleet
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"The agent reports to the fleet this node joined"* ]]
+    [[ "$output" != *"idles until"* ]]
+    # Never joined: the hint, as before.
+    printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" enable fleet
+    [[ "$output" == *"The agent idles until this node joins a fleet"* ]]
+    # The install's join is the same fleet join.
+    rm -f "$SMOKING_PI_ENV_FILE"; rm -f "$DOCKER_LOG.fleet-stdin"
+    fleet_lib
+    run bash -c "printf 'spfleet1_abc\n' | '$CLI' install --yes --database influxdb --fleet-join"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Joined fleet"* ]]
+    [[ "$output" != *"idles until"* ]]
+}
+
+@test "fleet status on a lead: no join hint, and the role says what the lead mode means" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.10:8443\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"role:       lead, lead mode node (its own measurements are in the Fleet views)"* ]]
+    [[ "$output" == *"leads:      https://192.0.2.10:8443"* ]]
+    [[ "$output" == *"enrolled:   not needed (this host is the lead)"* ]]
+    [[ "$output" != *"Join a fleet"* ]]
+    [[ "$output" != *"enable fleet"* ]]
+    printf 'FLEET_LEAD_MODE=dedicated\n' >> "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet status
+    [[ "$output" == *"lead mode dedicated (its own measurements stay out of the Fleet views)"* ]]
+    # Neither a lead nor a node any more: the setting is kept, not "leads".
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.10:8443\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet status
+    [[ "$output" == *"leads:      none in use (FLEET_LEAD_URLS keeps https://192.0.2.10:8443 for when Fleet is turned on again)"* ]]
+    [[ "$output" == *"Join a fleet"* ]]
+}
+
+# A Grafana answering grafana_api: its folders, the Fleet folder's contents
+# ($BATS_TEST_TMPDIR/fleet-folder, "[]" when absent), and DELETE logged.
+stub_grafana() {
+    cat > "$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
+#!/bin/sh
+cfg=$(cat)
+url=$(printf '%s\n' "$cfg" | sed -n 's/^url = "\(.*\)"$/\1/p')
+req=$(printf '%s\n' "$cfg" | sed -n 's/^request = "\(.*\)"$/\1/p')
+echo "GRAFANA $req ${url#http://127.0.0.1:3000}" >> "$DOCKER_LOG"
+case "$req ${url#http://127.0.0.1:3000}" in
+    "GET /api/folders") printf '[{"uid":"net","title":"Network"},{"uid":"flt","title":"Fleet"}]\n200' ;;
+    "GET /api/search?folderUIDs=flt") cat "$BATS_TEST_TMPDIR/fleet-folder" 2>/dev/null || printf '[]'; printf '\n200' ;;
+    "DELETE /api/folders/flt") printf '{}\n200' ;;
+    *) printf '\n404' ;;
+esac
+STUB
+    chmod +x "$BATS_TEST_TMPDIR/bin/curl"
+}
+
+@test "disable fleet-lead: the empty Fleet folder goes, one with your dashboards stays; the fleet and its URLs are kept" {
+    stub_grafana
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nGF_SECURITY_ADMIN_PASSWORD=pw\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.10:8443\n' > "$SMOKING_PI_ENV_FILE"
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.lead"
+    # Grafana still unprovisioning Fleet's own dashboards: waited for.
+    printf '[{"uid":"fleet-nodes-v1","type":"dash-db"}]' > "$BATS_TEST_TMPDIR/fleet-folder"
+    sed -i 's|^echo "sleep \$\*" >> .*|&\nrm -f "$BATS_TEST_TMPDIR/fleet-folder"|' "$BATS_TEST_TMPDIR/bin/sleep"
+    run "$CLI" disable fleet-lead
+    [ "$status" -eq 0 ]
+    grep -q '^GRAFANA DELETE /api/folders/flt' "$DOCKER_LOG"
+    [[ "$output" == *"Removed the empty Grafana folder Fleet."* ]]
+    [[ "$output" == *"FLEET_LEAD_URLS stays set: 'smoking-pi enable fleet-lead' serves it again"* ]]
+    grep -qx 'FLEET_LEAD_URLS=https://192.0.2.10:8443' "$SMOKING_PI_ENV_FILE"
+    if grep -Eq 'volume rm|down -v|--volumes' "$DOCKER_LOG"; then false; fi
+    # Something of yours in it: kept, at once, and never the other folders.
+    cp "$BATS_TEST_TMPDIR/env.lead" "$SMOKING_PI_ENV_FILE"; : > "$DOCKER_LOG"
+    printf '[{"uid":"fleet-nodes-v1","type":"dash-db"},{"uid":"my-own","type":"dash-db"}]' > "$BATS_TEST_TMPDIR/fleet-folder"
+    run "$CLI" disable fleet-lead
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"holds dashboards of yours: it stays"* ]]
+    if grep -q '^GRAFANA DELETE' "$DOCKER_LOG"; then false; fi
+    # A ClickHouse lead never had the folder: Grafana is not asked.
+    printf 'COMPOSE_PROFILES=clickhouse,fleet-lead\nGF_SECURITY_ADMIN_PASSWORD=pw\n' > "$SMOKING_PI_ENV_FILE"; : > "$DOCKER_LOG"
+    run "$CLI" disable fleet-lead
+    if grep -q '^GRAFANA' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet join that does not complete removes the agent volume it created, and only that" {
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_RESULT='{"joined": false, "code": "token_invalid"}' STUB_FLEET_RC=1
+    run bash -c "printf 'spfleet1_abc\n' | '$CLI' fleet join"
+    [ "$status" -eq 1 ]
+    grep -qx 'docker volume rm pro_fleet-agent-state' "$DOCKER_LOG"
+    # It was there before (an earlier join, a leave): kept.
+    : > "$DOCKER_LOG"
+    STUB_FLEET_VOLUME=1 run bash -c "printf 'spfleet1_abc\n' | '$CLI' fleet join"
+    [ "$status" -eq 1 ]
+    if grep -q 'volume rm' "$DOCKER_LOG"; then false; fi
+    # Created by the attempt, but it holds an enrollment: kept.
+    rm -f "$DOCKER_LOG.fleet-stdin"; : > "$DOCKER_LOG"
+    STUB_FLEET_ENROLLED=1 run bash -c "printf 'spfleet1_abc\n' | '$CLI' fleet join"
+    [ "$status" -eq 1 ]
+    if grep -q 'volume rm' "$DOCKER_LOG"; then false; fi
+}
+
+@test "install --fleet-join that fails keeps nothing of the fleet: the agent volume goes too" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_RESULT='{"joined": false, "code": "token_invalid"}' STUB_FLEET_RC=1
+    run bash -c "printf 'spfleet1_abc\n' | '$CLI' install --yes --database influxdb --fleet-join"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"nothing of the fleet is turned on or kept"* ]]
+    grep -qx 'docker volume rm pro_fleet-agent-state' "$DOCKER_LOG"
+}
+
+@test "openclaw: a removal the gateway did although rm failed is 'removed'; one still listed says OpenClaw's words; duplicates all go" {
+    oc_env
+    stub_openclaw
+    oc_job "Smoking Pi heartbeat" hb-1 "x" telegram:4242 on '{}'
+    oc_job "Smoking Pi heartbeat" hb-2 "x" telegram:4242 on '{}'
+    # rm removes the job from the list, then exits 1 (what purge saw).
+    cat > "$BATS_TEST_TMPDIR/bin/openclaw.rm" <<'STUB'
+#!/bin/sh
+python3 - "$BATS_TEST_TMPDIR/automations.json" "$3" <<'PY'
+import json, sys
+f, jid = sys.argv[1:3]
+d = json.load(open(f))
+d["jobs"] = [j for j in d["jobs"] if j["id"] != jid]
+json.dump(d, open(f, "w"))
+PY
+echo "gateway timeout for telegram:4242" >&2
+exit 1
+STUB
+    chmod +x "$BATS_TEST_TMPDIR/bin/openclaw.rm"
+    sed -i 's|^case "\$1 \$2" in$|case "$1 $2" in\n    "automations rm") echo "openclaw $*" >> "$DOCKER_LOG"; exec "$(dirname "$0")/openclaw.rm" "$@" ;;|' "$BATS_TEST_TMPDIR/bin/openclaw"
+    run "$CLI" purge --yes
+    [ "$status" -eq 0 ]
+    grep -q '^openclaw automations rm hb-1' "$DOCKER_LOG"
+    grep -q '^openclaw automations rm hb-2' "$DOCKER_LOG"
+    [ "$(grep -c 'Smoking Pi heartbeat: removed (no MCP server)' <<<"$output")" -eq 2 ]
+    [[ "$output" != *"could not be removed"* ]]
+    # rm fails and the job stays: OpenClaw's own words, the chat masked.
+    oc_job "Smoking Pi heartbeat" hb-3 "x" telegram:4242 on '{}'
+    printf '#!/bin/sh\necho "gateway refused for telegram:4242" >&2\nexit 1\n' > "$BATS_TEST_TMPDIR/bin/openclaw.rm"
+    oc_env
+    run "$CLI" purge --yes
+    [[ "$output" == *"WARNING: 'Smoking Pi heartbeat' (hb-3) could not be removed. OpenClaw said:"* ]]
+    [[ "$output" == *"gateway refused for <chat>"* ]]
+    [[ "$output" == *"openclaw automations rm hb-3"* ]]
+    [[ "$output" != *"4242"* ]]
+}
+
+@test "openclaw automations never adds a second job of a name that exists" {
+    oc_env
+    stub_openclaw
+    oc_job "Smoking Pi heartbeat" hb-1 "x" telegram:4242 off '{}'
+    run "$CLI" openclaw automations
+    [ "$status" -eq 0 ]
+    grep -q '^openclaw automations edit hb-1 ' "$DOCKER_LOG"
+    if grep -q '^openclaw automations add --name Smoking Pi heartbeat' "$DOCKER_LOG"; then false; fi
+    [[ "$output" == *"Smoking Pi heartbeat: updated"* ]]
+}
+
+@test "restore names 'openclaw automations' when the agent push was set up: they are not in a backup" {
+    make_backup_dir
+    printf 'COMPOSE_PROFILES=influxdb,mcp\nMCP_API_TOKEN=frombackup\nOPENCLAW_PUSH=agent\nOPENCLAW_WEEKLY=agent\n' > "$BATS_TEST_TMPDIR/bk/env"
+    run "$CLI" restore "$BATS_TEST_TMPDIR/bk" --force --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"connect it again: smoking-pi openclaw"* ]]
+    [[ "$output" == *"set them up"*"again once OpenClaw is connected: smoking-pi openclaw automations"* ]]
+    # The same token: no reconnect, but the automations are still gone.
+    run "$CLI" restore "$BATS_TEST_TMPDIR/bk" --force --yes
+    [[ "$output" != *"connect it again"* ]]
+    [[ "$output" == *"smoking-pi openclaw automations"* ]]
+    # No agent push: nothing to set up.
+    printf 'COMPOSE_PROFILES=influxdb,mcp\nMCP_API_TOKEN=frombackup\n' > "$BATS_TEST_TMPDIR/bk/env"
+    run "$CLI" restore "$BATS_TEST_TMPDIR/bk" --force --yes
+    [[ "$output" != *"openclaw automations"* ]]
+}
+
+@test "doctor --live is told this installation's Compose project; the static doctor asks Compose nothing" {
+    mkdir -p "$STUB_HOME/shared/modules/doctor/doctor"
+    printf 'import os, sys\nprint("PROJECT=" + os.environ.get("SMOKING_PI_COMPOSE_PROJECT", "<unset>"))\n' \
+        > "$STUB_HOME/shared/modules/doctor/doctor/__main__.py"
+    : > "$STUB_HOME/shared/modules/doctor/doctor/__init__.py"
+    python3 -c 'import yaml' 2>/dev/null || skip "no PyYAML"
+    run "$CLI" doctor --live
+    [[ "$output" == *"PROJECT=pro"* ]]
+    : > "$DOCKER_LOG"
+    run "$CLI" doctor
+    [[ "$output" == *"PROJECT="* ]]
+    [[ "$output" != *"PROJECT=pro"* ]]
+    if grep -q 'config --format json' "$DOCKER_LOG"; then false; fi
 }

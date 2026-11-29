@@ -65,15 +65,6 @@ install_fleet() {
     fi
 }
 
-# Whether this node's fleet agent volume holds an enrollment (the file
-# whose presence is "enrolled": fleet/layout.py), read in a one-off agent
-# container. Anything but a clear yes is no.
-fleet_enrolled() {
-    compose run --rm --no-deps -T fleet-agent python -c \
-        'from fleet.layout import node_paths; print("enrolled" if node_paths().enrollment.exists() else "no")' \
-        </dev/null 2>/dev/null | grep -qx enrolled
-}
-
 # After install_fleet with status $1: the line for "Still to do" on stdout,
 # the explanation on stderr. A create or a join that did not complete, an
 # interruption included, leaves the env file exactly as before it ($2, a
@@ -126,6 +117,10 @@ install_fleet_settle() {
         echo "  fleet: not joined, an enrollment is left. Clear it: $cli fleet leave --force, then $cli fleet join"
         return 0
     fi
+    # The agent's volume the attempt created (its one-off containers make
+    # it): not kept, as the sentence below says. Never one that was there
+    # before, or that holds an enrollment (fleet_drop_agent_volume).
+    [ -n "${fleet_vol_before:-}" ] || fleet_drop_agent_volume
     {
         echo "The join did not complete (see above). Smoking Pi is installed and measuring on its"
         echo "own, as a standalone Pi: nothing of the fleet is turned on or kept. To join later (with"
@@ -419,10 +414,14 @@ cmd_install() {
     # included, the install goes on: the stack is measuring either way. A
     # fleet that could not be created or joined leaves a standalone's env
     # file (the copy taken here), and says so.
-    local fleet_todo="" fleet_rc=0 fleet_snap
+    local fleet_todo="" fleet_rc=0 fleet_snap fleet_vol_before=""
     if [ -n "$fleet" ]; then
         fleet_snap="$(mktemp "$(dirname "$ENV_FILE")/.env.fleet.XXXXXX")"
         cp -p "$ENV_FILE" "$fleet_snap"
+        # Read by install_fleet_settle: a join that does not complete
+        # removes the agent's volume only when it was not there before.
+        fleet_vol_before=""
+        [ "$fleet" != join ] || fleet_vol_before="$(fleet_agent_volume)"
         fleet_interrupted=0
         trap 'fleet_interrupted=1' INT
         ( install_fleet ) || fleet_rc=$?

@@ -116,7 +116,8 @@ def init(paths: LeadPaths, cfg: settings.Settings, name: str) -> dict:
     if not protocol.valid_name(name):
         raise Refusal("The fleet name: 1 to 64 letters, digits, spaces and . _ - ' ( )")
     if _url_problems(cfg):
-        raise Refusal("FLEET_LEAD_URLS: " + "; ".join(_url_problems(cfg)))
+        # Each problem already names the setting (fleet/settings.py).
+        raise Refusal("; ".join(_url_problems(cfg)))
     if not cfg.lead_urls:
         raise Refusal("A lead needs at least one URL nodes reach it at (FLEET_LEAD_URLS).")
     existing = read_fleet(paths)
@@ -304,13 +305,14 @@ def nodes_text(views: list[dict], now: float) -> str:
     labeled = False
     for v in views:
         state = (v["state"] or "not joined") + (" (silent)" if v["stale"] else "")
+        if v.get("is_lead"):
+            # As the Fleet views say it (fleet/directory.py state_text).
+            state = "this lead" if v["state"] is None else f"{state} (this lead)"
         last = v["last_seen"]
         seen = _ago(protocol.parse_time(last).timestamp(), now) if last else "never"
         name = v["node_name"] + (" *" if v.get("name_set_by") == "operator" else "")
         site = v["site_name"] + (" *" if v.get("site_set_by") == "operator" else "")
         labeled = labeled or name.endswith(" *") or site.endswith(" *")
-        if v.get("is_lead"):
-            name += " (this lead)"
         data = _DATA_TEXT.get((v.get("data") or {}).get("state") or "none", "-")
         rows.append((v["node_id"][:8], name, site, state, seen, v["version"] or "?", data,
                      (v["cert_not_after"] or "-")[:10]))
@@ -349,14 +351,34 @@ def revoke(paths: LeadPaths, ref: str, cfg: settings.Settings | None = None) -> 
             "delete-data removes it)." + tail)
 
 
+def _is_own_installation(ref: str, cfg: settings.Settings) -> bool:
+    """Whether ``ref`` names this lead's own installation as `fleet nodes`
+    shows it: its id, 8 or more of its first characters, or its name."""
+    own = (cfg.node_id or "").lower()
+    if not own:
+        return False
+    low = ref.strip().lower()
+    return (len(low) >= 8 and own.startswith(low)) or ref == (cfg.node_name or "")
+
+
 def label(paths: LeadPaths, ref: str, name: str | None, site: str | None,
-          reset: bool) -> str:
+          reset: bool, cfg: settings.Settings | None = None) -> str:
     for flag, value in (("--name", name), ("--site", site)):
         if value is not None and not protocol.valid_name(value):
             raise Refusal(f"{flag}: 1 to 64 letters, digits, spaces and . _ - ' ( )")
     if name is None and site is None and not reset:
         raise Refusal("Say what to set: --name NAME, --site SITE, or --reset.")
     _fleet, _ca, registry = _loaded(paths)
+    cfg = cfg or settings.load()
+    if not registry.find(ref) and _is_own_installation(ref, cfg):
+        # The lead's own row, when its agent never joined, is in no registry:
+        # its name and site are this host's own settings, read by the
+        # directory and `fleet nodes` alike (lead_view). By design, not a
+        # label: the same names the host would join with.
+        raise Refusal(
+            "That is this lead's own installation: its name and site in the fleet are this "
+            "host's own settings, not a label. Set them with: smoking-pi config set "
+            "FLEET_NODE_NAME 'NAME' (and FLEET_SITE_NAME 'SITE').")
     node = _one(registry, ref)
     row = registry.set_labels(node["node_id"], name, site, reset)
     parts = []
@@ -520,7 +542,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "revoke":
             print(revoke(paths, args.node, cfg))
         elif args.command == "label":
-            print(label(paths, args.node, args.name, args.site, args.reset))
+            print(label(paths, args.node, args.name, args.site, args.reset, cfg))
         elif args.command == "delete-data":
             print(json.dumps(delete_data(paths, cfg, args.node, args.confirm)))
         elif args.action == "status":

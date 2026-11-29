@@ -192,9 +192,14 @@ roles = {
 if "lead" in role:
     mode = out["lead_mode"]
     roles[role] += f", lead mode {mode}"
-    if mode == "node" and role == "lead":
-        roles[role] += f" (this host measures too: {cli} enable fleet)"
-if agent_state == "off":
+    # The lead measures either way (docs/fleet.md, "Limits"); the mode only
+    # says whether its own data is in the Fleet views. Its own agent is not
+    # needed for that, so no next step is suggested here.
+    roles[role] += (" (its own measurements are in the Fleet views)" if mode == "node"
+                    else " (its own measurements stay out of the Fleet views)")
+if role == "lead" and agent_state == "off":
+    enrolled_text = "not needed (this host is the lead)"
+elif agent_state == "off":
     enrolled_text = "not known (the fleet agent is off)"
 elif agent_state == "not_running":
     enrolled_text = f"not known (the fleet agent is not running: {cli} up)"
@@ -219,7 +224,16 @@ print(f"  node id:    {out['node_id']}")
 print(f"  node name:  {out['node_name']}")
 print(f"  site:       {out['site_name']}")
 print(f"  role:       {roles[role]}")
-print(f"  leads:      {', '.join(urls) if urls else 'none set'}")
+if not urls:
+    print("  leads:      none set")
+elif role == "none":
+    # Neither a lead nor a node now: the setting is kept (for 'enable
+    # fleet-lead' to resume, or 'enable fleet' on a node that is still
+    # enrolled), but nothing uses it.
+    print(f"  leads:      none in use (FLEET_LEAD_URLS keeps {', '.join(urls)} for when Fleet is"
+          " turned on again)")
+else:
+    print(f"  leads:      {', '.join(urls)}")
 print(f"  enrolled:   {enrolled_text}")
 if agent_state not in ("off", "not_running"):
     print(f"  agent:      {agent_state}"
@@ -316,7 +330,9 @@ if enrolled:
             elif state in ("paused", "pending") and seed.get("detail"):
                 text += f" ({seed['detail']})"
             print(f"  seed:       {text}")
-elif agent_state in ("off", "not_running", "not_enrolled"):
+elif "lead" not in role and agent_state in ("off", "not_running", "not_enrolled"):
+    # Only on an installation that is neither a lead nor enrolled: a lead
+    # does not join (its own data is local either way).
     print(f"Join a fleet: {cli} fleet join (paste the join string '{cli} fleet token' "
           "printed on the lead).")
 lead = out["lead"]
@@ -365,6 +381,65 @@ if lead is not None:
     elif lead["root_key_online"] is False:
         print("  root key:   offline")
 PY
+}
+
+# After `disable fleet-lead`: Grafana, recreated without the Fleet provider,
+# drops the Fleet dashboards but keeps their folder. It is removed when
+# nothing but the Fleet dashboards (uid fleet-*, the generated ones) was in
+# it: those are waited for (Grafana unprovisions them on its first scan,
+# which can land after its API answers), anything else keeps the folder at
+# once. Deleting a folder that holds alert rules is refused by Grafana
+# itself (no forceDeleteRules). Best effort: Grafana away, nothing said.
+fleet_views_folder_cleanup() {
+    has_service grafana || return 0
+    command -v python3 >/dev/null || return 0
+    local GRAFANA_USER GRAFANA_PASSWORD
+    GRAFANA_PASSWORD="$(env_get GF_SECURITY_ADMIN_PASSWORD)"; [ -n "$GRAFANA_PASSWORD" ] || return 0
+    GRAFANA_USER="$(env_get GF_SECURITY_ADMIN_USER)"; GRAFANA_USER="${GRAFANA_USER:-admin}"
+    local listing uid answer verdict try=0
+    while :; do
+        listing="$(grafana_api GET /api/folders)"
+        [ "${listing##*$'\n'}" = 200 ] && break
+        try=$((try + 1)); [ "$try" -lt 6 ] || return 0
+        sleep 5
+    done
+    uid="$(printf '%s' "${listing%$'\n'*}" | python3 -c '
+import json, sys
+for f in json.load(sys.stdin):
+    if f.get("title") == "Fleet" and f.get("uid"):
+        print(f["uid"]); break' 2>/dev/null)" || return 0
+    [ -n "$uid" ] || return 0
+    try=0
+    while :; do
+        answer="$(grafana_api GET "/api/search?folderUIDs=$uid")"
+        [ "${answer##*$'\n'}" = 200 ] || return 0
+        # empty, fleet (only Fleet's own dashboards, still going) or other.
+        verdict="$(printf '%s' "${answer%$'\n'*}" | python3 -c '
+import json, sys
+items = json.load(sys.stdin)
+if not items:
+    print("empty")
+elif all(i.get("type") == "dash-db" and str(i.get("uid", "")).startswith("fleet-") for i in items):
+    print("fleet")
+else:
+    print("other")' 2>/dev/null)" || return 0
+        case "$verdict" in
+            empty) break ;;
+            fleet) try=$((try + 1))
+                   if [ "$try" -ge 12 ]; then
+                       echo "The Grafana folder Fleet still holds the Fleet dashboards; it goes at the next 'disable fleet-lead', or delete it in Grafana." >&2
+                       return 0
+                   fi
+                   sleep 5 ;;
+            *) echo "The Grafana folder Fleet holds dashboards of yours: it stays."; return 0 ;;
+        esac
+    done
+    answer="$(grafana_api DELETE "/api/folders/$uid")"
+    if [ "${answer##*$'\n'}" = 200 ]; then
+        echo "Removed the empty Grafana folder Fleet."
+    else
+        echo "The empty Grafana folder Fleet could not be removed (Grafana answered ${answer##*$'\n'}); delete it in Grafana." >&2
+    fi
 }
 
 # --- The questions (docs/fleet.md, "Setting up a lead", "Joining a fleet") ----
@@ -576,6 +651,39 @@ fleet_run() {
     compose run --rm --no-deps -T fleet-agent python -m "fleet.$1" "${@:2}"
 }
 
+# The agent's state volume by its Docker name (pro_fleet-agent-state, or
+# whatever the project is called), by Compose's own labels; empty when it
+# does not exist.
+fleet_agent_volume() {
+    local proj
+    proj="$(project 2>/dev/null)" || proj=""
+    [ -n "$proj" ] || return 0
+    docker volume ls -q --filter "label=com.docker.compose.project=$proj" \
+        --filter "label=com.docker.compose.volume=fleet-agent-state" 2>/dev/null | head -1 || true
+}
+
+# Whether this node's fleet agent volume holds an enrollment (the file
+# whose presence is "enrolled": fleet/layout.py), read in a one-off agent
+# container. Anything but a clear yes is no.
+fleet_enrolled() {
+    compose run --rm --no-deps -T fleet-agent python -c \
+        'from fleet.layout import node_paths; print("enrolled" if node_paths().enrollment.exists() else "no")' \
+        </dev/null 2>/dev/null | grep -qx enrolled
+}
+
+# A join that did not complete leaves the agent's volume that its one-off
+# container created, empty but for what the attempt wrote. Removed, so that
+# "nothing was changed" holds; never when it holds an enrollment, and only
+# called when the volume was not there before the attempt.
+fleet_drop_agent_volume() {
+    local vol
+    vol="$(fleet_agent_volume)"
+    [ -n "$vol" ] || return 0
+    fleet_enrolled && return 0
+    docker volume rm "$vol" >/dev/null 2>&1 \
+        || echo "Note: the empty volume $vol could not be removed (docker volume rm $vol)." >&2
+}
+
 fleet_join() {
     local js="" out rc=0 yes=0
     while [ $# -gt 0 ]; do
@@ -623,11 +731,17 @@ fleet_join() {
     # The names go with the enrollment, which reads them from the env file.
     [ -z "$name" ] || env_set FLEET_NODE_NAME "$name" || return 1
     [ -z "$site" ] || env_set FLEET_SITE_NAME "$site" || return 1
+    # Whether the agent's volume was there before: the one-off container
+    # below creates it, and a join that does not complete removes only a
+    # volume it created (fleet_drop_agent_volume).
+    local vol_before
+    vol_before="$(fleet_agent_volume)"
     out="$(printf '%s\n' "$js" | fleet_run join)" || rc=$?
     js=""
     if [ "$rc" -ne 0 ]; then
         [ -z "$name" ] || env_set FLEET_NODE_NAME ""
         [ -z "$site" ] || env_set FLEET_SITE_NAME ""
+        [ -n "$vol_before" ] || fleet_drop_agent_volume
         [[ "$out" == *'"joined"'* ]] || echo "The join could not run (see above). Nothing was changed." >&2
         return 1
     fi
@@ -655,7 +769,9 @@ if d.get("store_received"):
     echo "FLEET_LEAD_URLS=$urls"
     if profile_on fleet; then
         config_apply FLEET_LEAD_URLS || { echo "Joined, but the fleet agent was not restarted: $(cli_name) up" >&2; return 3; }
-    elif ! cmd_services enable fleet; then
+    # Joined: `enable fleet`'s "the agent idles until this node joins" is
+    # not for this node.
+    elif ! FLEET_JUST_JOINED=1 cmd_services enable fleet; then
         echo "Joined, but the fleet agent did not start (see above): $(cli_name) up" >&2
         return 3
     fi
@@ -803,11 +919,23 @@ fleet_init() {
     case "$urls" in
         *"'"*|*" "*) echo "A lead URL holds no spaces or quotes." >&2; return 2 ;;
     esac
-    local u why us=()
-    IFS=, read -ra us <<< "$urls"
+    # The forms install's --fleet-url and the prompt take: a name, an IPv4
+    # or IPv6 address, or host:port, as https on FLEET_LEAD_PORT; a URL as
+    # it is. Checked here, before an image is pulled or anything created.
+    local u v why us=() given="$urls"
+    IFS=, read -ra us <<< "$given"
+    urls=""
     for u in "${us[@]}"; do
-        if why="$(fleet_lead_url_problem "$u")"; then echo "Warning: $u: $why" >&2; fi
+        [ -n "$u" ] || continue
+        v="$(fleet_url_from "$u")"
+        if ! fleet_valid url "$v"; then
+            echo "--url $u: not an address other probes can use: a name or an IP address (not link-local fe80::), host:port, or https://HOST:PORT." >&2
+            return 2
+        fi
+        if why="$(fleet_lead_url_problem "$v")"; then echo "Warning: $v: $why" >&2; fi
+        urls="${urls:+$urls,}$v"
     done
+    [ -n "$urls" ] || { echo "No lead URL given." >&2; return 2; }
     # This Pi measures too (FLEET_LEAD_MODE=node): its names, as the lead
     # shows it, asked on a terminal when not set yet.
     local node_name="" site=""

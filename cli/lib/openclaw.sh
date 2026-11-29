@@ -684,16 +684,39 @@ openclaw_put_job() {
 }
 
 openclaw_rm_job() {
-    # $1 role, $2 name, $3 why (words).
-    local id
-    id="$(openclaw_job_field "$1" 2)"
-    [ -n "$id" ] || return 0
-    if as_openclaw_user "$OPENCLAW_BIN" automations rm "$id" >/dev/null 2>&1; then
-        echo "  $2: removed ($3)."
-    else
-        echo "  WARNING: '$2' could not be removed: openclaw automations list, then rm it." >&2
-        return 1
-    fi
+    # $1 role, $2 name, $3 why (words). Every job of that name: a duplicate
+    # left by hand or by an older release goes too.
+    local id ids said rc failed=0 to
+    ids="$(printf '%s\n' "$OC_JOBS" | awk -F'\t' -v r="$1" '$1 == r { print $2 }')"
+    [ -n "$ids" ] || return 0
+    to="$(env_get OPENCLAW_TO)"
+    for id in $ids; do
+        rc=0
+        said="$(as_openclaw_user "$OPENCLAW_BIN" automations rm "$id" 2>&1)" || rc=$?
+        # The exit status is not the outcome: on the staging Pi (v2.56.0-rc.1)
+        # a purge reported the heartbeat "could not be removed" while the
+        # gateway had removed it (the next 'openclaw automations' created it
+        # anew). The list is the evidence.
+        if [ "$rc" != 0 ] && openclaw_job_gone "$id"; then rc=0; fi
+        if [ "$rc" = 0 ]; then
+            echo "  $2: removed ($3)."
+        else
+            echo "  WARNING: '$2' ($id) could not be removed. OpenClaw said:" >&2
+            [ -z "$to" ] || said="${said//"$to"/<chat>}"
+            printf '%s\n' "${said:-(nothing)}" | tail -3 | sed 's/^/    | /' >&2
+            echo "    Remove it by hand: openclaw automations rm $id" >&2
+            failed=1
+        fi
+    done
+    return "$failed"
+}
+
+# Whether job $1 is no longer in the gateway's list. A list that cannot be
+# read is not "gone".
+openclaw_job_gone() {
+    local jobs
+    jobs="$(openclaw_jobs)" || return 1
+    ! printf '%s\n' "$jobs" | awk -F'\t' '{ print $2 }' | grep -Fqx "$1"
 }
 
 # Create, update or remove the two automations to match the env file.
