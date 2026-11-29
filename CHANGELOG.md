@@ -237,8 +237,9 @@ version gets a matching GitHub release and git tag.
   `null` (`{"remotes": null}`), and the node agent required a list: on a
   freshly joined node, which has no remote yet, setting up the replication
   failed and was retried every 5 minutes forever, so nothing reached the
-  lead. Found on the staging Pi before any release. The node now reads a
-  `null` list as empty (a missing key or another type is still an error),
+  lead. Found on the staging Pi (2026-11-28 UTC) before any release. The
+  node now reads a `null` list as empty (a missing key or another type is
+  still an error),
   skips items without an id, and treats every replication number as
   optional: a replication that has sent nothing has no last response, and
   `fleet status` says "none yet" rather than "cannot be reached"; a queue
@@ -253,12 +254,22 @@ version gets a matching GitHub release and git tag.
   forwarder required a length: every replicated write got 411, retried
   every 3–4 s, the queue grew, and nothing reached the lead (the history
   seed, which sends a length, was unaffected). The refusals were not even
-  counted, so `fleet status` showed nothing wrong. Found on staging before
-  any release. The forwarder now reads a chunked body whole in memory (32
-  MiB for one write, 40 MiB for all at once; a replication write is one
-  local write, tens of KiB) and sends it to the lead with its length, as
-  the lead requires. Every request it turns away is counted and shown
-  (`turned away:`, `busy:`). InfluxDB's replication waits for `Retry-After`
+  counted, so `fleet status` showed nothing wrong. Found on the staging Pi
+  (captured 2026-11-28T23:56Z UTC) before any release. The forwarder now
+  reads a chunked body whole in memory (16 MiB for one write, 24 MiB for
+  all at once, within 2 minutes; a replication write is one local write,
+  tens of KiB) and sends it to the lead with its length, as the lead
+  requires; an empty write is answered at once. A larger chunked write is
+  refused (413), counted and shown, and stays at the head of the queue,
+  retried, blocking what follows: a conscious choice, since the only
+  alternative InfluxDB offers is to drop it silently. Every request it
+  turns away, cuts or cannot deliver is counted and shown (`turned
+  away:`, `cut:`, `unreachable:`, `busy:`), on the node only: the heartbeat
+  does not carry these yet. `fleet status` says when the replication was
+  last looked at (once a minute), and tells the lead's answer
+  (`last_lead_status`) from what InfluxDB was told (`last_answer`). A
+  transfer encoding other than exactly `chunked`, or two of them, is
+  refused and the connection closed. InfluxDB's replication waits for `Retry-After`
   only on a 429 (its source), so the forwarder's "keep it queued, come back
   later" answer is now 429 instead of 503, which InfluxDB ignored and
   retried every few seconds. The replication runs with
@@ -266,7 +277,11 @@ version gets a matching GitHub release and git tag.
   the lead's InfluxDB rejects as invalid get a 400; the docs' answer table
   now says so, along with the retry timings measured on staging. The joint
   test's replicated write now has exactly the captured shape (chunked,
-  gzip, no length), since the length-carrying shape is what hid this.
+  gzip, no length), since the length-carrying shape is what hid this. Re-run
+  on staging (2026-11-29T00:07Z–00:15Z UTC): live writes arrive within
+  10 s; a 60 s lead outage and a 90 s outage of the lead's InfluxDB lose
+  nothing, and during the latter InfluxDB waited out each 429 (~10 s);
+  `fleet leave` drained, then removed everything.
 
 ### Changed
 

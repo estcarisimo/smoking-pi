@@ -405,7 +405,7 @@ def test_a_broken_or_cut_chunked_body_is_never_answered(raw):
 
 
 def test_a_chunked_body_over_the_limit_is_refused_and_counted(monkeypatch):
-    monkeypatch.setattr(forwarder, "MAX_BODY_BYTES", 1000)
+    monkeypatch.setattr(forwarder, "MAX_CHUNKED_BYTES", 1000)
     fw = Forwarder(lambda: ROUTE, FakeStore())
     reply = fw.handle("POST", "/api/v2/write", chunked_headers(),
                       io.BytesIO(chunked(b"x" * 600, b"y" * 600)))
@@ -460,3 +460,96 @@ def test_the_listener_keeps_a_connection_after_a_whole_chunked_body():
     out = _serve_bytes(Forwarder(lambda: ROUTE, store), raw)
     assert out.startswith(b"HTTP/1.1 204") and b"Connection: close" not in out
     assert store.sent[0].body == body
+
+
+
+# -- the review of #478: framing, deadlines, empty bodies ------------------------
+
+
+def test_a_transfer_encoding_other_than_chunked_closes_the_connection():
+    for te in (b"gzip, chunked", b"identity"):
+        raw = (b"POST /api/v2/write HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: " + te +
+               b"\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+        out = _serve_bytes(Forwarder(lambda: ROUTE, FakeStore()), raw)
+        assert out.startswith(b"HTTP/1.1 501") and b"Connection: close" in out
+
+
+def test_two_transfer_encoding_headers_are_refused_and_closed():
+    raw = (b"POST /api/v2/write HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n"
+           b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+    out = _serve_bytes(Forwarder(lambda: ROUTE, FakeStore()), raw)
+    assert out.startswith(b"HTTP/1.1 501") and b"Connection: close" in out
+
+
+def test_chunked_wins_over_a_content_length_and_an_unread_body_closes():
+    body = os.urandom(100)
+    store = FakeStore()
+    raw = (b"POST /api/v2/write HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n"
+           b"Transfer-Encoding: chunked\r\n\r\n" + chunked(body))
+    out = _serve_bytes(Forwarder(lambda: ROUTE, store), raw)
+    assert out.startswith(b"HTTP/1.1 204") and store.sent[0].body == body
+    # Held before the body is read (nowhere to send): the connection closes.
+    out = _serve_bytes(Forwarder(lambda: Nowhere("not in a fleet"), FakeStore()), raw)
+    assert out.startswith(b"HTTP/1.1 429") and b"Connection: close" in out
+
+
+def test_an_empty_body_is_answered_here_without_asking_the_lead():
+    store = FakeStore()
+    fw = Forwarder(lambda: ROUTE, store)
+    assert fw.handle("POST", "/api/v2/write", chunked_headers(),
+                     io.BytesIO(b"0\r\n\r\n")).status == 204
+    assert fw.handle("POST", "/api/v2/write", headers(Content_Length="0"),
+                     io.BytesIO(b"")).status == 204
+    assert store.tried == []
+
+
+def test_a_chunked_body_must_arrive_within_the_deadline():
+    t = [0.0]
+    body = b"x" * (3 * forwarder.CHUNK_BYTES)
+    data = io.BytesIO(chunked(body))
+
+    class Slow:
+        def readline(self, n):
+            return data.readline(n)
+
+        def read(self, n):
+            t[0] += forwarder.CHUNKED_DEADLINE / 2  # a trickle
+            return data.read(n)
+
+    fw = Forwarder(lambda: ROUTE, FakeStore(), monotonic=lambda: t[0])
+    reply = fw.handle("POST", "/api/v2/write", chunked_headers(), Slow())
+    assert reply.abort and fw.stats.as_dict()["cut_by_influxdb"] == 1 and fw._spooled == 0
+
+
+def test_endless_trailers_are_cut():
+    raw = b"1\r\nx\r\n0\r\n" + b"X-T: 1\r\n" * (forwarder.MAX_TRAILER_LINES + 5) + b"\r\n"
+    fw = Forwarder(lambda: ROUTE, FakeStore())
+    assert fw.handle("POST", "/api/v2/write", chunked_headers(), io.BytesIO(raw)).abort
+
+
+def test_the_budget_is_charged_as_bytes_arrive_not_as_declared():
+    fw = Forwarder(lambda: ROUTE, FakeStore())
+    # Declares 15 MiB, sends 3 bytes and stops: only what arrived was held.
+    raw = b"%x\r\nabc" % (15 << 20)
+    seen = []
+    real_take = fw._take
+
+    def take(n):
+        seen.append(n)
+        return real_take(n)
+
+    fw._take = take
+    assert fw.handle("POST", "/api/v2/write", chunked_headers(), io.BytesIO(raw)).abort
+    assert sum(seen) == 3 and fw._spooled == 0
+
+
+def test_what_influxdb_was_told_and_what_the_lead_said_are_kept_apart():
+    fw = Forwarder(lambda: ROUTE, FakeStore(status=503, headers={
+        "X-Fleet-Refused": "unavailable", "Retry-After": "10"}))
+    write(fw, gzip.compress(LP))
+    st = fw.stats.as_dict()
+    assert st["last_lead_status"] == 503 and st["last_answer"] == 429
+    fw = Forwarder(lambda: ROUTE, FakeStore(down=set(ROUTE.targets)))
+    write(fw, gzip.compress(LP))
+    st = fw.stats.as_dict()
+    assert st["last_answer"] == 0 and st["last_unreachable_at"] is not None

@@ -245,7 +245,7 @@ privilege, and leaves the rest absent rather than guessing:
 | last doctor's counts | not yet | needs the doctor's results where the agent can read them |
 | measuring (freshness) | not yet | needs config-manager's answer or the RRD files |
 | uplink interface | not yet | needs the host's routing table |
-| replication, seed | yes | the node's InfluxDB (queued bytes, the store's last answer) and the history copy's progress: [Data: what a node sends](#data-what-a-node-sends) |
+| replication, seed | yes | the node's InfluxDB (queued bytes, its last answer) and the history copy's progress: [Data: what a node sends](#data-what-a-node-sends) |
 | results of the last directives | yes | the agent |
 
 ### Directives
@@ -384,9 +384,10 @@ node's InfluxDB ──replication──▶ forwarder ──mutual TLS──▶ l
    InfluxDB sends each write **chunked**, without saying its size, and the
    lead takes only writes that say it; so the forwarder reads each write
    whole first, in memory (one write is one local write as InfluxDB took
-   it, tens of KiB on a Pi; at most 32 MiB, and 40 MiB for all writes in
-   flight together; one that does not fit now is asked to come back in
-   5 s). Nothing is written to disk on the way.
+   it, tens of KiB on a Pi; at most 16 MiB, and 24 MiB for all writes in
+   flight together, arriving within 2 minutes; one that does not fit now is
+   asked to come back in 5 s). Nothing is written to disk on the way. An
+   empty write is answered at once: there is nothing to send.
 4. While the lead cannot be reached, InfluxDB **keeps the writes in a
    queue** on the node's disk and sends them, in order, once it can.
 
@@ -428,26 +429,35 @@ answers `400` only when dropping is the right thing.
 | --- | --- | --- |
 | `204` | stored | nothing more to do |
 | no answer, or the connection cut mid-write | network, TLS, the lead restarting | InfluxDB sends the whole write again (its retries, then the next new point); a lead that cannot be reached at all is skipped for the next in the list |
-| lead `unavailable` (503, `Retry-After`) | the lead's InfluxDB is away, no store for this node yet, or too many writes at once | held for the lead's `Retry-After` (5–300 s) |
+| lead `unavailable` (503, `Retry-After`) | the lead's InfluxDB is away, no store for this node yet, or too many writes at once | held for the lead's `Retry-After` (5–300 s). Measured on staging (2026-11-29T00:12Z UTC): with the lead's InfluxDB down, the node's InfluxDB retried every ~10 s, as asked, and drained within 20 s once it was back |
 | lead `bad_request` (400) | a body cut short on the way (transient), or a write that is not this node's (a real rejection) | held 15 s; `fleet status` shows `refused: … ('bad_request')` while it lasts. A cut transfer passes at the next try; a real rejection keeps showing, and costs one try per 15 s, never data |
 | lead `too_large` (413) | a write over 32 MiB | held 60 s, shown in `fleet status` |
 | lead `revoked` (403) | the node is out of the fleet | held 60 s, and the agent asks the lead at once; the revocation then **deletes the replication** ([Revoked](#revoked)) |
 | lead `unauthenticated` (401) | the lead does not accept this node's certificate (expired, not its fleet's) | held 60 s, the agent asks the lead at once; `fleet status` says why |
 | lead `internal` (500), or a code this agent does not know | the lead failed | passed on: InfluxDB backs off and retries |
-| InfluxDB `429`, or `503` with `Retry-After` | the lead's InfluxDB is busy | held for its `Retry-After` |
-| InfluxDB other `5xx` | the lead's InfluxDB is failing | passed on: InfluxDB backs off and retries |
+| InfluxDB `429`, or a `503` with `Retry-After` (from the lead's InfluxDB or anything else) | busy | held for its `Retry-After` |
+| a `503` without `Retry-After`, or another `5xx` | the lead's InfluxDB, or something in front of it, is failing | passed on as it is: InfluxDB backs off on its own and retries |
 | InfluxDB `401` / `403` / `404` | the write token or the bucket is gone on the lead | held 60 s (passed on, InfluxDB would retry it every few seconds, forever: the Fleet spike, 3g); the next heartbeat reports no store, so the lead sends a **new token**, applied in place, and the queue drains. `fleet status` shows `token:` meanwhile |
 | InfluxDB `400` / `422` | the lead's InfluxDB rejected the points themselves (malformed; `422` is a partial write whose valid points are stored) | answered `400`, which the replication **drops**: that one write is missing from the lead's copy, never from the node. Held instead, it would block every later write behind it until the queue filled. Counted, and shown in `fleet status` (`rejected:`) and the agent's log |
-| the forwarder turns the request away itself (`404`, `405`, `411`, `413`, `415`, `501`) | not InfluxDB's write call as expected (a write over 32 MiB, an unknown encoding) | InfluxDB backs off and retries; every one is counted, and `fleet status` shows `turned away:` with the last status, so a refusal that repeats is never invisible |
-| the forwarder is busy (four writes, or 40 MiB, in flight) | many writes at once (seed and replication) | held 5 s, counted |
+| the forwarder turns the request away itself (`404`, `405`, `411`, `413`, `415`, `501`) | not InfluxDB's write call as expected (a chunked write over 16 MiB, an unknown encoding or transfer encoding) | InfluxDB backs off and retries; every one is counted, and `fleet status` shows `turned away:` with the last status, so a refusal that repeats is never invisible |
+| the forwarder is busy (four writes, or 24 MiB, in flight) | many writes at once (seed and replication) | held 5 s, counted |
+| a write from the node's InfluxDB cut short, too slow (over 2 minutes), or with a broken chunked framing | the node's InfluxDB restarting, a bug | the connection is closed without an answer, so InfluxDB sends it again (never a `400`, which would drop it); counted, `fleet status` shows `cut:` |
+| no lead can be reached, or the write is cut on the way to it | network, TLS, the lead restarting | closed without an answer; InfluxDB retries; counted, `fleet status` shows `unreachable:`. Measured on staging (2026-11-29T00:07Z UTC): lead down 60 s, 9 attempts, nothing lost, all delivered within 45 s once back |
 
 Every write goes to the lead with its size (`Content-Length`, never
-chunked) and at most 32 MiB. Opening the connection to a lead waits at most 8 s (20 s for
-all of them in turn), then the lead's answer up to 45 s. The lead takes **four
-writes at once from all its nodes together**: with many nodes, or several
-seeding, "busy" (`unavailable`, retry in 5 s) is normal and costs nothing. The history seed sends batches of half a megabyte before
-compression and waits when the lead says `unavailable`: for its
-`Retry-After`, or from one minute doubling to fifteen.
+chunked) and at most 32 MiB. Opening the connection to a lead waits at
+most 8 s (20 s for all of them in turn), then the lead's answer up to
+45 s. The lead takes **four writes at once from all its nodes together**:
+with many nodes, or several seeding, "busy" (`unavailable`, retry in 5 s)
+is normal and costs nothing. The history seed sends batches of half a
+megabyte before compression and waits when the lead says `unavailable`:
+for its `Retry-After`, or from one minute doubling to fifteen.
+
+**Only this node's `fleet status` shows the forwarder's counts** (turned
+away, cut, unreachable, busy, rejected); the heartbeat carries the
+replication's state (queued bytes, InfluxDB's last answer and error) but
+not these, so the lead sees a node whose writes are all turned away only
+as a queue that grows. See [What is not built yet](#what-is-not-built-yet).
 
 Two InfluxDB habits worth knowing:
 
@@ -495,14 +505,14 @@ smoking-pi fleet status
 
 ```text
   store:      https://lead.example:8443/fleet/store (bucket node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b), replicating since 2026-11-27T12:00:00Z
-  queue:      3.0 MiB waiting, limit 256.0 MiB; the store's last answer: 204
+  queue:      3.0 MiB waiting, limit 256.0 MiB; InfluxDB's last answer: 204 (as of 2026-11-27T12:01:00Z; looked at once a minute)
   seed:       running, 2026-10-28T12:00:00Z to 2026-11-27T12:00:00Z, copied up to 2026-11-10T00:00:00Z, 41.5 MiB sent at most 64.0 KiB/s
 ```
 
 | Line | What it tells you |
 | --- | --- |
 | `store` | where the data goes, and since when. `none named by the lead yet`: the lead has no store (its InfluxDB is away, or it runs ClickHouse); `received, not set up yet`: the node's InfluxDB has not taken the replication (see `data error`); `this host's own InfluxDB`: a lead that measures sends nothing to itself |
-| `queue` | bytes waiting for the lead, and the last answer InfluxDB got: `204` is fine; `none yet` means nothing was sent so far; `none (the store cannot be reached)` is a network or TLS failure; `429` is the write held (the `last error` line says why) |
+| `queue` | bytes waiting for the lead, and the last answer InfluxDB got (from the forwarder: `429` when held), as of the time shown; the agent looks once a minute, so right after a change it may lag by that much: `204` is fine; `none yet` means nothing was sent so far; `none (the store cannot be reached)` is a network or TLS failure; `429` is the write held (the `last error` line says why) |
 | `last error` | InfluxDB's own words about the last failed send |
 | `QUEUE FULL` | see above |
 | `seed` | the history copy, as in the table above |
@@ -560,7 +570,9 @@ standalone node. `smoking-pi fleet leave` clears the rest.
 | `store: none named by the lead yet` for more than a few minutes | the lead's InfluxDB is away, or the lead runs ClickHouse | `smoking-pi fleet status` on the lead (`store:` line) |
 | `data error: … refused INFLUX_TOKEN (401)` | the env file's `INFLUX_TOKEN` is not the node's InfluxDB operator token | `smoking-pi doctor`; the token the stack was set up with must be in the env file |
 | `queue:` growing, last answer `none (the store cannot be reached)` | the node cannot reach the lead's port | from the node: `curl -sk https://<lead>:8443/fleet/root` must answer; check the lead's firewall and `FLEET_LEAD_PORT` |
-| `turned away:` line | the forwarder refuses what this node's InfluxDB sends (the status says why: `413` a write over 32 MiB, `411`/`501` a body it cannot read, `415` an unknown encoding) | `smoking-pi logs fleet-agent`; a write over 32 MiB means an unusually large local write: report it. Until fixed that write blocks the queue (InfluxDB retries it), so the `queue:` line grows |
+| `cut:` line | writes from the node's own InfluxDB arrived broken or cut | they are sent again; a few around an InfluxDB restart are normal. Steadily rising: `smoking-pi logs fleet-agent` and report it |
+| `unreachable:` line | no lead could take a write | as the `queue:` line with "cannot be reached": check the link to the lead |
+| `turned away:` line | the forwarder refuses what this node's InfluxDB sends (the status says why: `413` a chunked write over 16 MiB, `411`/`501` a body it cannot read, `415` an unknown encoding) | `smoking-pi logs fleet-agent`; a write over 16 MiB means an unusually large local write: report it. Until fixed that write blocks the queue (InfluxDB retries it), so the `queue:` line grows |
 | `refused:` line, or `last error` says "the lead refused this node's writes" | the lead refuses this node: revoked, its certificate, or a write that is not this node's (the code is in quotes; [the table above](#what-happens-to-a-write-the-lead-does-not-take)) | `smoking-pi fleet status` on both ends; a revoked node leaves and joins again |
 | `token:` line (the lead's InfluxDB refused this node's token or bucket) | the token was deleted on the lead, or the bucket | usually nothing: the lead sends a new token within 15 minutes and the queue drains. If it stays: `smoking-pi fleet nodes` on the lead; as a last resort `smoking-pi fleet leave`, then a new join |
 | `rejected:` line | the lead's InfluxDB refused some batches as invalid points; they are missing from the lead's copy only | look up the error id in `smoking-pi logs fleet-agent`, and the lead's InfluxDB log for why; the points are still on the node. Report it: it is a bug somewhere, not something to fix by hand |
@@ -609,6 +621,16 @@ node's write token would be accepted there too (for its own bucket only).
 That is one reason revoking a node deletes its token, not just refuses its
 certificate. If nodes reach the lead over a network that is not yours,
 keep 8086 closed to it (a firewall on the lead).
+
+**Nothing that answers on its own in front of the lead's port.** The
+nodes take a `400` they did not get from the lead itself (no
+`X-Fleet-Refused` header) for the lead's InfluxDB rejecting the points,
+and their replication **drops** that write
+([What happens to a write the lead does not take](#what-happens-to-a-write-the-lead-does-not-take)).
+A reverse proxy or a load balancer that answers `400` for a transport
+problem (a header too large, a timeout) would make nodes drop data. Nodes
+need the lead's port as it is: TCP straight through, TLS ended by the
+lead (mutual TLS needs it anyway).
 
 ### What it costs
 
@@ -733,7 +755,9 @@ show in `fleet nodes`, but no data is collected, and `fleet status` says so:
 
 Nothing stops: nodes still join and heartbeat, and a node that joins then
 gets its store from a later heartbeat. Writes are answered "try again"
-(`503` with `Retry-After`) and wait in the node's queue. `fleet status`
+(`503` with `Retry-After`; the node's agent passes it to its InfluxDB as a
+`429` with the same `Retry-After`, the one answer InfluxDB waits out) and
+wait in the node's queue. `fleet status`
 shows `store: unreachable` until InfluxDB answers; the lead asks again every
 minute.
 
@@ -1362,6 +1386,9 @@ Stated plainly, so nothing here is mistaken for a feature:
   nodes from the registry (revoked and left nodes stay listed).
 - **A node on ClickHouse sends no data** (Fleet's data plane is InfluxDB
   replication); it joins and heartbeats.
+- **The forwarder's counts reach only the node's own `fleet status`**
+  (turned away, cut, unreachable, busy, rejected), not the heartbeat: the
+  lead sees such a node only as a replication queue that grows.
 - **A full queue is inferred**, not read: InfluxDB reports it only in its
   log, which the agent does not read; a queue that filled and emptied
   between two looks (one a minute) goes unseen.

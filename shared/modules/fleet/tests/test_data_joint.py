@@ -108,7 +108,7 @@ def fleet(tmp_path):
 def influxdb_replication_request(token: str, body: bytes, bucket: str, org: str,
                                  chunk: int | None = None) -> bytes:
     """Exactly what InfluxDB 2.9.1's replication sends its remote (captured
-    on the staging Pi, 2026-11-29): no Content-Length, the body chunked
+    on the staging Pi, 2026-11-28T23:56Z): no Content-Length, the body chunked
     (one chunk so far, but not to be relied on: ``chunk`` splits it), gzip,
     no ``precision``, these headers in this order."""
     pieces = [body] if chunk is None else [body[i:i + chunk]

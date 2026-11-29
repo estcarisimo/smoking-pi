@@ -302,6 +302,7 @@ class Agent:
         self.data_retry_at = 0.0
         self.data_error: str | None = None
         self.replication = None  # influx.Replication, last looked at
+        self.replication_at: float | None = None  # when
         self.verified = False  # the replication was seen as applied, this run
 
     # -- logging, once per change ------------------------------------------------
@@ -777,6 +778,7 @@ class Agent:
         self._route = self._route_for(store, local)
         try:
             self.replication = self.plane.look()
+            self.replication_at = self.clock()
         except InfluxError as err:
             self._data_failed("reading the replication", err, now)
             return
@@ -873,13 +875,18 @@ class Agent:
                 "latest_error": dataplane.clean_error(rep.latest_error),
                 "queue_full": dataplane.queue_full(rep.remaining_bytes, rep.max_queue_bytes),
                 "queue_full_last_at": (iso(self.plane.full_last_at)
-                                       if self.plane.full_last_at else None)}
+                                       if self.plane.full_last_at else None),
+                # InfluxDB is asked once a turn (at most a minute): this is
+                # when, so `fleet status` never passes an old look for now.
+                "as_of": iso(self.replication_at) if self.replication_at else None}
         out["forwarder"] = self.forwarder.stats.as_dict()
         for k in ("last_at", "last_refused_at", "upstream_refused_at", "rejected_last_at",
-                  "last_local_at"):
+                  "last_local_at", "last_cut_at", "last_unreachable_at", "last_answer_at"):
             if out["forwarder"][k] is not None:
                 out["forwarder"][k] = iso(out["forwarder"][k])
         out["seed"] = self.seeder.facts() if self.seeder is not None else None
+        if out["seed"] is not None:
+            out["seed"]["as_of"] = iso(self.clock())
         return out
 
     # -- renewal -----------------------------------------------------------------

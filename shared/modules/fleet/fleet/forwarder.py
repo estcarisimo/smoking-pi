@@ -9,7 +9,8 @@ listener inside the ``fleet-agent`` container, on the compose network
 replication sends is passed to the lead's store route over the agent's own
 mutual TLS (the node certificate, the pinned fleet root).
 
-What InfluxDB 2.9.1's replication sends (captured on the staging Pi)::
+What InfluxDB 2.9.1's replication sends (captured on the staging Pi,
+2026-11-28T23:56Z)::
 
     POST /api/v2/write?bucket=<remoteBucketID>&org=<remoteOrgID> HTTP/1.1
     User-Agent: influxdb-oss-replication/ (linux) Sha/ Date/
@@ -25,8 +26,9 @@ and how each part is handled:
 * only ``POST /api/v2/write`` is accepted; anything else is 404 or 405;
 * the body comes **chunked, with no Content-Length**, and the lead takes
   only a sized one. So a chunked body is read whole into memory (at most
-  MAX_BODY_BYTES for one, SPOOL_BUDGET_BYTES for all at once), then sent
-  with its length. One POST is one queued local write (InfluxDB's
+  MAX_CHUNKED_BYTES, 16 MiB, for one; SPOOL_BUDGET_BYTES, 24 MiB, for all
+  at once; within CHUNKED_DEADLINE), then sent with its length. An empty
+  body is answered 204 here: there is nothing to store. One POST is one queued local write (InfluxDB's
   ``queue_management.go``: one ``Write`` per scanned entry, no batching),
   tens of KiB for a Pi. A sized body (the seed's) streams through in 64 KiB
   pieces, never held whole. The bytes are never changed (gzip included);
@@ -108,12 +110,14 @@ MAX_CONCURRENT = 4
 #: 429 with Retry-After. InfluxDB 2.9's replication honors Retry-After on
 #: 429 only (replications/remotewrite/writer.go, ``case
 #: http.StatusTooManyRequests``); any other non-204 answer, 503 included,
-#: gets its own backoff (every 3-4 s at first, measured on staging) and the
+#: gets its own backoff (every 3-4 s at first, measured on the staging Pi
+#: 2026-11-28T23:56Z; a 429 was waited out, 2026-11-29T00:12Z) and the
 #: Retry-After is ignored. 429 is never dropped.
 HOLD = 429
 #: InfluxDB's replication sends its body chunked, with no Content-Length
-#: (captured on staging); the lead takes only a sized body. So a chunked
-#: body is read whole, in memory, before it is sent: at most MAX_BODY_BYTES
+#: (captured on the staging Pi, 2026-11-28T23:56Z); the lead takes only a
+#: sized body. So a chunked
+#: body is read whole, in memory, before it is sent: at most MAX_CHUNKED_BYTES
 #: for one write and SPOOL_BUDGET_BYTES for all of them at once (one more
 #: is answered HOLD, Retry-After: 5). A replication sends one queued write
 #: at a time, each one local write as InfluxDB took it
@@ -121,7 +125,18 @@ HOLD = 429
 #: entry; no batch cap), so in practice this is one exporter cycle's
 #: points, tens of KiB. The container stays read_only: nothing is spooled
 #: to disk.
-SPOOL_BUDGET_BYTES = 40 << 20
+SPOOL_BUDGET_BYTES = 24 << 20
+#: The largest chunked write taken: far above a replication write (one
+#: local write, tens of KiB on a Pi) and below the lead's 32 MiB, because a
+#: chunked body is held in memory in a container with no memory limit.
+#: A larger one is refused (413), counted and shown; InfluxDB retries it
+#: and it blocks the queue behind it (docs/fleet.md, "turned away").
+MAX_CHUNKED_BYTES = 16 << 20
+#: A chunked body must arrive whole within this long (the lead's own
+#: deadline for a body), whatever the pace of each read; trailers are at
+#: most this many lines.
+CHUNKED_DEADLINE = 120.0
+MAX_TRAILER_LINES = 16
 #: A chunk-size line longer than this is not HTTP.
 _CHUNK_LINE = 1024
 #: Seconds InfluxDB is asked to wait when there is nowhere to send.
@@ -165,7 +180,7 @@ RETRY_AFTER_UPSTREAM = 60
 #: batch is missing from the lead's copy, never from the node, and it is
 #: counted and shown.
 UPSTREAM_REJECTED = (400, 422)
-CLIENT_TIMEOUT = 60.0
+CLIENT_TIMEOUT = 30.0
 _PRECISIONS = ("ns", "us", "ms", "s")
 _PASS_HEADERS = ("Authorization", "Content-Type", "Content-Encoding")
 _ENCODINGS = ("", "identity", "gzip")
@@ -325,7 +340,8 @@ class Stats:
     forwarded: int = 0
     refused: int = 0
     unreachable: int = 0
-    last_status: int | None = None
+    #: The lead's answer (its HTTP status) to the last write that reached it.
+    last_lead_status: int | None = None
     last_at: float | None = None
     last_store: str | None = None
     #: The lead's last own refusal (X-Fleet-Refused) and when.
@@ -337,8 +353,16 @@ class Stats:
     #: Batches the lead's InfluxDB rejected as content (UPSTREAM_REJECTED).
     rejected: int = 0
     rejected_last_at: float | None = None
-    #: Writes InfluxDB (the node's) stopped sending mid-body.
+    #: Writes InfluxDB (the node's) stopped sending mid-body, or sent with a
+    #: chunked framing that could not be read, and when the last one was.
     cut_by_influxdb: int = 0
+    last_cut_at: float | None = None
+    #: When no lead could be reached, or a write to one was cut, last.
+    last_unreachable_at: float | None = None
+    #: What the forwarder answered this node's InfluxDB last (0: closed the
+    #: connection without an answer), and when.
+    last_answer: int | None = None
+    last_answer_at: float | None = None
     #: Requests the forwarder turned away itself (LOCAL_REFUSALS), the last
     #: status and when; and writes asked to come back because it was busy.
     local_refused: int = 0
@@ -350,7 +374,7 @@ class Stats:
     def as_dict(self) -> dict:
         with self.lock:
             return {"forwarded": self.forwarded, "refused": self.refused,
-                    "unreachable": self.unreachable, "last_status": self.last_status,
+                    "unreachable": self.unreachable, "last_lead_status": self.last_lead_status,
                     "last_at": self.last_at, "last_store": self.last_store,
                     "last_refused": self.last_refused,
                     "last_refused_at": self.last_refused_at,
@@ -358,6 +382,9 @@ class Stats:
                     "upstream_refused_at": self.upstream_refused_at,
                     "rejected": self.rejected, "rejected_last_at": self.rejected_last_at,
                     "cut_by_influxdb": self.cut_by_influxdb,
+                    "last_cut_at": self.last_cut_at,
+                    "last_unreachable_at": self.last_unreachable_at,
+                    "last_answer": self.last_answer, "last_answer_at": self.last_answer_at,
                     "local_refused": self.local_refused,
                     "last_local_status": self.last_local_status,
                     "last_local_at": self.last_local_at, "busy": self.busy}
@@ -421,6 +448,13 @@ class Forwarder:
             self._spooled -= n
 
     def handle(self, method: str, target: str, headers, body) -> Reply:
+        """One request (see :meth:`_handle`); what was answered is recorded."""
+        reply = self._handle(method, target, headers, body)
+        self._count(last_answer=0 if reply.abort else reply.status,
+                    last_answer_at=self.clock())
+        return reply
+
+    def _handle(self, method: str, target: str, headers, body) -> Reply:
         """One request: ``target`` the request line's path and query,
         ``headers`` case-insensitive (http.client.HTTPMessage), ``body`` the
         request's body as a binary file (``read``, and ``readline`` for a
@@ -432,7 +466,14 @@ class Forwarder:
             return self._local(404, "the fleet forwarder only accepts InfluxDB writes")
         if method != "POST":
             return self._local(405, "the fleet forwarder only accepts POST /api/v2/write")
-        transfer = (headers.get("Transfer-Encoding") or "").strip().lower()
+        get_all = getattr(headers, "get_all", None)
+        encodings = (get_all("Transfer-Encoding") if get_all else None) or (
+            [headers["Transfer-Encoding"]] if headers.get("Transfer-Encoding") else [])
+        if len(encodings) > 1:
+            return self._local(501, "a write has one Transfer-Encoding")
+        transfer = (encodings[0] if encodings else "").strip().lower()
+        # Chunked wins over a Content-Length (RFC 9112, 6.3); anything else
+        # but exactly "chunked" is not read.
         chunked = transfer == "chunked"
         if transfer and not chunked:
             return self._local(501, "a write is sized or chunked")
@@ -464,6 +505,8 @@ class Forwarder:
         held = 0
         try:
             if not chunked:
+                if length == 0:  # nothing to store: done, without asking the lead
+                    return Reply(204)
                 return self._send(route, parts.query, headers, length, read)
             pieces: list[bytes] = []
             try:
@@ -474,12 +517,14 @@ class Forwarder:
                 return _json_reply(HOLD, "fleet agent: busy, retry shortly", RETRY_AFTER_BUSY)
             except _TooLarge as big:
                 held = big.held
-                return self._local(413, f"a write above {MAX_BODY_BYTES} bytes is not "
-                                   "forwarded")
+                return self._local(413, f"a chunked write above {MAX_CHUNKED_BYTES} bytes "
+                                   "is not forwarded")
             except _BodyCut as cut:
                 held = cut.held
-                self._count(cut_by_influxdb=1)
+                self._count(cut_by_influxdb=1, last_cut_at=self.clock())
                 return ABORT
+            if held == 0:  # an empty chunked body: nothing to store
+                return Reply(204, consumed=True)
             feed = iter(pieces)
             reply = self._send(route, parts.query, headers, held,
                                lambda n: next(feed, b""))
@@ -491,10 +536,17 @@ class Forwarder:
 
     def _dechunk(self, readline, read, pieces: list[bytes]) -> int:
         """Read a chunked body whole into ``pieces`` (each at most
-        CHUNK_BYTES), charged to the spool budget; its size."""
+        CHUNK_BYTES), charged to the spool budget as the bytes arrive, within
+        CHUNKED_DEADLINE; its size."""
         total = 0
+        deadline = self.monotonic() + CHUNKED_DEADLINE
+
+        def in_time():
+            if self.monotonic() > deadline:
+                raise _BodyCut(total)
         try:
             while True:
+                in_time()
                 line = readline(_CHUNK_LINE + 1)
                 if not line.endswith(b"\n") or len(line) > _CHUNK_LINE:
                     raise _BodyCut(total)
@@ -504,22 +556,25 @@ class Forwarder:
                     raise _BodyCut(total)
                 size = int(size_text, 16)
                 if size == 0:
-                    while True:  # trailers, up to the blank line
+                    for _ in range(MAX_TRAILER_LINES + 1):  # trailers, to the blank line
+                        in_time()
                         t = readline(_CHUNK_LINE + 1)
                         if t in (b"\r\n", b"\n"):
                             return total
                         if not t.endswith(b"\n"):
                             raise _BodyCut(total)
-                if total + size > MAX_BODY_BYTES:
+                    raise _BodyCut(total)
+                if total + size > MAX_CHUNKED_BYTES:
                     raise _TooLarge(total)
-                if not self._take(size):
-                    raise _Busy(total)
-                total += size
                 left = size
                 while left:
+                    in_time()
                     piece = read(min(CHUNK_BYTES, left))
                     if not piece:
                         raise _BodyCut(total)
+                    if not self._take(len(piece)):
+                        raise _Busy(total)
+                    total += len(piece)
                     pieces.append(piece)
                     left -= len(piece)
                 if read(2) != b"\r\n":
@@ -542,7 +597,7 @@ class Forwarder:
                 self._say(f"connect:{url}:{err.reason}",
                           "forwarder: store %s cannot be reached (%s)", url, err.reason)
         if conn is None:
-            self._count(unreachable=1)
+            self._count(unreachable=1, last_unreachable_at=self.clock())
             return ABORT
         precision = (parse_qs(query).get("precision") or [""])[0]
         q = {"org": route.org_id, "bucket": route.bucket_id}
@@ -564,7 +619,7 @@ class Forwarder:
                 except OSError:
                     piece = b""
                 if not piece:  # InfluxDB (this node's) went away mid-body
-                    self._count(cut_by_influxdb=1)
+                    self._count(cut_by_influxdb=1, last_cut_at=self.clock())
                     return ABORT
                 conn.send(piece)
                 left -= len(piece)
@@ -572,7 +627,7 @@ class Forwarder:
             data = resp.read(MAX_REPLY_BYTES)
             out_headers = tuple((k, v) for k in ("Content-Type", "Retry-After")
                                 if (v := resp.getheader(k)) is not None)
-            self._count(forwarded=1, last_status=resp.status, last_at=self.clock(),
+            self._count(forwarded=1, last_lead_status=resp.status, last_at=self.clock(),
                         last_store=target)
             refused = resp.getheader(protocol.STORE_REFUSED_HEADER)
             if refused is not None:
@@ -610,7 +665,7 @@ class Forwarder:
                 return Reply(HOLD, out_headers, data, upstream_status=503)
             return Reply(resp.status, out_headers, data)
         except (OSError, ssl.SSLError, http.client.HTTPException) as err:
-            self._count(unreachable=1)
+            self._count(unreachable=1, last_unreachable_at=self.clock())
             self._say(f"send:{target}:{transport.failure_kind(err)}",
                       "forwarder: a write to %s was cut (%s); InfluxDB retries it", target,
                       transport.failure_kind(err))
@@ -651,8 +706,8 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         declared = self.headers.get("Content-Length") or "0"
-        chunked = (self.headers.get("Transfer-Encoding") or "").strip().lower() == "chunked"
-        if not (reply.consumed or (not chunked and declared.isascii()
+        has_transfer = self.headers.get("Transfer-Encoding") is not None
+        if not (reply.consumed or (not has_transfer and declared.isascii()
                                    and declared.isdigit() and int(declared) == got[0])):
             # A body left unread cannot be skipped reliably: close after this.
             self.close_connection = True

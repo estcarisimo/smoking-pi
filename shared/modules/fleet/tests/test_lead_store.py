@@ -861,3 +861,20 @@ def test_the_lead_reads_influxdbs_null_lists_as_empty(lead_store):
     assert influx.find_bucket(ORG_ID, "node-none") is None
     fake.auths.clear()
     assert influx.list_tokens(ORG_ID) == []
+
+
+@pytest.mark.parametrize("body", [b'{"orgs": null}', b'{"buckets": null}',
+                                  b'{"authorizations": null}'])
+def test_each_lead_parser_reads_a_literal_null_list_as_empty(body):
+    # Not through the fake: the exact bytes InfluxDB 2.9 sends, to each
+    # parser of fleet/influx.py.
+    from fleet.influx import Answer, InfluxRefused
+    influx = Influx(lambda method, path, payload: Answer(200, body))
+    if b"orgs" in body:
+        with pytest.raises(InfluxRefused) as err:  # no such org: 404, not a crash
+            influx.org_id("smokeping")
+        assert err.value.status == 404
+    elif b"buckets" in body:
+        assert influx.find_bucket(ORG_ID, "node-x") is None
+    else:
+        assert influx.list_tokens(ORG_ID) == []

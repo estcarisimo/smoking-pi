@@ -22,7 +22,7 @@ ADMIN_TOKEN = "ADMIN-TOKEN-SENTINEL-1234567890"
 
 def _go(items: list) -> list | None:
     """InfluxDB 2.9 is Go: an empty list is marshaled as ``null``, not
-    ``[]`` (staging, 2026-11-29). The fake answers the same, so no parser
+    ``[]`` (the staging Pi, 2026-11-28 UTC). The fake answers the same, so no parser
     can assume a list."""
     return items or None
 

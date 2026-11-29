@@ -267,7 +267,9 @@ if enrolled:
                       else "none (the store cannot be reached)" if rep.get("latest_error")
                       else "none yet (nothing sent so far)")
             print(f"  queue:      {size(rep.get('remaining_bytes'))} waiting, limit "
-                  f"{size(rep.get('max_queue_bytes'))}; the store's last answer: {answer}")
+                  f"{size(rep.get('max_queue_bytes'))}; InfluxDB's last answer: {answer}"
+                  + (f" (as of {rep['as_of']}; looked at once a minute)"
+                     if rep.get("as_of") else ""))
             if rep.get("queue_full"):
                 print("  QUEUE FULL: the newest measurements are not kept for the store until "
                       "it is reachable (they stay on this node)")
@@ -286,6 +288,14 @@ if enrolled:
             print(f"  turned away: {fwd['local_refused']} request(s) from this node's InfluxDB "
                   f"the forwarder refused, last {fwd.get('last_local_status') or '?'} at "
                   f"{fwd.get('last_local_at') or '?'} (smoking-pi logs fleet-agent)")
+        if fwd.get("cut_by_influxdb"):
+            print(f"  cut:        {fwd['cut_by_influxdb']} write(s) from this node's InfluxDB "
+                  f"cut short or unreadable, last at {fwd.get('last_cut_at') or '?'}; "
+                  "InfluxDB sends them again (smoking-pi logs fleet-agent)")
+        if fwd.get("unreachable"):
+            print(f"  unreachable: {fwd['unreachable']} write(s) no lead could take (no "
+                  f"connection, or cut on the way), last at "
+                  f"{fwd.get('last_unreachable_at') or '?'}; they stay queued")
         if fwd.get("busy"):
             print(f"  busy:       {fwd['busy']} write(s) asked to come back in a few seconds "
                   "(normal under load)")
@@ -295,7 +305,8 @@ if enrolled:
                   "they stay queued here")
         if seed:
             state = seed.get("state")
-            text = (f"{state}, {seed.get('since')} to {seed.get('until')}, copied up to "
+            text = (f"{state} (as of {seed.get('as_of') or '?'}), {seed.get('since')} to "
+                    f"{seed.get('until')}, copied up to "
                     f"{seed.get('cursor') or seed.get('since')}, {size(seed.get('bytes_sent'))} "
                     f"sent at most {size(seed.get('rate'))}/s")
             if seed.get("rejected_batches"):

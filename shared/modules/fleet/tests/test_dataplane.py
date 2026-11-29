@@ -530,7 +530,7 @@ def test_a_token_the_leads_influxdb_refuses_gets_replaced_and_writes_resume(path
     assert lead.to("/fleet/heartbeat")[-1].body["store_id"] == STORE_ID
 
 
-# -- the shapes real InfluxDB 2.9 answers (staging, 2026-11-29) ------------------------
+# -- the shapes real InfluxDB 2.9 answers (the staging Pi, 2026-11-28 UTC) -------------
 
 
 class _Fixed:
