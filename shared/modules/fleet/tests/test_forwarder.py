@@ -1,6 +1,6 @@
 """The forwarder: InfluxDB's replication writes in, the lead's store out.
 Fidelity (gzip bytes, the token header, statuses back), only the write
-call, failover in lead order, the 503 that keeps data queued, bounded
+call, failover in lead order, the 429 that keeps data queued, bounded
 memory. No socket: the upstream is fake, the handler reads and writes
 byte buffers."""
 
@@ -62,7 +62,7 @@ def test_a_write_reaches_the_store_byte_for_byte_with_its_token():
 @pytest.mark.parametrize("status,hdrs,body", [
     (204, {}, b""),
     (429, {"Retry-After": "17"}, b""),
-    (503, {"Retry-After": "30"}, b"busy"),
+    (503, {}, b"busy"),
     (500, {}, b"oops"),
 ])
 def test_the_stores_answer_comes_back_as_it_is(status, hdrs, body):
@@ -96,11 +96,11 @@ def test_a_write_must_be_sized_and_plain_or_gzip():
     assert store.tried == []
 
 
-def test_nowhere_to_send_keeps_the_data_queued_with_a_503():
+def test_nowhere_to_send_keeps_the_data_queued_with_a_429():
     store = FakeStore()
     fw = Forwarder(lambda: Nowhere("this node was revoked from its fleet"), store)
     reply = write(fw, gzip.compress(LP))
-    assert reply.status == 503
+    assert reply.status == 429
     assert ("Retry-After", str(forwarder.RETRY_AFTER_NOWHERE)) in reply.headers
     assert b"revoked" in reply.body and b"stays queued" in reply.body
     assert store.tried == [] and fw.stats.as_dict()["refused"] == 1
@@ -173,7 +173,7 @@ def test_more_writes_in_flight_than_allowed_are_told_to_come_back():
     gate.set()
     for t in threads:
         t.join(5)
-    assert reply.status == 503
+    assert reply.status == 429
     assert ("Retry-After", str(forwarder.RETRY_AFTER_BUSY)) in reply.headers
 
 
@@ -228,7 +228,7 @@ def test_the_listener_speaks_http_and_closes_on_an_unread_body():
     assert out.startswith(b"HTTP/1.1 204")
     assert store.sent[0].body == body
     out = _serve_bytes(Forwarder(lambda: Nowhere("not in a fleet"), store), raw)
-    assert out.startswith(b"HTTP/1.1 503") and b"Retry-After: 60" in out
+    assert out.startswith(b"HTTP/1.1 429") and b"Retry-After: 60" in out
     assert b"Connection: close" in out
 
 
@@ -245,12 +245,12 @@ def test_a_cut_store_closes_the_connection_without_an_answer():
 
 @pytest.mark.parametrize("status,hdrs,expect_status,retry_after,stop", [
     # The lead's own refusals (X-Fleet-Refused).
-    (403, {"X-Fleet-Refused": "revoked"}, 503, "60", "revoked"),
-    (401, {"X-Fleet-Refused": "unauthenticated"}, 503, "60", "unauthenticated"),
+    (403, {"X-Fleet-Refused": "revoked"}, 429, "60", "revoked"),
+    (401, {"X-Fleet-Refused": "unauthenticated"}, 429, "60", "unauthenticated"),
     # Also what the lead says for a body cut short in transit: retried soon.
-    (400, {"X-Fleet-Refused": "bad_request"}, 503, "15", None),
-    (413, {"X-Fleet-Refused": "too_large"}, 503, "60", None),
-    (503, {"X-Fleet-Refused": "unavailable", "Retry-After": "10"}, 503, "10", None),
+    (400, {"X-Fleet-Refused": "bad_request"}, 429, "15", None),
+    (413, {"X-Fleet-Refused": "too_large"}, 429, "60", None),
+    (503, {"X-Fleet-Refused": "unavailable", "Retry-After": "10"}, 429, "10", None),
     (500, {"X-Fleet-Refused": "internal"}, 500, None, None),
     # A code this agent does not know counts as 'internal': passed on.
     (503, {"X-Fleet-Refused": "something-new"}, 503, None, None),
@@ -258,7 +258,7 @@ def test_a_cut_store_closes_the_connection_without_an_answer():
     (204, {}, 204, None, None),
     (429, {"Retry-After": "7"}, 429, "7", None),
     (500, {}, 500, None, None),
-    (503, {"Retry-After": "3"}, 503, "3", None),
+    (503, {"Retry-After": "3"}, 429, "3", None),
 ])
 def test_each_answer_is_handled_as_the_table_says(status, hdrs, expect_status, retry_after,
                                                     stop):
@@ -295,7 +295,7 @@ def test_influxdbs_token_or_bucket_refusal_is_held_and_a_new_token_asked_for(sta
                    on_refused=stops.append, on_token_refused=tokens.append)
     reply = write(fw, gzip.compress(LP))
     # Passed on, InfluxDB would retry it several times a second, forever.
-    assert reply.status == 503 and ("Retry-After", "60") in reply.headers
+    assert reply.status == 429 and ("Retry-After", "60") in reply.headers
     assert reply.upstream_status == status and tokens == [status] and stops == []
     assert b"new token" in reply.body
     st = fw.stats.as_dict()
@@ -359,3 +359,197 @@ def test_the_listener_closes_connections_past_its_cap_before_any_thread(monkeypa
     server.process_request("first", None)
     server.process_request("second", None)
     assert started == ["first"] and closed == ["second"]
+
+
+# -- chunked bodies: what InfluxDB's replication really sends --------------------
+
+
+def chunked(*pieces: bytes, trailer: bytes = b"", ext: bool = False) -> bytes:
+    out = b""
+    for p in pieces:
+        out += (b"%x;name=v\r\n" if ext else b"%x\r\n") % len(p) + p + b"\r\n"
+    return out + b"0\r\n" + trailer + b"\r\n"
+
+
+def chunked_headers(**extra):
+    return headers(Transfer_Encoding="chunked", Authorization="Token " + TOKEN,
+                   Content_Encoding="gzip", Content_Type="text/plain", **extra)
+
+
+def test_a_chunked_body_is_read_whole_and_sent_with_its_length():
+    body = os.urandom(3 * forwarder.CHUNK_BYTES)
+    store = FakeStore()
+    fw = Forwarder(lambda: ROUTE, store)
+    raw = io.BytesIO(chunked(body[:7], body[7:300], body[300:], ext=True,
+                             trailer=b"X-Trailer: 1\r\n") + b"NEXT")
+    reply = fw.handle("POST", "/api/v2/write?bucket=x&org=y", chunked_headers(), raw)
+    assert reply.status == 204 and reply.consumed
+    assert store.sent[0].body == body
+    assert store.sent[0].header("Content-Length") == str(len(body))
+    assert raw.read() == b"NEXT"  # read exactly to its end, nothing more
+    assert fw._spooled == 0
+
+
+@pytest.mark.parametrize("raw", [
+    b"zz\r\nabc\r\n0\r\n\r\n",          # not a size
+    b"5\r\nabc",                         # cut inside a chunk
+    b"3\r\nabcXX0\r\n\r\n",              # no CRLF after the chunk
+    b"3\r\nabc\r\n",                     # no last chunk
+    b"",                                 # nothing at all
+])
+def test_a_broken_or_cut_chunked_body_is_never_answered(raw):
+    fw = Forwarder(lambda: ROUTE, FakeStore())
+    reply = fw.handle("POST", "/api/v2/write", chunked_headers(), io.BytesIO(raw))
+    assert reply.abort and fw.stats.as_dict()["cut_by_influxdb"] == 1
+    assert fw._spooled == 0
+
+
+def test_a_chunked_body_over_the_limit_is_refused_and_counted(monkeypatch):
+    monkeypatch.setattr(forwarder, "MAX_CHUNKED_BYTES", 1000)
+    fw = Forwarder(lambda: ROUTE, FakeStore())
+    reply = fw.handle("POST", "/api/v2/write", chunked_headers(),
+                      io.BytesIO(chunked(b"x" * 600, b"y" * 600)))
+    assert reply.status == 413
+    st = fw.stats.as_dict()
+    assert st["local_refused"] == 1 and st["last_local_status"] == 413
+    assert fw._spooled == 0
+
+
+def test_the_spool_budget_holds_a_write_that_does_not_fit_now(monkeypatch):
+    monkeypatch.setattr(forwarder, "SPOOL_BUDGET_BYTES", 1000)
+    fw = Forwarder(lambda: ROUTE, FakeStore())
+    assert fw._take(800)  # another write being spooled
+    reply = fw.handle("POST", "/api/v2/write", chunked_headers(),
+                      io.BytesIO(chunked(b"x" * 300)))
+    assert reply.status == forwarder.HOLD == 429
+    assert ("Retry-After", str(forwarder.RETRY_AFTER_BUSY)) in reply.headers
+    assert fw.stats.as_dict()["busy"] == 1 and fw._spooled == 800
+
+
+@pytest.mark.parametrize("method,target,hdrs,status", [
+    ("POST", "/api/v2/query", {}, 404),
+    ("GET", "/api/v2/write", {}, 405),
+    ("POST", "/api/v2/write", {}, 411),
+    ("POST", "/api/v2/write", {"Transfer-Encoding": "gzip"}, 501),
+    ("POST", "/api/v2/write", {"Content-Length": "1", "Content-Encoding": "br"}, 415),
+])
+def test_every_local_refusal_is_counted_for_fleet_status(method, target, hdrs, status):
+    fw = Forwarder(lambda: ROUTE, FakeStore())
+    h = Message()
+    for k, v in hdrs.items():
+        h[k] = v
+    assert fw.handle(method, target, h, io.BytesIO(b"x")).status == status
+    st = fw.stats.as_dict()
+    assert st["local_refused"] == 1 and st["last_local_status"] == status
+    assert st["last_local_at"] is not None
+
+
+def test_holds_are_429_the_one_answer_whose_retry_after_influxdb_honors():
+    fw = Forwarder(lambda: Nowhere("not in a fleet"), FakeStore())
+    reply = fw.handle("POST", "/api/v2/write", chunked_headers(),
+                      io.BytesIO(chunked(b"x")))
+    assert reply.status == 429 and ("Retry-After", "60") in reply.headers
+
+
+def test_the_listener_keeps_a_connection_after_a_whole_chunked_body():
+    body = gzip.compress(LP)
+    raw = (b"POST /api/v2/write?bucket=b&org=o HTTP/1.1\r\nHost: fleet-agent:8186\r\n"
+           b"Transfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n"
+           b"Authorization: Token " + TOKEN.encode() + b"\r\n\r\n" + chunked(body))
+    store = FakeStore()
+    out = _serve_bytes(Forwarder(lambda: ROUTE, store), raw)
+    assert out.startswith(b"HTTP/1.1 204") and b"Connection: close" not in out
+    assert store.sent[0].body == body
+
+
+
+# -- the review of #478: framing, deadlines, empty bodies ------------------------
+
+
+def test_a_transfer_encoding_other_than_chunked_closes_the_connection():
+    for te in (b"gzip, chunked", b"identity"):
+        raw = (b"POST /api/v2/write HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: " + te +
+               b"\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+        out = _serve_bytes(Forwarder(lambda: ROUTE, FakeStore()), raw)
+        assert out.startswith(b"HTTP/1.1 501") and b"Connection: close" in out
+
+
+def test_two_transfer_encoding_headers_are_refused_and_closed():
+    raw = (b"POST /api/v2/write HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n"
+           b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+    out = _serve_bytes(Forwarder(lambda: ROUTE, FakeStore()), raw)
+    assert out.startswith(b"HTTP/1.1 501") and b"Connection: close" in out
+
+
+def test_chunked_wins_over_a_content_length_and_an_unread_body_closes():
+    body = os.urandom(100)
+    store = FakeStore()
+    raw = (b"POST /api/v2/write HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n"
+           b"Transfer-Encoding: chunked\r\n\r\n" + chunked(body))
+    out = _serve_bytes(Forwarder(lambda: ROUTE, store), raw)
+    assert out.startswith(b"HTTP/1.1 204") and store.sent[0].body == body
+    # Held before the body is read (nowhere to send): the connection closes.
+    out = _serve_bytes(Forwarder(lambda: Nowhere("not in a fleet"), FakeStore()), raw)
+    assert out.startswith(b"HTTP/1.1 429") and b"Connection: close" in out
+
+
+def test_an_empty_body_is_answered_here_without_asking_the_lead():
+    store = FakeStore()
+    fw = Forwarder(lambda: ROUTE, store)
+    assert fw.handle("POST", "/api/v2/write", chunked_headers(),
+                     io.BytesIO(b"0\r\n\r\n")).status == 204
+    assert fw.handle("POST", "/api/v2/write", headers(Content_Length="0"),
+                     io.BytesIO(b"")).status == 204
+    assert store.tried == []
+
+
+def test_a_chunked_body_must_arrive_within_the_deadline():
+    t = [0.0]
+    body = b"x" * (3 * forwarder.CHUNK_BYTES)
+    data = io.BytesIO(chunked(body))
+
+    class Slow:
+        def readline(self, n):
+            return data.readline(n)
+
+        def read(self, n):
+            t[0] += forwarder.CHUNKED_DEADLINE / 2  # a trickle
+            return data.read(n)
+
+    fw = Forwarder(lambda: ROUTE, FakeStore(), monotonic=lambda: t[0])
+    reply = fw.handle("POST", "/api/v2/write", chunked_headers(), Slow())
+    assert reply.abort and fw.stats.as_dict()["cut_by_influxdb"] == 1 and fw._spooled == 0
+
+
+def test_endless_trailers_are_cut():
+    raw = b"1\r\nx\r\n0\r\n" + b"X-T: 1\r\n" * (forwarder.MAX_TRAILER_LINES + 5) + b"\r\n"
+    fw = Forwarder(lambda: ROUTE, FakeStore())
+    assert fw.handle("POST", "/api/v2/write", chunked_headers(), io.BytesIO(raw)).abort
+
+
+def test_the_budget_is_charged_as_bytes_arrive_not_as_declared():
+    fw = Forwarder(lambda: ROUTE, FakeStore())
+    # Declares 15 MiB, sends 3 bytes and stops: only what arrived was held.
+    raw = b"%x\r\nabc" % (15 << 20)
+    seen = []
+    real_take = fw._take
+
+    def take(n):
+        seen.append(n)
+        return real_take(n)
+
+    fw._take = take
+    assert fw.handle("POST", "/api/v2/write", chunked_headers(), io.BytesIO(raw)).abort
+    assert sum(seen) == 3 and fw._spooled == 0
+
+
+def test_what_influxdb_was_told_and_what_the_lead_said_are_kept_apart():
+    fw = Forwarder(lambda: ROUTE, FakeStore(status=503, headers={
+        "X-Fleet-Refused": "unavailable", "Retry-After": "10"}))
+    write(fw, gzip.compress(LP))
+    st = fw.stats.as_dict()
+    assert st["last_lead_status"] == 503 and st["last_answer"] == 429
+    fw = Forwarder(lambda: ROUTE, FakeStore(down=set(ROUTE.targets)))
+    write(fw, gzip.compress(LP))
+    st = fw.stats.as_dict()
+    assert st["last_answer"] == 0 and st["last_unreachable_at"] is not None

@@ -105,6 +105,13 @@ def leave(cfg: settings.Settings, paths: NodePaths, transport: Transport, force:
                     "'smoking-pi fleet leave --force'.")
                 return 1, {"left": False, "told_lead": False}
             rep = None
+        if rep is not None and not rep.remaining_known:
+            if not force:
+                say("This node's InfluxDB does not say how much is queued for the fleet "
+                    "store. Nothing was removed: with the agent running ('smoking-pi up'), "
+                    "'smoking-pi fleet leave' waits for the queue; '--force' leaves now.")
+                return 1, {"left": False, "told_lead": False}
+            rep = None
         remaining = rep.remaining_bytes if rep is not None else 0
     remaining = remaining or 0
     drained = bool(drained) or remaining == 0

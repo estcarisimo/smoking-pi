@@ -5231,16 +5231,19 @@ assert d["fleet_id"] == "0b1e2f3a-0000-4000-8000-000000000001", d
 
 @test "fleet status: what leaves the node, the queue and the seed" {
     printf 'COMPOSE_PROFILES=influxdb,fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://a.example\n' > "$SMOKING_PI_ENV_FILE"
-    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "applied": true, "applied_at": "2026-11-27T12:00:00Z", "local": false, "replication": {"remaining_bytes": 3145728, "max_queue_bytes": 268435456, "latest_response_code": 0, "latest_error": "Post: EOF", "queue_full": false}, "token_refused": 401, "forwarder": {"last_refused": "bad_request", "last_refused_at": "2026-11-27T12:05:00Z", "rejected": 2, "rejected_last_at": "2026-11-27T12:06:00Z"}, "seed": {"state": "running", "since": "2026-10-01T00:00:00Z", "until": "2026-11-27T12:00:00Z", "cursor": "2026-10-15T00:00:00Z", "bytes_sent": 1048576, "rate": 32768}}}'
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "applied": true, "applied_at": "2026-11-27T12:00:00Z", "local": false, "replication": {"remaining_bytes": 3145728, "max_queue_bytes": 268435456, "latest_response_code": 0, "latest_error": "Post: EOF", "queue_full": false, "as_of": "2026-11-27T12:09:00Z"}, "token_refused": 401, "forwarder": {"last_refused": "bad_request", "last_refused_at": "2026-11-27T12:05:00Z", "rejected": 2, "rejected_last_at": "2026-11-27T12:06:00Z", "local_refused": 5, "last_local_status": 411, "last_local_at": "2026-11-27T12:07:00Z", "cut_by_influxdb": 3, "last_cut_at": "2026-11-27T12:08:00Z", "unreachable": 4, "last_unreachable_at": "2026-11-27T12:08:30Z"}, "seed": {"state": "running", "since": "2026-10-01T00:00:00Z", "until": "2026-11-27T12:00:00Z", "cursor": "2026-10-15T00:00:00Z", "bytes_sent": 1048576, "rate": 32768, "as_of": "2026-11-27T12:09:00Z"}}}'
     run "$CLI" fleet status
     [ "$status" -eq 0 ]
     [[ "$output" == *"store:      https://a.example/fleet/store (bucket node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b), replicating since 2026-11-27T12:00:00Z"* ]]
-    [[ "$output" == *"queue:      3.0 MiB waiting, limit 256.0 MiB; the store's last answer: none (the store cannot be reached)"* ]]
+    [[ "$output" == *"queue:      3.0 MiB waiting, limit 256.0 MiB; InfluxDB's last answer: none (the store cannot be reached) (as of 2026-11-27T12:09:00Z; looked at once a minute)"* ]]
+    [[ "$output" == *"cut:        3 write(s) from this node's InfluxDB cut short or unreadable, last at 2026-11-27T12:08:00Z"* ]]
+    [[ "$output" == *"unreachable: 4 write(s) no lead could take"* ]]
     [[ "$output" == *"last error: Post: EOF"* ]]
     [[ "$output" == *"token:      the lead's InfluxDB refused this node's token or bucket (HTTP 401)"* ]]
+    [[ "$output" == *"turned away: 5 request(s) from this node's InfluxDB the forwarder refused, last 411 at 2026-11-27T12:07:00Z"* ]]
     [[ "$output" == *"rejected:   2 batch(es) the lead's InfluxDB refused as invalid points, last at 2026-11-27T12:06:00Z"* ]]
     [[ "$output" == *"refused:    the lead last refused this node's writes ('bad_request') at 2026-11-27T12:05:00Z"* ]]
-    [[ "$output" == *"seed:       running, 2026-10-01T00:00:00Z to 2026-11-27T12:00:00Z, copied up to 2026-10-15T00:00:00Z, 1.0 MiB sent at most 32.0 KiB/s"* ]]
+    [[ "$output" == *"seed:       running (as of 2026-11-27T12:09:00Z), 2026-10-01T00:00:00Z to 2026-11-27T12:00:00Z, copied up to 2026-10-15T00:00:00Z, 1.0 MiB sent at most 32.0 KiB/s"* ]]
     run bash -c "'$CLI' fleet status --json 2>/dev/null"
     echo "$output" | python3 -c '
 import json, sys
@@ -5255,6 +5258,8 @@ assert d["data"]["seed"]["state"] == "running", d
     run "$CLI" fleet status
     [[ "$output" == *"store:      none named by the lead yet"* ]]
     [[ "$output" == *"QUEUE FULL"* ]]
+    # A replication that has sent nothing yet is not a store that cannot be reached.
+    [[ "$output" == *"InfluxDB's last answer: none yet (nothing sent so far)"* ]]
 }
 
 @test "fleet status: once enrolled, the lead in use, heartbeats, the certificate, and revoked" {
