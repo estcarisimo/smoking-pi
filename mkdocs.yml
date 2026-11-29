@@ -56,7 +56,8 @@ nav:
       - Command vs API scope: cli-scope.md
       - Release acceptance on a Pi: release-acceptance.md
   - Several Pis:
-      - Fleet (in progress): fleet.md
+      - Fleet: fleet.md
+      - Fleet reference: fleet-reference.md
   - Changelog: changelog.md
 
 theme:

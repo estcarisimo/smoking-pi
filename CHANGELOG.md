@@ -318,6 +318,28 @@ version gets a matching GitHub release and git tag.
   failure of `compose up` instead of carrying on. Basic and Standard never see the question. Not
   built, and said so in docs/fleet.md: a lead that does not measure, and
   setting up remote access to the lead (explained, not automated).
+- **Fleet: a guide for a person, and a separate reference.** docs/fleet.md
+  had grown with each Fleet PR into 1,900 lines in the order the pieces were
+  built: the install screen came first, but creating a fleet, joining one,
+  and what you see on the lead were scattered between the forwarder's
+  answer table, the certificate layout and the generated protocol
+  reference. Someone setting up a second Pi would have had to read the
+  internals to find the three commands they needed, and could easily miss
+  the one setting that deletes data (`FLEET_STORE_RETENTION_DAYS`) or that
+  a `.local` name cannot reach a lead. docs/fleet.md is now a guide, in the
+  order a person needs it: what a fleet is and that staying alone changes
+  nothing; requirements; creating a fleet (with a text rendering of the
+  install screen, pending a real capture); joining one; the Fleet folder,
+  with the three dashboard screenshots; day-to-day commands; leaving,
+  revoking and deleting; the history copy; retention, with the one thing
+  that deletes data called out; what happens when a probe or the lead is
+  offline; security in plain words; troubleshooting; settings; known
+  limits, what has and has not been tried, and what is planned. The
+  protocol, the data path, the store's refusals, the node directory and
+  how the dashboards are generated moved, unchanged, to
+  docs/fleet-reference.md, whose protocol section is now the generated
+  one (`shared/modules/fleet/write_reference.py` writes it there). The
+  README, Getting started, Upgrading and the doctor's page link to both.
 
 ### Fixed
 

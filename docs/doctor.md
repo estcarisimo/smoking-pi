@@ -433,7 +433,12 @@ that Grafana does not provision. A variable whose regex names its value
 `text : value` are read as Grafana reads them. In the Fleet folder, a picker
 with nothing to offer (no node with data on the lead yet, or the lead's
 first seconds before its `fleet` bucket exists) is one warning, "Fleet: no
-node with data on this lead yet", not a failure; anywhere else it fails. It **warns** on a query with no answer in
+node with data on this lead yet", not a failure; anywhere else it fails.
+On a lead, a node's per-node views that are empty because that node sent
+nothing for 15 minutes are one warning naming it, "Fleet: no recent data
+from Cabin · Lake", once the doctor has checked that the node's bucket on
+the lead really holds nothing recent ([the Fleet guide's doctor
+warnings](fleet.md#the-doctors-fleet-warnings)). It **warns** on a query with no answer in
 ten seconds, on running out of the two-minute budget, and with the list of
 panels that returned no rows: many are empty by design, so they are listed,
 not failed; panels inside a collapsed row and panels that set their own

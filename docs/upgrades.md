@@ -267,6 +267,28 @@ assistant chat reads them.
 `smoking-pi alerts status` shows which settings are in effect, mapped ones
 included.
 
+## Fleet
+
+In a [fleet](fleet.md), upgrade the lead and the probes one at a time, each
+with `smoking-pi upgrade`, in any order. Every Fleet request says which
+protocol versions it speaks and the lead answers in the highest one both
+speak, so an older probe and a newer lead keep working together
+([Compatibility rules](fleet-reference.md#compatibility-rules)). While the
+lead is being upgraded, each probe keeps its data queued on its own disk
+and sends it once the lead answers again. A probe being upgraded has the
+same short window in its measurements as a Pi on its own
+([above](#the-upgrades-window-in-the-measurements)); its replication queue
+is on its InfluxDB volume, so nothing queued for the lead is lost.
+
+An upgrade never changes a Pi's place in a fleet: its node id
+(`FLEET_NODE_ID`) is in the env file, which upgrades never rewrite, and its
+key and certificate are in the `fleet-agent-state` volume, which upgrades
+keep. `smoking-pi backup` and `restore` carry both, so a probe restored
+onto a new card keeps its place. Restoring the same backup onto a second
+machine while the first still runs does not: the lead sees two copies of
+one probe and refuses both
+([Two installations, one node id](fleet.md#two-installations-one-node-id)).
+
 ## Verifying any upgrade
 
 `doctor --live` is the check that the thing you built is the thing that is

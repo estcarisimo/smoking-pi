@@ -219,11 +219,14 @@ in one house or in many, shown together on one of them, the *lead*
 
 <!-- TODO(image): install-fleet-screen.png — the whiptail screen "Is this Pi
 part of a fleet?" with its three answers, the first one selected, as the
-guided install shows it on a Pro install (staging Pi, 80x24 terminal). -->
+guided install shows it on a Pro install (staging Pi, 80x24 terminal). No
+capture from a real Pi exists yet; docs/fleet.md has a text rendering. -->
 
-[Fleet](fleet.md) explains each step, the same commands after install
-(`smoking-pi fleet init`, `smoking-pi fleet join`), and their flags for an
-install that asks nothing (`--fleet-init`, `--fleet-join`).
+The [Fleet guide](fleet.md) explains each step: what a fleet is and when you
+want one, [the address the other Pis need](fleet.md#reaching-the-lead), the
+same commands after install (`smoking-pi fleet init`, `smoking-pi fleet
+join`), and their flags for an install that asks nothing (`--fleet-init`,
+`--fleet-join`, [An install that asks nothing](fleet.md#an-install-that-asks-nothing)).
 
 Every other setting is changed by name with `config`, which checks the
 value before writing it and recreates just the services that read it:
