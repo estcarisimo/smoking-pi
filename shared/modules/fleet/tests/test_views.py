@@ -312,4 +312,63 @@ def test_compare_names_the_lead_and_keeps_near_identical_lines_apart():
 def test_the_nodes_stat_counts_every_row_in_one_frame():
     stat = next(p for p in _dashboards()["fleet_nodes.json"]["panels"] if p["title"] == "Nodes")
     query = stat["targets"][0]["query"]
-    assert 'then "this lead"' in query and 'pivot(rowKey: ["row"], columnKey: ["state"]' in query
+    assert 'pivot(rowKey: ["row"], columnKey: ["state"]' in query
+    # Derived as the table derives it: state and is_lead per node.
+    assert 'r._field == "state" or r._field == "is_lead"' in query
+    assert 'if r.is_lead and r.state == "not_joined" then "this lead"' in query
+    # The row key exists when the pivot runs: added after sum(), which keeps
+    # only the group key and the summed column (staging, a87b6f2).
+    assert query.index('sum(column: "n")') < query.index('row: "nodes"') < query.index('rowKey: ["row"]')
+
+
+# -- the maintainer's Flux check (shared/scripts/check-fleet-flux.py) --------------------
+
+
+def _checker():
+    spec = importlib.util.spec_from_file_location(
+        "check_fleet_flux", ROOT / "shared/scripts/check-fleet-flux.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_flux_check_sends_every_query_fully_substituted():
+    chk = _checker()
+
+    class Fake(chk.Client):
+        def __init__(self):
+            super().__init__("http://x", "t", "smokeping")
+            self.sent = []
+
+        def query(self, flux):
+            self.sent.append(flux)
+            if 'r._field == "entry")' in flux or "picked = " in flux:
+                return None, [{"_value": "node-a|Cabaña Ñandú · Río"},
+                              {"_value": "smokeping|Lead Pi · Home"}]
+            if 'distinct(column: "target")' in flux:
+                return None, [{"_value": "Google"}]
+            return None, []
+
+    fake = Fake()
+    report = chk.check(fake, ["smokeping", "node-a"])
+    assert not report.failed
+    # Lead-side: 3 queries x 2 buckets; every dashboard query at least once.
+    assert sum(1 for q in fake.sent if "keep(columns" in q and "node-a" in q) >= 3
+    for flux in fake.sent:
+        assert "${" not in flux and "v.timeRange" not in flux and "v.windowPeriod" not in flux, flux
+    compare = [q for q in fake.sent if 'strings.split(v: "' in q]
+    assert any('v: "node-a,smokeping"' in q for q in compare)   # all
+    assert any('v: "node-a"' in q for q in compare)             # one
+    assert any('v: ""' in q for q in compare)                   # none
+    assert any('node: "Cabaña Ñandú · Río"' in q for q in fake.sent)  # ${slotN:text}
+
+
+def test_the_flux_check_fixture_has_the_awkward_cases():
+    chk = _checker()
+    lines = chk.fixture_lines(1_800_000_000)
+    lead = [l for l in lines["fleet"] if "state=\"not_joined\"" in l]
+    assert lead and all("queue_bytes" not in l and "last_seen" not in l for l in lead)
+    assert lines[chk.NODE_B] == []                       # a node with no data
+    assert all("step=" not in l for l in lines[chk.NODE_A])  # points without step
+    assert any("step=300i" in l for l in lines[chk.LOCAL])
+    assert any("東京" in l for l in lines["fleet"]) and any("Ñandú" in l for l in lines["fleet"])

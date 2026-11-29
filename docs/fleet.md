@@ -966,7 +966,11 @@ address and place.
 The two are **generated** from the standalone dashboards
 (`shared/scripts/build-fleet-dashboards.py`), never maintained by hand: a
 change to the Overview or Target Detail reaches the lead's copies at the
-next release, and a test fails until they are regenerated.
+next release, and a test fails until they are regenerated. For maintainers,
+`shared/scripts/check-fleet-flux.py` runs every query of the four Fleet
+dashboards and every query the lead runs itself against a real InfluxDB 2
+(`--fixture` on a throwaway one; read-only on a lead), since no unit test
+can run Flux.
 
 <!-- TODO(image): fleet-node-overview.png — "Fleet – Node overview" with a
 non-lead node picked in the Node picker (its name and site showing), the

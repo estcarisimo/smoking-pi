@@ -404,16 +404,21 @@ DIRECTORY_AGE = (
     ' _field: "directory"}))\n'
     '  |> keep(columns: ["_value", "_field"])')
 
-# One row, one column per state ("this lead" for a measuring lead whose agent
-# never joined): one frame, so the stat shows every state the table has.
+# One row, one column per state, derived exactly as the Nodes table derives
+# it (state and is_lead pivoted per node, the lead's own "this lead"), so the
+# two always agree. The row key is added after sum(), which keeps only the
+# group key and the summed column (staging, a87b6f2: "specified row key
+# column does not exist").
 STATE_COUNTS = (
     f'from(bucket: "{DIRECTORY}") |> range(start: -5m)\n'
-    '  |> filter(fn: (r) => r._measurement == "fleet_node" and r._field == "state")\n'
+    '  |> filter(fn: (r) => r._measurement == "fleet_node" and (r._field == "state" or r._field == "is_lead"))\n'
     '  |> last()\n'
+    '  |> pivot(rowKey: ["node_id"], columnKey: ["_field"], valueColumn: "_value")\n'
     '  |> group()\n'
-    '  |> map(fn: (r) => ({row: "nodes", state: if r._value == "not_joined" then "this lead" else r._value, n: 1}))\n'
+    '  |> map(fn: (r) => ({state: if r.is_lead and r.state == "not_joined" then "this lead" else r.state, n: 1}))\n'
     '  |> group(columns: ["state"])\n'
     '  |> sum(column: "n")\n'
+    '  |> map(fn: (r) => ({row: "nodes", state: r.state, n: r.n}))\n'
     '  |> group()\n'
     '  |> pivot(rowKey: ["row"], columnKey: ["state"], valueColumn: "n")\n'
     '  |> drop(columns: ["row"])')

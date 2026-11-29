@@ -107,7 +107,7 @@
             "type": "influxdb",
             "uid": "influxdb"
           },
-          "query": "from(bucket: \"fleet\") |> range(start: -5m)\n  |> filter(fn: (r) => r._measurement == \"fleet_node\" and r._field == \"state\")\n  |> last()\n  |> group()\n  |> map(fn: (r) => ({row: \"nodes\", state: if r._value == \"not_joined\" then \"this lead\" else r._value, n: 1}))\n  |> group(columns: [\"state\"])\n  |> sum(column: \"n\")\n  |> group()\n  |> pivot(rowKey: [\"row\"], columnKey: [\"state\"], valueColumn: \"n\")\n  |> drop(columns: [\"row\"])"
+          "query": "from(bucket: \"fleet\") |> range(start: -5m)\n  |> filter(fn: (r) => r._measurement == \"fleet_node\" and (r._field == \"state\" or r._field == \"is_lead\"))\n  |> last()\n  |> pivot(rowKey: [\"node_id\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> group()\n  |> map(fn: (r) => ({state: if r.is_lead and r.state == \"not_joined\" then \"this lead\" else r.state, n: 1}))\n  |> group(columns: [\"state\"])\n  |> sum(column: \"n\")\n  |> map(fn: (r) => ({row: \"nodes\", state: r.state, n: r.n}))\n  |> group()\n  |> pivot(rowKey: [\"row\"], columnKey: [\"state\"], valueColumn: \"n\")\n  |> drop(columns: [\"row\"])"
         }
       ],
       "id": 2
