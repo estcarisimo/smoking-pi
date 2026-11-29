@@ -278,8 +278,56 @@ version gets a matching GitHub release and git tag.
     instead of failing a lead that has nothing to show yet.
   Not built: a consensus signal across nodes, decoupled planes (both
   documented under "Later").
+- **Fleet at install: one question, "no" by default.** Creating or joining a
+  fleet meant installing a standalone Pi first and then finding the right
+  `smoking-pi fleet` commands in the docs, and nothing in the install said a
+  fleet existed. The guided install of Pro now asks *Is this Pi part of a
+  fleet?* after the optional services. **No, it runs on its own** (the
+  default) asks and changes nothing more: the env file, the profiles and
+  every command the install runs are the same as without the question
+  (tested against the previous command, guided and `--yes`, Pro and Basic).
+  **Create a fleet** asks the address the other Pis reach the lead at (this
+  Pi's address on its network offered, checked as the fleet checks it),
+  this Pi's name and site, runs what `smoking-pi fleet init` runs once the
+  stack is up, and prints the next steps: the first join string, where the
+  views are, and that port 8443 must be reachable, with what that means at
+  home and across sites. **Join an existing fleet** asks this Pi's name and
+  site, shows what joining shares with the lead (measurements, their
+  history, and the public address, network and location its Overview shows
+  there) and asks to agree; once the stack runs it asks for the join string,
+  hidden, and passes it on stdin to `fleet join`. A join or a lead that
+  fails leaves a working standalone install that says so and names the
+  command to try again; the fleet agent is never left on without an
+  enrollment. Unattended: `--fleet-init --fleet-url URL [--fleet-name N]`,
+  `--fleet-join` (the string on stdin) or `--fleet-join-file FILE` (yours,
+  `chmod 600`), with `--fleet-node-name` and `--fleet-site`; contradictory or
+  invalid combinations are refused before anything changes, and the join
+  string is never an argument or a setting. After install, `fleet init` and
+  `fleet join` ask the same questions on a terminal when something is
+  missing (the same code: the installer calls them), and `fleet join` shows
+  the same list to agree to; `--yes` skips both, and their behavior in a
+  script is unchanged. Basic and Standard never see the question. Not
+  built, and said so in docs/fleet.md: a lead that does not measure, and
+  setting up remote access to the lead (explained, not automated).
 
 ### Fixed
+
+- **Fleet: a node that stopped sending failed the lead's doctor.** On a
+  lead, `smoking-pi doctor --live` reported a failure whenever a node had
+  sent nothing for 15 minutes: the generated *Fleet – Node overview*'s
+  "Most loss first" table joins the last 15 minutes with the usual, and
+  Flux refuses to join an empty table. A lead would have shown a red doctor
+  every time a node was switched off. The doctor now turns that error on a
+  lead's per-node views into a warning that names the node ("Fleet: no
+  recent data from Cabin · Lake"), after asking the node's bucket whether
+  it really holds nothing from the last 15 minutes; any other error, or the
+  same one on a node with recent data, still fails, and a standalone
+  Overview on a Pi that stopped measuring fails as before.
+- **Fleet – Nodes: the Views column was cut to "Overvi…".** Grafana 13 shows
+  a cell's text and puts the links in a menu, and the text did not fit the
+  column even widened to 170 px at 1600 px. The cell now says **Open**,
+  which fits any width; the menu offers the node's Overview and Target
+  detail, by name.
 
 - **Fleet: no node could ever send data; an empty list from InfluxDB was
   taken for a broken answer.** InfluxDB 2.9 answers an empty list as

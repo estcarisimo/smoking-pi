@@ -10,11 +10,18 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
 
   install [--edition basic|standard|pro] [--database influxdb|clickhouse]
           [--profiles mcp,alerts,dns] [--yes]
+          [--fleet-init --fleet-url URL [--fleet-name NAME] | --fleet-join
+          | --fleet-join-file FILE] [--fleet-node-name NAME] [--fleet-site SITE]
                      First install only: generate secrets, choose the edition,
                      backend and optional profiles, start the stack, print what
                      to open. Interactive unless --yes. Refuses to run over an
                      existing env file (it would rotate the secrets the data
-                     volumes already hold).
+                     volumes already hold). Pro asks whether this Pi is part
+                     of a fleet (default: no, which changes nothing); the
+                     --fleet-* flags answer it: create one with this Pi as the
+                     lead (fleet init), or join one (fleet join; the join
+                     string on stdin or in FILE, chmod 600, never an argument).
+                     A join or lead that fails leaves a standalone install.
   up | down | restart | status | logs [service]
                      The Compose stack, with the profiles recorded in the env file.
                      'restart' is in place (a changed file needs down + up);
@@ -37,11 +44,14 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      and a revoked, stopped or expired state; what leaves the
                      node (the store, the replication queue, the history
                      seed); on a lead, what it serves.
-  fleet join         Join a fleet (Pro, docs/fleet.md): paste the join string
+  fleet join [--yes] Join a fleet (Pro, docs/fleet.md): paste the join string
                      that 'fleet token' printed on the lead, or pipe it in --
                      never as an argument (it holds a token). Checks the lead's
                      root against it, makes this node's key here, enrolls,
-                     records FLEET_LEAD_URLS and turns the fleet agent on.
+                     records FLEET_LEAD_URLS and turns the fleet agent on. On
+                     a terminal it first asks this node's name and site if
+                     unset, and shows what joining shares with the lead for
+                     you to agree to; --yes skips both.
   fleet leave [--force] [--wait SECONDS]
                      Leave the fleet: wait (up to --wait, default 900 s) for
                      what is queued for the fleet store to be sent, tell the
@@ -49,11 +59,13 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      turn the agent off. --force: no wait, and leave even
                      when no lead answers. The measurements and their history
                      stay.
-  fleet init --url URL [--url URL...] [--name NAME]
+  fleet init [--url URL [--url URL...]] [--name NAME] [--yes]
                      Make this host a fleet's lead (Pro): create the fleet,
                      its CA (a root and this lead's intermediate) and node
                      registry, and turn the fleet-lead service on. URL: where
-                     nodes reach this lead (https, port FLEET_LEAD_PORT).
+                     nodes reach this lead (https, port FLEET_LEAD_PORT). On a
+                     terminal it asks what is missing (the URL, this node's
+                     name and site); --yes asks nothing.
   fleet token [--name NAME] [--site SITE] [--ttl 15m]
                      On the lead: print a join string for one node, once
                      (single use; --ttl up to 24h). --name/--site: file the

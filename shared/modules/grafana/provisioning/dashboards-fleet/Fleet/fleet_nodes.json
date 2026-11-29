@@ -59,7 +59,7 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "Every node of this fleet as this lead sees it. Names and sites are this lead's (`smoking-pi fleet label`); states and data come from the node directory the lead writes every minute. **Views** opens a node's Overview, or [compare one destination across nodes](/d/fleet-compare-v1). Each node's own Grafana is unchanged and keeps its full history."
+        "content": "Every node of this fleet as this lead sees it. Names and sites are this lead's (`smoking-pi fleet label`); states and data come from the node directory the lead writes every minute. **Views** (Open) offers a node's Overview, or [compare one destination across nodes](/d/fleet-compare-v1). Each node's own Grafana is unchanged and keeps its full history."
       },
       "id": 1
     },
@@ -183,7 +183,7 @@
     {
       "type": "table",
       "title": "Nodes",
-      "description": "Every node this lead knows, by the name and site it shows (yours, from smoking-pi fleet label, win over the node's). State: active, silent (no heartbeat for 5 minutes), revoked, left, conflict. Data: where its measurements stand on this lead (replicating, seeding with progress, queue full, token sent, closed (kept)). Queue: bytes waiting on the node for this lead. Newest point: age of the newest ICMP measurement in its bucket here. Latency and loss: the median and mean of the node's 5-minute summaries over the selected range (ICMP, every target but the DNS wizard's); \"no recent data\" until the node's first summary in the range. Views: that node's Overview and Target detail on this lead (a node with no data here has none). The lead's own row says \"this lead\".",
+      "description": "Every node this lead knows, by the name and site it shows (yours, from smoking-pi fleet label, win over the node's). State: active, silent (no heartbeat for 5 minutes), revoked, left, conflict. Data: where its measurements stand on this lead (replicating, seeding with progress, queue full, token sent, closed (kept)). Queue: bytes waiting on the node for this lead. Newest point: age of the newest ICMP measurement in its bucket here. Latency and loss: the median and mean of the node's 5-minute summaries over the selected range (ICMP, every target but the DNS wizard's); \"no recent data\" until the node's first summary in the range. Views: Open, then that node's Overview or Target detail on this lead (a node with no data here has none). The lead's own row says \"this lead\".",
       "datasource": {
         "type": "influxdb",
         "uid": "influxdb"
@@ -252,7 +252,11 @@
             "properties": [
               {
                 "id": "custom.width",
-                "value": 170
+                "value": 110
+              },
+              {
+                "id": "custom.minWidth",
+                "value": 80
               },
               {
                 "id": "links",
@@ -631,7 +635,7 @@
             "type": "influxdb",
             "uid": "influxdb"
           },
-          "query": "import \"array\"\nimport \"join\"\n// The node directory (fleet/directory.py): each node's newest row, then its\n// headline quality over the range from the 5-minute summaries. One small bucket,\n// never the node buckets themselves.\ndir = from(bucket: \"fleet\") |> range(start: -5m)\n  |> filter(fn: (r) => r._measurement == \"fleet_node\" and (r._field == \"name\" or r._field == \"site\" or r._field == \"state\" or r._field == \"state_text\" or r._field == \"is_lead\" or r._field == \"last_seen\" or r._field == \"version\" or r._field == \"data_text\" or r._field == \"queue_bytes\" or r._field == \"queue_max_bytes\" or r._field == \"queue_full\" or r._field == \"seed_state\" or r._field == \"seed_progress\" or r._field == \"newest_point\" or r._field == \"bucket\"))\n  |> last()\n  |> pivot(rowKey: [\"node_id\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> group()\nq = from(bucket: \"fleet\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"fleet_quality\" and (r._field == \"latency\" or r._field == \"loss\"))\nlat = q |> filter(fn: (r) => r._field == \"latency\") |> group(columns: [\"node_id\"]) |> median()\nloss = q |> filter(fn: (r) => r._field == \"loss\") |> group(columns: [\"node_id\"]) |> mean()\nboth = union(tables: [lat |> set(key: \"_field\", value: \"latency\"), loss |> set(key: \"_field\", value: \"loss\")])\n  |> group()\n  |> pivot(rowKey: [\"node_id\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n// A row no node matches, so the join has a right side before the first summary.\nqual = union(tables: [both, array.from(rows: [{node_id: \"\", latency: 0.0, loss: 0.0}])]) |> group()\nnowS = int(v: now()) / 1000000000\njoin.left(left: dir, right: qual, on: (l, r) => l.node_id == r.node_id,\n  as: (l, r) => ({Name: l.name, Site: l.site,\n    State: if exists l.state_text then l.state_text else l.state,\n    LastSeen: if exists l.last_seen then nowS - l.last_seen else -1,\n    Version: if exists l.version then l.version else \"\",\n    Data: l.data_text,\n    Queue: if exists l.queue_bytes then l.queue_bytes else -1,\n    Newest: if exists l.newest_point then nowS - l.newest_point else -1,\n    Latency: r.latency, Loss: r.loss,\n    Views: if l.bucket != \"\" then \"Overview\" else \"\", Bucket: l.bucket}))\n  |> sort(columns: [\"Name\"])"
+          "query": "import \"array\"\nimport \"join\"\n// The node directory (fleet/directory.py): each node's newest row, then its\n// headline quality over the range from the 5-minute summaries. One small bucket,\n// never the node buckets themselves.\ndir = from(bucket: \"fleet\") |> range(start: -5m)\n  |> filter(fn: (r) => r._measurement == \"fleet_node\" and (r._field == \"name\" or r._field == \"site\" or r._field == \"state\" or r._field == \"state_text\" or r._field == \"is_lead\" or r._field == \"last_seen\" or r._field == \"version\" or r._field == \"data_text\" or r._field == \"queue_bytes\" or r._field == \"queue_max_bytes\" or r._field == \"queue_full\" or r._field == \"seed_state\" or r._field == \"seed_progress\" or r._field == \"newest_point\" or r._field == \"bucket\"))\n  |> last()\n  |> pivot(rowKey: [\"node_id\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> group()\nq = from(bucket: \"fleet\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"fleet_quality\" and (r._field == \"latency\" or r._field == \"loss\"))\nlat = q |> filter(fn: (r) => r._field == \"latency\") |> group(columns: [\"node_id\"]) |> median()\nloss = q |> filter(fn: (r) => r._field == \"loss\") |> group(columns: [\"node_id\"]) |> mean()\nboth = union(tables: [lat |> set(key: \"_field\", value: \"latency\"), loss |> set(key: \"_field\", value: \"loss\")])\n  |> group()\n  |> pivot(rowKey: [\"node_id\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n// A row no node matches, so the join has a right side before the first summary.\nqual = union(tables: [both, array.from(rows: [{node_id: \"\", latency: 0.0, loss: 0.0}])]) |> group()\nnowS = int(v: now()) / 1000000000\njoin.left(left: dir, right: qual, on: (l, r) => l.node_id == r.node_id,\n  as: (l, r) => ({Name: l.name, Site: l.site,\n    State: if exists l.state_text then l.state_text else l.state,\n    LastSeen: if exists l.last_seen then nowS - l.last_seen else -1,\n    Version: if exists l.version then l.version else \"\",\n    Data: l.data_text,\n    Queue: if exists l.queue_bytes then l.queue_bytes else -1,\n    Newest: if exists l.newest_point then nowS - l.newest_point else -1,\n    Latency: r.latency, Loss: r.loss,\n    Views: if l.bucket != \"\" then \"Open\" else \"\", Bucket: l.bucket}))\n  |> sort(columns: [\"Name\"])"
         }
       ],
       "id": 4

@@ -44,7 +44,7 @@ sudo apt update && sudo apt install smoking-pi
 sudo smoking-pi install            # edition, backend, optional services; then the stack, at every boot
 ```
 
-`smoking-pi install` generates every password and API token (and never prints them), detects your timezone, starts the containers, sets up the optional services you picked, enables the boot service, and ends on the address to open. The step-by-step version of all of this — requirements, what each answer means, how to check it is really measuring, and what to do when it is not — is **[Getting started](https://estcarisimo.github.io/smoking-pi/getting-started/)**.
+`smoking-pi install` generates every password and API token (and never prints them), detects your timezone, starts the containers, sets up the optional services you picked, enables the boot service, and ends on the address to open. On Pro it also asks whether this Pi is part of a [fleet](docs/fleet.md) (several Pis shown together on one of them); the default answer, "No, it runs on its own", changes nothing. The step-by-step version of all of this — requirements, what each answer means, how to check it is really measuring, and what to do when it is not — is **[Getting started](https://estcarisimo.github.io/smoking-pi/getting-started/)**.
 
 **Or from a clone** (the development path, and the way to run an unreleased branch):
 

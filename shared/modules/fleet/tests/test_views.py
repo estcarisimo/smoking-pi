@@ -297,7 +297,7 @@ def test_the_lead_row_says_this_lead_and_only_nodes_with_data_have_views():
     table = next(p for p in nodes["panels"] if p["title"] == "Nodes" and p["type"] == "table")
     overrides = {o["matcher"]["options"]: o for o in table["fieldConfig"]["overrides"]}
     assert "links" not in json.dumps(overrides.get("Name", {}))
-    assert 'Views: if l.bucket != \\"\\" then \\"Overview\\" else \\"\\"' in text
+    assert 'Views: if l.bucket != \\"\\" then \\"Open\\" else \\"\\"' in text
 
 
 def test_compare_names_the_lead_and_keeps_near_identical_lines_apart():
@@ -328,7 +328,11 @@ def test_every_view_reads_the_state_the_lead_writes_and_never_relabels_it():
     table = next(p for p in nodes if p["title"] == "Nodes" and p["type"] == "table")
     views = next(o for o in table["fieldConfig"]["overrides"]
                  if o["matcher"]["options"] == "Views")
-    assert {"id": "custom.width", "value": 170} in views["properties"]
+    # "Open", not "Overview": the link text was cut ("Overvi…") at any width.
+    assert {"id": "custom.width", "value": 110} in views["properties"]
+    assert [link["title"].split(" of ")[0] for link in next(
+        p["value"] for p in views["properties"] if p["id"] == "links")] == [
+        "Overview", "Target detail"]
 
 
 # -- the maintainer's Flux check (shared/scripts/check-fleet-flux.py) --------------------

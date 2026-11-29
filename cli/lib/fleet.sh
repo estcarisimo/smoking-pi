@@ -367,6 +367,146 @@ if lead is not None:
 PY
 }
 
+# --- The questions (docs/fleet.md, "Setting up a lead", "Joining a fleet") ----
+# Asked by `fleet init` and `fleet join` on a terminal, and by `install`
+# when its Fleet screen is answered: one copy of each, here. Prompts and
+# advice go to stderr, the answer to stdout, so `$( )` takes the answer.
+
+# fleet_valid url|name VALUE: checked as the fleet itself checks it
+# (fleet/protocol.py: stdlib only, and in every tree the command runs from).
+# A host whose python3 cannot import it (older than 3.10) leaves the check
+# to the fleet container, which refuses what is wrong. A name holding a
+# quote cannot be written to the env file (env_quote).
+fleet_valid() {
+    local kind="$1" value="$2" lib="$SMOKING_PI_HOME/shared/modules/fleet" rc=0
+    case "$kind:$value" in name:*"'"*) return 1 ;; esac
+    { [ -f "$lib/fleet/protocol.py" ] && command -v python3 >/dev/null 2>&1; } || return 0
+    FLEET_LIB="$lib" FLEET_KIND="$kind" FLEET_VALUE="$value" PYTHONDONTWRITEBYTECODE=1 python3 -c '
+import os, sys
+sys.path.insert(0, os.environ["FLEET_LIB"])
+try:
+    from fleet.protocol import valid_https_url, valid_name
+except Exception:
+    sys.exit(3)
+check = valid_https_url if os.environ["FLEET_KIND"] == "url" else valid_name
+sys.exit(0 if check(os.environ["FLEET_VALUE"]) else 1)
+' || rc=$?
+    [ "$rc" -ne 1 ]
+}
+
+# What a person types for the lead's address, as a lead URL: a URL as it
+# is; a host, an IPv4 or IPv6 address, or host:port, as https on the
+# lead's port.
+fleet_url_from() {
+    local v="$1" port
+    port="$(fleet_lead_port)"
+    case "$v" in
+        *://*) printf '%s\n' "$v" ;;
+        \[*\]:*) printf 'https://%s\n' "$v" ;;
+        \[*\]) printf 'https://%s:%s\n' "$v" "$port" ;;
+        *:*:*) printf 'https://[%s]:%s\n' "$v" "$port" ;;
+        *:*) printf 'https://%s\n' "$v" ;;
+        *) printf 'https://%s:%s\n' "$v" "$port" ;;
+    esac
+}
+
+# fleet_ask url|name QUESTION DEFAULT [SHOWN]: one answer, asked on the
+# terminal until it checks out; Enter takes DEFAULT (SHOWN in brackets, the
+# default itself unless given; an empty DEFAULT leaves the setting empty).
+# No terminal: DEFAULT, unasked. Fails after five wrong answers, or at the
+# end of input.
+fleet_ask() {
+    local kind="$1" question="$2" default="$3" shown="${4-$3}" answer tries=0
+    if [ ! -t 0 ]; then printf '%s\n' "$default"; return 0; fi
+    while [ "$tries" -lt 5 ]; do
+        IFS= read -r -p "$question${shown:+ [$shown]}: " answer || { echo >&2; return 1; }
+        answer="${answer#"${answer%%[![:space:]]*}"}"; answer="${answer%"${answer##*[![:space:]]}"}"
+        [ -n "$answer" ] || answer="$default"
+        if [ -z "$answer" ]; then echo; return 0; fi
+        [ "$kind" != url ] || answer="$(fleet_url_from "$answer")"
+        if fleet_valid "$kind" "$answer"; then printf '%s\n' "$answer"; return 0; fi
+        case "$kind" in
+            url) echo "  Not an address other probes can use: a name or an IP address (not link-local fe80::), or https://HOST:PORT." >&2 ;;
+            *) echo "  1 to 64 letters, digits, spaces and . _ - ( ), no quotes." >&2 ;;
+        esac
+        tries=$((tries + 1))
+    done
+    return 1
+}
+
+# Where the other probes reach this lead. This host's address on its
+# network is offered: right for probes in the same house. Not its .local
+# name: the fleet agent runs in a container, and containers do not resolve
+# multicast DNS names, so a node would never find a lead named that way.
+fleet_ask_lead_url() {
+    local here
+    here="$(host_address)"
+    [ "$here" != localhost ] || here=""
+    {
+        echo "Where will the other probes reach this lead? This Pi's address on this network"
+        echo "works for probes in this house; for probes in other places, a name or address"
+        echo "they can reach (docs/fleet.md, \"Reaching the lead\"). Port $(fleet_lead_port) unless you type one."
+    } >&2
+    fleet_ask url "Address or name" "$here"
+}
+
+# This Pi's names in the fleet. SHOWN is what an empty answer means
+# (node-<first 8 of the id>, or before the id exists, that rule in words).
+fleet_ask_node_name() {
+    fleet_ask name "This Pi's name in the fleet" "" "$1"
+}
+
+fleet_ask_site() {
+    fleet_ask name "Its site (a house, an office, a city)" "" default
+}
+
+# What joining shares with the lead (docs/fleet.md, "What leaves the node,
+# and what never does", and "A node's own views, on the lead").
+fleet_join_shares() {
+    cat >&2 <<EOF
+Joining a fleet shares with its lead (docs/fleet.md, "What leaves the node"):
+  - every measurement this Pi records from now on (latency, loss, DNS and HTTP
+    timings, Wi-Fi link, the gateway, traffic counters), exactly as stored;
+  - once, its history from before it joined (the last 30 days unless the lead
+    asks for another span);
+  - what its Overview shows, in the lead's Grafana: its public address, its
+    network (ISP) and approximate location, its uplink and Wi-Fi network.
+    Whoever can open the lead's Grafana sees them;
+  - a heartbeat every minute or so: its name, site, version, services, and how
+    its copy to the lead is going.
+Never its passwords, the env file, its private key, its Grafana, PostgreSQL
+(targets, settings, alert rules), logs, or the DNS observer's queries.
+Deleting data here does not delete the lead's copy. This Pi keeps measuring on
+its own whatever the lead does; '$(cli_name) fleet leave' ends it.
+EOF
+}
+
+# The list, then a yes or no, on the terminal only: nothing is shared on a
+# default answer.
+fleet_confirm_join() {
+    local answer
+    fleet_join_shares
+    [ -t 0 ] || return 1
+    read -r -p "Join, and share this with the lead? [y/N] " answer || answer=""
+    case "$answer" in y|Y|yes|Yes|YES) return 0 ;; esac
+    return 1
+}
+
+# What a new lead's operator does next: the first join string, where the
+# views are, and the port every node must reach.
+fleet_lead_next() {
+    local port cli
+    port="$(fleet_lead_port)"; cli="$(cli_name)"
+    echo "  $cli fleet token --name NAME    a join string for the first probe (single use,"
+    echo "      15 minutes); on that probe: $cli fleet join, and paste it."
+    echo "  The views: this Pi's Grafana (http://$(host_address):3000/), folder Fleet."
+    echo "  Port $port (FLEET_LEAD_PORT) must be reachable from every probe. In one house it"
+    echo "  is: probes on this network connect directly. From other places it is not until"
+    echo "  you make it so (forward port $port on this network's router to this Pi, or join"
+    echo "  the networks with a VPN), and their join uses the name or address they reach"
+    echo "  (docs/fleet.md, \"Reaching the lead\")."
+}
+
 # --- join and leave (the node's side; docs/fleet.md, "Joining a fleet") ------
 
 # The enrollment runs in the fleet image, not on the host: that is where the
@@ -383,9 +523,10 @@ fleet_run() {
 }
 
 fleet_join() {
-    local js="" out rc=0
+    local js="" out rc=0 yes=0
     while [ $# -gt 0 ]; do
         case "$1" in
+            --yes|-y) yes=1; shift ;;
             -h|--help) command_help fleet; return 0 ;;
             spfleet*)
                 echo "Not as an argument: the join string holds a token, and arguments show in 'ps' and the shell's history." >&2
@@ -395,6 +536,21 @@ fleet_join() {
         esac
     done
     fleet_ensure_node_id >&2 || return 1
+    # On a terminal, what is missing is asked, and what joining shares is
+    # shown and agreed to; --yes (or no terminal: a script) skips both.
+    local name="" site=""
+    if [ -t 0 ] && [ "$yes" = 0 ]; then
+        if [ -z "$(env_get FLEET_NODE_NAME)" ]; then
+            name="$(fleet_ask_node_name "node-$(env_get FLEET_NODE_ID | cut -c1-8)")" || return 1
+        fi
+        if [ -z "$(env_get FLEET_SITE_NAME)" ]; then
+            site="$(fleet_ask_site)" || return 1
+        fi
+        if ! fleet_confirm_join; then
+            echo "Not joined. Nothing was changed." >&2
+            return 1
+        fi
+    fi
     if [ -t 0 ]; then
         printf 'Paste the join string (from %s fleet token on the lead; it is not shown): ' "$(cli_name)" >&2
         IFS= read -rs js || true
@@ -409,9 +565,14 @@ fleet_join() {
         *) echo "That is not a join string (it starts with spfleet1_). Copy it again from '$(cli_name) fleet token' on the lead." >&2; return 2 ;;
     esac
     echo "Joining: the lead's root is checked against the join string, then this node enrolls (its key is made here and never leaves it)."
+    # The names go with the enrollment, which reads them from the env file.
+    [ -z "$name" ] || env_set FLEET_NODE_NAME "$name"
+    [ -z "$site" ] || env_set FLEET_SITE_NAME "$site"
     out="$(printf '%s\n' "$js" | fleet_run join)" || rc=$?
     js=""
     if [ "$rc" -ne 0 ]; then
+        [ -z "$name" ] || env_set FLEET_NODE_NAME ""
+        [ -z "$site" ] || env_set FLEET_SITE_NAME ""
         [[ "$out" == *'"joined"'* ]] || echo "The join could not run (see above). Nothing was changed." >&2
         return 1
     fi
@@ -555,9 +716,10 @@ fleet_lead_port() {
 }
 
 fleet_init() {
-    local name="" urls="" url
+    local name="" urls="" url yes=0
     while [ $# -gt 0 ]; do
         case "$1" in
+            --yes|-y) yes=1; shift ;;
             --name) name="${2:-}"; shift 2 || { echo "--name needs a value" >&2; return 2; } ;;
             --url) url="${2:-}"; shift 2 || { echo "--url needs a value" >&2; return 2; }
                    urls="${urls:+$urls,}$url" ;;
@@ -566,6 +728,11 @@ fleet_init() {
         esac
     done
     urls="${urls:-$(env_get FLEET_LEAD_URLS)}"
+    local ask=0
+    [ -t 0 ] && [ "$yes" = 0 ] && ask=1
+    if [ -z "$urls" ] && [ "$ask" = 1 ]; then
+        urls="$(fleet_ask_lead_url)" || return 2
+    fi
     if [ -z "$urls" ]; then
         echo "Where do nodes reach this lead? Name it, an address or a name every node can reach:" >&2
         echo "  $(cli_name) fleet init --url https://$(host_address):$(fleet_lead_port)" >&2
@@ -576,11 +743,24 @@ fleet_init() {
         *"'"*|*" "*) echo "A lead URL holds no spaces or quotes." >&2; return 2 ;;
     esac
     fleet_ensure_node_id >&2 || return 1
+    # This Pi measures too (FLEET_LEAD_MODE=node): its names, as the lead
+    # shows it, asked on a terminal when not set yet.
+    local node_name="" site=""
+    if [ "$ask" = 1 ]; then
+        if [ -z "$(env_get FLEET_NODE_NAME)" ]; then
+            node_name="$(fleet_ask_node_name "node-$(env_get FLEET_NODE_ID | cut -c1-8)")" || return 1
+        fi
+        if [ -z "$(env_get FLEET_SITE_NAME)" ]; then
+            site="$(fleet_ask_site)" || return 1
+        fi
+    fi
     local made
     # The URLs go to the one-off command directly: a running lead still has
     # the old list in its environment until it is recreated below.
     made="$(fleet_admin -e "FLEET_LEAD_URLS=$urls" init --name "${name:-fleet}")" || return 1
     env_set FLEET_LEAD_URLS "$urls"
+    [ -z "$node_name" ] || env_set FLEET_NODE_NAME "$node_name"
+    [ -z "$site" ] || env_set FLEET_SITE_NAME "$site"
     FLEET_MADE="$made" FLEET_URLS="$urls" python3 - <<'PY'
 import json, os
 made = json.loads(os.environ["FLEET_MADE"])
@@ -593,7 +773,8 @@ PY
     else
         cmd_services enable fleet-lead
     fi
-    echo "Next: '$(cli_name) fleet token' prints a join string for a node."
+    echo "Next:"
+    fleet_lead_next
     echo "The fleet's root key is on this lead. Once it is set up, take it offline:"
     echo "  $(cli_name) fleet ca offline-root FILE   (docs/fleet.md, \"The root key\")"
 }
