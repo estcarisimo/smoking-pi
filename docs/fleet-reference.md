@@ -300,7 +300,7 @@ agent exit or restart in a loop:
 | `enrolled` | heartbeats going (or retrying while the lead is away) | nothing |
 | `stopped` | the lead answered something the protocol says to stop on (`unauthenticated`, `duplicate_node`, `bad_request`…); the agent tries again after 6 hours or when it restarts | look at the lead |
 | `revoked` | the lead revoked the node; nothing is sent again, not even after a restart | `fleet leave` |
-| `cert_expired` | above | `fleet leave --force`, then a new join |
+| `cert_expired` | the certificate expired while the lead was away ([When the lead is away](#when-the-lead-is-away)) | `fleet leave --force`, then a new join |
 | `state_corrupt` | the enrollment or its credentials cannot be used | `fleet leave --force`, then a new join |
 | `identity_mismatch` | the agent's volume holds another node id's enrollment | [Two installations, one node id](#two-installations-one-node-id) |
 
@@ -376,14 +376,16 @@ InfluxDB volume:
 
 | A Pi at today's write rate | Lasts |
 | --- | --- |
-| queue of 256 MiB | about **two weeks** without the lead (longer once the exporters write once per cycle) |
+| queue of 256 MiB | an estimated **two weeks** without the lead, from the spike's write rate (longer once the exporters write once per cycle); not run to the limit |
 | catching up after a 10-minute cut | seconds |
 
 When the queue is full, InfluxDB **keeps the oldest points and drops the
 newest** for the lead (the node's own copy is untouched: the gap is only
 in the lead's copy). InfluxDB says so only in its own log; the agent
 infers it from a queue within 2 % of its limit, and `fleet status` shows
-`QUEUE FULL`. The lead can fill such a gap later with a history copy.
+`QUEUE FULL`. Nothing fills that gap on the lead today: the lead asks for a
+history copy when a node first replicates, and after a rejoin only from the
+time it left (`store.py`).
 
 ### What happens to a write the lead does not take
 
@@ -416,7 +418,7 @@ answers `400` only when dropping is the right thing.
 | a `503` without `Retry-After`, or another `5xx` | the lead's InfluxDB, or something in front of it, is failing | passed on as it is: InfluxDB backs off on its own and retries |
 | InfluxDB `401` / `403` / `404` | the write token or the bucket is gone on the lead | held 60 s (passed on, InfluxDB would retry it every few seconds, forever: the Fleet spike, 3g); the next heartbeat reports no store, so the lead sends a **new token**, applied in place, and the queue drains. `fleet status` shows `token:` meanwhile |
 | InfluxDB `400` / `422` | the lead's InfluxDB rejected the points themselves (malformed; `422` is a partial write whose valid points are stored) | answered `400`, which the replication **drops**: that one write is missing from the lead's copy, never from the node. Held instead, it would block every later write behind it until the queue filled. Counted, and shown in `fleet status` (`rejected:`) and the agent's log |
-| the forwarder turns the request away itself (`404`, `405`, `411`, `413`, `415`, `501`) | not InfluxDB's write call as expected (a chunked write over 16 MiB, an unknown encoding or transfer encoding) | InfluxDB backs off and retries; every one is counted, and `fleet status` shows `turned away:` with the last status, so a refusal that repeats is never invisible |
+| the forwarder turns the request away itself (`404`, `405`, `411`, `413`, `415`, `501`) | not InfluxDB's write call as expected (a chunked write over 16 MiB, an unknown encoding or transfer encoding) | InfluxDB backs off and retries; every one is counted, and `fleet status` shows `turned away:` with the last status, so a refusal that repeats is never invisible. Until fixed, that write stays at the head of the queue and blocks what follows (InfluxDB offers no way to skip it but dropping it silently), so the `queue:` line grows |
 | the forwarder is busy (four writes, or 24 MiB, in flight) | many writes at once (seed and replication) | held 5 s, counted |
 | a write from the node's InfluxDB cut short, too slow (over 2 minutes), or with a broken chunked framing | the node's InfluxDB restarting, a bug | the connection is closed without an answer, so InfluxDB sends it again (never a `400`, which would drop it); counted, `fleet status` shows `cut:` |
 | no lead can be reached, or the write is cut on the way to it | network, TLS, the lead restarting | closed without an answer; InfluxDB retries; counted, `fleet status` shows `unreachable:`. Measured on staging (2026-11-29T00:07Z UTC): lead down 60 s, 9 attempts, nothing lost, all delivered within 45 s once back |
@@ -459,8 +461,9 @@ lead asks once for a **history copy** (`start_seed`): by default the last
   and the same mutual TLS. Memory stays small (half a megabyte at a time).
 - It is **paced**: at most the lower of what the lead asks (64 KiB/s) and
   `FLEET_SEED_KIBPS` on the node (64 KiB/s, half a megabit). A Pi's month
-  is roughly 0.15–0.2 GiB: under an hour. It counts toward the node's
-  measurement budget like any other upload; lower `FLEET_SEED_KIBPS`
+  is roughly 0.15–0.2 GiB: under an hour. It is not in the measurement
+  budget's estimate; the uplink meter's measured traffic includes it, as it
+  includes everything on the interface. Lower `FLEET_SEED_KIBPS`
   (`smoking-pi config set FLEET_SEED_KIBPS 16`) on a thin uplink.
 - It **resumes**: the hour reached is saved, so a restart, a reboot or a
   lead outage continues from there. A point sent twice is still one point
@@ -602,9 +605,9 @@ step; amd64, so take them as orders of magnitude for a Pi):
 | What | Per node | Notes |
 | --- | --- | --- |
 | Lead disk | about 5 MiB a day: **1.7 GiB more every year** | growth, not a ceiling: by default the lead keeps everything, so the store grows for as long as nodes send (10 nodes: about 17 GiB a year). An upper bound on the rate: the spike's values were random, real latency series compress better. A small disk: set a limit ([Keeping and deleting data](fleet.md#retention-what-the-lead-keeps)). |
-| Node uplink | about 50 MiB a day up, 10 MiB down | almost all of it per-request HTTP overhead; the exporters writing once per cycle instead of once per target cuts it several times. Counted in the node's measurement budget. |
+| Node uplink | about 50 MiB a day up, 10 MiB down | almost all of it per-request HTTP overhead; the exporters writing once per cycle instead of once per target cuts it several times. Not in the measurement budget's estimate; included in the uplink meter's measured traffic. |
 | History copy | 30 days: about 0.15–0.2 GiB, under an hour | once, when the node first replicates (and the gap after it rejoins). |
-| Node queue | up to `FLEET_STORE_QUEUE_MB` (256 MiB) on the node's disk | while the lead is unreachable: about two weeks at today's write rate. When it is full the node drops the **newest** points, and only its log says so. |
+| Node queue | up to `FLEET_STORE_QUEUE_MB` (256 MiB) on the node's disk | while the lead is unreachable: an estimated two weeks at the spike's write rate. When it is full the node drops the **newest** points, and only its log says so. |
 | Lead CPU | about 1 % of a core per node | the lead's InfluxDB, plus the lead passing each write on. |
 
 ### Seeing where each node stands

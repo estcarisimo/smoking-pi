@@ -13,7 +13,7 @@ What it sets up, on the node's own InfluxDB (fleet/nodeinflux.py), both named
   InfluxDB rejected as invalid (fleet/forwarder.py). Every other failure,
   401 and 404 included (spike 3g), stays queued and is retried.
 
-Rules the spike (3b, 3e, 3g, 3k; docs/fleet.md) forces:
+Rules the spike (3b, 3e, 3g, 3k; docs/fleet-reference.md) forces:
 
 * **Repoint in place.** A new store updates the remote and the replication
   (PATCH); the queue belongs to the replication and moves with it. Delete

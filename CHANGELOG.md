@@ -37,7 +37,7 @@ version gets a matching GitHub release and git tag.
     secrets that never reach a `repr`, a log or a status. A second live copy
     of a node (a backup restored onto another machine while the first runs)
     is detected through a per-process instance id and refused by the lead.
-    docs/fleet.md's reference is generated from the code;
+    docs/fleet-reference.md's protocol section is generated from the code;
   - the doctor's deployed-code check covers both services, and a test fails
     when the image would miss a module its entrypoints import.
   Creating a fleet, joining it, heartbeats and replication come next; the
@@ -127,7 +127,7 @@ version gets a matching GitHub release and git tag.
   networks together. Done carelessly, this is where one node's credential
   writes over another's history, where a revoked node keeps writing, or
   where the lead's database gets opened to the internet. This adds the
-  lead's side of the data plane (docs/fleet.md, "Data: what the lead
+  lead's side of the data plane (docs/fleet-reference.md, "Data: what the lead
   stores"):
   - each node gets **its own bucket** on the lead's InfluxDB,
     `node-<node_id>`, and a **write-only token for that bucket alone**,
@@ -187,7 +187,7 @@ version gets a matching GitHub release and git tag.
   reconfigured and restarted (a gap in months of history), where an outage
   quietly loses data, where leaving throws away what was queued, or where a
   revoked node hammers the lead forever. This adds the node's side
-  (docs/fleet.md, "Data: what a node sends"):
+  (docs/fleet-reference.md, "Data: what a node sends"):
   - the agent sets up **InfluxDB's own replication** on the node (a remote
     and a replication named `smoking-pi-fleet`) from the measurement bucket
     to the node's bucket on the lead, through the stack's API with the
@@ -202,7 +202,7 @@ version gets a matching GitHub release and git tag.
     over in lead order, with bounded memory (64 KiB pieces, four writes at
     most in flight). With nowhere to send (no store, revoked) it answers
     503 so InfluxDB keeps the data queued. Every answer has a stated fate
-    (docs/fleet.md, "What happens to a write the lead does not take"): a
+    (docs/fleet-reference.md, "What happens to a write the lead does not take"): a
     lead refusal, or the lead's InfluxDB refusing the node's token or
     bucket, is held (503, one try a minute) instead of retried several times
     a second forever; `revoked` makes the agent heartbeat at once and delete

@@ -1,4 +1,4 @@
-"""The fleet's private CA, lead side (docs/fleet.md, "Security model").
+"""The fleet's private CA, lead side (docs/fleet-reference.md, "Enrollment and certificates").
 
 Layout: a **root** (self-signed, path length 1) whose key signs only
 intermediates and is meant to go offline once this lead's intermediate

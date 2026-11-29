@@ -89,7 +89,7 @@ LAYERS = ("latency", "tcp_latency", "http_latency", "dns_latency")
 #: late point still counts.
 QUALITY_WINDOW = "30m"
 
-#: Shown in the DATA column (docs/fleet.md, "Seeing where each node stands").
+#: Shown in the DATA column (docs/fleet-reference.md, "Seeing where each node stands").
 DATA_TEXT = {"local": "local bucket", "unknown": "local (unconfirmed)",
              "replicating": "replicating", "token_sent": "token sent", "pending": "pending",
              "closed": "closed (kept)", "none": "-"}

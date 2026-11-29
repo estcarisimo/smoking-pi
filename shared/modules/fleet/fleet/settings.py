@@ -105,7 +105,7 @@ def load(env: dict[str, str] | None = None) -> Settings:
 
 
 # ---------------------------------------------------------------------------
-# The data plane (docs/fleet.md, "Data: what a node sends")
+# The data plane (docs/fleet-reference.md, "Data: what a node sends")
 # ---------------------------------------------------------------------------
 
 #: The replication queue when the lead's store descriptor names no size

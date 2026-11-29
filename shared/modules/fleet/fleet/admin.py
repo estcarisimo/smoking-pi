@@ -195,7 +195,7 @@ def _report(text) -> dict | None:
 
 
 def data_state(node: dict, row: dict | None, store_id: str | None) -> str:
-    """Where the node's data stands on this lead, one word (docs/fleet.md,
+    """Where the node's data stands on this lead, one word (docs/fleet-reference.md,
     "Data: what the lead stores")."""
     if row is None:
         return "none"

@@ -791,7 +791,7 @@ services:
       # chose) and the enabled profiles. Read, never set, by the agent.
       - SMOKING_PI_VERSION=${SMOKING_PI_VERSION:-dev}
       - COMPOSE_PROFILES=${COMPOSE_PROFILES:-}
-      # The data plane (docs/fleet.md, "Data: what a node sends"): the
+      # The data plane (docs/fleet-reference.md, "Data: what a node sends"): the
       # agent sets up a replication on this host's InfluxDB, with the
       # stack's operator token, over the compose network. Nothing changes
       # on the influxdb service: its replication sends to the forwarder in
@@ -839,7 +839,7 @@ services:
       - FLEET_LEAD_URLS=${FLEET_LEAD_URLS:-}
       - FLEET_LEAD_MODE=${FLEET_LEAD_MODE:-node}
       - FLEET_SITE_NAME=${FLEET_SITE_NAME:-}
-      # The store (docs/fleet.md, "Data: what the lead stores"): this
+      # The store (docs/fleet-reference.md, "Data: what the lead stores"): this
       # host's own InfluxDB, reached over the compose network; nodes never
       # reach it themselves: their writes come through the lead's one
       # HTTPS port.

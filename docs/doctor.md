@@ -438,7 +438,9 @@ On a lead, a node's per-node views that are empty because that node sent
 nothing for 15 minutes are one warning naming it, "Fleet: no recent data
 from Cabin · Lake", once the doctor has checked that the node's bucket on
 the lead really holds nothing recent ([the Fleet guide's doctor
-warnings](fleet.md#the-doctors-fleet-warnings)). It **warns** on a query with no answer in
+warnings](fleet.md#the-doctors-fleet-warnings)).
+
+Beyond those, the check **warns** on a query with no answer in
 ten seconds, on running out of the two-minute budget, and with the list of
 panels that returned no rows: many are empty by design, so they are listed,
 not failed; panels inside a collapsed row and panels that set their own

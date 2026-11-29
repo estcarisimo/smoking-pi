@@ -1,4 +1,4 @@
-"""The lead's store: where the nodes' measurements land (docs/fleet.md,
+"""The lead's store: where the nodes' measurements land (docs/fleet-reference.md,
 "Data: what the lead stores").
 
 Each node replicates its InfluxDB into its own bucket on the lead's

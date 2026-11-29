@@ -54,8 +54,10 @@ public address, its network (ISP) and its approximate location.
 ### Staying alone is the default
 
 Fleet is off on every installation. A Pi that never turns it on runs
-exactly as it did before Fleet existed: no new container, no new setting in
-use, no change to its Grafana. The install's answer is preselected to
+exactly as it did before Fleet existed: no new container, no new setting
+that takes effect, no change to its Grafana. (Every Pro env file has the
+`FLEET_*` keys, and `smoking-pi fleet status` writes the Pi's id, but
+nothing reads them until a fleet is created or joined.) The install's answer is preselected to
 **No, it runs on its own**, and choosing it changes nothing at all.
 
 Fleet only adds things on top. A probe in a fleet measures exactly the same
@@ -72,8 +74,8 @@ deletes a measurement.
 | **Pro**, on every probe and the lead | Fleet sends measurements by InfluxDB replication, and only Pro has InfluxDB. Basic and Standard never see a Fleet question, and `smoking-pi fleet` refuses there. |
 | **InfluxDB** as the time-series backend, on the lead and on every probe that should send data | A lead on ClickHouse collects nothing and has no Fleet folder; a probe on ClickHouse joins and reports in, but sends no data. InfluxDB is the default. |
 | **An address for the lead that every probe can reach** | Probes always connect *to* the lead; the lead never connects to a probe. In one house the lead's local address works; across places you make the lead reachable ([Reaching the lead](#reaching-the-lead)). |
-| **The lead's port, 8443** (`FLEET_LEAD_PORT`) open from every probe to the lead | It is the one port Fleet uses: enrollment, reports and data all go through it, over HTTPS. |
-| **An address or a DNS name, not a `.local` name** | Fleet runs in a container, and containers cannot resolve `.local` names. `localhost` and loopback addresses are refused for the same kind of reason: each probe would reach itself. |
+| **The lead's port, 8443** (`FLEET_LEAD_PORT`) open from every probe to the lead | It is the one port Fleet uses: enrollment, reports and data all go through it, over HTTPS. It must be the port in the lead's address, unless something in front of the lead forwards another port to it. |
+| **An address or a DNS name, not a `.local` name** | Fleet runs in a container, and containers cannot resolve `.local` names; `localhost` and loopback addresses would make each probe reach itself. The install refuses all three for the lead; `fleet init --url` accepts them with a warning ([Reaching the lead](#reaching-the-lead)). |
 | **Disk on the lead** | The lead keeps every probe's measurements forever by default: about 1.7 GiB more per probe per year ([Retention](#retention-what-the-lead-keeps)). |
 
 ## Setting up a lead
@@ -85,7 +87,10 @@ command (`smoking-pi fleet init`) with the same questions.
 ### At install
 
 On Pro, the guided install (`smoking-pi install`) asks one extra question
-after the optional services:
+after the optional services. It is asked only in a guided install (not
+with `--yes`) on a machine with `whiptail`; otherwise there is no question,
+and the Pi runs on its own unless the [Fleet flags](#an-install-that-asks-nothing)
+say otherwise.
 
 <!-- TODO(image): install-fleet-screen.png. No capture of this screen on a
 real Pi exists yet; until there is one, the text rendering below is copied
@@ -114,7 +119,7 @@ Pi exists yet.*
 | Answer | What the install asks next | What it does once the containers run |
 | --- | --- | --- |
 | **No, it runs on its own** (the default; also Esc or Cancel) | nothing | nothing: the install is the same, setting for setting and container for container, as one that never saw the question |
-| **Create a fleet: this Pi is the lead** | the address the other Pis will reach it at (this Pi's address on your network is offered; Enter takes it), this Pi's name in the fleet and its site | runs `smoking-pi fleet init`, then lists the next steps under *Still to do*: a join string for each probe, and the port the others must reach |
+| **Create a fleet: this Pi is the lead** | the address the other Pis will reach it at (this Pi's address on your network is offered; Enter takes it; [which address to give](#reaching-the-lead)), this Pi's name in the fleet and its site | runs `smoking-pi fleet init`, then lists the next steps under *Still to do*: a join string for each probe, and the port the others must reach |
 | **Join an existing fleet** | this Pi's name and site, then [what joining shares](#what-joining-shares), and whether you agree (no, by default) | asks for the join string, hidden as you paste it, and runs `smoking-pi fleet join` ([Joining a fleet](#joining-a-fleet)) |
 
 A lead created at install keeps measuring like any other Pi. Only Pro asks
@@ -371,9 +376,11 @@ If the fleet was created but the lead was not set up to serve it, it says
 instead to run `smoking-pi config set FLEET_LEAD_URLS …` and then
 `smoking-pi enable fleet-lead`.
 
-`smoking-pi fleet join` run by hand exits 3 when it joined but Fleet's
-service did not start, with the command to run, so a script can tell that
-from a failure (1) and a refusal (2).
+`smoking-pi fleet join` run by hand exits 0 when joined; **3** when it
+joined but Fleet's service did not start, with the command to run; 2 for a
+usage mistake (an unknown option, no join string, or something that is not
+one, the string given as an argument); and 1 for everything else, a
+declined agreement and any refusal from the lead included.
 
 ### An install that asks nothing
 
@@ -448,10 +455,12 @@ Every probe on one page.
 
 ![Fleet – Nodes on a lead with one probe: the lead "Lead Pi · Home" and the probe "Cabin · Lake", state, last heartbeat, data, queue, newest point, median latency and loss, with the latency, loss and queue charts per probe below](img/fleet-nodes.png)
 
+<!-- TODO(image): retake fleet-nodes.png at the release candidate: this
+capture predates the Views cell's "Open" text (it shows "Overvi…"). -->
+
 *Fleet – Nodes on a staging lead with one probe, last 6 hours. The lead's
 own row says "this lead" and its data is its "local bucket"; Cabin is
-"replicating". (Captured before the Views column's text was shortened to
-**Open**.)*
+"replicating".*
 
 | Column | What it says |
 | --- | --- |
@@ -582,6 +591,7 @@ not heard from in 5 minutes. The **DATA** column:
 | Value | Means |
 | --- | --- |
 | `local bucket` | the lead itself: its data is its own bucket, not a copy |
+| `local (unconfirmed)` | the lead itself, but its InfluxDB did not answer, or has no bucket by that name |
 | `replicating` | the probe sends its measurements to the lead |
 | `token sent` | the probe has its place on the lead and has not started sending yet |
 | `pending` | the lead's InfluxDB was away when the probe joined; the next report brings it |
@@ -742,9 +752,11 @@ measured **before** it joined, the lead asks it once for a **history copy**
 
 - **It is rate-limited.** It uses at most 64 KiB/s (half a megabit): the
   lower of what the lead asks and `FLEET_SEED_KIBPS` on the probe. A Pi's
-  month is roughly 0.15–0.2 GiB, so the copy takes under an hour. It counts
-  toward the probe's [measurement budget](measurement-budget.md) like any
-  other upload. On a thin uplink, lower it on the probe:
+  month is roughly 0.15–0.2 GiB, so the copy takes under an hour. It is not
+  part of the [measurement budget](measurement-budget.md)'s estimate, which
+  prices only the probes; the budget's measured traffic (the uplink meter,
+  which counts everything on the interface) includes it. On a thin uplink,
+  lower it on the probe:
 
     ```bash
     sudo smoking-pi config set FLEET_SEED_KIBPS 16
@@ -810,8 +822,10 @@ Two more facts about deleting:
 the probes changes: they keep measuring and storing. Each probe's InfluxDB
 keeps what it has not sent in a **queue** on the probe's disk and sends it,
 in order, once the lead answers again. The queue holds 256 MiB by default
-(`FLEET_STORE_QUEUE_MB`, set on the lead for every probe): about **two
-weeks** without the lead at today's write rate. A 10-minute cut catches up
+(`FLEET_STORE_QUEUE_MB`, set on the lead for every probe): an estimated
+**two weeks** without the lead. That figure is an estimate from Fleet's
+design tests (the queue's growth at the write rate before the exporters
+began writing once per cycle); no queue has been run to its limit. A 10-minute cut catches up
 in seconds; on staging, a lead down for a minute lost nothing and was
 caught up within 45 seconds.
 
@@ -819,10 +833,14 @@ After 10 minutes without an answer, a probe's `fleet status` shows its link
 to the lead as `failing`, with the attempts; the probe keeps trying, from
 every 30 seconds up to every 30 minutes, for as long as it takes.
 
-**When the queue is full** (the lead gone for more than about two weeks),
-the probe keeps the oldest queued points and drops the newest ones **for
-the lead**. Its own copy is untouched: the gap is only in the lead's copy.
-`fleet status` shows `QUEUE FULL`, and **Fleet – Nodes** shows `queue full`.
+**When the queue is full** (the lead gone for longer than the queue
+lasts), the probe keeps the oldest queued points and drops the newest ones
+**for the lead**. Its own copy is untouched: the gap is only in the lead's
+copy. `fleet status` shows `QUEUE FULL`, and **Fleet – Nodes** shows `queue
+full`. There is no way yet to copy that gap to the lead afterwards: the
+lead asks for a history copy only when a probe first sends, and after a
+rejoin only from the time it left. The data stays complete in the probe's
+own Grafana.
 
 **A probe is away.** The lead shows it `silent` after 5 minutes, its line
 stops, and the doctor on the lead warns after 15 minutes. When it comes
@@ -851,8 +869,12 @@ probe, a new join string from the lead, `smoking-pi fleet join`.
 - **A probe can write only its own data.** On the lead, each probe has its
   own bucket, and a write-only key for that bucket alone. It cannot read
   anything, or write anywhere else.
-- **The lead never connects to a probe, and never changes one.** It cannot
-  change what a probe measures, its settings or its software.
+- **The lead never connects to a probe, and cannot change what it
+  measures.** It cannot touch a probe's targets, its env file, its settings
+  or its software. What it can do is tell a probe, in its answer to the
+  probe's report, to send its data somewhere else in the fleet, to take a
+  new list of lead addresses, to renew its certificate, or to copy a span of
+  its history; the probe's Fleet service carries those out.
 - **The lead's port accepts nothing without a join string or a certificate
   the fleet issued.** Invalid join strings from one address are slowed down
   after five in 15 minutes; the codes are long enough that guessing is
@@ -977,11 +999,12 @@ On the lead, `fleet nodes` shows `active (silent)` and **Fleet – Nodes**
 | `queue:` growing, last answer `none (the store cannot be reached)` | the probe cannot reach the lead's port | [Reaching the lead](#reaching-the-lead); the lead's firewall |
 | `unreachable:` line | no lead could take a write | as above |
 | `refused:` line | the lead refuses this probe's writes (the code is in quotes: `revoked`, `unauthenticated`, `bad_request`, `too_large`) | `smoking-pi fleet status` on both ends; a revoked probe leaves and joins again. A `bad_request` that keeps showing is a bug: report it |
-| `token:` line | the lead's InfluxDB refused this probe's write key | usually nothing: the lead sends a new one within 15 minutes and the queue drains |
+| `token:` line | the lead's InfluxDB refused this probe's write key | usually nothing: the lead sends a new one within 15 minutes and the queue drains. If it stays: `smoking-pi fleet nodes` on the lead; as a last resort `smoking-pi fleet leave` on the probe, then a new join |
 | `rejected:` line | the lead's InfluxDB refused some data as invalid; it is missing from the lead's copy only | report it, with the error id from `smoking-pi logs fleet-agent` |
-| `turned away:` or `cut:` line | the probe's own InfluxDB sent something Fleet's service could not pass on | a few around an InfluxDB restart are normal; steadily rising: `smoking-pi logs fleet-agent` and report it |
+| `turned away:` line | Fleet's service refused what this probe's InfluxDB sent; the status says why (`413` a write over 16 MiB, `411`/`501` a body it cannot read, `415` an unknown encoding) | `smoking-pi logs fleet-agent`, and report it. Until it is fixed, InfluxDB retries that write and it blocks the queue behind it, so the `queue:` line grows |
+| `cut:` line | writes from this probe's own InfluxDB arrived cut short or broken | they are sent again; a few around an InfluxDB restart are normal. Steadily rising: `smoking-pi logs fleet-agent` and report it |
 | `busy:` line | many writes at once (the history copy and new data) | nothing: they are sent a few seconds later |
-| `QUEUE FULL` | the lead has been unreachable for about two weeks | fix the link; the gap stays only in the lead's copy |
+| `QUEUE FULL` | the lead has been unreachable for longer than the queue lasts (estimated two weeks) | fix the link. The gap is only in the lead's copy, and cannot be copied there again yet; the probe keeps everything |
 | seed `failed` | a refusal a retry cannot fix | `smoking-pi logs fleet-agent`, search for the error id |
 | `data: not sent: … ClickHouse` | this probe runs ClickHouse | nothing: it still reports in; only InfluxDB probes send data |
 
@@ -1011,7 +1034,7 @@ In the env file's `## Fleet` section, changed with `smoking-pi config set`;
 | `FLEET_SITE_NAME` | `default` | every Pi | The site it proposes. |
 | `FLEET_LEAD_URLS` | empty | both | On a probe: written by `fleet join`, cleared by `fleet leave`. On the lead: where probes reach it (`fleet init --url`); a change re-issues its certificate and is sent to every probe. |
 | `FLEET_LEAD_MODE` | `node` | lead | `node`: the lead measures too and shows itself in the Fleet views; `dedicated`: its own data stays out of the Fleet views. |
-| `FLEET_LEAD_PORT` | `8443` | lead | The port probes connect to. |
+| `FLEET_LEAD_PORT` | `8443` | lead | The port probes connect to. It must be the port in `FLEET_LEAD_URLS`, unless something in front of the lead forwards another one to it; nothing checks that they match. |
 | `FLEET_STORE_RETENTION_DAYS` | `0` (keep forever) | lead | Days each probe's copy is kept. **Setting or lowering it deletes older data on the lead** (never on a probe) ([Retention](#retention-what-the-lead-keeps)). |
 | `FLEET_STORE_QUEUE_MB` | `256` | lead | The queue, in MiB, each probe keeps for the lead while it is unreachable. |
 | `FLEET_STORE_SEED_DAYS` | `30` | lead | Days of history a probe copies when it first sends; `0` copies none. |
@@ -1030,8 +1053,8 @@ Fleet's two services are Compose profiles, handled by the fleet commands:
   no data; a probe on ClickHouse sends none.
 - **The lead takes four writes at a time from all probes together.** With
   many probes, or several copying their history at once, writes wait a few
-  seconds and nothing is lost; it is designed for a handful to a few dozen
-  probes.
+  seconds and nothing is lost. The design target is a handful to a few
+  dozen probes; no more than two have been tried.
 - **Fleet – Compare draws eight probes at a time.** Fleet – Nodes has no
   such limit.
 - **`fleet status` is a snapshot** the Fleet service writes about once a
@@ -1045,8 +1068,10 @@ Fleet's two services are Compose profiles, handled by the fleet commands:
 - **Some problems are visible only on the probe.** A probe whose writes are
   turned away shows it in its own `fleet status`; the lead sees only a queue
   that grows.
-- **A failed history copy is not asked for again.** It shows in `fleet
-  nodes --json`; the gap stays until the probe rejoins.
+- **A gap on the lead is not copied again.** A failed history copy is not
+  asked for again (it shows in `fleet nodes --json`), and a gap from a full
+  queue is not copied later; a rejoin copies only from the time the probe
+  left. The probe's own data stays complete.
 - **`FLEET_LEAD_MODE=dedicated` does not stop the lead from measuring.** The
   lead is always a full Pro installation; `dedicated` only keeps its own
   data out of the Fleet views.
