@@ -29,6 +29,128 @@ replication.
 
 ## Turning it on
 
+Fleet is off on every installation, and a Pi that never turns it on runs
+exactly as it would without it. There are two moments to turn it on, and
+both end the same way:
+
+- **At install.** On Pro, the guided install (`smoking-pi install`) asks one
+  more question, after the optional services: *Is this Pi part of a fleet?*
+  ([below](#at-install)).
+- **Any time later.** The same steps as commands: `smoking-pi fleet init` on
+  the Pi that leads ([Setting up a lead](#setting-up-a-lead)),
+  `smoking-pi fleet join` on each of the others
+  ([Joining a fleet](#joining-a-fleet)). A Pi that runs on its own can join
+  a fleet whenever you like, and leave it again
+  ([Leaving a fleet](#leaving-a-fleet)).
+
+### At install
+
+<!-- TODO(image): install-fleet-screen.png — the whiptail screen "Is this Pi
+part of a fleet?" with its three answers, "No, it runs on its own"
+selected, as the guided install shows it on a Pro install (staging Pi,
+80x24 terminal). -->
+
+| Answer | What the install asks next | What it does once the containers run |
+| --- | --- | --- |
+| **No, it runs on its own** (the default) | nothing | nothing: the install is the same, setting for setting and container for container, as one that never saw the question |
+| **Create a fleet: this Pi is the lead** | the address the other Pis will reach it at (this Pi's address on your network is offered; [Reaching the lead](#reaching-the-lead)), this Pi's name and its site | what `smoking-pi fleet init` does, then prints the next steps: the first join string, where the views are, and the port the other Pis must reach. They are listed again under *Still to do* |
+| **Join an existing fleet** | this Pi's name and its site, then [what joining shares](#what-joining-shares) with the lead, and whether you agree (no, by default) | asks for the join string (not shown as you paste it) and runs what `smoking-pi fleet join` does |
+
+The installer runs the fleet commands themselves, with the same questions
+and the same checks: there is one way to create a fleet and one way to join
+one, whenever you do it. A lead created at install also measures, like any
+Pi ([A lead that also measures](#a-lead-that-also-measures)).
+
+Only Pro asks: Basic and Standard have no fleet agent (they have no
+InfluxDB to send from).
+
+**The join string is asked at the end**, once the containers run, not with
+the other questions: it expires 15 minutes after the lead issued it, and
+the first install of a Pi can take longer than that (it downloads the
+images). Ask the lead for it when the install gets there.
+
+**If the join fails during install** (a mistyped or already-used string,
+one that expired, or a lead that does not answer), the install still
+finishes, as a Pi that runs on its own: it measures, nothing of the fleet is
+turned on (no fleet agent, no lead address recorded), and the end of the
+install says so and lists the command to try again:
+
+```text
+The join did not complete (see above). Smoking Pi is installed and measuring on its
+own, as a standalone Pi: nothing of the fleet is turned on. To join later (with a new
+join string from the lead if this one was used or has expired): smoking-pi fleet join
+```
+
+Exactly a standalone's, that is: the env file is put back as it was before
+the fleet step (the names you gave included), and the profiles with it, so
+`smoking-pi fleet join` later asks everything again. An interruption
+(Ctrl-C at the join string's prompt, or at any of the Fleet questions) ends
+the same way. Two cases leave something behind, and the install names the
+command for each:
+
+| What happened | What the install says to run |
+| --- | --- |
+| The enrollment went through before the join stopped (an interruption at the wrong moment, or an answer the command did not expect) | `smoking-pi fleet leave --force`, then `smoking-pi fleet join` with a new string. The node id is kept: the enrollment is under it |
+| Joined, but the fleet agent did not start (Docker refused) | `smoking-pi up`. Nothing is put back: the node is in the fleet |
+
+A lead that could not be created ends the same way, with
+`smoking-pi fleet init --url …` to try again. If the fleet was created in
+the lead's volume but the step did not finish, `fleet init` would answer
+"already initialized"; the install says instead to run
+`smoking-pi config set FLEET_LEAD_URLS …` then `smoking-pi enable fleet-lead`,
+which serve the fleet that exists. A lead created whose service did not
+start: `smoking-pi up`.
+
+`smoking-pi fleet init` and `smoking-pi fleet join` run by hand exit with
+status 3 in the "created or joined, but its service did not start" cases,
+with the same advice, so a script can tell them from a failure (1) and a
+refusal (2).
+
+#### An install that asks nothing
+
+`smoking-pi install --yes` (or any install without a terminal) takes the
+same answers as flags:
+
+| Flag | Means |
+| --- | --- |
+| `--fleet-init --fleet-url URL` | Create a fleet, this Pi as its lead. `URL` as in `fleet init --url`; a bare address or name (`192.168.1.10`, `lead.example`) means `https://` on port `FLEET_LEAD_PORT` (8443). Repeat `--fleet-url` for each address. |
+| `--fleet-name NAME` | With `--fleet-init`: the fleet's own name (`fleet` unless given). |
+| `--fleet-join` | Join a fleet; the join string is read from stdin. Piped in, it needs `--yes`: the guided screens need the terminal the pipe took. |
+| `--fleet-join-file FILE` | Join a fleet; the join string is the first line of `FILE`: a file (not a link) that belongs to you (under `sudo`, to the user who ran it) or to root, readable by nobody else (`chmod 600 FILE`), in a directory others cannot write to (your home, not a shared one; `/tmp` is accepted, it has the sticky bit). |
+| `--fleet-node-name NAME`, `--fleet-site SITE` | With either: this Pi's name and site (`FLEET_NODE_NAME`, `FLEET_SITE_NAME`). |
+
+```bash
+# The lead
+sudo smoking-pi install --yes --database influxdb \
+    --fleet-init --fleet-url 192.168.1.10 --fleet-node-name "Home Pi" --fleet-site Home
+
+# A node: the join string from a file only you can read
+sudo smoking-pi install --yes --database influxdb \
+    --fleet-join-file ~/join.txt --fleet-node-name Cabin --fleet-site Lake
+```
+
+The join string is **never an argument** (`install spfleet1_…` is refused:
+arguments show in `ps` and in the shell's history) and never a setting: it
+goes from stdin or the file to the enrollment, in memory, and is not
+written anywhere. With `--yes`, the list of what joining shares is not
+shown: running the flag is the agreement. As an unattended install takes
+longer than 15 minutes on a slow link, issue its string with a longer life
+on the lead (`smoking-pi fleet token --ttl 1h`).
+
+Refused before anything is changed (exit 2), with the reason: `--fleet-init`
+and `--fleet-join` together; `--fleet-url` or `--fleet-name` without
+`--fleet-init`; `--fleet-node-name` or `--fleet-site` alone; `--fleet-init`
+without `--fleet-url` when nothing can be asked; an address or a name the
+fleet would refuse; a `.local` name, `localhost` or a loopback address as
+the lead's address ([Reaching the lead](#reaching-the-lead));
+`--fleet-join` piped in without `--yes`; a fleet flag on Basic or Standard; `--fleet-join` with
+no join string on stdin, or one that is not a join string; a
+`--fleet-join-file` that others can read or that belongs to someone else.
+A join or a lead that fails once the containers run is not refused: the
+install finishes standalone, as above.
+
+### This installation's identity
+
 ```bash
 smoking-pi fleet status
 ```
@@ -57,7 +179,17 @@ filesystem and one volume each (`fleet-agent-state`, `fleet-lead-state`).
 
 ## Setting up a lead
 
-On the host that leads (a measuring Pi, or a machine that only leads):
+At install, answer **Create a fleet: this Pi is the lead** ([At install](#at-install)).
+On a Pi already installed, run on the Pi that leads:
+
+```bash
+smoking-pi fleet init
+```
+
+On a terminal it asks what it lacks: the address the other Pis reach this
+one at (this Pi's address on its network is offered; Enter takes it), then
+this Pi's name and its site when they are not set yet. The same, in one
+line, for a script:
 
 ```bash
 smoking-pi fleet init --url https://192.168.1.10:8443 --name "Home fleet"
@@ -75,7 +207,23 @@ reach, on the port `FLEET_LEAD_PORT` (8443 unless you change it). Give
 `--url` once per address (a LAN address and a public name, say); the lead's
 TLS certificate names them all, and changing them later
 (`smoking-pi config set FLEET_LEAD_URLS …`) re-issues it and tells every
-node. Run without `--url`, the command suggests this host's address.
+node. Without `--url` and without a terminal, the command prints the line to
+run, with this host's address in it. `--name` is the fleet's own name;
+`--yes` asks nothing (a script never is asked: it has no terminal).
+
+When the fleet is created, the command says what comes next:
+
+```text
+Next:
+  smoking-pi fleet token --name NAME    a join string for the first probe (single use,
+      15 minutes); on that probe: smoking-pi fleet join, and paste it.
+  The views: this Pi's Grafana (http://192.168.1.10:3000/), folder Fleet.
+  Port 8443 (FLEET_LEAD_PORT) must be reachable from every probe. In one house it
+  is: probes on this network connect directly. From other places it is not until
+  you make it so (forward port 8443 on this network's router to this Pi, or join
+  the networks with a VPN), and their join uses the name or address they reach
+  (docs/fleet.md, "Reaching the lead").
+```
 
 `fleet init` creates the fleet id, the fleet's CA (a root, and this lead's
 intermediate signed by it), the node registry and the lead's server
@@ -97,13 +245,56 @@ fleet (`node`, the default) or only leads (`dedicated`). The lead never
 opens a connection to a node: nodes behind NAT need nothing forwarded, and
 only the lead's port must be reachable from them.
 
+### Reaching the lead
+
+Every node opens HTTPS connections **to** the lead, on port
+`FLEET_LEAD_PORT` (8443), at the address its join string names (the lead's
+`--url`). The lead never connects to a node. So the one thing to arrange is
+that each node can reach that address and port; Smoking Pi does not arrange
+it for you.
+
+- **Every Pi in one house** (one network): nothing to do. Use the lead's
+  address on that network, `https://192.168.1.10:8443`. Give the lead a
+  fixed address, a reservation in your router's DHCP settings, so that the
+  address in every node's join still points at it next month.
+- **Pis in other places** (another house, an office): the lead's port is
+  not reachable from the Internet until you make it so, in one of two
+  ways, then give the lead that name or address as a `--url` (more than
+  one `--url` is fine: the LAN address for the Pis at home, the public one
+  for the others):
+    - forward TCP port 8443 on the lead's router to the lead's address
+      (`192.168.1.10`), and use the router's public address, or better a
+      name that follows it (dynamic DNS: `lead.example`). Only the lead's
+      port is exposed, and it takes nothing without a join string or a
+      certificate the fleet issued ([Security model](#security-model));
+    - or join the networks with a VPN (WireGuard, Tailscale…) and use the
+      lead's address on the VPN. Nothing is exposed to the Internet.
+- **Not a `.local` name.** The fleet agent runs in a container, and
+  containers do not resolve multicast DNS names, so a node would not find
+  `smoking-pi.local`. Use an address, or a name your DNS answers. The
+  install refuses a `.local` name, `localhost` and a loopback address for
+  the lead (on a terminal it says why and asks again); `fleet init --url`
+  warns.
+
+To check from a node before joining, the name must resolve and the lead
+must answer (`/fleet/root` is public: it is the certificate the join string
+pins):
+
+```bash
+dig +short lead.example
+curl -sk -o /dev/null -w '%{http_code}\n' https://lead.example:8443/fleet/root   # 200
+```
+
 ## Three topologies
 
 Which one is a matter of configuration, not of a different install:
 
 1. **A dedicated lead** that does not measure: a host running the
    `fleet-lead` service with `FLEET_LEAD_MODE=dedicated`. Every other
-   installation runs `fleet-agent`.
+   installation runs `fleet-agent`. (Today that host is still a Pro
+   installation, which measures: `dedicated` keeps its data out of the
+   fleet's views. An install that only leads is
+   [not built yet](#what-is-not-built-yet).)
 2. **A measuring node that holds the lead role**: one installation runs both
    services (`FLEET_LEAD_MODE=node`, the default) and is a node of its own
    fleet. The role can move to another node by command (later).
@@ -178,12 +369,19 @@ the lead answers or not.
 
 ### Joining a fleet
 
-On the lead, `smoking-pi fleet token` prints a join string (`spfleet1_…`).
-On the node:
+At install, answer **Join an existing fleet** ([At install](#at-install)).
+On a Pi already installed: on the lead, `smoking-pi fleet token` prints a
+join string (`spfleet1_…`). On the node:
 
 ```bash
 smoking-pi fleet join
 ```
+
+On a terminal it first asks this Pi's name and site when they are not set
+yet, then shows [what joining shares](#what-joining-shares) and asks you to
+agree (no, by default: nothing is joined or written then). `--yes` skips
+the questions and the agreement, for a script; piped in, nothing is asked
+either, as before. Then:
 
 ```text
 Paste the join string (from smoking-pi fleet token on the lead; it is not shown):
@@ -199,7 +397,36 @@ paste it at the prompt (it is not echoed), or pipe it in
 refused, because every user of the host sees a command's arguments in `ps`,
 and the shell keeps them in its history.
 
-What happens:
+#### What joining shares
+
+Shown before you agree, at install and by `fleet join`, word for word (a
+test keeps this copy and the command's the same):
+
+```text
+Joining a fleet shares with its lead (docs/fleet.md, "What joining shares"):
+  - every measurement this Pi records from now on (latency, loss, DNS and HTTP
+    timings, Wi-Fi link, the gateway (CPE), traffic counters, alerts' records),
+    exactly as stored;
+  - once, its history from before it joined (the last 30 days unless the lead
+    asks for another span);
+  - what its Overview shows, in the lead's Grafana: its public address, its
+    network (ISP) and approximate location, its uplink and Wi-Fi network.
+    Whoever can open the lead's Grafana sees them;
+  - a heartbeat every minute or so: its name, site, version, services, and how
+    its copy to the lead is going.
+Never its passwords, the env file, its private key, its Grafana, PostgreSQL
+(targets, settings, alert rules), logs, or the DNS observer's queries.
+Deleting data here does not delete the lead's copy. This Pi keeps measuring on
+its own whatever the lead does; 'smoking-pi fleet leave' ends it.
+```
+
+Where each item is described: [What leaves the node](#what-leaves-the-node-and-what-never-does)
+(the measurements, and the history copy, whose span is `FLEET_STORE_SEED_DAYS`
+on the lead), [A node's own views, on the lead](#a-nodes-own-views-on-the-lead)
+(what the lead's Grafana shows about the node) and
+[What a node reports](#what-a-node-reports) (the heartbeat).
+
+#### What happens
 
 1. The command checks this installation has a node id and is not in a fleet
    already (joining twice, or over a corrupt or revoked enrollment, is
@@ -834,6 +1061,15 @@ node pickers and **Fleet – Compare**'s target picker offer nothing, and
 `smoking-pi doctor --live` warns once, "Fleet: no node with data on this lead
 yet". None of this is a fault; it fills in as nodes send data.
 
+**A node that went silent** (off, or cut off from the lead) for more than 15
+minutes leaves its per-node views with nothing "now": the Overview's
+current tables are empty. `smoking-pi doctor --live` on the lead warns
+"Fleet: no recent data from Cabin · Lake", naming the node, once it has
+checked that the node's bucket here really holds nothing from the last 15
+minutes; a query that fails for any other reason is still a failure. (On a
+standalone Pi, the same empty Overview is a failure: there, it means the Pi
+itself stopped measuring.)
+
 Turning the lead off (`smoking-pi disable fleet-lead`) restarts Grafana again
 without the Fleet provider. If the **Fleet** folder or its dashboards stay
 listed afterwards, delete the folder in Grafana: nothing else uses it.
@@ -859,7 +1095,7 @@ One row per node, by name; the lead's own row, when it measures, says
 | **Queue on the node** | bytes waiting on the node for this lead (as its last heartbeat said) |
 | **Newest point** | the age of the newest ICMP measurement in the node's bucket here: how fresh the lead's copy is. Orange past 15 minutes, red past an hour |
 | **Median latency**, **Loss** | the node's headline quality over the selected range (below); *no recent data* until its first summary in the range |
-| **Views** | **Overview**: that node's Overview or Target detail on this lead (pick either from the link). Empty for a node whose data is not here (deleted, or never sent) |
+| **Views** | **Open**: that node's Overview or Target detail on this lead (pick either from the menu it opens). Empty for a node whose data is not here (deleted, or never sent) |
 
 Above the table, **Nodes** counts every row by state (the lead's own as
 **this lead**), and **Directory written** says how long ago the lead last
@@ -1649,6 +1885,17 @@ by the compose file; there is nothing to set for them.
 ## What is not built yet
 
 Stated plainly, so nothing here is mistaken for a feature:
+
+- **A lead that does not measure.** Every lead is a Smoking Pi Pro
+  installation, which measures; the install creates no other kind.
+  `FLEET_LEAD_MODE=dedicated` only leaves the lead's own data out of the
+  fleet's views, it does not stop it measuring.
+- **Remote access to the lead, set up for you.** Reaching a lead from
+  another network (a forwarded port, dynamic DNS, a VPN such as Tailscale)
+  is explained in [Reaching the lead](#reaching-the-lead), not automated.
+- **A redesigned installer.** The install asks the Fleet question in the
+  style of its other questions; a better installer overall is planned
+  separately.
 
 - **On the node**: reporting the doctor's counts, measurement freshness
   and the uplink interface in heartbeats.

@@ -123,7 +123,7 @@ cmd_services() {
     fi
     env_set COMPOSE_PROFILES "$next"
     echo "COMPOSE_PROFILES=$next"
-    config_apply COMPOSE_PROFILES
+    config_apply COMPOSE_PROFILES || return 1
     for name in "${changed[@]}"; do
         [ "$action" = enable ] || continue
         case "$name" in

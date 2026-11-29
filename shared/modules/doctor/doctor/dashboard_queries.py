@@ -311,8 +311,14 @@ def _first_column(result: dict) -> list[str]:
 
 def _apply_regex(options: list[str], pattern: str) -> list[str]:
     """A variable's ``regex`` filter, written as /pattern/flags or bare."""
+    return [value for value, _ in _regex_pairs(options, pattern)]
+
+
+def _regex_pairs(options: list[str], pattern: str) -> list[tuple[str, str]]:
+    """(value, text) per option the ``regex`` keeps: the text is what the
+    picker shows (the Fleet views' node name), the value what it sends."""
     if not pattern:
-        return options
+        return [(option, option) for option in options]
     flags = 0
     match = re.match(r"^/(.*)/([a-z]*)$", pattern, re.DOTALL)
     if match:
@@ -325,7 +331,7 @@ def _apply_regex(options: list[str], pattern: str) -> list[str]:
     try:
         compiled = re.compile(pattern, flags)
     except re.error:
-        return options
+        return [(option, option) for option in options]
     kept = []
     for option in options:
         found = compiled.search(option)
@@ -336,8 +342,9 @@ def _apply_regex(options: list[str], pattern: str) -> list[str]:
                 value = found.group("text")
             else:
                 value = found.group(1) if compiled.groups else option
+            text = found.group("text") if "text" in compiled.groupindex else None
             if value is not None:
-                kept.append(value)
+                kept.append((value, text if text is not None else value))
     return kept
 
 
@@ -388,6 +395,10 @@ class _Run:
         self.ds_type: dict[str, str] = {}
         # Fleet dashboards with nothing to show yet: (dashboard, variable).
         self.fleet_waiting: list[tuple[str, str]] = []
+        # A lead's per-node views on a node with nothing recent: (node, dashboard).
+        self.fleet_silent: set[tuple[str, str]] = set()
+        # Whether a node bucket had recent data: (datasource, bucket) -> bool.
+        self.fleet_recent: dict[tuple[str, str], bool] = {}
 
     def remaining(self) -> float:
         return self.deadline - self.clock()
@@ -530,6 +541,40 @@ def _is_fleet(dash: dict) -> bool:
     return "fleet" in (dash.get("tags") or [])
 
 
+#: Flux's answer when one side of a join has no rows: what the per-node views'
+#: "Most loss first" table says about a node that sent nothing recent.
+_EMPTY_JOIN = re.compile(r"cannot join on an empty table")
+#: How far back a node counts as having recent data: the window of the
+#: Overview's "now" tables (-15m), which is what makes them fail.
+_RECENT = "-15m"
+_LATENCY_LAYERS = ("latency", "dns_latency", "tcp_latency", "http_latency")
+
+
+def _flux_string(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _node_is_silent(run: _Run, ds_uid: str, bucket: str, start_ms: int, end_ms: int):
+    """True when the node's bucket on this lead has no measurement in the
+    last 15 minutes, False when it has, None when that could not be told
+    (then the error stands). "stop" when the run is over."""
+    key = (ds_uid, bucket)
+    if key in run.fleet_recent:
+        return not run.fleet_recent[key]
+    layers = " or ".join(f'r._measurement == "{m}"' for m in _LATENCY_LAYERS)
+    probe = {"refId": "A", "datasource": {"uid": ds_uid},
+             "query": f'from(bucket: "{_flux_string(bucket)}") |> range(start: {_RECENT}) '
+                      f"|> filter(fn: (r) => {layers}) "
+                      '|> limit(n: 1) |> keep(columns: ["_time"])'}
+    outcome, detail = _attempt(run, probe, start_ms, end_ms)
+    if outcome == "stop":
+        return "stop"
+    if outcome != "ok":
+        return None
+    run.fleet_recent[key] = _rows(detail) > 0
+    return not run.fleet_recent[key]
+
+
 def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
                      fails: list, warns: list, empty: list) -> None:
     title = dash.get("title") or dash.get("uid") or "<untitled>"
@@ -540,6 +585,8 @@ def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
     label = f"{window.get('from', 'now-6h')} to {window.get('to', 'now')}"
     values = _builtins(start_ms, end_ms, timezone, uid)
     multi: set[str] = set()
+    # What a picker shows for the value it sends (the Fleet node's name).
+    texts: dict[str, str] = {}
     # Variables with no value: the panels that use them are not run, so one
     # broken variable is one finding, not one per panel.
     unresolved: set[str] = set()
@@ -597,8 +644,8 @@ def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
             else:
                 fails.append(Finding(f"variable ${name}: query fails: {detail}", where=title))
             continue
-        options = _sort(_apply_regex(_first_column(detail), variable.get("regex") or ""),
-                        variable.get("sort"))
+        pairs = _regex_pairs(_first_column(detail), variable.get("regex") or "")
+        options = _sort([value for value, _ in pairs], variable.get("sort"))
         # Saved on "All" with a custom all value: Grafana sends that value,
         # whatever the query offers (none, on a fresh install, is fine).
         if current == "$__all" and variable.get("includeAll") and variable.get("allValue"):
@@ -617,6 +664,7 @@ def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
                 "opens empty", where=title))
             continue
         values[name] = str(current) if current in options else options[0]
+        texts[name] = next((t for v, t in pairs if v == values[name]), values[name])
 
     empty_here = []
     for panel, collapsed in _iter_query_panels(dash.get("panels")):
@@ -656,6 +704,19 @@ def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
                     and _FLEET_BUCKET_MISSING.search(str(detail)):
                 run.fleet_waiting.append((title, "the fleet bucket"))
                 continue
+            if outcome == "error" and _is_fleet(dash) and values.get("node") \
+                    and _uses(target, {"node"}) and _EMPTY_JOIN.search(str(detail)):
+                # A lead's per-node views of a node that sent nothing for 15
+                # minutes: its "now" tables join nothing. A warning that names
+                # it, once the bucket itself says so; any other error, or one
+                # on a node with recent data, still fails below.
+                silent = _node_is_silent(run, ds_uid, values["node"], start_ms, end_ms)
+                if silent == "stop":
+                    return
+                if silent is True:
+                    errored = True
+                    run.fleet_silent.add((texts.get("node") or values["node"], title))
+                    continue
             if outcome == "error":
                 errored = True
                 fails.append(Finding(f"{where}: query fails: {detail}", where=title))
@@ -829,6 +890,12 @@ def _check_all(run: _Run, repo, env, started, now, timezone, budget) -> CheckRes
             "Fleet: no node with data on this lead yet, so these offer nothing to show "
             "(they fill in within minutes of a node's first data; a dedicated lead with "
             "no node stays so): " + ", ".join(waiting)))
+    for node in sorted({n for n, _ in run.fleet_silent}):
+        views = ", ".join(sorted(t for n, t in run.fleet_silent if n == node))
+        warns.append(Finding(
+            f"Fleet: no recent data from {node}: nothing in its bucket on this lead for "
+            "15 minutes (the node is off or cannot reach the lead: `smoking-pi fleet "
+            "nodes`), so its \"now\" tables are empty: " + views))
     empty_count = sum(len(panels) for _, _, panels in empty)
     for title, label, panels in empty:
         shown = ", ".join(repr(p) for p in panels[:EMPTY_SHOWN])

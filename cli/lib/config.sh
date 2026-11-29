@@ -202,7 +202,9 @@ config_apply() {
     local key="$1" services
     if [ "$key" = COMPOSE_PROFILES ]; then
         echo "Applying: the profiles decide which services run, so the whole stack."
-        compose up -d --remove-orphans
+        # Said, not swallowed: a caller in an `if` (install's fleet step)
+        # runs without errexit, and must not report a service that is off.
+        compose up -d --remove-orphans || return 1
         remove_disabled
         return
     fi

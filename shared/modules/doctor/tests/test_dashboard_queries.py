@@ -692,3 +692,62 @@ def test_outside_the_fleet_folder_an_empty_variable_still_fails():
     g = FakeGrafana({"a": _dash("a", [_panel("P", "${node}")], [var], tags=["smokeping"])},
                     {"list nodes": []})
     assert _run(g).status is Status.FAIL
+
+
+# A lead's per-node views on a node that stopped sending: the Overview's "now"
+# tables join nothing (staging, PR #479). A warning naming the node, once its
+# bucket confirms nothing recent; a real error still fails.
+_EMPTY_JOIN = ("runtime error @5:1-5:400: join.left: error preparing left side of join: "
+               "cannot join on an empty table")
+_PROBE = 'limit(n: 1) |> keep(columns: ["_time"])'
+
+
+def test_a_silent_node_on_a_lead_is_a_warning_that_names_it():
+    g = _fleet_grafana(["node-6f1c|Cabin · Lake"], ["Google"], ["topsites"],
+                       extra={_PROBE: [], "join.left(left: now": _EMPTY_JOIN})
+    res = _run(g)
+    assert res.status is Status.WARN, [f.message for f in res.findings]
+    silent = [f.message for f in res.findings if "no recent data from" in f.message]
+    assert len(silent) == 1
+    assert silent[0].startswith("Fleet: no recent data from Cabin · Lake:")
+    assert "Fleet – Node overview" in silent[0]
+    assert not any("query fails" in f.message for f in res.findings)
+    # The bucket was asked once, by its value, not its name.
+    probes = [q for q in g.queries if _PROBE in q]
+    assert len(probes) == 1 and 'from(bucket: "node-6f1c")' in probes[0]
+    assert "range(start: -15m)" in probes[0]
+
+
+def test_an_empty_join_on_a_node_with_recent_data_still_fails():
+    g = _fleet_grafana(["node-6f1c|Cabin · Lake"], ["Google"], ["topsites"],
+                       extra={_PROBE: [1.0], "join.left(left: now": _EMPTY_JOIN})
+    res = _run(g)
+    assert res.status is Status.FAIL
+    assert any("query fails" in f.message and "empty table" in f.message
+               for f in res.findings)
+    assert not any("no recent data" in f.message for f in res.findings)
+
+
+def test_any_other_error_on_a_lead_still_fails():
+    g = _fleet_grafana(["node-6f1c|Cabin · Lake"], ["Google"], ["topsites"],
+                       extra={_PROBE: [], "join.left(left: now": "type error @3:1: missing column"})
+    res = _run(g)
+    assert res.status is Status.FAIL
+    assert not any("no recent data" in f.message for f in res.findings)
+
+
+def test_a_probe_that_cannot_answer_leaves_the_failure():
+    g = _fleet_grafana(["node-6f1c|Cabin · Lake"], ["Google"], ["topsites"],
+                       extra={_PROBE: "bucket not readable", "join.left(left: now": _EMPTY_JOIN})
+    assert _run(g).status is Status.FAIL
+
+
+def test_a_standalone_overview_on_a_pi_that_stopped_still_fails():
+    # Outside the Fleet folder nothing changes: a Pi that stopped measuring
+    # is a failure, as before.
+    g = FakeGrafana({"o": _dash("o", [_panel("Most loss first", "join.left(left: now")],
+                                tags=["overview"])},
+                    {"join.left(left: now": _EMPTY_JOIN, _PROBE: []})
+    res = _run(g)
+    assert res.status is Status.FAIL
+    assert not any(_PROBE in q for q in g.queries)

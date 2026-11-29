@@ -229,7 +229,7 @@ NODES_TABLE = (
     '    Queue: if exists l.queue_bytes then l.queue_bytes else -1,\n'
     '    Newest: if exists l.newest_point then nowS - l.newest_point else -1,\n'
     '    Latency: r.latency, Loss: r.loss,\n'
-    '    Views: if l.bucket != "" then "Overview" else "", Bucket: l.bucket}))\n'
+    '    Views: if l.bucket != "" then "Open" else "", Bucket: l.bucket}))\n'
     '  |> sort(columns: ["Name"])')
 
 
@@ -277,9 +277,9 @@ def nodes_table() -> dict:
                        "ICMP measurement in its bucket here. Latency and loss: the median "
                        "and mean of the node's 5-minute summaries over the selected range "
                        "(ICMP, every target but the DNS wizard's); \"no recent data\" "
-                       "until the node's first summary in the range. Views: that node's "
-                       "Overview and Target detail on this lead (a node with no data here "
-                       "has none). The lead's own row says \"this lead\".",
+                       "until the node's first summary in the range. Views: Open, then "
+                       "that node's Overview or Target detail on this lead (a node with no "
+                       "data here has none). The lead's own row says \"this lead\".",
         "datasource": DS, "gridPos": {"h": 10, "w": 24, "x": 0, "y": 4},
         "options": {"showHeader": True, "cellHeight": "sm", "footer": {"show": False},
                     "sortBy": [{"displayName": "Name", "desc": False}]},
@@ -294,8 +294,11 @@ def nodes_table() -> dict:
             "overrides": [
                 # Only a node whose data is here has views: the others' cell is
                 # empty, so there is nothing to click (an empty var-node would
-                # open the Overview on no bucket).
-                _override("Views", ("custom.width", 170), ("links", [
+                # open the Overview on no bucket). The cell says "Open", short
+                # enough for any width Grafana gives the column: it showed the
+                # link's text, "Overview", cut to "Overvi…" at 1600 px even at
+                # 170 px (Grafana 13). The two views are the menu's titles.
+                _override("Views", ("custom.width", 110), ("custom.minWidth", 80), ("links", [
                     {"title": "Overview of ${__data.fields.Name}",
                      "url": "/d/fleet-node-overview-v1?var-node=${__data.fields.Bucket}"
                             "&${__url_time_range}"},
@@ -425,7 +428,7 @@ def nodes_dashboard() -> dict:
     panels = [
         text("Every node of this fleet as this lead sees it. Names and sites are this "
              "lead's (`smoking-pi fleet label`); states and data come from the node "
-             "directory the lead writes every minute. **Views** opens a node's "
+             "directory the lead writes every minute. **Views** (Open) offers a node's "
              "Overview, or [compare one destination across nodes](/d/fleet-compare-v1). "
              "Each node's own Grafana is unchanged and keeps its full history.",
              {"h": 4, "w": 12, "x": 0, "y": 0}),
