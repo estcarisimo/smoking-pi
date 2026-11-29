@@ -19,9 +19,9 @@ What a heartbeat reports today is what the agent knows without any new
 privilege: the node's names, the software version and edition, the enabled
 profiles and the capabilities they imply. The doctor's counts, measurement
 freshness and the uplink interface are left out (absent, never invented)
-until the agent can read them (docs/fleet.md, "What a node reports").
+until the agent can read them (docs/fleet-reference.md, "What a node reports").
 
-The data plane (docs/fleet.md, "Data: what a node sends") hangs off the
+The data plane (docs/fleet-reference.md, "Data: what a node sends") hangs off the
 same loop: the store the lead names is applied to the node's InfluxDB as a
 replication (fleet/dataplane.py), whose writes reach the lead through the
 forwarder thread (fleet/forwarder.py); its state goes out in every

@@ -319,7 +319,7 @@ cmd_install() {
         exit 1
     fi
     # Fleet: one question, "no" by default, and then nothing else is asked
-    # or changed (docs/fleet.md, "Turning it on"). Pro only: Basic and
+    # or changed (docs/fleet.md, "At install"). Pro only: Basic and
     # Standard have no fleet agent.
     if [ "$yes" = 0 ] && [ "$edition" = pro ] && [ "$fleet_flags" = 0 ] && command -v whiptail >/dev/null; then
         fleet=$(whiptail --title "Smoking Pi" --default-item standalone --menu \

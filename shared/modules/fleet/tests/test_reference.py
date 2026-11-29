@@ -1,4 +1,4 @@
-"""docs/fleet.md's protocol reference is the one protocol.py generates."""
+"""docs/fleet-reference.md's protocol reference is the one protocol.py generates."""
 
 import importlib.util
 from pathlib import Path
@@ -12,7 +12,7 @@ spec.loader.exec_module(write_reference)
 def test_the_documented_protocol_is_the_coded_one():
     current = write_reference.DOC.read_text()
     assert current == write_reference.render(current), (
-        "docs/fleet.md is stale: run python shared/modules/fleet/write_reference.py")
+        "docs/fleet-reference.md is stale: run python shared/modules/fleet/write_reference.py")
 
 
 def test_every_message_and_error_code_is_in_the_reference():

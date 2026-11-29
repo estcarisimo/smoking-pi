@@ -154,7 +154,7 @@ out = {
     "revoked_at": link["revoked_at"],
     "store_received": link["store_received"],
     # What leaves this node: the store as applied, the replication's
-    # queue, the history seed (docs/fleet.md, "Data: what a node sends").
+    # queue, the history seed (docs/fleet-reference.md, "Data: what a node sends").
     "data": data if enrolled else None,
 }
 # The lead side: what its own status file says (fleet/lead.py).
@@ -513,8 +513,8 @@ fleet_ask_site() {
     fleet_ask name "Its site (a house, an office, a city)" "" default
 }
 
-# What joining shares with the lead (docs/fleet.md, "What leaves the node,
-# and what never does", and "A node's own views, on the lead").
+# What joining shares with the lead (docs/fleet-reference.md, "What leaves the node, and
+# what never does"; docs/fleet.md, "One probe's own views, on the lead").
 fleet_join_shares() {
     cat >&2 <<EOF
 Joining a fleet shares with its lead (docs/fleet.md, "What joining shares"):

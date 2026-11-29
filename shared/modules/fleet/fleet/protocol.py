@@ -3,7 +3,7 @@
 Standard library only. Every message is a frozen dataclass whose fields carry
 a :class:`Spec`; :func:`decode` validates a received JSON object against it
 strictly, :func:`encode` produces the JSON object to send, and
-:func:`reference_markdown` writes the reference in docs/fleet.md from the same
+:func:`reference_markdown` writes the reference in docs/fleet-reference.md from the same
 specs (a test fails when the two differ), so code and docs cannot drift.
 
 Transport (HTTPS, JSON bodies, ``Content-Type: application/json``):
@@ -48,7 +48,7 @@ Any non-2xx answer carries an :class:`ErrorResponse`; :data:`ERROR_STATUS`
 maps each error code to its HTTP status and :data:`ERROR_ACTION` says what
 the agent does about it.
 
-Compatibility rules (docs/fleet.md, "Protocol"):
+Compatibility rules (docs/fleet-reference.md, "Compatibility rules"):
 
 * **Version negotiation is per request.** Every request carries
   ``protocol`` (the highest version the sender speaks) and ``protocol_min``

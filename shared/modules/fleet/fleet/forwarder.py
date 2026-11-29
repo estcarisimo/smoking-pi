@@ -38,7 +38,7 @@ and how each part is handled:
   descriptor, and ``precision`` is passed on only when present;
 * ``Accept-Encoding: gzip`` is not passed on: the lead answers plain, and
   the answer goes back without a ``Content-Encoding``;
-* every answer has a stated fate (docs/fleet.md, "What happens to a write
+* every answer has a stated fate (docs/fleet-reference.md, "What happens to a write
   the lead does not take"). InfluxDB's replication honors ``Retry-After``
   **only on 429** (``writer.go``: ``case http.StatusTooManyRequests``);
   every other non-204 answer gets its own backoff, every 3-4 s at first
@@ -130,7 +130,7 @@ SPOOL_BUDGET_BYTES = 24 << 20
 #: local write, tens of KiB on a Pi) and below the lead's 32 MiB, because a
 #: chunked body is held in memory in a container with no memory limit.
 #: A larger one is refused (413), counted and shown; InfluxDB retries it
-#: and it blocks the queue behind it (docs/fleet.md, "turned away").
+#: and it blocks the queue behind it (docs/fleet.md, "What `fleet status` shows on a probe", `turned away:`).
 MAX_CHUNKED_BYTES = 16 << 20
 #: A chunked body must arrive whole within this long (the lead's own
 #: deadline for a body), whatever the pace of each read; trailers are at
