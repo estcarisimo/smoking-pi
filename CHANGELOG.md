@@ -9,6 +9,33 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.56.0] — 2026-11-29
+
+This release adds Fleet: several Smoking Pis, each still measuring on its
+own, report to one of them, the lead, which keeps their measurements and
+shows them side by side in a Fleet folder in its Grafana. It is opt-in and
+Pro only. A standalone install is the default: the guided install asks one
+question whose default, "no", changes nothing, and on an install that
+never turns Fleet on, upgraded or new, no Fleet service runs and Grafana
+gains no folder and no restart beyond the upgrade's own; only turning a
+lead on restarts its Grafana, once. The lead runs a private certificate
+authority and talks to each probe over mutual TLS; a probe sends its new
+data and its history with InfluxDB's own replication, without restarting
+its InfluxDB. What was tried: a lead and one probe as two copies of the
+project on one staging Pi (joining, new data on the lead within 10
+seconds, a lead outage and a lead InfluxDB outage with nothing lost,
+`fleet leave` draining its queue, the four Fleet dashboards on real data).
+What was not: a lead and probes on separate machines or sites, more than
+two probes, the install's Fleet screen on a real Pi, the commands from an
+installed package, and a real certificate renewal (docs/fleet.md, "What
+has and has not been tried"). The lead's retention default,
+`FLEET_STORE_RETENTION_DAYS=0`, keeps every probe's data forever. The
+Fleet entries below are in the order the pieces were built, so an early
+entry's "comes next" or "Not built" is often delivered by a later one.
+Separately, the SmokePing exporter and the CPE microcut detector now write
+each cycle in one request instead of one per RRD, which matters most once
+a probe replicates every write to a lead.
+
 ### Added
 
 - **Fleet, first piece: each installation's identity, and the protocol.**
@@ -277,7 +304,7 @@ version gets a matching GitHub release and git tag.
     does, and says "Fleet: no node with data on this lead yet" (a warning)
     instead of failing a lead that has nothing to show yet.
   Not built: a consensus signal across nodes, decoupled planes (both
-  documented under "Later").
+  documented under "Planned, not built").
 - **Fleet at install: one question, "no" by default.** Creating or joining a
   fleet meant installing a standalone Pi first and then finding the right
   `smoking-pi fleet` commands in the docs, and nothing in the install said a
@@ -359,7 +386,6 @@ version gets a matching GitHub release and git tag.
   column even widened to 170 px at 1600 px. The cell now says **Open**,
   which fits any width; the menu offers the node's Overview and Target
   detail, by name.
-
 - **Fleet: no node could ever send data; an empty list from InfluxDB was
   taken for a broken answer.** InfluxDB 2.9 answers an empty list as
   `null` (`{"remotes": null}`), and the node agent required a list: on a
@@ -367,49 +393,48 @@ version gets a matching GitHub release and git tag.
   failed and was retried every 5 minutes forever, so nothing reached the
   lead. Found on the staging Pi (2026-11-28 UTC) before any release. The
   node now reads a `null` list as empty (a missing key or another type is
-  still an error),
-  skips items without an id, and treats every replication number as
-  optional: a replication that has sent nothing has no last response, and
-  `fleet status` says "none yet" rather than "cannot be reached"; a queue
-  size InfluxDB does not report is "unknown", never "empty", so `fleet
-  leave` does not take it for a drained queue. The lead already read `null`
-  lists as empty. The test fakes of both now answer `null` for an empty
-  list, as InfluxDB does, so this class of mistake cannot come back
-  unseen.
-- **Fleet: replication delivered nothing; the forwarder refused every write
-  InfluxDB's replication sent.** InfluxDB 2.9.1's replication sends its body
-  chunked, with no Content-Length (captured on the staging Pi), and the
-  forwarder required a length: every replicated write got 411, retried
-  every 3–4 s, the queue grew, and nothing reached the lead (the history
-  seed, which sends a length, was unaffected). The refusals were not even
-  counted, so `fleet status` showed nothing wrong. Found on the staging Pi
-  (captured 2026-11-28T23:56Z UTC) before any release. The forwarder now
-  reads a chunked body whole in memory (16 MiB for one write, 24 MiB for
-  all at once, within 2 minutes; a replication write is one local write,
-  tens of KiB) and sends it to the lead with its length, as the lead
-  requires; an empty write is answered at once. A larger chunked write is
-  refused (413), counted and shown, and stays at the head of the queue,
-  retried, blocking what follows: a conscious choice, since the only
-  alternative InfluxDB offers is to drop it silently. Every request it
-  turns away, cuts or cannot deliver is counted and shown (`turned
-  away:`, `cut:`, `unreachable:`, `busy:`), on the node only: the heartbeat
-  does not carry these yet. `fleet status` says when the replication was
-  last looked at (once a minute), and tells the lead's answer
-  (`last_lead_status`) from what InfluxDB was told (`last_answer`). A
-  transfer encoding other than exactly `chunked`, or two of them, is
-  refused and the connection closed. InfluxDB's replication waits for `Retry-After`
-  only on a 429 (its source), so the forwarder's "keep it queued, come back
-  later" answer is now 429 instead of 503, which InfluxDB ignored and
-  retried every few seconds. The replication runs with
-  `dropNonRetryableData` on, so a 400 drops that one write. Only points
-  the lead's InfluxDB rejects as invalid get a 400; the docs' answer table
-  now says so, along with the retry timings measured on staging. The joint
-  test's replicated write now has exactly the captured shape (chunked,
-  gzip, no length), since the length-carrying shape is what hid this. Re-run
-  on staging (2026-11-29T00:07Z–00:15Z UTC): live writes arrive within
-  10 s; a 60 s lead outage and a 90 s outage of the lead's InfluxDB lose
-  nothing, and during the latter InfluxDB waited out each 429 (~10 s);
-  `fleet leave` drained, then removed everything.
+  still an error), skips items without an id, and treats every replication
+  number as optional: a replication that has sent nothing has no last
+  response, and `fleet status` says "none yet" rather than "cannot be
+  reached"; a queue size InfluxDB does not report is "unknown", never
+  "empty", so `fleet leave` does not take it for a drained queue. The lead
+  already read `null` lists as empty. The test fakes of both now answer
+  `null` for an empty list, as InfluxDB does, so this class of mistake
+  cannot come back unseen.
+- **Fleet: replication delivered nothing; the forwarder refused every
+  write InfluxDB's replication sent.** InfluxDB 2.9.1's replication sends
+  its body chunked, with no Content-Length (captured on the staging Pi),
+  and the forwarder required a length: every replicated write got 411,
+  retried every 3–4 s, the queue grew, and nothing reached the lead (the
+  history seed, which sends a length, was unaffected). The refusals were
+  not even counted, so `fleet status` showed nothing wrong. Found on the
+  staging Pi (captured 2026-11-28T23:56Z UTC) before any release. The
+  forwarder now reads a chunked body whole in memory (16 MiB for one
+  write, 24 MiB for all at once, within 2 minutes; a replication write is
+  one local write, tens of KiB) and sends it to the lead with its length,
+  as the lead requires; an empty write is answered at once. A larger
+  chunked write is refused (413), counted and shown, and stays at the head
+  of the queue, retried, blocking what follows: a conscious choice, since
+  the only alternative InfluxDB offers is to drop it silently. Every
+  request it turns away, cuts or cannot deliver is counted and shown
+  (`turned away:`, `cut:`, `unreachable:`, `busy:`), on the node only: the
+  heartbeat does not carry these yet. `fleet status` says when the
+  replication was last looked at (once a minute), and tells the lead's
+  answer (`last_lead_status`) from what InfluxDB was told (`last_answer`).
+  A transfer encoding other than exactly `chunked`, or two of them, is
+  refused and the connection closed. InfluxDB's replication waits for
+  `Retry-After` only on a 429 (its source), so the forwarder's "keep it
+  queued, come back later" answer is now 429 instead of 503, which
+  InfluxDB ignored and retried every few seconds. The replication runs
+  with `dropNonRetryableData` on, so a 400 drops that one write. Only
+  points the lead's InfluxDB rejects as invalid get a 400; the docs'
+  answer table now says so, along with the retry timings measured on
+  staging. The joint test's replicated write now has exactly the captured
+  shape (chunked, gzip, no length), since the length-carrying shape is
+  what hid this. Re-run on staging (2026-11-29T00:07Z–00:15Z UTC): live
+  writes arrive within 10 s; a 60 s lead outage and a 90 s outage of the
+  lead's InfluxDB lose nothing, and during the latter InfluxDB waited out
+  each 429 (~10 s); `fleet leave` drained, then removed everything.
 
 ### Changed
 
