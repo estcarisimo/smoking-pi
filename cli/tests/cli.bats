@@ -5813,14 +5813,24 @@ FLEET_JOINED='{"joined": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001
 
 # --- fleet at install: interruptions, failures and re-runs (review of #480) ----
 
+# CMD (a bash -c string) as a terminal starts a job: SIGINT at its default
+# disposition and a process group of its own. CI starts bats with SIGINT
+# ignored, and a shell cannot trap a signal ignored on entry: there, Ctrl-C
+# would do nothing at all, which is not what a person at a terminal gets.
+as_a_terminal_job() {
+    python3 -c 'import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+os.setpgid(0, 0)
+os.execvp("bash", ["bash", "-c", sys.argv[1]])' "$1"
+}
+
 @test "install --fleet-join interrupted (Ctrl-C) at the join: the install finishes, a standalone's env file" {
-    command -v setsid >/dev/null || skip "no setsid"
     rm -f "$SMOKING_PI_ENV_FILE"
-    # Its own process group, as a terminal's foreground job: the stub sends
-    # SIGINT to the whole group, as Ctrl-C does.
-    STUB_FLEET_INT=1 run setsid bash -c "printf 'spfleet1_SECRETTOKENxyz\n' | '$CLI' install --yes --database influxdb --fleet-join --fleet-node-name Cabin --fleet-site Lake"
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"Interrupted."* ]]
+    # The stub sends SIGINT to the whole process group, as Ctrl-C does: the
+    # install's shell, the subshell running fleet join, docker.
+    STUB_FLEET_INT=1 run as_a_terminal_job "printf 'spfleet1_SECRETTOKENxyz\n' | '$CLI' install --yes --database influxdb --fleet-join --fleet-node-name Cabin --fleet-site Lake"
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    [[ "$output" == *"Interrupted."* ]] || { echo "$output"; false; }
     [[ "$output" == *"The join did not complete"* ]]
     [[ "$output" == *"Installed: the pro edition"* ]]
     [[ "$output" == *"Still to do:"*"fleet: not joined, this Pi runs on its own. Try again: smoking-pi fleet join"* ]]
