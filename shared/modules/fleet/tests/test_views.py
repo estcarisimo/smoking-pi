@@ -160,6 +160,7 @@ def test_the_standalone_tree_and_compose_file_carry_nothing_of_fleet():
     # Only the command adds the overlay, and only with the fleet-lead profile.
     core = (ROOT / "cli/lib/core.sh").read_text()
     assert '[[ ",$p," == *,fleet-lead,* ]]' in core
+    assert '[[ ",$p," != *,clickhouse,* ]]' in core
     # Packaged mode drops its mount: grafana's volumes are overridden.
     packaged = (PRO / "docker-compose.packaged.yml").read_text()
     assert "  grafana:\n    volumes: !override" in packaged
@@ -233,3 +234,67 @@ def test_a_clickhouse_lead_has_no_fleet_folder(tmp_path):
     assert sorted(p.name for p in (active / "dashboards").iterdir()) == [
         "clickhouse-dashboards.yaml"]
     assert not (active / "dashboards-fleet").exists()
+
+
+# -- Compare: what the pickers send is what the directory writes ------------------------
+
+
+def test_every_layer_the_picker_sends_is_a_layer_the_directory_writes():
+    """Staging, a20cf1f: the picker sent measurement names, the directory
+    wrote icmp/tcp/http/dns, and Compare offered no target at all. This
+    runs the picker's VALUES through target_points."""
+    compare = _dashboards()["fleet_compare.json"]
+    layer = compare["templating"]["list"][0]
+    sent = [o["value"] for o in layer["options"]]
+    # The custom query's "text : value" pairs say the same as its options.
+    assert [part.split(" : ")[1] for part in layer["query"].split(", ")] == sent
+    rows = [{"_measurement": m, "_field": "median", "_value": "0.01", "target": "Google",
+             "category": "topsites"} for m in sent]
+    written = {p.tags["layer"] for p in directory.target_points("n", rows)}
+    assert written == set(sent)
+    text = json.dumps(compare)
+    # Every query on fleet_target filters the tag on the picked value, and
+    # the slots filter the measurement on the same value.
+    assert text.count('r.layer == \\"${layer}\\"') >= 4
+    assert 'r._measurement =~ /^${layer}$/' in text
+
+
+def _slot_order(entries: list[str], picked: list[str], slots: int) -> list[str]:
+    """What slot_query does, in Python: the picked nodes by name, then the
+    pads, ranked first so that no name sorts after a pad."""
+    real = [{"_value": e, "k": e.split("|")[1], "rank": 0} for e in entries
+            if e.split("|")[0] in picked]
+    pads = [{"_value": "fleet|", "k": "", "rank": 1} for _ in range(slots)]
+    ordered = sorted(real + pads, key=lambda r: (r["rank"], r["k"], r["_value"]))
+    return [r["_value"] for r in ordered][:slots]
+
+
+def test_slots_take_every_picked_node_whatever_its_script_then_pads():
+    gen = _generator()
+    query = gen.slot_query(1)
+    assert 'sort(columns: ["rank", "k", "_value"])' in query
+    assert "rank: 0" in query and "rank: 1" in query
+    entries = ["node-a|Ñandú · Río", "node-b|東京 · 日本", "node-c|Élodie · Lyon",
+               "node-d|Zed · Home"]
+    order = _slot_order(entries, ["node-a", "node-b", "node-c", "node-d"], gen.SLOTS)
+    assert order[:4] == ["node-d|Zed · Home", "node-c|Élodie · Lyon", "node-a|Ñandú · Río",
+                         "node-b|東京 · 日本"]
+    assert order[4:] == ["fleet|"] * (gen.SLOTS - 4)
+
+
+def test_an_empty_node_selection_is_still_valid_flux():
+    # ${nodes:csv} sits inside a string: nothing picked is "", split to
+    # [""], which matches no bucket; never a bare ${...} in the code.
+    query = _generator().slot_query(3)
+    assert 'picked = strings.split(v: "${nodes:csv}", t: ",")' in query
+    assert "${nodes:json}" not in json.dumps(_dashboards()["fleet_compare.json"])
+
+
+def test_the_lead_row_says_this_lead_and_only_nodes_with_data_have_views():
+    nodes = _dashboards()["fleet_nodes.json"]
+    text = json.dumps(nodes)
+    assert '\\"this lead\\"' in text and "not_joined (this lead)" not in text
+    table = next(p for p in nodes["panels"] if p["title"] == "Nodes")
+    overrides = {o["matcher"]["options"]: o for o in table["fieldConfig"]["overrides"]}
+    assert "links" not in json.dumps(overrides.get("Name", {}))
+    assert 'Views: if l.bucket != \\"\\" then \\"Overview\\" else \\"\\"' in text

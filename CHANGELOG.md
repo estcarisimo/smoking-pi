@@ -244,10 +244,13 @@ version gets a matching GitHub release and git tag.
     id only, so a rename starts no series and shows within a minute); every
     5 minutes a headline per node and per category (`fleet_quality`,
     `fleet_category`: median latency across its ICMP targets, mean loss),
-    and hourly who measures which target at which step (`fleet_target`), each
-    from one bounded query on one node bucket. The views read this small
-    bucket, never every node's at once. No plugin, no new datasource, no new
-    port;
+    and hourly who measures which target (`fleet_target`, with the probe
+    step when known), each from one bounded query on one node bucket; a node
+    with nothing yet is asked again within minutes, and again when its
+    history copy finishes. It runs on its own thread (a slow InfluxDB never
+    delays the lead's status) and creates the `fleet` bucket as the lead
+    starts. The views read this small bucket, never every node's at once.
+    No plugin, no new datasource, no new port;
   - **Fleet – Nodes** (one row per node: state, last heartbeat, version,
     data, queue, freshness, latency and loss over the range; charts per
     node) and **Fleet – Compare** (one destination and layer, one line per
@@ -263,10 +266,12 @@ version gets a matching GitHub release and git tag.
     `FLEET_VIEWS=on` for the grafana entrypoint. A standalone install or a
     node renders exactly the same Grafana service as before and is never
     restarted for it; turning the lead on restarts Grafana once and says so.
-    A ClickHouse lead has no store and gets no folder;
+    A ClickHouse lead has no store, gets no folder and no restart;
   - the doctor checks the Fleet tree like the InfluxDB one (and, on a lead,
-    that Grafana provisions it), and reads Grafana's named-group variable
-    regexes (`(?<value>…)`) as Grafana does.
+    that Grafana provisions it), reads Grafana's named-group variable
+    regexes (`(?<value>…)`) and `text : value` custom variables as Grafana
+    does, and says "Fleet: no node with data on this lead yet" (a warning)
+    instead of failing a lead that has nothing to show yet.
   Not built: a consensus signal across nodes, decoupled planes (both
   documented under "Later").
 

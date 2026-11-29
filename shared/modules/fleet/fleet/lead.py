@@ -160,15 +160,14 @@ def describe(cfg: settings.Settings, paths=None) -> tuple[dict, str]:
 def housekeeping(report: dict, paths: LeadPaths, ca: pki.CA, lead_id: str,
                  hosts: list[str], registry: Registry, stop: threading.Event,
                  tick: float = status.TICK_SECONDS,
-                 store: store_mod.Store | None = None,
-                 directory: Directory | None = None) -> None:
+                 store: store_mod.Store | None = None) -> None:
     """Runs in the serving worker: the status file every tick (the
     healthcheck reads it), the server certificate every hour, and the
     store's chores (asking InfluxDB again when it was away, deleting the
     write tokens of revoked or departed nodes and, hourly, any token a
     crash left untracked, the node buckets' retention once InfluxDB
-    answers, and the node directory the lead's Grafana reads:
-    fleet/directory.py). Never raises: a failed round is logged by type
+    answers). The node directory has its own thread (directory_loop), so
+    a slow InfluxDB never delays the status file. Never raises: a failed round is logged by type
     and retried."""
     report = dict(report, started=time.time(), protocol=protocol.PROTOCOL_MAX)
     last_cert_check = time.monotonic()
@@ -185,11 +184,6 @@ def housekeeping(report: dict, paths: LeadPaths, ca: pki.CA, lead_id: str,
         except Exception as err:  # the store must never stop the status
             log.warning("store housekeeping failed (%s)", type(err).__name__)
         try:
-            if directory is not None and store is not None and store.state == "ready":
-                directory.tick()
-        except Exception as err:  # nor must the directory
-            log.warning("node directory failed (%s)", type(err).__name__)
-        try:
             if time.monotonic() - last_cert_check >= SERVER_CERT_CHECK_SECONDS:
                 last_cert_check = time.monotonic()
                 if pki.ensure_server_cert(paths, ca, lead_id, hosts):
@@ -200,6 +194,25 @@ def housekeeping(report: dict, paths: LeadPaths, ca: pki.CA, lead_id: str,
                          paths.root)
         except Exception as err:  # keep serving; the healthcheck will tell
             log.warning("housekeeping failed (%s)", type(err).__name__)
+        if stop.wait(tick):
+            return
+
+
+#: How often the directory thread looks whether something is due.
+DIRECTORY_TICK_SECONDS = 5
+
+
+def directory_loop(directory: Directory, store: store_mod.Store, stop: threading.Event,
+                   tick: float = DIRECTORY_TICK_SECONDS) -> None:
+    """The node directory the lead's Grafana reads (fleet/directory.py),
+    on its own thread: its first round runs as the lead starts (creating
+    the ``fleet`` bucket), then whatever is due. Never raises."""
+    while True:
+        try:
+            if store.configured and store.check() == "ready":
+                directory.tick()
+        except Exception as err:  # the directory must never stop the lead
+            log.warning("node directory failed (%s)", type(err).__name__)
         if stop.wait(tick):
             return
 
@@ -252,7 +265,9 @@ def main() -> int:
         threading.Thread(target=housekeeping, name="fleet-housekeeping", daemon=True,
                          args=(report, paths, ca, fleet.lead_id, hosts, registry,
                                threading.Event()),
-                         kwargs={"store": store, "directory": directory}).start()
+                         kwargs={"store": store}).start()
+        threading.Thread(target=directory_loop, name="fleet-directory", daemon=True,
+                         args=(directory, store, threading.Event())).start()
 
     server.serve(service, paths, worker_started)
     return 0

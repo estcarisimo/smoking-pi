@@ -222,13 +222,15 @@ NODES_TABLE = (
     'nowS = int(v: now()) / 1000000000\n'
     'join.left(left: dir, right: qual, on: (l, r) => l.node_id == r.node_id,\n'
     '  as: (l, r) => ({Name: l.name, Site: l.site,\n'
-    '    State: if l.is_lead then l.state + " (this lead)" else l.state,\n'
+    '    State: if not l.is_lead then l.state else if l.state == "not_joined" then "this lead"'
+    ' else l.state + " (this lead)",\n'
     '    LastSeen: if exists l.last_seen then nowS - l.last_seen else -1,\n'
     '    Version: if exists l.version then l.version else "",\n'
     '    Data: l.data_text,\n'
     '    Queue: if exists l.queue_bytes then l.queue_bytes else -1,\n'
     '    Newest: if exists l.newest_point then nowS - l.newest_point else -1,\n'
-    '    Latency: r.latency, Loss: r.loss, Bucket: l.bucket}))\n'
+    '    Latency: r.latency, Loss: r.loss,\n'
+    '    Views: if l.bucket != "" then "Overview" else "", Bucket: l.bucket}))\n'
     '  |> sort(columns: ["Name"])')
 
 
@@ -249,7 +251,7 @@ STATE_COLORS = [{"type": "value", "options": {
     "revoked": {"color": "text", "index": 2},
     "left": {"color": "text", "index": 3},
     "conflict": {"color": "red", "text": "conflict (two installations)", "index": 4},
-    "not_joined": {"color": "blue", "text": "measures (agent not joined)", "index": 5},
+    "this lead": {"color": "green", "index": 5},
 }}, {"type": "regex", "options": {"pattern": ".*\\(this lead\\)$", "result": {
     "color": "green", "index": 6}}}]
 
@@ -275,24 +277,32 @@ def nodes_table() -> dict:
                        "waiting on the node for this lead. Newest point: age of the newest "
                        "ICMP measurement in its bucket here. Latency and loss: the median "
                        "and mean of the node's 5-minute summaries over the selected range "
-                       "(ICMP, every target but the DNS wizard's). Click a name for that "
-                       "node's Overview.",
+                       "(ICMP, every target but the DNS wizard's); \"no recent data\" "
+                       "until the node's first summary in the range. Views: that node's "
+                       "Overview and Target detail on this lead (a node with no data here "
+                       "has none). The lead's own row says \"this lead\".",
         "datasource": DS, "gridPos": {"h": 10, "w": 24, "x": 0, "y": 4},
         "options": {"showHeader": True, "cellHeight": "sm", "footer": {"show": False},
                     "sortBy": [{"displayName": "Name", "desc": False}]},
         "transformations": [{"id": "organize", "options": {
             "indexByName": {"Name": 0, "Site": 1, "State": 2, "LastSeen": 3, "Version": 4,
                             "Data": 5, "Queue": 6, "Newest": 7, "Latency": 8, "Loss": 9,
-                            "Bucket": 10},
+                            "Views": 10, "Bucket": 11},
             "renameByName": {"LastSeen": "Last heartbeat", "Newest": "Newest point",
                              "Latency": "Median latency", "Queue": "Queue on the node"}}}],
         "fieldConfig": {
             "defaults": {"custom": {"align": "auto", "cellOptions": {"type": "auto"}}},
             "overrides": [
-                _override("Name", ("links", [{
-                    "title": "${__value.raw}: Overview",
-                    "url": "/d/fleet-node-overview-v1?var-node=${__data.fields.Bucket}"
-                           "&${__url_time_range}"}])),
+                # Only a node whose data is here has views: the others' cell is
+                # empty, so there is nothing to click (an empty var-node would
+                # open the Overview on no bucket).
+                _override("Views", ("links", [
+                    {"title": "Overview of ${__data.fields.Name}",
+                     "url": "/d/fleet-node-overview-v1?var-node=${__data.fields.Bucket}"
+                            "&${__url_time_range}"},
+                    {"title": "Target detail of ${__data.fields.Name}",
+                     "url": "/d/fleet-node-target-detail-v1?var-node=${__data.fields.Bucket}"
+                            "&${__url_time_range}"}])),
                 _override("Bucket", ("custom.hidden", True)),
                 _override("State", ("custom.cellOptions", color_text),
                           ("mappings", STATE_COLORS)),
@@ -310,8 +320,10 @@ def nodes_table() -> dict:
                           ("custom.cellOptions", color_text),
                           ("thresholds", _thresholds(("green", None), ("orange", 16 << 20),
                                                      ("red", 128 << 20)))),
-                _override("Median latency", ("unit", "s"), ("decimals", 1)),
+                _override("Median latency", ("unit", "s"), ("decimals", 1),
+                          ("noValue", "no recent data")),
                 _override("Loss", ("unit", "percentunit"), ("decimals", 1),
+                          ("noValue", "no recent data"),
                           ("custom.cellOptions", color_text),
                           ("thresholds", _thresholds(("green", None), ("orange", 0.01),
                                                      ("red", 0.05)))),
@@ -342,7 +354,8 @@ def per_node_series(measurement: str, field: str, fn: str, extra: str = "") -> s
         + '  |> join.left(right: labels, on: (l, r) => l.node_id == r.node_id,\n'
         + '      as: (l, r) => ({_time: l._time, _value: l._value,'
         + ' node: if exists r._value then r._value else l.node_id}))\n'
-        + '  |> group(columns: ["node"])')
+        + '  |> group(columns: ["node"])\n'
+        + '  |> sort(columns: ["_time"])')
 
 
 def timeseries(title: str, description: str, query: str, unit: str, grid: dict,
@@ -396,7 +409,7 @@ STATE_COUNTS = (
     '  |> filter(fn: (r) => r._measurement == "fleet_node" and r._field == "state")\n'
     '  |> last()\n'
     '  |> group()\n'
-    '  |> map(fn: (r) => ({state: r._value, n: 1}))\n'
+    '  |> map(fn: (r) => ({state: if r._value == "not_joined" then "this lead" else r._value, n: 1}))\n'
     '  |> group(columns: ["state"])\n'
     '  |> sum(column: "n")\n'
     '  |> rename(columns: {n: "_value"})')
@@ -406,7 +419,7 @@ def nodes_dashboard() -> dict:
     panels = [
         text("Every node of this fleet as this lead sees it. Names and sites are this "
              "lead's (`smoking-pi fleet label`); states and data come from the node "
-             "directory the lead writes every minute. Pick a node's name for its "
+             "directory the lead writes every minute. **Views** opens a node's "
              "Overview, or [compare one destination across nodes](/d/fleet-compare-v1). "
              "Each node's own Grafana is unchanged and keeps its full history.",
              {"h": 4, "w": 12, "x": 0, "y": 0}),
@@ -426,12 +439,13 @@ def nodes_dashboard() -> dict:
         timeseries("Median latency per node",
                    "Each node's 5-minute summary: the median, across its ICMP targets, of "
                    "each target's latest median. One line per node, same axis. A jump on "
-                   "one node is that node's network; on every node, the destinations.",
+                   "one node is that node's network; on every node, the destinations."
+                   " The summaries begin when this lead began writing them: the history a node copies here is in its own views (the Views column), not in these lines.",
                    per_node_series("fleet_quality", "latency", "median"), "s",
                    {"h": 8, "w": 12, "x": 0, "y": 14}),
         timeseries("Loss per node",
                    "Each node's 5-minute summary: the mean of its ICMP targets' latest "
-                   "loss (0-100 %).",
+                   "loss (0-100 %). The summaries begin when this lead began writing them: the history a node copies here is in its own views (the Views column), not in these lines.",
                    per_node_series("fleet_quality", "loss", "mean"), "percentunit",
                    {"h": 8, "w": 12, "x": 12, "y": 14}, extra_defaults={"max": 1}),
         timeseries("Queued on each node for this lead",
@@ -473,7 +487,7 @@ LAYERS = [("ICMP", "latency"), ("TCP handshake", "tcp_latency"), ("HTTP", "http_
 
 TARGET_QUERY = (
     f'from(bucket: "{DIRECTORY}") |> range(start: -3h)\n'
-    '  |> filter(fn: (r) => r._measurement == "fleet_target" and r._field == "step" and r.layer == "${layer}")\n'
+    '  |> filter(fn: (r) => r._measurement == "fleet_target" and r._field == "measured" and r.layer == "${layer}")\n'
     '  |> group()\n'
     '  |> distinct(column: "target")\n'
     '  |> sort()')
@@ -484,7 +498,7 @@ _MEASURING = (
     'import "array"\n'
     'import "strings"\n'
     f'measuring = union(tables: [from(bucket: "{DIRECTORY}") |> range(start: -3h)\n'
-    '    |> filter(fn: (r) => r._measurement == "fleet_target" and r._field == "step" and r.layer == "${layer}" and r.target == "${target}")\n'
+    '    |> filter(fn: (r) => r._measurement == "fleet_target" and r._field == "measured" and r.layer == "${layer}" and r.target == "${target}")\n'
     '    |> group() |> distinct(column: "node_id"),\n'
     '  array.from(rows: [{_value: ""}])])\n'
     '  |> group()\n'
@@ -503,23 +517,27 @@ NODES_QUERY = (
 def slot_query(i: int) -> str:
     """The i-th picked node (1-based) measuring ${target}, by name; the
     directory's own bucket (where no latency lives) when there are fewer."""
-    pads = ", ".join('{_value: "fleet|", k: "~"}' for _ in range(SLOTS))
+    # rank sorts the nodes (0) before the pads (1) whatever their names'
+    # letters: a name in any script sorts after "~", so a key alone would not.
+    pads = ", ".join('{_value: "fleet|", k: "", rank: 1}' for _ in range(SLOTS))
     return (
         _MEASURING
-        + 'picked = ${nodes:json}\n'
+        # csv, inside a string: an empty selection is [""] (no bucket), never
+        # a Flux syntax error; bucket names hold no comma.
+        + 'picked = strings.split(v: "${nodes:csv}", t: ",")\n'
         + f'real = from(bucket: "{DIRECTORY}") |> range(start: -10m)\n'
         '  |> filter(fn: (r) => r._measurement == "fleet_node" and r._field == "entry")\n'
         '  |> last()\n'
         '  |> filter(fn: (r) => r._value != "" and contains(value: r.node_id, set: measuring))\n'
         '  |> map(fn: (r) => {\n'
         '      parts = strings.split(v: r._value, t: "|")\n'
-        '      return {_value: r._value, b: parts[0], k: parts[1]}\n'
+        '      return {_value: r._value, b: parts[0], k: parts[1], rank: 0}\n'
         '  })\n'
         '  |> filter(fn: (r) => contains(value: r.b, set: picked))\n'
-        '  |> keep(columns: ["_value", "k"])\n'
+        '  |> keep(columns: ["_value", "k", "rank"])\n'
         f'union(tables: [real, array.from(rows: [{pads}])])\n'
         '  |> group()\n'
-        '  |> sort(columns: ["k", "_value"])\n'
+        '  |> sort(columns: ["rank", "k", "_value"])\n'
         f'  |> limit(n: 1, offset: {i - 1})\n'
         '  |> keep(columns: ["_value"])')
 
@@ -536,7 +554,8 @@ def slot_target(i: int, field: str, fn: str) -> dict:
         f'  |> filter(fn: (r) => r._measurement =~ /^${{layer}}$/ and r.target == "${{target}}" and r._field == "{field}")\n'
         f'  |> aggregateWindow(every: v.windowPeriod, fn: {fn}, createEmpty: false)\n'
         f'  |> map(fn: (r) => ({{_time: r._time, _value: r._value, node: "${{slot{i}:text}}"}}))\n'
-        '  |> group(columns: ["node"])')}
+        '  |> group(columns: ["node"])\n'
+        '  |> sort(columns: ["_time"])')}
 
 
 WHO_MEASURES = (
@@ -549,13 +568,14 @@ WHO_MEASURES = (
     '  |> group()\n'
     'names = union(tables: [named, array.from(rows: [{node_id: "", name: "", site: "", state: ""}])]) |> group()\n'
     f'from(bucket: "{DIRECTORY}") |> range(start: -3h)\n'
-    '  |> filter(fn: (r) => r._measurement == "fleet_target" and r._field == "step" and r.layer == "${layer}" and r.target == "${target}")\n'
+    '  |> filter(fn: (r) => r._measurement == "fleet_target" and (r._field == "measured" or r._field == "step") and r.layer == "${layer}" and r.target == "${target}")\n'
     '  |> last()\n'
+    '  |> pivot(rowKey: ["node_id", "category"], columnKey: ["_field"], valueColumn: "_value")\n'
     '  |> group()\n'
     '  |> join.left(right: names, on: (l, r) => l.node_id == r.node_id,\n'
     '      as: (l, r) => ({Node: if exists r.name then r.name else l.node_id,'
     ' Site: if exists r.site then r.site else "", State: if exists r.state then r.state else "",'
-    ' Step: l._value, Category: l.category}))\n'
+    ' Step: if exists l.step then l.step else -1, Category: l.category}))\n'
     '  |> sort(columns: ["Node"])')
 
 CATEGORY_QUERY = (
@@ -599,7 +619,9 @@ def compare_dashboard() -> dict:
                 "indexByName": {"Node": 0, "Site": 1, "State": 2, "Step": 3, "Category": 4},
                 "renameByName": {"Step": "Probe step"}}}],
             "fieldConfig": {"defaults": {"custom": {"align": "auto"}}, "overrides": [
-                _override("Probe step", ("unit", "s"))]},
+                _override("Probe step", ("unit", "s"),
+                          ("mappings", [{"type": "value", "options": {
+                              "-1": {"text": "not reported", "color": "text"}}}]))]},
             "targets": [{"refId": "A", "datasource": DS, "query": WHO_MEASURES}],
         },
         {"type": "row", "title": "One category across nodes", "collapsed": False,

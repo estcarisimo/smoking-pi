@@ -1,6 +1,7 @@
 # The Fleet views (docs/fleet.md, "Seeing the fleet"): on a lead only.
 #
-# The smoking-pi command adds this file when the fleet-lead profile is on
+# The smoking-pi command adds this file when the fleet-lead profile is on,
+# on an InfluxDB install (a ClickHouse lead has no store, so no folder)
 # (cli/lib/core.sh), and only then: a standalone install or a node renders
 # the stack without it, so its Grafana service is exactly what it was, and
 # is never recreated for Fleet. Turning the lead on (`smoking-pi fleet init`,

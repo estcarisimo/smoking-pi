@@ -295,9 +295,16 @@ class Influx:
                    "&precision=s", LineProtocol("\n".join(lines) + "\n"), (204,))
 
     def query(self, org_id: str, flux: str) -> list[dict[str, str]]:
-        """Run a Flux query; its rows (every table's, in order)."""
-        return parse_csv(self._call("POST", f"/api/v2/query?orgID={org_id}",
+        """Run a Flux query; its rows (every table's, in order). A query
+        that fails once it is streaming is answered 200 with an error
+        table (columns ``error`` and ``reference``): that is a failure
+        (InfluxRefused, status 200), never rows."""
+        rows = parse_csv(self._call("POST", f"/api/v2/query?orgID={org_id}",
                                     FluxQuery(flux), (200,)).body)
+        if any("error" in row and "reference" in row and "_value" not in row
+               for row in rows):
+            raise InfluxRefused(200)
+        return rows
 
     def delete_token(self, auth_id: str) -> bool:
         """True when deleted now, False when it was already gone."""

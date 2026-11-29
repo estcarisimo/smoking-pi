@@ -216,6 +216,14 @@ fail_docker_on() {
     [ "$status" -eq 0 ]
     run compose_calls
     [[ "$output" == *"-f docker-compose.yml -f docker-compose.fleet-lead.yml -f docker-compose.packaged.yml up -d"* ]]
+    # A ClickHouse lead has no store and no Fleet folder: Grafana is left alone.
+    : > "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=clickhouse,fleet,fleet-lead\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" up
+    [ "$status" -eq 0 ]
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.clickhouse.yml"* ]]
+    [[ "$output" != *"fleet-lead.yml"* ]]
 }
 
 @test "paths reports development mode and the never-published dev image tag" {

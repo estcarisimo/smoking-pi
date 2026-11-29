@@ -70,8 +70,10 @@ compose_exec() {
     fi
     # A fleet lead's Grafana shows the Fleet folder (docs/fleet.md, "Seeing
     # the fleet"); without the fleet-lead profile the file is not read, so a
-    # standalone install or a node renders exactly as before.
+    # standalone install or a node renders exactly as before. A ClickHouse
+    # lead has no store, so no folder: no overlay, and Grafana is left alone.
     if [ "$SMOKING_PI_EDITION" = pro ] && [[ ",$p," == *,fleet-lead,* ]] \
+            && [[ ",$p," != *,clickhouse,* ]] \
             && [ -f "$EDITION_DIR/docker-compose.fleet-lead.yml" ]; then
         extra+=(-f docker-compose.fleet-lead.yml)
     fi

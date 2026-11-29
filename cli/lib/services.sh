@@ -132,7 +132,7 @@ cmd_services() {
             pathmeter) echo "The first paths arrive about two minutes after start; what they cost shows in '$(cli_name) budget' after the first cycle." ;;
             fleet) echo "The agent idles until this node joins a fleet: '$(cli_name) fleet join'. '$(cli_name) fleet status' shows it." ;;
             fleet-lead) echo "The lead serves nodes once a fleet exists ('$(cli_name) fleet init' creates one); '$(cli_name) fleet status' shows it."
-                        [ "$(env_get TSDB_TYPE)" = clickhouse ] || echo "Grafana was restarted once to add the Fleet folder (Fleet – Nodes, Fleet – Compare): docs/fleet.md, \"Seeing the fleet\"." ;;
+                        profile_on clickhouse || echo "Grafana was restarted once to add the Fleet folder (Fleet – Nodes, Fleet – Compare): docs/fleet.md, \"Seeing the fleet\"." ;;
         esac
     done
     # The OpenClaw automations' checks call the MCP server: without it, every

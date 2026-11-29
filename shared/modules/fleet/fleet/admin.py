@@ -29,6 +29,7 @@ from pathlib import Path
 
 from . import pki, protocol, settings
 from . import store as store_mod
+from .directory import DATA_TEXT as _DATA_TEXT
 from .influx import InfluxError
 from .layout import LeadPaths, lead_paths
 from .lead import make_store, open_state, read_fleet
@@ -293,8 +294,6 @@ def node_views(registry: Registry, cfg: settings.Settings,
     return views
 
 
-_DATA_TEXT = {"local": "local bucket", "unknown": "local (unconfirmed)", "replicating": "replicating", "token_sent": "token sent",
-              "pending": "pending", "closed": "closed (kept)", "none": "-"}
 
 
 def nodes_text(views: list[dict], now: float) -> str:

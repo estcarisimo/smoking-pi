@@ -142,7 +142,7 @@ def test_quality_takes_the_median_of_medians_and_the_mean_loss():
 
 def _answer_queries(rows_by_kind):
     def answer(fake, flux):
-        if "-15m" in flux:
+        if "-30m" in flux:
             kind = "quality"
         elif "-2h" in flux:
             kind = "targets"
@@ -171,10 +171,16 @@ def test_writes_the_directory_for_every_node_with_its_labels(lead):
         ("quality", bucket): (["_time", "_field", "_value", "target"], [
             ["2027-01-15T08:00:00Z", "median", "0.012", "Google"],
             ["2027-01-15T08:00:00Z", "loss", "0.1", "Google"]]),
-        ("targets", bucket): (["_measurement", "_value", "target", "category"], [
-            ["latency", "300", "Google", "topsites"],
-            ["http_latency", "60", "Google_h2", "topsites"],
-            ["wifi_link", "10", "x", "y"]]),
+        ("targets", bucket): (["_measurement", "_field", "_value", "target", "category"], [
+            ["latency", "median", "0.012", "Google", "topsites"],
+            ["latency", "step", "300", "Google", "topsites"],
+            ["http_latency", "median", "0.2", "Google_h2", "topsites"],
+            ["http_latency", "step", "60", "Google_h2", "topsites"],
+            # A probe whose step the exporter did not know: listed, no step.
+            ["dns_latency", "median", "0.03", "Quad9", "dns"],
+            # A step with no median is no measurement.
+            ["tcp_latency", "step", "300", "Gone", "topsites"],
+            ["wifi_link", "median", "10", "x", "y"]]),
     })
     d = make_directory(service, fake, clock, admin_cfg)
     d.tick()
@@ -201,9 +207,12 @@ def test_writes_the_directory_for_every_node_with_its_labels(lead):
     assert quality[f"fleet_quality,node_id={NODE2}"] == {"targets": "0i"}
     targets = points(fake, "fleet_target")
     assert sorted(t.split(" ")[0] for t in targets) == sorted([
-        f"fleet_target,category=topsites,layer=icmp,node_id={NODE},target=Google",
-        f"fleet_target,category=topsites,layer=http,node_id={NODE},target=Google_h2"])
-    assert "step=300i" in [t for t in targets if "layer=icmp" in t][0]
+        f"fleet_target,category=dns,layer=dns_latency,node_id={NODE},target=Quad9",
+        f"fleet_target,category=topsites,layer=latency,node_id={NODE},target=Google",
+        f"fleet_target,category=topsites,layer=http_latency,node_id={NODE},target=Google_h2"])
+    by_layer = {t.split(",layer=")[1].split(",")[0]: fields_of(t) for t in targets}
+    assert by_layer["latency"] == {"measured": "true", "step": "300i"}
+    assert by_layer["dns_latency"] == {"measured": "true"}
 
 
 def test_a_label_change_shows_at_the_next_minute_and_the_slow_parts_wait(lead):
@@ -220,11 +229,91 @@ def test_a_label_change_shows_at_the_next_minute_and_the_slow_parts_wait(lead):
     d.tick()
     last = fields_of(points(fake, "fleet_node")[-1])
     assert last["name"] == "\"Ana's kitchen\""
-    # Quality every 5 minutes, targets hourly: no query in that minute.
-    assert len(fake.queries) == queries
+    # A node with nothing yet is asked again within the minute (quality)...
+    assert len([q for q in fake.queries[queries:] if "-30m" in q]) == 1
+    assert not [q for q in fake.queries[queries:] if "-2h" in q]
     clock.advance(300)
     d.tick()
-    assert len(fake.queries) > queries
+    # ...and its targets every five minutes until it has some.
+    assert [q for q in fake.queries[queries:] if "-2h" in q]
+
+
+def test_a_node_with_data_is_asked_every_5_minutes_and_hourly(lead):
+    clock, paths, service, fake = lead
+    join_node(service, paths, NODE)
+    bucket = f"node-{NODE}"
+    fake.query_answer = _answer_queries({
+        ("quality", bucket): (["_time", "_field", "_value", "target"], [
+            ["2027-01-15T08:00:00Z", "median", "0.012", "Google"]]),
+        ("targets", bucket): (["_measurement", "_field", "_value", "target", "category"], [
+            ["latency", "median", "0.012", "Google", "topsites"]])})
+    d = make_directory(service, fake, clock)
+    d.tick()
+    first = len(fake.queries)
+    for _ in range(4):
+        clock.advance(60)
+        d.tick()
+    assert len(fake.queries) == first  # nothing due for 5 minutes
+    clock.advance(60)
+    d.tick()
+    assert [q for q in fake.queries[first:]] and all("-30m" in q for q in fake.queries[first:])
+
+
+def test_a_finished_history_copy_is_looked_at_at_once(lead):
+    clock, paths, service, fake = lead
+    join_node(service, paths, NODE)
+    bucket = f"node-{NODE}"
+    fake.query_answer = _answer_queries({
+        ("quality", bucket): (["_time", "_field", "_value", "target"], [
+            ["2027-01-15T08:00:00Z", "median", "0.012", "Google"]]),
+        ("targets", bucket): (["_measurement", "_field", "_value", "target", "category"], [
+            ["latency", "median", "0.012", "Google", "topsites"]])})
+    views = [admin.node_views(service.registry, settings.load({"FLEET_LEAD_MODE": "dedicated"}),
+                              service.store)[0]]
+    views[0] = dict(views[0], seed={"state": "running"})
+    d = Directory(service.store, views=lambda: views, influx=Influx(fake.send), clock=clock)
+    d.tick()
+    first = len(fake.queries)
+    clock.advance(60)
+    views[0] = dict(views[0], seed={"state": "done"})
+    d.tick()
+    assert any("-2h" in q for q in fake.queries[first:])
+
+
+def test_an_unreachable_influxdb_ends_the_round_and_nothing_is_marked_done(lead, caplog):
+    from fleet.influx import InfluxUnreachable
+
+    clock, paths, service, fake = lead
+    join_node(service, paths, NODE)
+    join_node(service, paths, NODE2)
+    asked = []
+
+    def hung(method, path, body):
+        if path.startswith("/api/v2/query"):
+            asked.append(path)
+            raise InfluxUnreachable()
+        return fake.send(method, path, body)
+
+    d = make_directory(service, fake, clock)
+    d.influx = Influx(hung)
+    with caplog.at_level(logging.WARNING, logger="fleet.directory"):
+        d.tick()
+    assert len(asked) == 1  # not one timeout per node
+    assert "node directory not written" in caplog.text
+    d.influx = Influx(fake.send)
+    clock.advance(60)
+    d.tick()
+    # The whole round again: both nodes' quality and targets.
+    assert len([q for q in fake.queries if "-30m" in q]) == 2
+    assert len([q for q in fake.queries if "-2h" in q]) == 2
+
+
+def test_an_error_table_is_a_failure_not_rows(lead):
+    clock, paths, service, fake = lead
+    fake.query_answer = lambda f, flux: Answer(
+        200, b",result,table,error,reference\r\n,_result,0,runtime error,\r\n\r\n")
+    with pytest.raises(InfluxRefused):
+        Influx(fake.send).query(ORG_ID, "x")
 
 
 def test_a_node_without_data_on_the_lead_is_not_pickable(lead):
@@ -342,7 +431,7 @@ def test_a_query_answer_too_long_is_a_failure_not_a_shorter_answer():
         influx.http.client.HTTPConnection = original
 
 
-def test_housekeeping_writes_the_directory_and_survives_it_failing(lead, caplog):
+def test_the_directory_has_its_own_thread_and_survives_failing(lead, caplog):
     import threading
 
     from fleet import lead as lead_mod
@@ -352,8 +441,7 @@ def test_housekeeping_writes_the_directory_and_survives_it_failing(lead, caplog)
     d = make_directory(service, fake, clock)
     stop = threading.Event()
     stop.set()  # one round
-    lead_mod.housekeeping({}, paths, service.ca, service.fleet.lead_id, ["lead.example"],
-                          service.registry, stop, tick=0, store=service.store, directory=d)
+    lead_mod.directory_loop(d, service.store, stop, tick=0)
     assert points(fake, "fleet_node")
 
     class Broken:
@@ -361,7 +449,8 @@ def test_housekeeping_writes_the_directory_and_survives_it_failing(lead, caplog)
             raise RuntimeError("boom")
 
     with caplog.at_level(logging.WARNING, logger="fleet"):
-        lead_mod.housekeeping({}, paths, service.ca, service.fleet.lead_id, ["lead.example"],
-                              service.registry, stop, tick=0, store=service.store,
-                              directory=Broken())
+        lead_mod.directory_loop(Broken(), service.store, stop, tick=0)
     assert "node directory failed (RuntimeError)" in caplog.text
+    # The status is housekeeping's, which no longer runs the directory.
+    import inspect
+    assert "directory" not in inspect.signature(lead_mod.housekeeping).parameters

@@ -608,3 +608,87 @@ def test_named_groups_pick_the_value_as_grafana_does():
     assert dq._apply_regex(["node-6f1c|Kitchen Pi · Home", "fleet|", "smokeping|Lead · Home"],
                            regex) == ["node-6f1c", "fleet", "smokeping"]
     assert dq._apply_regex(["a|b"], "/(?<text>[^|]+)\\|/") == ["a"]
+
+
+# -- the Fleet dashboards, as a lead's Grafana provisions them ---------------------------
+
+_FLEET = (pathlib.Path(__file__).resolve().parents[2]
+          / "grafana/provisioning/dashboards-fleet/Fleet")
+
+
+def _fleet_grafana(entries, targets, categories, measuring=None, extra=None):
+    dashboards = {}
+    for path in sorted(_FLEET.glob("*.json")):
+        data = json.loads(path.read_text())
+        dashboards[data["uid"]] = data
+    # First matching needle wins: the most specific queries first.
+    answers = dict(extra or {})
+    answers.update({
+        "picked = strings.split": (measuring if measuring is not None else entries)[:1]
+        or ["fleet|"],
+        "contains(value: r.node_id, set: measuring)": measuring if measuring is not None
+        else entries,
+        'distinct(column: "target")': targets,
+        'distinct(column: "category")': categories,
+        'r._field == "entry")': entries,
+        'tag: "target"': ["Google"],
+    })
+    return FakeGrafana(dashboards, answers)
+
+
+def test_custom_variables_send_the_value_of_text_colon_value():
+    var = {"type": "custom", "name": "layer", "query": "ICMP : latency, TCP handshake : tcp_latency",
+           "current": {"text": "ICMP", "value": "latency"}}
+    g = FakeGrafana({"a": _dash("a", [_panel("P", 'm =~ /^${layer}$/')], [var])})
+    _run(g)
+    assert g.queries[-1] == "m =~ /^latency$/"
+    var["current"] = {}
+    _run(g)
+    assert g.queries[-1] == "m =~ /^latency$/"
+
+
+def test_a_fleet_lead_with_a_node_runs_every_fleet_query_with_real_values():
+    g = _fleet_grafana(["smokeping|Lead Pi · Home", "node-6f1c|Cabin · Lake"],
+                       ["Google"], ["topsites"])
+    res = _run(g)
+    assert res.status is Status.OK, [f.message for f in res.findings]
+    sent = "\n".join(g.queries)
+    assert 'r.layer == "latency"' in sent and "r._measurement =~ /^latency$/" in sent
+    assert 'from(bucket: "smokeping")' in sent  # the node picker's value, not its text
+    assert "${" not in sent
+
+
+def test_a_fleet_lead_with_no_node_yet_warns_once_and_fails_nothing():
+    g = _fleet_grafana([], [], [])
+    res = _run(g)
+    assert res.status is Status.WARN, [f.message for f in res.findings]
+    fleet = [f for f in res.findings if f.message.startswith("Fleet: no node with data")]
+    assert len(fleet) == 1
+    for name in ("$node", "$target", "$category"):
+        assert name in fleet[0].message
+    assert not any("query fails" in f.message for f in res.findings)
+
+
+def test_a_node_that_just_joined_warns_until_its_targets_are_listed():
+    g = _fleet_grafana(["smokeping|Lead Pi · Home", "node-6f1c|Cabin · Lake"], [], [])
+    res = _run(g)
+    assert res.status is Status.WARN
+    assert [f.message for f in res.findings
+            if "fail" in f.message or "invalid token" in f.message] == []
+    assert any("Fleet – Compare ($target)" in f.message for f in res.findings)
+
+
+def test_the_first_seconds_of_a_lead_before_its_fleet_bucket_exists():
+    missing = 'failed to initialize execute state: could not find bucket "fleet"'
+    g = _fleet_grafana([], [], [], extra={'from(bucket: "fleet")': missing})
+    res = _run(g)
+    assert res.status is Status.WARN, [f.message for f in res.findings]
+    assert not any("query fails" in f.message for f in res.findings)
+
+
+def test_outside_the_fleet_folder_an_empty_variable_still_fails():
+    var = {"type": "query", "name": "node", "datasource": {"uid": "influxdb"},
+           "query": "list nodes"}
+    g = FakeGrafana({"a": _dash("a", [_panel("P", "${node}")], [var], tags=["smokeping"])},
+                    {"list nodes": []})
+    assert _run(g).status is Status.FAIL
