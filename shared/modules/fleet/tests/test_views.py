@@ -293,8 +293,8 @@ def test_an_empty_node_selection_is_still_valid_flux():
 def test_the_lead_row_says_this_lead_and_only_nodes_with_data_have_views():
     nodes = _dashboards()["fleet_nodes.json"]
     text = json.dumps(nodes)
-    assert '\\"this lead\\"' in text and "not_joined (this lead)" not in text
-    table = next(p for p in nodes["panels"] if p["title"] == "Nodes")
+    assert "not_joined" not in text
+    table = next(p for p in nodes["panels"] if p["title"] == "Nodes" and p["type"] == "table")
     overrides = {o["matcher"]["options"]: o for o in table["fieldConfig"]["overrides"]}
     assert "links" not in json.dumps(overrides.get("Name", {}))
     assert 'Views: if l.bucket != \\"\\" then \\"Overview\\" else \\"\\"' in text
@@ -303,22 +303,32 @@ def test_the_lead_row_says_this_lead_and_only_nodes_with_data_have_views():
 def test_compare_names_the_lead_and_keeps_near_identical_lines_apart():
     compare = _dashboards()["fleet_compare.json"]
     who = next(p for p in compare["panels"] if p["title"].startswith("Who measures"))
-    assert 'r.state == \"not_joined\" then \"this lead\"' in who["targets"][0]["query"]
+    # The lead's own wording, written by the lead: no relabeling in Flux.
+    assert "r.state_text" in who["targets"][0]["query"]
     latency = compare["panels"][1]
     styles = [json.dumps(o["properties"]) for o in latency["fieldConfig"]["overrides"]]
     assert len(styles) == len(set(styles)) == len(latency["targets"])
 
 
-def test_the_nodes_stat_counts_every_row_in_one_frame():
-    stat = next(p for p in _dashboards()["fleet_nodes.json"]["panels"] if p["title"] == "Nodes")
+def test_every_view_reads_the_state_the_lead_writes_and_never_relabels_it():
+    """Staging, 79e4b8f: a map() that turned not_joined into "this lead"
+    dropped the lead's row on InfluxDB 2.9.1. The lead writes state_text;
+    the stat, the table and "Who measures" read it as it is."""
+    for name in ("fleet_nodes.json", "fleet_compare.json"):
+        assert "not_joined" not in json.dumps(_dashboards()[name]), name
+    nodes = _dashboards()["fleet_nodes.json"]["panels"]
+    stat = next(p for p in nodes if p["title"] == "Nodes" and p["type"] == "stat")
     query = stat["targets"][0]["query"]
-    assert 'pivot(rowKey: ["row"], columnKey: ["state"]' in query
-    # Derived as the table derives it: state and is_lead per node.
-    assert 'r._field == "state" or r._field == "is_lead"' in query
-    assert 'if r.is_lead and r.state == "not_joined" then "this lead"' in query
-    # The row key exists when the pivot runs: added after sum(), which keeps
-    # only the group key and the summed column (staging, a87b6f2).
-    assert query.index('sum(column: "n")') < query.index('row: "nodes"') < query.index('rowKey: ["row"]')
+    assert 'r._field == "state_text"' in query and "map(" not in query
+    assert query.index("count(") < query.index('set(key: "row"') < query.index('rowKey: ["row"]')
+    lead = {"node_id": "x", "state": None, "is_lead": True}
+    assert directory.state_text(lead) == "this lead"
+    assert directory.state_text(dict(lead, state="active")) == "active (this lead)"
+    assert directory.state_text({"state": "active", "stale": True}) == "silent"
+    table = next(p for p in nodes if p["title"] == "Nodes" and p["type"] == "table")
+    views = next(o for o in table["fieldConfig"]["overrides"]
+                 if o["matcher"]["options"] == "Views")
+    assert {"id": "custom.width", "value": 170} in views["properties"]
 
 
 # -- the maintainer's Flux check (shared/scripts/check-fleet-flux.py) --------------------

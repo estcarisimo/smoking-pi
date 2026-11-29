@@ -216,6 +216,18 @@ def state_word(view: dict) -> str:
     return str(state)
 
 
+def state_text(view: dict) -> str:
+    """What the views show as a node's state: state_word, and for the lead's
+    own installation "this lead" (its agent never joined) or e.g. "active
+    (this lead)". Written by the lead so that no view relabels in Flux
+    (a map that relabeled dropped the lead's row on InfluxDB 2.9.1:
+    staging, 79e4b8f)."""
+    word = state_word(view)
+    if not view.get("is_lead"):
+        return word
+    return "this lead" if word == "not_joined" else f"{word} (this lead)"
+
+
 def seed_progress(seed: dict | None) -> float | None:
     """0-1: how much of the history copy's range is on the lead."""
     if not seed:
@@ -279,6 +291,7 @@ def node_point(view: dict, freshness: int | None) -> Point:
             .field("entry", f"{bucket}|{label(view)}" if bucket else "")
             .field("bucket", bucket or "")
             .field("state", state_word(view))
+            .field("state_text", state_text(view))
             .field("is_lead", bool(view.get("is_lead")))
             .field("last_seen", _epoch(view.get("last_seen")))
             .field("version", view.get("version") or None)

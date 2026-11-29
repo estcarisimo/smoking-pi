@@ -191,6 +191,7 @@ def test_writes_the_directory_for_every_node_with_its_labels(lead):
     kitchen, office = nodes['"Kitchen Pi"'], nodes['"Office"']
     assert kitchen["entry"] == f'"{bucket}|Kitchen Pi · Home"'
     assert kitchen["state"] == '"active"' and kitchen["data_text"] == '"replicating"'
+    assert kitchen["state_text"] == '"active"'
     assert kitchen["queue_bytes"] == f"{3 << 20}i" and kitchen["queue_full"] == "false"
     assert kitchen["newest_point"] == "1800000000i"
     assert office["label"] == '"Office · Work"'
@@ -339,6 +340,7 @@ def test_the_lead_itself_is_a_node_with_its_own_bucket(lead, tmp_path):
     d.tick()
     row = fields_of(points(fake, "fleet_node")[0])
     assert row["is_lead"] == "true" and row["state"] == '"not_joined"'
+    assert row["state_text"] == '"this lead"'
     assert row["entry"] == '"smokeping|Lead Pi · Home"'
     assert any('from(bucket: "smokeping")' in q for q in fake.queries)
 

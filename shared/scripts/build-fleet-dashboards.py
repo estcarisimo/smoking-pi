@@ -194,7 +194,7 @@ def node_copy(uid: str) -> dict:
 
 #: The newest row per node: within five minutes (the lead writes every
 #: minute), so a field no longer written is gone at most five minutes later.
-_DIR_FIELDS = ("name", "site", "state", "is_lead", "last_seen", "version", "data_text",
+_DIR_FIELDS = ("name", "site", "state", "state_text", "is_lead", "last_seen", "version", "data_text",
                "queue_bytes", "queue_max_bytes", "queue_full", "seed_state",
                "seed_progress", "newest_point", "bucket")
 
@@ -222,8 +222,7 @@ NODES_TABLE = (
     'nowS = int(v: now()) / 1000000000\n'
     'join.left(left: dir, right: qual, on: (l, r) => l.node_id == r.node_id,\n'
     '  as: (l, r) => ({Name: l.name, Site: l.site,\n'
-    '    State: if not l.is_lead then l.state else if l.state == "not_joined" then "this lead"'
-    ' else l.state + " (this lead)",\n'
+    '    State: if exists l.state_text then l.state_text else l.state,\n'
     '    LastSeen: if exists l.last_seen then nowS - l.last_seen else -1,\n'
     '    Version: if exists l.version then l.version else "",\n'
     '    Data: l.data_text,\n'
@@ -296,7 +295,7 @@ def nodes_table() -> dict:
                 # Only a node whose data is here has views: the others' cell is
                 # empty, so there is nothing to click (an empty var-node would
                 # open the Overview on no bucket).
-                _override("Views", ("custom.width", 110), ("links", [
+                _override("Views", ("custom.width", 170), ("links", [
                     {"title": "Overview of ${__data.fields.Name}",
                      "url": "/d/fleet-node-overview-v1?var-node=${__data.fields.Bucket}"
                             "&${__url_time_range}"},
@@ -404,23 +403,21 @@ DIRECTORY_AGE = (
     ' _field: "directory"}))\n'
     '  |> keep(columns: ["_value", "_field"])')
 
-# One row, one column per state, derived exactly as the Nodes table derives
-# it (state and is_lead pivoted per node, the lead's own "this lead"), so the
-# two always agree. The row key is added after sum(), which keeps only the
-# group key and the summed column (staging, a87b6f2: "specified row key
-# column does not exist").
+# One row, one column per state, from the lead's own state_text (the same
+# field the table shows: no relabeling here). No map(): count() per value,
+# then set() adds the row key the pivot needs (sum() and count() keep only
+# the group key and the counted column).
 STATE_COUNTS = (
     f'from(bucket: "{DIRECTORY}") |> range(start: -5m)\n'
-    '  |> filter(fn: (r) => r._measurement == "fleet_node" and (r._field == "state" or r._field == "is_lead"))\n'
+    '  |> filter(fn: (r) => r._measurement == "fleet_node" and r._field == "state_text")\n'
     '  |> last()\n'
-    '  |> pivot(rowKey: ["node_id"], columnKey: ["_field"], valueColumn: "_value")\n'
     '  |> group()\n'
-    '  |> map(fn: (r) => ({state: if r.is_lead and r.state == "not_joined" then "this lead" else r.state, n: 1}))\n'
+    '  |> duplicate(column: "_value", as: "state")\n'
     '  |> group(columns: ["state"])\n'
-    '  |> sum(column: "n")\n'
-    '  |> map(fn: (r) => ({row: "nodes", state: r.state, n: r.n}))\n'
+    '  |> count(column: "_value")\n'
+    '  |> set(key: "row", value: "nodes")\n'
     '  |> group()\n'
-    '  |> pivot(rowKey: ["row"], columnKey: ["state"], valueColumn: "n")\n'
+    '  |> pivot(rowKey: ["row"], columnKey: ["state"], valueColumn: "_value")\n'
     '  |> drop(columns: ["row"])')
 
 
@@ -573,11 +570,11 @@ WHO_MEASURES = (
     'import "array"\n'
     'import "join"\n'
     f'named = from(bucket: "{DIRECTORY}") |> range(start: -10m)\n'
-    '  |> filter(fn: (r) => r._measurement == "fleet_node" and (r._field == "name" or r._field == "site" or r._field == "state"))\n'
+    '  |> filter(fn: (r) => r._measurement == "fleet_node" and (r._field == "name" or r._field == "site" or r._field == "state_text"))\n'
     '  |> last()\n'
     '  |> pivot(rowKey: ["node_id"], columnKey: ["_field"], valueColumn: "_value")\n'
     '  |> group()\n'
-    'names = union(tables: [named, array.from(rows: [{node_id: "", name: "", site: "", state: ""}])]) |> group()\n'
+    'names = union(tables: [named, array.from(rows: [{node_id: "", name: "", site: "", state_text: ""}])]) |> group()\n'
     f'from(bucket: "{DIRECTORY}") |> range(start: -3h)\n'
     '  |> filter(fn: (r) => r._measurement == "fleet_target" and (r._field == "measured" or r._field == "step") and r.layer == "${layer}" and r.target == "${target}")\n'
     '  |> last()\n'
@@ -586,7 +583,7 @@ WHO_MEASURES = (
     '  |> join.left(right: names, on: (l, r) => l.node_id == r.node_id,\n'
     '      as: (l, r) => ({Node: if exists r.name then r.name else l.node_id,'
     ' Site: if exists r.site then r.site else "",'
-    ' State: if not exists r.state then "" else if r.state == "not_joined" then "this lead" else r.state,'
+    ' State: if exists r.state_text then r.state_text else "",'
     ' Step: if exists l.step then l.step else -1, Category: l.category}))\n'
     '  |> sort(columns: ["Node"])')
 

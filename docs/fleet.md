@@ -838,7 +838,7 @@ Turning the lead off (`smoking-pi disable fleet-lead`) restarts Grafana again
 without the Fleet provider. If the **Fleet** folder or its dashboards stay
 listed afterwards, delete the folder in Grafana: nothing else uses it.
 
-<!-- TODO(image): fleet-nodes.png — the whole "Fleet – Nodes" dashboard on a
+<!-- TODO(image, optional: the section reads without it): fleet-nodes.png — the whole "Fleet – Nodes" dashboard on a
 lead with two nodes, last 24 h: the Nodes table (the lead's row, State
 "this lead", and one replicating node, ideally one seeding), the state
 counts and "Directory written" stats, and the latency/loss per node
@@ -938,10 +938,9 @@ Nodes view, per category of targets (Top sites, Netflix, DNS resolvers…, the
 InfluxDB category names `topsites`, `netflix`, `dns`), one line per node.
 Nodes may measure different targets within a category.
 
-<!-- TODO(image): fleet-compare.png — "Fleet – Compare", Layer ICMP, Target
-Google, two or three nodes: the latency and loss charts (one line per node,
-named by node) and the "Who measures Google" table with each probe step.
-Invented node names and sites only. -->
+![Fleet – Compare: Google over ICMP from two nodes, one line each on the same axes, the "Who measures Google" table with each probe step, and the category section](img/fleet-compare.png)
+
+*Fleet – Compare on a lead with two nodes: one destination, one line per node (the second dashed), and who measures it at which step.*
 
 ### A node's own views, on the lead
 
@@ -972,10 +971,9 @@ dashboards and every query the lead runs itself against a real InfluxDB 2
 (`--fixture` on a throwaway one; read-only on a lead), since no unit test
 can run Flux.
 
-<!-- TODO(image): fleet-node-overview.png — "Fleet – Node overview" with a
-non-lead node picked in the Node picker (its name and site showing), the
-first row "<name · site> – Where this Pi is connected" and "Right now".
-Public address / ISP / location tiles redacted (blanked or invented). -->
+![Fleet – Node overview for the node "Cabin · Lake": where it is connected, right now, and over the selected range, read from its bucket on the lead](img/fleet-node-overview.png)
+
+*Fleet – Node overview for one node, from its data on the lead (the public address, network and location shown are invented for this picture).*
 
 ### How names and states get there
 
