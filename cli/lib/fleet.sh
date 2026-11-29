@@ -374,13 +374,15 @@ PY
 
 # fleet_valid url|name VALUE: checked as the fleet itself checks it
 # (fleet/protocol.py: stdlib only, and in every tree the command runs from).
-# A host whose python3 cannot import it (older than 3.10) leaves the check
-# to the fleet container, which refuses what is wrong. A name holding a
-# quote cannot be written to the env file (env_quote).
+# A host whose python3 cannot import it (older than 3.10) gets a stricter
+# check here instead, never none: the value goes into the env file (through
+# awk, which reads backslashes) and into the fleet's requests. A name
+# holding a quote cannot be written to the env file at all (env_quote).
 fleet_valid() {
     local kind="$1" value="$2" lib="$SMOKING_PI_HOME/shared/modules/fleet" rc=0
     case "$kind:$value" in name:*"'"*) return 1 ;; esac
-    { [ -f "$lib/fleet/protocol.py" ] && command -v python3 >/dev/null 2>&1; } || return 0
+    { [ -f "$lib/fleet/protocol.py" ] && command -v python3 >/dev/null 2>&1; } \
+        || { fleet_valid_strict "$kind" "$value"; return; }
     FLEET_LIB="$lib" FLEET_KIND="$kind" FLEET_VALUE="$value" PYTHONDONTWRITEBYTECODE=1 python3 -c '
 import os, sys
 sys.path.insert(0, os.environ["FLEET_LIB"])
@@ -391,7 +393,46 @@ except Exception:
 check = valid_https_url if os.environ["FLEET_KIND"] == "url" else valid_name
 sys.exit(0 if check(os.environ["FLEET_VALUE"]) else 1)
 ' || rc=$?
-    [ "$rc" -ne 1 ]
+    case "$rc" in
+        0) return 0 ;;
+        1) return 1 ;;
+        *) fleet_valid_strict "$kind" "$value" ;;
+    esac
+}
+
+# The fallback: letters, digits, spaces and . _ - ( ) for a name (any
+# script's letters, as the fleet allows); https://host[:port][/path] in
+# plain characters for a URL. Nothing that awk or a shell would read.
+fleet_valid_strict() {
+    local re
+    case "$1" in
+        # Byte-wise, whatever the locale: ASCII letters and digits, and any
+        # byte of a non-ASCII (UTF-8) character, which is a letter of some
+        # script or is refused by the fleet itself; never a control or a sign.
+        name) local LC_ALL=C hi=$'\x80'-$'\xff'
+              re="^[A-Za-z0-9_$hi][A-Za-z0-9 ._()$hi-]{0,63}\$"
+              [[ "$2" =~ $re ]] && [ "${2% }" = "$2" ] ;;
+        *) local LC_ALL=C
+           re='^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'
+           [[ "$2" =~ $re ]] ;;
+    esac
+}
+
+# Why a lead URL cannot work for the other probes, or nothing (status 1).
+# A .local name: the fleet agent runs in a container, and containers do not
+# resolve multicast DNS. Loopback and "localhost": each probe would reach
+# itself. (fleet/protocol.py allows loopback, for a node on the lead's own
+# host; one Smoking Pi per host makes that useless here, so no override.)
+fleet_lead_url_problem() {
+    local host="${1#*://}"
+    host="${host%%/*}"
+    if [[ "$host" == \[* ]]; then host="${host#[}"; host="${host%%]*}"; else host="${host%%:*}"; fi
+    host="$(printf '%s' "$host" | tr 'A-Z' 'a-z')"; host="${host%.}"
+    case "$host" in
+        *.local) echo "a .local name does not reach a lead: the fleet agent runs in a container, which cannot resolve it; use the address (192.168.1.10) or a name your DNS answers." ;;
+        localhost|*.localhost|127.*|::1|0:0:0:0:0:0:0:1) echo "that is each probe itself, not this Pi; use an address the other probes reach." ;;
+        *) return 1 ;;
+    esac
 }
 
 # What a person types for the lead's address, as a lead URL: a URL as it
@@ -424,6 +465,11 @@ fleet_ask() {
         [ -n "$answer" ] || answer="$default"
         if [ -z "$answer" ]; then echo; return 0; fi
         [ "$kind" != url ] || answer="$(fleet_url_from "$answer")"
+        local why=""
+        if [ "$kind" = url ] && fleet_valid url "$answer" && why="$(fleet_lead_url_problem "$answer")"; then
+            echo "  Not $answer: $why" >&2
+            tries=$((tries + 1)); continue
+        fi
         if fleet_valid "$kind" "$answer"; then printf '%s\n' "$answer"; return 0; fi
         case "$kind" in
             url) echo "  Not an address other probes can use: a name or an IP address (not link-local fe80::), or https://HOST:PORT." >&2 ;;
@@ -450,6 +496,13 @@ fleet_ask_lead_url() {
     fleet_ask url "Address or name" "$here"
 }
 
+# What an empty name means: node-<first 8 of the id>, or that rule in
+# words before the id exists (it is created only when something is done).
+fleet_default_name() {
+    local id; id="$(env_get FLEET_NODE_ID)"
+    if [ -n "$id" ]; then echo "node-${id:0:8}"; else echo "node-<the first 8 characters of its id>"; fi
+}
+
 # This Pi's names in the fleet. SHOWN is what an empty answer means
 # (node-<first 8 of the id>, or before the id exists, that rule in words).
 fleet_ask_node_name() {
@@ -464,9 +517,10 @@ fleet_ask_site() {
 # and what never does", and "A node's own views, on the lead").
 fleet_join_shares() {
     cat >&2 <<EOF
-Joining a fleet shares with its lead (docs/fleet.md, "What leaves the node"):
+Joining a fleet shares with its lead (docs/fleet.md, "What joining shares"):
   - every measurement this Pi records from now on (latency, loss, DNS and HTTP
-    timings, Wi-Fi link, the gateway, traffic counters), exactly as stored;
+    timings, Wi-Fi link, the gateway (CPE), traffic counters, alerts' records),
+    exactly as stored;
   - once, its history from before it joined (the last 30 days unless the lead
     asks for another span);
   - what its Overview shows, in the lead's Grafana: its public address, its
@@ -535,13 +589,13 @@ fleet_join() {
             *) echo "unknown option $1" >&2; return 2 ;;
         esac
     done
-    fleet_ensure_node_id >&2 || return 1
     # On a terminal, what is missing is asked, and what joining shares is
     # shown and agreed to; --yes (or no terminal: a script) skips both.
+    # Before the node id is created: a "no" leaves the env file untouched.
     local name="" site=""
     if [ -t 0 ] && [ "$yes" = 0 ]; then
         if [ -z "$(env_get FLEET_NODE_NAME)" ]; then
-            name="$(fleet_ask_node_name "node-$(env_get FLEET_NODE_ID | cut -c1-8)")" || return 1
+            name="$(fleet_ask_node_name "$(fleet_default_name)")" || return 1
         fi
         if [ -z "$(env_get FLEET_SITE_NAME)" ]; then
             site="$(fleet_ask_site)" || return 1
@@ -551,6 +605,7 @@ fleet_join() {
             return 1
         fi
     fi
+    fleet_ensure_node_id >&2 || return 1
     if [ -t 0 ]; then
         printf 'Paste the join string (from %s fleet token on the lead; it is not shown): ' "$(cli_name)" >&2
         IFS= read -rs js || true
@@ -566,8 +621,8 @@ fleet_join() {
     esac
     echo "Joining: the lead's root is checked against the join string, then this node enrolls (its key is made here and never leaves it)."
     # The names go with the enrollment, which reads them from the env file.
-    [ -z "$name" ] || env_set FLEET_NODE_NAME "$name"
-    [ -z "$site" ] || env_set FLEET_SITE_NAME "$site"
+    [ -z "$name" ] || env_set FLEET_NODE_NAME "$name" || return 1
+    [ -z "$site" ] || env_set FLEET_SITE_NAME "$site" || return 1
     out="$(printf '%s\n' "$js" | fleet_run join)" || rc=$?
     js=""
     if [ "$rc" -ne 0 ]; then
@@ -591,12 +646,18 @@ if d.get("store_received"):
     print("The lead named a store: the agent sets up the replication to it once it starts.")
 ')"
     echo "$summary"
-    env_set FLEET_LEAD_URLS "$urls"
+    # Enrolled from here on: a step that fails now is said, with the command
+    # that finishes it, and returns 3 ("joined, not running"), never 0.
+    if ! env_set FLEET_LEAD_URLS "$urls"; then
+        echo "Joined, but FLEET_LEAD_URLS could not be written: $(cli_name) config set FLEET_LEAD_URLS $urls, then $(cli_name) enable fleet" >&2
+        return 3
+    fi
     echo "FLEET_LEAD_URLS=$urls"
     if profile_on fleet; then
-        config_apply FLEET_LEAD_URLS
-    else
-        cmd_services enable fleet
+        config_apply FLEET_LEAD_URLS || { echo "Joined, but the fleet agent was not restarted: $(cli_name) up" >&2; return 3; }
+    elif ! cmd_services enable fleet; then
+        echo "Joined, but the fleet agent did not start (see above): $(cli_name) up" >&2
+        return 3
     fi
     echo "The node keeps measuring as before; '$(cli_name) fleet status' shows its heartbeats."
 }
@@ -742,25 +803,37 @@ fleet_init() {
     case "$urls" in
         *"'"*|*" "*) echo "A lead URL holds no spaces or quotes." >&2; return 2 ;;
     esac
-    fleet_ensure_node_id >&2 || return 1
+    local u why us=()
+    IFS=, read -ra us <<< "$urls"
+    for u in "${us[@]}"; do
+        if why="$(fleet_lead_url_problem "$u")"; then echo "Warning: $u: $why" >&2; fi
+    done
     # This Pi measures too (FLEET_LEAD_MODE=node): its names, as the lead
     # shows it, asked on a terminal when not set yet.
     local node_name="" site=""
     if [ "$ask" = 1 ]; then
         if [ -z "$(env_get FLEET_NODE_NAME)" ]; then
-            node_name="$(fleet_ask_node_name "node-$(env_get FLEET_NODE_ID | cut -c1-8)")" || return 1
+            node_name="$(fleet_ask_node_name "$(fleet_default_name)")" || return 1
         fi
         if [ -z "$(env_get FLEET_SITE_NAME)" ]; then
             site="$(fleet_ask_site)" || return 1
         fi
     fi
+    fleet_ensure_node_id >&2 || return 1
     local made
     # The URLs go to the one-off command directly: a running lead still has
     # the old list in its environment until it is recreated below.
     made="$(fleet_admin -e "FLEET_LEAD_URLS=$urls" init --name "${name:-fleet}")" || return 1
-    env_set FLEET_LEAD_URLS "$urls"
-    [ -z "$node_name" ] || env_set FLEET_NODE_NAME "$node_name"
-    [ -z "$site" ] || env_set FLEET_SITE_NAME "$site"
+    # The fleet exists from here on: a step that fails now is said, with the
+    # command that finishes it, and returns 3 ("created, not serving").
+    local finish="$(cli_name) config set FLEET_LEAD_URLS $urls, then $(cli_name) enable fleet-lead"
+    if ! env_set FLEET_LEAD_URLS "$urls"; then
+        echo "The fleet was created, but FLEET_LEAD_URLS could not be written: $finish" >&2
+        return 3
+    fi
+    { [ -z "$node_name" ] || env_set FLEET_NODE_NAME "$node_name"; } \
+        && { [ -z "$site" ] || env_set FLEET_SITE_NAME "$site"; } \
+        || echo "The fleet was created, but this Pi's name or site could not be written: $(cli_name) config set FLEET_NODE_NAME ..." >&2
     FLEET_MADE="$made" FLEET_URLS="$urls" python3 - <<'PY'
 import json, os
 made = json.loads(os.environ["FLEET_MADE"])
@@ -769,9 +842,13 @@ print(f"  lead URLs:   {os.environ['FLEET_URLS'].replace(',', ', ')}")
 print(f"  root SHA-256: {made['root_sha256']} (every join string carries it)")
 PY
     if profile_on fleet-lead; then
-        compose up -d --no-deps --force-recreate fleet-lead
-    else
-        cmd_services enable fleet-lead
+        if ! compose up -d --no-deps --force-recreate fleet-lead; then
+            echo "The fleet was created, but the lead did not restart (see above): $(cli_name) up" >&2
+            return 3
+        fi
+    elif ! cmd_services enable fleet-lead; then
+        echo "The fleet was created, but the lead did not start (see above): $(cli_name) up" >&2
+        return 3
     fi
     echo "Next:"
     fleet_lead_next

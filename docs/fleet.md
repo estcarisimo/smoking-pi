@@ -81,10 +81,30 @@ own, as a standalone Pi: nothing of the fleet is turned on. To join later (with 
 join string from the lead if this one was used or has expired): smoking-pi fleet join
 ```
 
-The names you gave are kept, so `smoking-pi fleet join` does not ask them
-again: it shows what joining shares, asks you to agree, and asks for a new
-join string. A lead that could not be created ends the same way, with
-`smoking-pi fleet init --url …` to try again.
+Exactly a standalone's, that is: the env file is put back as it was before
+the fleet step (the names you gave included), and the profiles with it, so
+`smoking-pi fleet join` later asks everything again. An interruption
+(Ctrl-C at the join string's prompt, or at any of the Fleet questions) ends
+the same way. Two cases leave something behind, and the install names the
+command for each:
+
+| What happened | What the install says to run |
+| --- | --- |
+| The enrollment went through before the join stopped (an interruption at the wrong moment, or an answer the command did not expect) | `smoking-pi fleet leave --force`, then `smoking-pi fleet join` with a new string. The node id is kept: the enrollment is under it |
+| Joined, but the fleet agent did not start (Docker refused) | `smoking-pi up`. Nothing is put back: the node is in the fleet |
+
+A lead that could not be created ends the same way, with
+`smoking-pi fleet init --url …` to try again. If the fleet was created in
+the lead's volume but the step did not finish, `fleet init` would answer
+"already initialized"; the install says instead to run
+`smoking-pi config set FLEET_LEAD_URLS …` then `smoking-pi enable fleet-lead`,
+which serve the fleet that exists. A lead created whose service did not
+start: `smoking-pi up`.
+
+`smoking-pi fleet init` and `smoking-pi fleet join` run by hand exit with
+status 3 in the "created or joined, but its service did not start" cases,
+with the same advice, so a script can tell them from a failure (1) and a
+refusal (2).
 
 #### An install that asks nothing
 
@@ -95,8 +115,8 @@ same answers as flags:
 | --- | --- |
 | `--fleet-init --fleet-url URL` | Create a fleet, this Pi as its lead. `URL` as in `fleet init --url`; a bare address or name (`192.168.1.10`, `lead.example`) means `https://` on port `FLEET_LEAD_PORT` (8443). Repeat `--fleet-url` for each address. |
 | `--fleet-name NAME` | With `--fleet-init`: the fleet's own name (`fleet` unless given). |
-| `--fleet-join` | Join a fleet; the join string is read from stdin. |
-| `--fleet-join-file FILE` | Join a fleet; the join string is the first line of `FILE`, which must belong to you (or root) and be readable by nobody else (`chmod 600 FILE`). |
+| `--fleet-join` | Join a fleet; the join string is read from stdin. Piped in, it needs `--yes`: the guided screens need the terminal the pipe took. |
+| `--fleet-join-file FILE` | Join a fleet; the join string is the first line of `FILE`: a file (not a link) that belongs to you (under `sudo`, to the user who ran it) or to root, readable by nobody else (`chmod 600 FILE`), in a directory others cannot write to (your home, not a shared one; `/tmp` is accepted, it has the sticky bit). |
 | `--fleet-node-name NAME`, `--fleet-site SITE` | With either: this Pi's name and site (`FLEET_NODE_NAME`, `FLEET_SITE_NAME`). |
 
 ```bash
@@ -121,7 +141,9 @@ Refused before anything is changed (exit 2), with the reason: `--fleet-init`
 and `--fleet-join` together; `--fleet-url` or `--fleet-name` without
 `--fleet-init`; `--fleet-node-name` or `--fleet-site` alone; `--fleet-init`
 without `--fleet-url` when nothing can be asked; an address or a name the
-fleet would refuse; a fleet flag on Basic or Standard; `--fleet-join` with
+fleet would refuse; a `.local` name, `localhost` or a loopback address as
+the lead's address ([Reaching the lead](#reaching-the-lead));
+`--fleet-join` piped in without `--yes`; a fleet flag on Basic or Standard; `--fleet-join` with
 no join string on stdin, or one that is not a join string; a
 `--fleet-join-file` that others can read or that belongs to someone else.
 A join or a lead that fails once the containers run is not refused: the
@@ -249,7 +271,10 @@ it for you.
       lead's address on the VPN. Nothing is exposed to the Internet.
 - **Not a `.local` name.** The fleet agent runs in a container, and
   containers do not resolve multicast DNS names, so a node would not find
-  `smoking-pi.local`. Use an address, or a name your DNS answers.
+  `smoking-pi.local`. Use an address, or a name your DNS answers. The
+  install refuses a `.local` name, `localhost` and a loopback address for
+  the lead (on a terminal it says why and asks again); `fleet init --url`
+  warns.
 
 To check from a node before joining, the name must resolve and the lead
 must answer (`/fleet/root` is public: it is the certificate the join string
@@ -374,25 +399,32 @@ and the shell keeps them in its history.
 
 #### What joining shares
 
-Shown before you agree, at install and by `fleet join`:
+Shown before you agree, at install and by `fleet join`, word for word (a
+test keeps this copy and the command's the same):
 
-- **every measurement this Pi records from the moment it joins** (latency,
-  loss, DNS and HTTP timings, Wi-Fi link, the gateway, traffic counters),
-  exactly as stored ([What leaves the node](#what-leaves-the-node-and-what-never-does));
-- **once, its history from before it joined**: the last 30 days, unless the
-  lead asks for another span (`FLEET_STORE_SEED_DAYS` on the lead);
-- **what its Overview shows, in the lead's Grafana**: its public address,
-  its network (ISP) and approximate location, its uplink and Wi-Fi network.
-  Whoever can open the lead's Grafana sees them
-  ([A node's own views, on the lead](#a-nodes-own-views-on-the-lead));
-- **a heartbeat** every minute or so: its name, site, version, services, and
-  how its copy to the lead is going ([What a node reports](#what-a-node-reports)).
-
+```text
+Joining a fleet shares with its lead (docs/fleet.md, "What joining shares"):
+  - every measurement this Pi records from now on (latency, loss, DNS and HTTP
+    timings, Wi-Fi link, the gateway (CPE), traffic counters, alerts' records),
+    exactly as stored;
+  - once, its history from before it joined (the last 30 days unless the lead
+    asks for another span);
+  - what its Overview shows, in the lead's Grafana: its public address, its
+    network (ISP) and approximate location, its uplink and Wi-Fi network.
+    Whoever can open the lead's Grafana sees them;
+  - a heartbeat every minute or so: its name, site, version, services, and how
+    its copy to the lead is going.
 Never its passwords, the env file, its private key, its Grafana, PostgreSQL
 (targets, settings, alert rules), logs, or the DNS observer's queries.
-Deleting data on the Pi does not delete the lead's copy. The Pi keeps
-measuring on its own whatever the lead does, and `smoking-pi fleet leave`
-ends the sharing.
+Deleting data here does not delete the lead's copy. This Pi keeps measuring on
+its own whatever the lead does; 'smoking-pi fleet leave' ends it.
+```
+
+Where each item is described: [What leaves the node](#what-leaves-the-node-and-what-never-does)
+(the measurements, and the history copy, whose span is `FLEET_STORE_SEED_DAYS`
+on the lead), [A node's own views, on the lead](#a-nodes-own-views-on-the-lead)
+(what the lead's Grafana shows about the node) and
+[What a node reports](#what-a-node-reports) (the heartbeat).
 
 #### What happens
 

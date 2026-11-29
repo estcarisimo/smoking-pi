@@ -296,17 +296,26 @@ version gets a matching GitHub release and git tag.
   history, and the public address, network and location its Overview shows
   there) and asks to agree; once the stack runs it asks for the join string,
   hidden, and passes it on stdin to `fleet join`. A join or a lead that
-  fails leaves a working standalone install that says so and names the
-  command to try again; the fleet agent is never left on without an
-  enrollment. Unattended: `--fleet-init --fleet-url URL [--fleet-name N]`,
+  fails, or is interrupted (Ctrl-C at any Fleet prompt), leaves a working
+  standalone install, its env file put back exactly as before the fleet
+  step, and the boot service enabled as usual; it says so and names the
+  command to try again, or the one that clears or finishes what a volume
+  kept (`fleet leave --force`; `config set FLEET_LEAD_URLS` then `enable
+  fleet-lead`). On an installed Pi, install refuses before any Fleet
+  question or join string is read. The lead's address is never a `.local`
+  name (the agent's container cannot resolve it), `localhost` or loopback. Unattended: `--fleet-init --fleet-url URL [--fleet-name N]`,
   `--fleet-join` (the string on stdin) or `--fleet-join-file FILE` (yours,
   `chmod 600`), with `--fleet-node-name` and `--fleet-site`; contradictory or
   invalid combinations are refused before anything changes, and the join
   string is never an argument or a setting. After install, `fleet init` and
   `fleet join` ask the same questions on a terminal when something is
   missing (the same code: the installer calls them), and `fleet join` shows
-  the same list to agree to; `--yes` skips both, and their behavior in a
-  script is unchanged. Basic and Standard never see the question. Not
+  the same list to agree to (asked before the node id is created, so a
+  "no" changes nothing); `--yes` skips both. In a script they behave as
+  before, except that a fleet created or joined whose service then does
+  not start now exits 3 with the command to run (`smoking-pi up`), where it
+  printed success; `enable` and `config set` of the profiles return the
+  failure of `compose up` instead of carrying on. Basic and Standard never see the question. Not
   built, and said so in docs/fleet.md: a lead that does not measure, and
   setting up remote access to the lead (explained, not automated).
 

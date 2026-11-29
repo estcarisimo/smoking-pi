@@ -24,7 +24,7 @@ setup() {
     cp "$REPO/editions/pro/docker-compose.yml" "$REPO/editions/pro/docker-compose.clickhouse.yml" \
        "$REPO/editions/pro/docker-compose.fleet-lead.yml" \
        "$REPO/editions/pro/docker-compose.packaged.yml" "$STUB_HOME/editions/pro/"
-    printf '#!/bin/sh\necho SETUP "$@" >> "%s"\necho SETUP_INSTALL=$SMOKING_PI_INSTALL >> "%s"\nprintf "COMPOSE_PROFILES=%%s\\n" "${2:-influxdb}" > "$SMOKING_PI_ENV_FILE"\n' "$DOCKER_LOG" "$DOCKER_LOG" > "$STUB_HOME/editions/pro/setup.sh"
+    printf '#!/bin/sh\necho SETUP "$@" >> "%s"\necho SETUP_INSTALL=$SMOKING_PI_INSTALL >> "%s"\nenv >> "%s.env"\nprintf "COMPOSE_PROFILES=%%s\\n" "${2:-influxdb}" > "$SMOKING_PI_ENV_FILE"\n' "$DOCKER_LOG" "$DOCKER_LOG" "$DOCKER_LOG" > "$STUB_HOME/editions/pro/setup.sh"
     mkdir -p "$STUB_HOME/shared/scripts"
     printf '#!/bin/sh\necho PASSWORDS "$@" >> "%s"\necho PASSWORDS_CWD "$(pwd)" >> "%s"\n' "$DOCKER_LOG" "$DOCKER_LOG" > "$STUB_HOME/shared/scripts/show-passwords.sh"
     cp "$STUB_HOME/editions/pro/setup.sh" "$STUB_HOME/editions/basic/"
@@ -40,6 +40,8 @@ setup() {
     cat > "$BATS_TEST_TMPDIR/bin/docker" <<'STUB'
 #!/bin/sh
 echo "docker $*" >> "$DOCKER_LOG"
+# Every call's environment too: a secret must reach no command's argv or env.
+env >> "$DOCKER_LOG.env"
 case "$*" in
     # `compose up` fails its first STUB_UP_FAILS times (unset = never).
     *" up -d"*)
@@ -79,6 +81,10 @@ case "$*" in
     # status STUB_FLEET_RC (unset = 0).
     *"run --rm --no-deps -T fleet-agent python -m fleet."*)
         cat >> "$DOCKER_LOG.fleet-stdin"
+        # Ctrl-C as a terminal sends it: to the whole foreground group.
+        if [ -n "${STUB_FLEET_INT:-}" ]; then
+            kill -INT -- "-$(ps -o pgid= -p $$ | tr -d ' ')"; sleep 1
+        fi
         printf '%s\n' "${STUB_FLEET_RESULT:-}"
         exit "${STUB_FLEET_RC:-0}" ;;
     # The fleet lead: its status (STUB_FLEET_LEAD; unset = not running),
@@ -5164,7 +5170,7 @@ assert d["fleet_id"] == "0b1e2f3a-0000-4000-8000-000000000001", d
     # It reached the container on stdin, and nowhere else.
     grep -qx 'spfleet1_SECRETTOKENxyz' "$DOCKER_LOG.fleet-stdin"
     compose_calls | grep -q 'run --rm --no-deps -T fleet-agent python -m fleet.join'
-    if grep -q SECRETTOKEN "$DOCKER_LOG" "$SMOKING_PI_ENV_FILE"; then false; fi
+    if grep -q SECRETTOKEN "$DOCKER_LOG" "$DOCKER_LOG.env" "$SMOKING_PI_ENV_FILE"; then false; fi
     [[ "$output" != *SECRETTOKEN* ]]
     grep -qx 'FLEET_LEAD_URLS=https://a.example:8443,https://b.example' "$SMOKING_PI_ENV_FILE"
     grep -qx 'COMPOSE_PROFILES=influxdb,mcp,fleet' "$SMOKING_PI_ENV_FILE"
@@ -5675,7 +5681,7 @@ FLEET_JOINED='{"joined": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001
     # The string reached the enrollment on its stdin, and no command line,
     # log or setting.
     grep -qx 'spfleet1_SECRETTOKENxyz' "$DOCKER_LOG.fleet-stdin"
-    if grep -q SECRETTOKEN "$DOCKER_LOG" "$SMOKING_PI_ENV_FILE"; then false; fi
+    if grep -q SECRETTOKEN "$DOCKER_LOG" "$DOCKER_LOG.env" "$SMOKING_PI_ENV_FILE"; then false; fi
     grep -qx 'FLEET_NODE_NAME=Cabin' "$SMOKING_PI_ENV_FILE"
     grep -qx 'FLEET_SITE_NAME=Lake' "$SMOKING_PI_ENV_FILE"
     grep -qx 'FLEET_LEAD_URLS=https://lead.example:8443' "$SMOKING_PI_ENV_FILE"
@@ -5711,7 +5717,7 @@ FLEET_JOINED='{"joined": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001
     grep -qx 'spfleet1_SECRETTOKENxyz' "$DOCKER_LOG.fleet-stdin"
     compose_calls | grep -q 'run --rm --no-deps -T fleet-agent python -m fleet.join'
     # $DOCKER_LOG holds every docker and setup.sh command line.
-    if grep -q SECRETTOKEN "$DOCKER_LOG" "$SMOKING_PI_ENV_FILE"; then false; fi
+    if grep -q SECRETTOKEN "$DOCKER_LOG" "$DOCKER_LOG.env" "$SMOKING_PI_ENV_FILE"; then false; fi
     [[ "$output" != *SECRETTOKEN* ]]
     grep -qx 'FLEET_NODE_NAME=Cabin' "$SMOKING_PI_ENV_FILE"
     grep -qx 'COMPOSE_PROFILES=influxdb,fleet' "$SMOKING_PI_ENV_FILE"
@@ -5730,7 +5736,7 @@ FLEET_JOINED='{"joined": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001
     [[ "$output" == *"Still to do:"*"fleet: not joined, this Pi runs on its own. Try again: smoking-pi fleet join"* ]]
     grep -qx 'COMPOSE_PROFILES=influxdb' "$SMOKING_PI_ENV_FILE"
     if grep -q '^FLEET_LEAD_URLS=.' "$SMOKING_PI_ENV_FILE"; then false; fi
-    if grep -q SECRETTOKEN "$DOCKER_LOG" "$SMOKING_PI_ENV_FILE"; then false; fi
+    if grep -q SECRETTOKEN "$DOCKER_LOG" "$DOCKER_LOG.env" "$SMOKING_PI_ENV_FILE"; then false; fi
     [[ "$output" != *SECRETTOKEN* ]]
 }
 
@@ -5747,7 +5753,7 @@ FLEET_JOINED='{"joined": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001
     STUB_FLEET_RESULT="$FLEET_JOINED" run "$CLI" install --yes --database influxdb --fleet-join-file "$BATS_TEST_TMPDIR/join" < /dev/null
     [ "$status" -eq 0 ]
     grep -qx 'spfleet1_SECRETTOKENxyz' "$DOCKER_LOG.fleet-stdin"
-    if grep -q SECRETTOKEN "$DOCKER_LOG" "$SMOKING_PI_ENV_FILE"; then false; fi
+    if grep -q SECRETTOKEN "$DOCKER_LOG" "$DOCKER_LOG.env" "$SMOKING_PI_ENV_FILE"; then false; fi
 }
 
 @test "install refuses contradictory or wrong fleet flags before changing anything" {
@@ -5803,4 +5809,185 @@ FLEET_JOINED='{"joined": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001
     [[ "$output" != *"name in the fleet"* ]]
     [[ "$output" == *"Joined fleet"* ]]
     grep -qx 'spfleet1_SECRETTOKENxyz' "$DOCKER_LOG.fleet-stdin"
+}
+
+# --- fleet at install: interruptions, failures and re-runs (review of #480) ----
+
+@test "install --fleet-join interrupted (Ctrl-C) at the join: the install finishes, a standalone's env file" {
+    command -v setsid >/dev/null || skip "no setsid"
+    rm -f "$SMOKING_PI_ENV_FILE"
+    # Its own process group, as a terminal's foreground job: the stub sends
+    # SIGINT to the whole group, as Ctrl-C does.
+    STUB_FLEET_INT=1 run setsid bash -c "printf 'spfleet1_SECRETTOKENxyz\n' | '$CLI' install --yes --database influxdb --fleet-join --fleet-node-name Cabin --fleet-site Lake"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Interrupted."* ]]
+    [[ "$output" == *"The join did not complete"* ]]
+    [[ "$output" == *"Installed: the pro edition"* ]]
+    [[ "$output" == *"Still to do:"*"fleet: not joined, this Pi runs on its own. Try again: smoking-pi fleet join"* ]]
+    # Exactly what setup.sh wrote: no names, no node id, no profile.
+    [ "$(cat "$SMOKING_PI_ENV_FILE")" = "COMPOSE_PROFILES=influxdb" ]
+    if ls -a "$(dirname "$SMOKING_PI_ENV_FILE")" | grep -q '^\.env\.fleet\.'; then false; fi
+    if grep -q SECRETTOKEN "$DOCKER_LOG" "$DOCKER_LOG.env" "$SMOKING_PI_ENV_FILE"; then false; fi
+}
+
+@test "install, a failed join with names given leaves exactly a standalone's env file" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_RESULT='{"joined": false, "code": "token_invalid"}' STUB_FLEET_RC=1
+    run bash -c "printf 'spfleet1_SECRETTOKENxyz\n' | '$CLI' install --yes --database influxdb --fleet-join --fleet-node-name Cabin --fleet-site Lake"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$SMOKING_PI_ENV_FILE")" = "COMPOSE_PROFILES=influxdb" ]
+    [[ "$output" == *"nothing of the fleet is turned on or kept"* ]]
+}
+
+@test "install, a join that enrolled before it failed: the id stays, and leave --force is named" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    # Enrolled, then an answer the command cannot read; the probe finds the enrollment.
+    export STUB_FLEET_RESULT='{"joined": true}'
+    sed -i 's|^case "\$\*" in|case "$*" in\n    *"python -c from fleet.layout"*) echo enrolled; exit 0 ;;|' "$BATS_TEST_TMPDIR/bin/docker"
+    run bash -c "printf 'spfleet1_SECRETTOKENxyz\n' | '$CLI' install --yes --database influxdb --fleet-join --fleet-node-name Cabin"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Still to do:"*"fleet: not joined, an enrollment is left. Clear it: smoking-pi fleet leave --force, then smoking-pi fleet join"* ]]
+    grep -q '^FLEET_NODE_ID=.' "$SMOKING_PI_ENV_FILE"
+    if grep -q '^FLEET_NODE_NAME=' "$SMOKING_PI_ENV_FILE"; then false; fi
+    grep -qx 'COMPOSE_PROFILES=influxdb' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "fleet init and fleet join that cannot start their service exit 3 and name the command; install says so" {
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    STUB_UP_FAILS=1 STUB_FLEET_ADMIN_OUT="$FLEET_MADE" run "$CLI" fleet init --url https://lead.example:8443
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"The fleet was created, but the lead did not start (see above): smoking-pi up"* ]]
+    [[ "$output" != *"Next:"* ]]
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    rm -f "$DOCKER_LOG.up"
+    export STUB_FLEET_RESULT="$FLEET_JOINED"
+    run bash -c "printf 'spfleet1_abc\n' | STUB_UP_FAILS=1 '$CLI' fleet join"
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"Joined, but the fleet agent did not start (see above): smoking-pi up"* ]]
+    [[ "$output" != *"keeps measuring as before"* ]]
+    # From the installer: the fleet is there, only its service is not.
+    rm -f "$SMOKING_PI_ENV_FILE" "$DOCKER_LOG.up"
+    STUB_UP_FAILS=1 STUB_FLEET_ADMIN_OUT="$FLEET_MADE" run "$CLI" install --yes --database influxdb --fleet-init --fleet-url https://lead.example:8443
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Still to do:"*"fleet: created, but its service did not start: smoking-pi up"* ]]
+    [[ "$output" != *"fleet token --name NAME for each probe"* ]]
+}
+
+@test "install, a lead refused before it exists: a standalone's env file, and fleet init to try again" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_ERR='refused\n'
+    run "$CLI" install --yes --database influxdb --fleet-init --fleet-url https://lead.example:8443 --fleet-node-name "Lead Pi"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$SMOKING_PI_ENV_FILE")" = "COMPOSE_PROFILES=influxdb" ]
+    [[ "$output" == *"Try again: smoking-pi fleet init --url https://lead.example:8443"* ]]
+}
+
+@test "install on an installed Pi asks no fleet question and reads no join string" {
+    stub_whiptail
+    STUB_FLEET=join run "$CLI" install
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"already installed"* ]]
+    if grep -q 'part of a fleet' "$DOCKER_LOG"; then false; fi
+    [[ "$output" != *"shares"* ]]
+    # stdin left as it was: what follows the command still reads it all.
+    run bash -c "printf 'spfleet1_SECRETTOKENxyz\nnext\n' | { '$CLI' install --yes --fleet-join; echo rc=\$?; cat; }"
+    [[ "$output" == *"rc=1"*"spfleet1_SECRETTOKENxyz"*"next"* ]]
+    printf 'spfleet1_SECRETTOKENxyz\n' > "$BATS_TEST_TMPDIR/join"; chmod 600 "$BATS_TEST_TMPDIR/join"
+    run "$CLI" install --yes --fleet-join-file "$BATS_TEST_TMPDIR/join"
+    [ "$status" -eq 1 ]
+    if grep -q 'fleet\.' "$DOCKER_LOG"; then false; fi
+}
+
+@test "install --fleet-join piped without --yes is refused before anything is read" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    stub_whiptail
+    run bash -c "printf 'spfleet1_SECRETTOKENxyz\n' | '$CLI' install --fleet-join"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"add --yes"* ]]
+    if grep -q -e whiptail -e SETUP "$DOCKER_LOG"; then false; fi
+}
+
+@test "install --fleet-join-file: the sudo caller's own file, never a link, another's, or one in an open directory" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_RESULT="$FLEET_JOINED"
+    me="$(id -u)"
+    printf '#!/bin/sh\nif [ "$1" = -u ] && [ -n "${STUB_ID_U:-}" ]; then echo "$STUB_ID_U"; else exec /usr/bin/id "$@"; fi\n' > "$BATS_TEST_TMPDIR/bin/id"
+    chmod +x "$BATS_TEST_TMPDIR/bin/id"
+    mkdir -p "$BATS_TEST_TMPDIR/mine"; chmod 700 "$BATS_TEST_TMPDIR/mine"
+    printf 'spfleet1_SECRETTOKENxyz\n' > "$BATS_TEST_TMPDIR/mine/join"; chmod 600 "$BATS_TEST_TMPDIR/mine/join"
+    # Under sudo: running as root (id -u 0), the file is the caller's (SUDO_UID).
+    STUB_ID_U=0 SUDO_UID="$me" run "$CLI" install --yes --database influxdb --fleet-join-file "$BATS_TEST_TMPDIR/mine/join" < /dev/null
+    [ "$status" -eq 0 ]
+    grep -qx 'spfleet1_SECRETTOKENxyz' "$DOCKER_LOG.fleet-stdin"
+    # Someone else's.
+    rm -f "$SMOKING_PI_ENV_FILE"; : > "$DOCKER_LOG"
+    STUB_ID_U=12345 run "$CLI" install --yes --database influxdb --fleet-join-file "$BATS_TEST_TMPDIR/mine/join" < /dev/null
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"belongs to another user"* ]]
+    # A link.
+    ln -s "$BATS_TEST_TMPDIR/mine/join" "$BATS_TEST_TMPDIR/mine/link"
+    run "$CLI" install --yes --database influxdb --fleet-join-file "$BATS_TEST_TMPDIR/mine/link" < /dev/null
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"symbolic link"* ]]
+    # A directory anyone can write to, without the sticky bit.
+    mkdir -p "$BATS_TEST_TMPDIR/open"; chmod 777 "$BATS_TEST_TMPDIR/open"
+    cp -p "$BATS_TEST_TMPDIR/mine/join" "$BATS_TEST_TMPDIR/open/join"
+    run "$CLI" install --yes --database influxdb --fleet-join-file "$BATS_TEST_TMPDIR/open/join" < /dev/null
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"can be written by anyone"* ]]
+    if grep -q SETUP "$DOCKER_LOG"; then false; fi
+}
+
+@test "the lead's address: never .local, localhost or loopback; asked again on a terminal" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    for url in smoking-pi.local https://Smoking-Pi.LOCAL:8443 localhost 127.0.0.1 '[::1]'; do
+        run "$CLI" install --yes --database influxdb --fleet-init --fleet-url "$url" < /dev/null
+        [ "$status" -eq 2 ] || { echo "accepted: $url"; false; }
+    done
+    [[ "$output" == *"each probe itself"* ]]
+    run "$CLI" install --yes --database influxdb --fleet-init --fleet-url smoking-pi.local < /dev/null
+    [[ "$output" == *"cannot resolve it"* ]]
+    if grep -q SETUP "$DOCKER_LOG"; then false; fi
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_NODE_NAME=x\nFLEET_SITE_NAME=y\n' > "$SMOKING_PI_ENV_FILE"
+    STUB_FLEET_ADMIN_OUT="$FLEET_MADE" run on_a_tty "$CLI fleet init" 'smoking-pi.local\n192.0.2.20\n'
+    [[ "$output" == *"Not https://smoking-pi.local:8443: a .local name does not reach a lead"* ]]
+    compose_calls | grep -q 'FLEET_LEAD_URLS=https://192.0.2.20:8443 fleet-lead'
+    # By hand with --url, as before (exit status unchanged), with a warning.
+    STUB_FLEET_ADMIN_OUT="$FLEET_MADE" run "$CLI" fleet init --url https://smoking-pi.local:8443
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Warning: https://smoking-pi.local:8443: a .local name"* ]]
+}
+
+@test "fleet names without the fleet module: a strict check, never a sign awk or a shell reads" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    for name in 'a$b' 'a\b' "$(printf 'a\nb')" 'a`b`' 'a;b' ' a'; do
+        run "$CLI" install --yes --database influxdb --fleet-init --fleet-url 192.0.2.10 --fleet-node-name "$name" < /dev/null
+        [ "$status" -eq 2 ] || { echo "accepted: $name"; false; }
+    done
+    run "$CLI" install --yes --database influxdb --fleet-init --fleet-url 'https://lead.example:8443/a$b' < /dev/null
+    [ "$status" -eq 2 ]
+    STUB_FLEET_ADMIN_OUT="$FLEET_MADE" run "$CLI" install --yes --database influxdb --fleet-init --fleet-url 192.0.2.10 --fleet-node-name "Lead Pi (2)" --fleet-site "Café" < /dev/null
+    [ "$status" -eq 0 ]
+}
+
+@test "fleet join declined on a node with no id yet: the env file is untouched, no id created" {
+    printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
+    run on_a_tty "$CLI fleet join" '\n\nn\n'
+    [[ "$output" == *"This Pi's name in the fleet [node-<the first 8 characters of its id>]"* ]]
+    [[ "$output" == *"Not joined. Nothing was changed."* ]]
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
+}
+
+@test "what joining shares: the command's list and docs/fleet.md's are the same, word for word" {
+    printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
+    run on_a_tty "$CLI fleet join" '\n\nn\n'
+    shown="$output"
+    # The docs' copy: the text block under "#### What joining shares".
+    docs="$(awk '/^#### What joining shares/ { on = 1 } on && /^```text/ { body = 1; next } body && /^```/ { exit } body' "$REPO/docs/fleet.md")"
+    [ "$(printf '%s\n' "$docs" | wc -l)" -gt 10 ]
+    while IFS= read -r line; do
+        [[ "$shown" == *"$line"* ]] || { echo "not shown: $line"; false; }
+    done <<< "$docs"
+    [[ "$shown" == *"alerts' records"* ]]
 }
