@@ -875,7 +875,8 @@ class Agent:
                 "queue_full_last_at": (iso(self.plane.full_last_at)
                                        if self.plane.full_last_at else None)}
         out["forwarder"] = self.forwarder.stats.as_dict()
-        for k in ("last_at", "last_refused_at", "upstream_refused_at", "rejected_last_at"):
+        for k in ("last_at", "last_refused_at", "upstream_refused_at", "rejected_last_at",
+                  "last_local_at"):
             if out["forwarder"][k] is not None:
                 out["forwarder"][k] = iso(out["forwarder"][k])
         out["seed"] = self.seeder.facts() if self.seeder is not None else None

@@ -421,7 +421,7 @@ def test_a_lead_refusing_the_writes_keeps_them_queued_and_heartbeats_at_once(pat
     h["Content-Length"] = "3"
     reply = a.forwarder.handle("POST", "/api/v2/write", h, io.BytesIO(b"x 1").read)
     # Not the 403: InfluxDB would retry it several times a second, forever.
-    assert reply.status == 503 and b"revoked" in reply.body
+    assert reply.status == 429 and b"revoked" in reply.body
     assert isinstance(a._route, Nowhere) and a.refused == "revoked"
     # The very next turn asks the lead, which says revoked: replication gone.
     lead.answer("POST", LEAD + "/fleet/heartbeat", 403,
@@ -441,7 +441,7 @@ def test_other_lead_refusals_pass_through_as_they_came():
     h = Message()
     h["Content-Length"] = "1"
     reply = fw.handle("POST", "/api/v2/write", h, io.BytesIO(b"x").read)
-    assert reply.status == 503 and ("Retry-After", "30") in reply.headers
+    assert reply.status == 429 and ("Retry-After", "30") in reply.headers
 
 
 def test_refused_but_heartbeat_fine_resumes_writes(paths):
@@ -466,7 +466,7 @@ def test_a_write_the_lead_will_never_take_stays_queued_without_stopping(code, st
     h = Message()
     h["Content-Length"] = "1"
     reply = fw.handle("POST", "/api/v2/write", h, io.BytesIO(b"x").read)
-    assert reply.status == 503 and code.encode() in reply.body
+    assert reply.status == 429 and code.encode() in reply.body
 
 
 def test_an_existing_replication_without_drop_is_updated_in_place(paths):
@@ -511,7 +511,7 @@ def test_a_token_the_leads_influxdb_refuses_gets_replaced_and_writes_resume(path
     rep_id = db.the_replication()["id"]
     h = Message()
     h["Content-Length"] = "1"
-    assert a.forwarder.handle("POST", "/api/v2/write", h, io.BytesIO(b"x").read).status == 503
+    assert a.forwarder.handle("POST", "/api/v2/write", h, io.BytesIO(b"x").read).status == 429
     a.clock.advance(61)
     a.step()
     # No store reported: the lead (#476) answers with a fresh token.

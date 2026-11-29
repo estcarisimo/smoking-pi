@@ -7,63 +7,76 @@ file, an ``SSL_CERT_FILE``, a restart), its remote points at this small
 listener inside the ``fleet-agent`` container, on the compose network
 (``http://fleet-agent:8186``; nothing publishes the port). Each write the
 replication sends is passed to the lead's store route over the agent's own
-mutual TLS (the node certificate, the pinned fleet root):
+mutual TLS (the node certificate, the pinned fleet root).
+
+What InfluxDB 2.9.1's replication sends (captured on the staging Pi)::
+
+    POST /api/v2/write?bucket=<remoteBucketID>&org=<remoteOrgID> HTTP/1.1
+    User-Agent: influxdb-oss-replication/ (linux) Sha/ Date/
+    Transfer-Encoding: chunked
+    Accept: application/json
+    Authorization: Token <the node's write token>
+    Content-Encoding: gzip
+    Content-Type: text/plain
+    Accept-Encoding: gzip
+
+and how each part is handled:
 
 * only ``POST /api/v2/write`` is accepted; anything else is 404 or 405;
-* the body is streamed through untouched, gzip included, in 64 KiB pieces,
-  never held whole (a write may be up to MAX_BODY_BYTES), and at most
-  MAX_CONCURRENT writes are in flight: memory stays bounded however large
-  the queue that drains;
-* the ``Authorization: Token ...`` header goes through as received (the
-  store checks the node's write token); the destination bucket and org are
-  always this node's store's, whatever the request named;
-* InfluxDB's answer on the lead (status, ``Retry-After``, body up to 64
-  KiB) comes back as it is, with two exceptions. 401, 403 and 404 (this
-  node's token or bucket is gone there) are held like the refusals below,
-  and the agent asks the lead for a new token (``on_token_refused``).
-  400 and 422 (the points themselves rejected) go back as 400, which the
-  replication drops (``dropNonRetryableData`` on): that one batch misses
-  the lead's copy, counted and shown, instead of blocking every later
-  write behind it forever. docs/fleet.md has the whole table;
-* an answer the lead made itself carries ``X-Fleet-Refused``
-  (protocol.STORE_REFUSED_HEADER, docs/fleet.md "The store route").
-  ``unavailable`` (with its Retry-After) and ``internal`` pass on as they
-  came: InfluxDB retries them. Every other refusal means this write cannot
-  succeed as things stand, and InfluxDB would retry it several times a
-  second forever: the forwarder answers the 503 below instead, so the data
-  stays queued and the retries slow to one a minute, and logs it.
-  ``revoked`` and ``unauthenticated`` also tell the agent (``on_refused``),
-  which heartbeats at once to learn why (a revocation then deletes the
-  replication: docs/fleet.md, "Revoked");
+* the body comes **chunked, with no Content-Length**, and the lead takes
+  only a sized one. So a chunked body is read whole into memory (at most
+  MAX_BODY_BYTES for one, SPOOL_BUDGET_BYTES for all at once), then sent
+  with its length. One POST is one queued local write (InfluxDB's
+  ``queue_management.go``: one ``Write`` per scanned entry, no batching),
+  tens of KiB for a Pi. A sized body (the seed's) streams through in 64 KiB
+  pieces, never held whole. The bytes are never changed (gzip included);
+* ``Authorization`` goes through as received (the store checks the node's
+  write token). ``bucket`` and ``org`` arrive as ids, as the replication
+  was set up; they are replaced anyway by this node's store's, from the
+  descriptor, and ``precision`` is passed on only when present;
+* ``Accept-Encoding: gzip`` is not passed on: the lead answers plain, and
+  the answer goes back without a ``Content-Encoding``;
+* every answer has a stated fate (docs/fleet.md, "What happens to a write
+  the lead does not take"). InfluxDB's replication honors ``Retry-After``
+  **only on 429** (``writer.go``: ``case http.StatusTooManyRequests``);
+  every other non-204 answer gets its own backoff, every 3-4 s at first
+  (measured), and with ``dropNonRetryableData`` on, a **400 is dropped**
+  (that one queued write is skipped). So:
+
+  - to keep a write queued and slow the retries, the forwarder answers
+    **429 with Retry-After** (HOLD): when there is nowhere to send, when it
+    is busy, for the lead's own refusals other than ``unavailable`` and
+    ``internal`` (``revoked`` and ``unauthenticated`` also make the agent
+    heartbeat at once), and for InfluxDB-on-the-lead's 401/403/404 (the
+    token or bucket gone; the agent asks the lead for a new token). A 503
+    with Retry-After from the lead becomes a 429 with the same Retry-After;
+  - the lead's InfluxDB's 400 and 422 (the points themselves rejected) go
+    back as **400**, which InfluxDB drops: that write is missing from the
+    lead's copy, never from the node, counted and shown, rather than
+    blocking every later write forever;
+  - anything else (204, 5xx, ``internal``) goes back as it came;
 * the stores are tried in the agent's lead order (``store_targets``), and
   one that refuses the connection or the TLS handshake is skipped (at most
   CONNECT_TIMEOUT each, CONNECT_BUDGET in all; then the read waits up to
-  UPSTREAM_TIMEOUT). Once a
-  body has started toward one, it is not replayed to another: a write cut
-  midway is answered by closing the connection, which InfluxDB records as
-  ``latestResponseCode 0`` (a network failure) and retries, as it would
-  without the forwarder. When no store can be reached at all, the same.
-
-When there is nowhere to send (not enrolled, revoked, no store applied, a
-store local to this host), the answer is **503 with Retry-After: 60** and a
-sentence saying why. InfluxDB keeps the write queued and retries later; it
-never drops data on a 503 (it drops only "non-retryable" answers, a 400,
-which the forwarder sends only for points the lead's InfluxDB rejected).
-Dropping would lose measurements the lead may still get once the node is
-fixed; a revoked node's queue is discarded anyway, when the agent deletes
-the replication (fleet/dataplane.py).
+  UPSTREAM_TIMEOUT). Once a body has started toward one, it is not replayed
+  to another: a write cut midway is answered by closing the connection,
+  which InfluxDB records as ``latestResponseCode 0`` (a network failure)
+  and retries, as it would without the forwarder;
+* a request turned away here (404, 405, 411, 413, 415, 501) or held because
+  it is busy is counted, and `fleet status` shows it: a local refusal
+  InfluxDB keeps retrying is never invisible.
 
 The listener serves at most MAX_CONNECTIONS connections at once; one more
-is closed before a thread is made for it.
-
-The listener runs in a thread of the agent process. Nothing it does can
-block or crash the heartbeat loop: it holds no lock the loop waits on, it
-reads the route through a callable that returns an immutable snapshot, and
-every error in a request ends that request only.
+is closed before a thread is made for it. It runs in a thread of the agent
+process, and nothing it does can block or crash the heartbeat loop: it
+holds no lock the loop waits on, it reads the route through a callable that
+returns an immutable snapshot, and every error in a request ends that
+request only.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import http.client
 import json
 import logging
@@ -89,16 +102,39 @@ MAX_BODY_BYTES = protocol.MAX_STORE_BODY_BYTES
 CHUNK_BYTES = 64 << 10
 #: The largest answer body passed back (an InfluxDB error is a short JSON).
 MAX_REPLY_BYTES = 64 << 10
-#: Writes in flight at once; one more is answered 503 Retry-After: 5.
+#: Writes in flight at once; one more is answered 429 Retry-After: 5.
 MAX_CONCURRENT = 4
+#: How the forwarder asks InfluxDB to keep a write queued and come back:
+#: 429 with Retry-After. InfluxDB 2.9's replication honors Retry-After on
+#: 429 only (replications/remotewrite/writer.go, ``case
+#: http.StatusTooManyRequests``); any other non-204 answer, 503 included,
+#: gets its own backoff (every 3-4 s at first, measured on staging) and the
+#: Retry-After is ignored. 429 is never dropped.
+HOLD = 429
+#: InfluxDB's replication sends its body chunked, with no Content-Length
+#: (captured on staging); the lead takes only a sized body. So a chunked
+#: body is read whole, in memory, before it is sent: at most MAX_BODY_BYTES
+#: for one write and SPOOL_BUDGET_BYTES for all of them at once (one more
+#: is answered HOLD, Retry-After: 5). A replication sends one queued write
+#: at a time, each one local write as InfluxDB took it
+#: (replications/internal/queue_management.go, one ``Write`` per scanned
+#: entry; no batch cap), so in practice this is one exporter cycle's
+#: points, tens of KiB. The container stays read_only: nothing is spooled
+#: to disk.
+SPOOL_BUDGET_BYTES = 40 << 20
+#: A chunk-size line longer than this is not HTTP.
+_CHUNK_LINE = 1024
 #: Seconds InfluxDB is asked to wait when there is nowhere to send.
 RETRY_AFTER_NOWHERE = 60
 RETRY_AFTER_BUSY = 5
+#: The answers the forwarder makes itself to a request it does not take
+#: (counted as ``local_refused`` and shown in `fleet status`).
+LOCAL_REFUSALS = (404, 405, 411, 413, 415, 501)
 #: The lead's own refusals that mean "this node may not write".
 STOP_CODES = ("revoked", "unauthenticated")
 #: The lead's refusals passed on to InfluxDB as they came (it retries them).
 PASS_CODES = ("unavailable", "internal")
-#: Every other refusal is held: InfluxDB gets 503 with this Retry-After
+#: Every other refusal is held: InfluxDB gets HOLD (429) with this Retry-After
 #: and keeps the write queued. ``bad_request`` is the shortest: the lead
 #: also answers it for a body cut short in transit, which the next try
 #: fixes; a real rejection (a write that is not this node's) then shows in
@@ -117,7 +153,7 @@ CONNECT_BUDGET = 20.0
 #: (InfluxDB retries it), so no flood of connections makes threads.
 MAX_CONNECTIONS = 16
 #: InfluxDB's own answers (no X-Fleet-Refused) that say this node's token
-#: or bucket is gone on the lead: held (503, 60 s) like the lead's refusals,
+#: or bucket is gone on the lead: held (429, 60 s) like the lead's refusals,
 #: and the agent asks the lead for a fresh token (it stops reporting the
 #: store, which makes the lead issue one; the update is in place).
 UPSTREAM_HELD = (401, 403, 404)
@@ -148,7 +184,7 @@ class Route:
 
 @dataclass(frozen=True)
 class Nowhere:
-    """Why there is no route (a literal sentence, sent in the 503's body)."""
+    """Why there is no route (a literal sentence, sent in the 429's body)."""
 
     why: str
 
@@ -162,9 +198,25 @@ class Reply:
     abort: bool = False
     #: When the answer was held or rewritten: the status the store gave.
     upstream_status: int | None = None
+    #: The request's body was read to its end (a chunked one, which the
+    #: listener cannot measure itself): the connection may be kept.
+    consumed: bool = False
 
 
 ABORT = Reply(0, abort=True)
+
+
+class _BodyCut(Exception):
+    def __init__(self, held: int = 0):
+        self.held = held
+
+
+class _Busy(_BodyCut):
+    pass
+
+
+class _TooLarge(_BodyCut):
+    pass
 
 
 def store_targets(store_url: str, lead_order: list[str]) -> tuple[str, ...]:
@@ -191,6 +243,7 @@ def _json_reply(status: int, message: str, retry_after: int | None = None) -> Re
         headers.append(("Retry-After", str(retry_after)))
     code = {404: "not found", 405: "method not allowed", 411: "length required",
             413: "request too large", 415: "unsupported media type",
+            429: "unavailable", 501: "not implemented",
             503: "unavailable"}.get(status, "invalid")
     return Reply(status, tuple(headers), json.dumps({"code": code, "message": message}).encode())
 
@@ -286,6 +339,12 @@ class Stats:
     rejected_last_at: float | None = None
     #: Writes InfluxDB (the node's) stopped sending mid-body.
     cut_by_influxdb: int = 0
+    #: Requests the forwarder turned away itself (LOCAL_REFUSALS), the last
+    #: status and when; and writes asked to come back because it was busy.
+    local_refused: int = 0
+    last_local_status: int | None = None
+    last_local_at: float | None = None
+    busy: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def as_dict(self) -> dict:
@@ -298,7 +357,10 @@ class Stats:
                     "upstream_refused": self.upstream_refused,
                     "upstream_refused_at": self.upstream_refused_at,
                     "rejected": self.rejected, "rejected_last_at": self.rejected_last_at,
-                    "cut_by_influxdb": self.cut_by_influxdb}
+                    "cut_by_influxdb": self.cut_by_influxdb,
+                    "local_refused": self.local_refused,
+                    "last_local_status": self.last_local_status,
+                    "last_local_at": self.last_local_at, "busy": self.busy}
 
 
 class Forwarder:
@@ -315,6 +377,8 @@ class Forwarder:
         self.clock = clock
         self.stats = Stats()
         self._slots = threading.BoundedSemaphore(MAX_CONCURRENT)
+        self._spooled = 0
+        self._spool_lock = threading.Lock()
         self._said: dict[str, float] = {}
         self._said_lock = threading.Lock()
 
@@ -331,43 +395,137 @@ class Forwarder:
     def _count(self, **changes) -> None:
         with self.stats.lock:
             for k, v in changes.items():
-                if k in ("forwarded", "refused", "unreachable", "rejected", "cut_by_influxdb"):
+                if k in ("forwarded", "refused", "unreachable", "rejected", "cut_by_influxdb",
+                         "local_refused", "busy"):
                     setattr(self.stats, k, getattr(self.stats, k) + v)
                 else:
                     setattr(self.stats, k, v)
 
-    def handle(self, method: str, target: str, headers: dict[str, str],
-               body: Callable[[int], bytes]) -> Reply:
+    def _local(self, status: int, message: str) -> Reply:
+        """A request turned away here: counted and shown, never silent (a
+        local refusal InfluxDB keeps retrying must be visible)."""
+        self._count(local_refused=1, last_local_status=status, last_local_at=self.clock())
+        self._say(f"local:{status}", "forwarder: a request from this node's InfluxDB was "
+                  "turned away (%d): %s", status, message)
+        return _json_reply(status, message)
+
+    def _take(self, n: int) -> bool:
+        with self._spool_lock:
+            if self._spooled + n > SPOOL_BUDGET_BYTES:
+                return False
+            self._spooled += n
+            return True
+
+    def _give(self, n: int) -> None:
+        with self._spool_lock:
+            self._spooled -= n
+
+    def handle(self, method: str, target: str, headers, body) -> Reply:
         """One request: ``target`` the request line's path and query,
-        ``headers`` case-insensitive (http.client.HTTPMessage), ``body(n)``
-        reads at most n bytes of the request body."""
+        ``headers`` case-insensitive (http.client.HTTPMessage), ``body`` the
+        request's body as a binary file (``read``, and ``readline`` for a
+        chunked one), or a ``read(n)`` callable for a sized one."""
+        read = body.read if hasattr(body, "read") else body
+        readline = getattr(body, "readline", None)
         parts = urlsplit(target)
         if parts.path != WRITE_PATH:
-            return _json_reply(404, "the fleet forwarder only accepts InfluxDB writes")
+            return self._local(404, "the fleet forwarder only accepts InfluxDB writes")
         if method != "POST":
-            return _json_reply(405, "the fleet forwarder only accepts POST /api/v2/write")
-        length_text = headers.get("Content-Length")
-        if length_text is None or not length_text.isascii() or not length_text.isdigit():
-            return _json_reply(411, "a write must say its Content-Length")
-        length = int(length_text)
-        if length > MAX_BODY_BYTES:
-            return _json_reply(413, f"a write above {MAX_BODY_BYTES} bytes is not forwarded")
+            return self._local(405, "the fleet forwarder only accepts POST /api/v2/write")
+        transfer = (headers.get("Transfer-Encoding") or "").strip().lower()
+        chunked = transfer == "chunked"
+        if transfer and not chunked:
+            return self._local(501, "a write is sized or chunked")
+        length = None
+        if not chunked:
+            length_text = headers.get("Content-Length")
+            if (length_text is None or not length_text.isascii()
+                    or not length_text.isdigit()):
+                return self._local(411, "a write must say its Content-Length or be chunked")
+            length = int(length_text)
+            if length > MAX_BODY_BYTES:
+                return self._local(413, f"a write above {MAX_BODY_BYTES} bytes is not "
+                                   "forwarded")
+        elif readline is None:
+            return self._local(411, "a chunked write needs a readable body")
         encoding = (headers.get("Content-Encoding") or "").strip().lower()
         if encoding not in _ENCODINGS:
-            return _json_reply(415, "a write is plain or gzip")
+            return self._local(415, "a write is plain or gzip")
         route = self.route()
         if isinstance(route, Nowhere):
             self._count(refused=1)
             self._say("nowhere:" + route.why, "forwarder: a write was kept queued in "
-                      "InfluxDB (503, retry in %d s): %s", RETRY_AFTER_NOWHERE, route.why)
-            return _json_reply(503, "fleet agent: " + route.why + "; the data stays queued "
+                      "InfluxDB (%d, retry in %d s): %s", HOLD, RETRY_AFTER_NOWHERE, route.why)
+            return _json_reply(HOLD, "fleet agent: " + route.why + "; the data stays queued "
                                "on this node", RETRY_AFTER_NOWHERE)
         if not self._slots.acquire(blocking=False):
-            return _json_reply(503, "fleet agent: busy, retry shortly", RETRY_AFTER_BUSY)
+            self._count(busy=1)
+            return _json_reply(HOLD, "fleet agent: busy, retry shortly", RETRY_AFTER_BUSY)
+        held = 0
         try:
-            return self._send(route, parts.query, headers, length, body)
+            if not chunked:
+                return self._send(route, parts.query, headers, length, read)
+            pieces: list[bytes] = []
+            try:
+                held = self._dechunk(readline, read, pieces)
+            except _Busy as busy:
+                held = busy.held
+                self._count(busy=1)
+                return _json_reply(HOLD, "fleet agent: busy, retry shortly", RETRY_AFTER_BUSY)
+            except _TooLarge as big:
+                held = big.held
+                return self._local(413, f"a write above {MAX_BODY_BYTES} bytes is not "
+                                   "forwarded")
+            except _BodyCut as cut:
+                held = cut.held
+                self._count(cut_by_influxdb=1)
+                return ABORT
+            feed = iter(pieces)
+            reply = self._send(route, parts.query, headers, held,
+                               lambda n: next(feed, b""))
+            return dataclasses.replace(reply, consumed=True)
         finally:
+            if held:
+                self._give(held)
             self._slots.release()
+
+    def _dechunk(self, readline, read, pieces: list[bytes]) -> int:
+        """Read a chunked body whole into ``pieces`` (each at most
+        CHUNK_BYTES), charged to the spool budget; its size."""
+        total = 0
+        try:
+            while True:
+                line = readline(_CHUNK_LINE + 1)
+                if not line.endswith(b"\n") or len(line) > _CHUNK_LINE:
+                    raise _BodyCut(total)
+                size_text = line.split(b";", 1)[0].strip()
+                if not size_text or not all(c in b"0123456789abcdefABCDEF"
+                                            for c in size_text):
+                    raise _BodyCut(total)
+                size = int(size_text, 16)
+                if size == 0:
+                    while True:  # trailers, up to the blank line
+                        t = readline(_CHUNK_LINE + 1)
+                        if t in (b"\r\n", b"\n"):
+                            return total
+                        if not t.endswith(b"\n"):
+                            raise _BodyCut(total)
+                if total + size > MAX_BODY_BYTES:
+                    raise _TooLarge(total)
+                if not self._take(size):
+                    raise _Busy(total)
+                total += size
+                left = size
+                while left:
+                    piece = read(min(CHUNK_BYTES, left))
+                    if not piece:
+                        raise _BodyCut(total)
+                    pieces.append(piece)
+                    left -= len(piece)
+                if read(2) != b"\r\n":
+                    raise _BodyCut(total)
+        except OSError:
+            raise _BodyCut(total) from None
 
     def _send(self, route: Route, query: str, headers, length: int,
               body: Callable[[int], bytes]) -> Reply:
@@ -425,7 +583,7 @@ class Forwarder:
                 if code not in PASS_CODES:
                     if code in STOP_CODES:
                         self.on_refused(code)
-                    return _json_reply(503, f"fleet agent: the lead refused this node's "
+                    return _json_reply(HOLD, f"fleet agent: the lead refused this node's "
                                        f"writes ('{code}'); the data stays queued on this "
                                        "node", RETRY_AFTER_HELD.get(code, RETRY_AFTER_NOWHERE))
             if resp.status in UPSTREAM_HELD:
@@ -434,7 +592,7 @@ class Forwarder:
                           "this node's write token or bucket (HTTP %d); writes stay queued "
                           "and the agent asks the lead for a new token", resp.status)
                 self.on_token_refused(resp.status)
-                reply = _json_reply(503, "fleet agent: the lead's InfluxDB refused this "
+                reply = _json_reply(HOLD, "fleet agent: the lead's InfluxDB refused this "
                                     f"node's token or bucket (HTTP {resp.status}); the data "
                                     "stays queued on this node until the lead sends a new "
                                     "token", RETRY_AFTER_UPSTREAM)
@@ -446,6 +604,10 @@ class Forwarder:
                           "this node's points as invalid (HTTP %d); InfluxDB skips that "
                           "batch for the lead's copy (it stays on this node)", resp.status)
                 return Reply(400, out_headers, data, upstream_status=resp.status)
+            if resp.status == 503 and resp.getheader("Retry-After") is not None:
+                # 'unavailable' from the lead, or its InfluxDB busy: InfluxDB
+                # honors Retry-After only on 429.
+                return Reply(HOLD, out_headers, data, upstream_status=503)
             return Reply(resp.status, out_headers, data)
         except (OSError, ssl.SSLError, http.client.HTTPException) as err:
             self._count(unreachable=1)
@@ -477,12 +639,21 @@ class Handler(BaseHTTPRequestHandler):
             got[0] += len(data)
             return data
 
-        reply = self.forwarder.handle(self.command, self.path, self.headers, read)
+        def readline(n: int) -> bytes:
+            data = self.rfile.readline(n)
+            got[0] += len(data)
+            return data
+
+        reader = type("Body", (), {"read": staticmethod(read),
+                                   "readline": staticmethod(readline)})()
+        reply = self.forwarder.handle(self.command, self.path, self.headers, reader)
         if reply.abort:
             self.close_connection = True
             return
         declared = self.headers.get("Content-Length") or "0"
-        if not (declared.isascii() and declared.isdigit() and int(declared) == got[0]):
+        chunked = (self.headers.get("Transfer-Encoding") or "").strip().lower() == "chunked"
+        if not (reply.consumed or (not chunked and declared.isascii()
+                                   and declared.isdigit() and int(declared) == got[0])):
             # A body left unread cannot be skipped reliably: close after this.
             self.close_connection = True
         self.send_response(reply.status)

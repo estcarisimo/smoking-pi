@@ -247,6 +247,26 @@ version gets a matching GitHub release and git tag.
   lists as empty. The test fakes of both now answer `null` for an empty
   list, as InfluxDB does, so this class of mistake cannot come back
   unseen.
+- **Fleet: replication delivered nothing; the forwarder refused every write
+  InfluxDB's replication sent.** InfluxDB 2.9.1's replication sends its body
+  chunked, with no Content-Length (captured on the staging Pi), and the
+  forwarder required a length: every replicated write got 411, retried
+  every 3–4 s, the queue grew, and nothing reached the lead (the history
+  seed, which sends a length, was unaffected). The refusals were not even
+  counted, so `fleet status` showed nothing wrong. Found on staging before
+  any release. The forwarder now reads a chunked body whole in memory (32
+  MiB for one write, 40 MiB for all at once; a replication write is one
+  local write, tens of KiB) and sends it to the lead with its length, as
+  the lead requires. Every request it turns away is counted and shown
+  (`turned away:`, `busy:`). InfluxDB's replication waits for `Retry-After`
+  only on a 429 (its source), so the forwarder's "keep it queued, come back
+  later" answer is now 429 instead of 503, which InfluxDB ignored and
+  retried every few seconds. The replication runs with
+  `dropNonRetryableData` on, so a 400 drops that one write. Only points
+  the lead's InfluxDB rejects as invalid get a 400; the docs' answer table
+  now says so, along with the retry timings measured on staging. The joint
+  test's replicated write now has exactly the captured shape (chunked,
+  gzip, no length), since the length-carrying shape is what hid this.
 
 ### Changed
 

@@ -282,6 +282,13 @@ if enrolled:
             print(f"  rejected:   {fwd['rejected']} batch(es) the lead's InfluxDB refused as "
                   f"invalid points, last at {fwd.get('rejected_last_at') or '?'}: missing from "
                   "the lead's copy, still on this node (smoking-pi logs fleet-agent)")
+        if fwd.get("local_refused"):
+            print(f"  turned away: {fwd['local_refused']} request(s) from this node's InfluxDB "
+                  f"the forwarder refused, last {fwd.get('last_local_status') or '?'} at "
+                  f"{fwd.get('last_local_at') or '?'} (smoking-pi logs fleet-agent)")
+        if fwd.get("busy"):
+            print(f"  busy:       {fwd['busy']} write(s) asked to come back in a few seconds "
+                  "(normal under load)")
         if fwd.get("last_refused"):
             print(f"  refused:    the lead last refused this node's writes "
                   f"('{fwd['last_refused']}') at {fwd.get('last_refused_at') or '?'}; "
