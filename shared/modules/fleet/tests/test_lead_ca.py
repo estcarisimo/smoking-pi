@@ -25,6 +25,8 @@ def test_init_lays_out_the_ca_with_tight_permissions(tmp_path):
     finally:
         os.umask(old)
     for name in layout.LEAD_SECRETS:
+        if name in ("lead_client", "snapshot"):
+            continue  # a standby's only (tests/test_standby.py checks them)
         assert mode(getattr(paths, name)) == 0o600, name
     for name in ("root_cert", "intermediate_cert", "server_cert", "fleet"):
         assert mode(getattr(paths, name)) == 0o644, name

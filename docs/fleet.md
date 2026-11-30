@@ -711,6 +711,183 @@ signing certificate, which the probes then insist on
 lead's log says "lead list epoch moved from the registry to fleet.json". A probe's id lives in its env file,
 which upgrades never rewrite and `smoking-pi backup` and `restore` carry.
 
+## A second lead
+
+A fleet can have a **standby lead**: a second Pi, itself a full Pro
+installation, that holds what it needs to lead the fleet one day. It keeps
+its own signing certificate (signed by the fleet's root key), and every
+probe's list of lead addresses names it after the active lead. Every ten
+minutes it also takes a copy of the active lead's records of the probes
+(the **registry**).
+
+What a standby does **not** do, today:
+
+- **It does not take over.** If the active lead is lost, the standby does not
+  replace it, by itself or by command: the command that moves the lead role
+  to it is not built yet ([Planned, not built](#planned-not-built)).
+  Adding one now prepares that, and lets you try the steps on your fleet.
+- **It does not serve probes.** A probe that reaches it (when the active
+  lead does not answer) is told where the active lead is, and tries again
+  later; its data stays queued on the probe, as when the lead is away.
+- **It does not receive the probes' data, and shows no Fleet views.** Its
+  Grafana gets the Fleet folder (the lead's service brings it), and its
+  dashboards stay empty: the doctor's Fleet warning "no node with data on
+  this lead yet" is expected there.
+
+The standby can be any Pro Pi on InfluxDB, including **one of the fleet's
+own probes**: it then keeps measuring and reporting to the active lead
+exactly as before, and runs the lead's service beside it.
+
+### Adding one
+
+You need: the standby Pi on Pro with InfluxDB, an address every probe can
+reach it at ([Reaching the lead](#reaching-the-lead): the same rules as for
+the lead), and the standby able to reach the active lead's port. Three
+steps, on two Pis.
+
+**1. On the active lead**, a lead join string (single use, an hour by
+default; `--ttl` up to 24 hours):
+
+```bash
+sudo smoking-pi fleet lead token --name Staging
+```
+
+```text
+Lead join string (single use, expires 2027-01-15T09:00:00Z; shown once, never stored):
+spfleetlead1_eyJmbGVldF9pZCI6...
+On the host that becomes a standby lead: 'smoking-pi fleet lead join --url ITS-ADDRESS',
+and paste it when asked. Then approve it here: 'smoking-pi fleet lead approve NAME'.
+```
+
+**2. On the Pi that becomes the standby**, with its own address (never the
+active lead's), and paste the string when asked:
+
+```bash
+sudo smoking-pi fleet lead join --url 192.168.1.20
+```
+
+```text
+Paste the lead join string (from smoking-pi fleet lead token on the active lead; it is not shown):
+Joining as a standby lead: the active lead's root is checked against the string, then this Pi asks for its own signing certificate (its key is made here and never leaves it).
+Waiting for approval. On the active lead, run:
+  sudo smoking-pi fleet lead approve Staging
+(with --root-key FILE if its root key is offline). This waits up to 1800 s; this lead's id is 1d2c3b4a-….
+```
+
+It waits there (`--wait SECONDS` changes how long). Its name in the fleet
+is `--name`, or this Pi's own name (`FLEET_NODE_NAME`).
+
+**3. On the active lead**, while it waits:
+
+```bash
+sudo smoking-pi fleet lead approve Staging
+```
+
+```text
+Lead Staging (1d2c3b4a-…) asks to become a standby lead of this fleet:
+  its addresses:   https://192.168.1.20:8443
+  asked at:        2027-01-15T08:00:00Z
+  its key SHA-256: 5b0f…
+Approving signs its certificate with the fleet's root key: it can then lead this fleet's probes.
+Type the new lead's name (Staging) to go ahead: Staging
+Approved. The new lead fetches its certificate within seconds; this lead then lists it as a standby and hands its probes a new lead list ('smoking-pi fleet lead list').
+```
+
+Check the address and the key with the standby's own screen before you
+type the name: approving gives that Pi the power to lead your probes. If
+the root key is offline ([The root key](#the-root-key)), bring its file:
+`sudo smoking-pi fleet lead approve Staging --root-key /media/usb/fleet-root-key.pem`.
+It is read from the file, used to sign, and never written to the lead.
+
+On the standby the join then finishes:
+
+```text
+Joined as a standby lead (lead id 1d2c3b4a-…). The active lead, https://192.168.1.10:8443, now hands its probes lead list epoch 4, with this Pi's address after its own.
+```
+
+and turns on its lead service. Within a few minutes every probe holds the
+new list (`smoking-pi fleet lead list` on the active lead counts them).
+
+### Seeing it
+
+On either lead:
+
+```bash
+sudo smoking-pi fleet lead list
+```
+
+```text
+Fleet 0b1e2f3a-…: lead list epoch 4
+  active   Lead Pi (this Pi): https://192.168.1.10:8443; signs until 2031-11-27T00:00:00Z
+  standby  Staging: https://192.168.1.20:8443; signs until 2031-12-01T00:00:00Z; registry copied 2027-01-15T08:10:00Z
+  probes:  2 of 2 hold the current lead list
+```
+
+`smoking-pi fleet status` on the standby says what it is. On a Pi that is
+also a probe of the fleet, both roles:
+
+```text
+  role:       probe and standby lead: its agent reports and sends its data to the active lead like any probe; its lead service serves no probe, and keeps a copy of the active lead's registry
+  lead:       standby of fleet 0b1e2f3a-… (Home fleet) on port 8443: it tells probes where the active lead is
+  lead list:  epoch 4; this lead is standby: it serves no probe, and tells each where the lead is
+  copy:       the active lead's registry (2 node(s)), taken 2027-01-15T08:10:00Z from https://192.168.1.10:8443; again every 10 minutes
+```
+
+On such a Pi, `FLEET_LEAD_URLS` now holds **its own** lead addresses (as
+it does on any lead); its agent goes on using the list the active lead gave
+it, as before.
+
+The doctor on the standby (`smoking-pi doctor --live`, `fleet-lead-role`)
+warns when its copy of the registry is more than an hour old, and on any
+lead when its signing certificate has less than 90 days left.
+
+### What the standby keeps
+
+In its own `fleet-lead-state` volume:
+
+- its signing key (mode 0600) and certificate, its TLS key and certificate,
+  a client certificate it fetches the copy with, and the fleet's root
+  **certificate** (never the root key);
+- the copy of the registry (`snapshot.json`, mode 0600): every probe's id,
+  name, site and state, every certificate the fleet issued (fingerprints and
+  expiry, not the certificates' keys, which never leave the probes) and
+  which were revoked, the instance ids seen, the list of leads. **No key, no
+  join token, and none of the store's facts** (buckets, write keys);
+- an empty registry of its own.
+
+`smoking-pi backup` copies that volume (as for any service that is on), so
+a backup of the standby holds its signing key: keep it as private as the
+lead's. `smoking-pi restore` puts it back; `smoking-pi purge` deletes it
+with everything else.
+
+### Removing it
+
+Two commands, one on each Pi, in either order:
+
+```bash
+sudo smoking-pi fleet lead remove Staging     # on the active lead
+```
+
+```bash
+sudo smoking-pi fleet lead leave              # on the standby
+```
+
+`fleet lead remove` takes it out of the fleet's leads: the active lead's
+service restarts (probes keep their data queued for those seconds), and
+hands its probes a new lead list without the standby's address; the
+standby's copies are refused from then on. `fleet lead leave` turns the
+standby's lead service off and **deletes its `fleet-lead-state` volume**
+(its signing key and certificates, its copy of the registry); on a Pi that
+is also a probe, `FLEET_LEAD_URLS` goes back to the active lead's addresses
+and its agent goes on as before. Its own measurements are never touched.
+After both, the two Pis are as they were before, except that the active
+lead's list is at a higher epoch, and its registry remembers the request
+(the token's fingerprint, the name and addresses asked for; no secret).
+
+`smoking-pi disable fleet-lead` on the standby only stops its service and
+keeps its state, like on any lead: it is still in the fleet's list, so do
+`fleet lead remove` too, or turn it back on later.
+
 ## Leaving, revoking and deleting
 
 ### Leaving a fleet
@@ -993,9 +1170,14 @@ password manager): it is the only copy. The lead keeps working without it.
 `smoking-pi fleet ca restore-root FILE` puts it back, after checking it is
 the same key. `smoking-pi fleet ca status` says where it is.
 
-Nothing uses the root key yet: it will be needed to add a second lead or
-move the lead role, which are [not built](#planned-not-built). Taking it
-offline has not been tried on a real Pi yet
+The root key signs one thing: the signing certificate of a second lead,
+when you approve one ([A second lead](#a-second-lead)). With the key on the
+lead, `fleet lead approve` uses it there; with it offline, `fleet lead
+approve NAME --root-key FILE` reads the file, signs, and writes nothing of
+it on the lead. Bring the file to the lead itself (a USB stick plugged into
+it): never copy the key over the network. Moving the lead role will need it
+too ([not built](#planned-not-built)). Taking it offline has not been tried
+on a real Pi yet
 ([What has and has not been tried](#what-has-and-has-not-been-tried)).
 
 ### Two installations, one node id
@@ -1025,7 +1207,9 @@ then a new join.
 | Join string | nowhere on the probe: read from the terminal or stdin, sent once; the lead keeps a fingerprint only | arguments, the environment, the env file, logs, status |
 | Probe's private key | the probe's `fleet-agent-state` volume, mode 0600 | any message |
 | Probe's write key for the lead | the same volume, and the probe's InfluxDB (which never shows it back) | logs, status, reports |
-| Root key | the lead's `fleet-lead-state` volume, mode 0600, until `fleet ca offline-root` moves it to a file you keep | any message |
+| Root key | the lead's `fleet-lead-state` volume, mode 0600, until `fleet ca offline-root` moves it to a file you keep; on `fleet lead approve --root-key FILE`, read from the file into memory for that signature only | any message, the standby, the network, any log |
+| Lead join string | nowhere on the new lead: read from the terminal or stdin, sent until approved; the active lead keeps a fingerprint only | arguments, the environment, the env file, logs, status |
+| A standby's keys (its signing key, TLS key, client key) | the standby's `fleet-lead-state` volume, mode 0600 | any message |
 | The lead's own keys (its signing key, its TLS key) | the lead's `fleet-lead-state` volume, mode 0600 | any message |
 | Each Pi's InfluxDB administrator token (`INFLUX_TOKEN`) | its env file, given to its Fleet service as to every service that writes InfluxDB | logs, status, any message |
 
@@ -1159,7 +1343,7 @@ In the env file's `## Fleet` section, changed with `smoking-pi config set`;
 | `FLEET_NODE_ID` | created once | every Pi | This installation's id. Never set by hand (`config set` refuses it). |
 | `FLEET_NODE_NAME` | `node-<first 8 of the id>` | every Pi | The name it proposes to the lead. |
 | `FLEET_SITE_NAME` | `default` | every Pi | The site it proposes. |
-| `FLEET_LEAD_URLS` | empty | both | On a probe: written by `fleet join`, cleared by `fleet leave`. On the lead: where probes reach it (`fleet init --url`); a change re-issues its certificate and is sent to every probe. Kept by `disable fleet-lead`, so `enable fleet-lead` resumes ([What remains after disable](#what-remains-after-disable)). |
+| `FLEET_LEAD_URLS` | empty | both | On a probe: written by `fleet join`, cleared by `fleet leave`. On the lead: where probes reach it (`fleet init --url`); a change re-issues its certificate and is sent to every probe. On a standby lead: its own addresses (`fleet lead join --url`), also on a Pi that is a probe too; `fleet lead leave` puts the active lead's back. Kept by `disable fleet-lead`, so `enable fleet-lead` resumes ([What remains after disable](#what-remains-after-disable)). |
 | `FLEET_LEAD_MODE` | `node` | lead | `node`: the lead measures too and shows itself in the Fleet views; `dedicated`: its own data stays out of the Fleet views. |
 | `FLEET_LEAD_PORT` | `8443` | lead | The port probes connect to. It must be the port in `FLEET_LEAD_URLS`, unless something in front of the lead forwards another one to it; nothing checks that they match. |
 | `FLEET_STORE_RETENTION_DAYS` | `0` (keep forever) | lead | Days each probe's copy is kept. **Setting or lowering it deletes older data on the lead** (never on a probe) ([Retention](#retention-what-the-lead-keeps)). |
@@ -1175,6 +1359,10 @@ Fleet's two services are Compose profiles, handled by the fleet commands:
 | `fleet-lead` | `fleet-lead` | `fleet init` (or `smoking-pi enable fleet-lead` for a fleet that exists) | The lead: probes connect here, on `FLEET_LEAD_PORT`. |
 
 ## Known limits
+
+- **One lead serves at a time.** A standby holds a copy of the registry and
+  is in every probe's list, but serves no probe and receives no data, and
+  nothing makes it the lead yet ([A second lead](#a-second-lead)).
 
 - **InfluxDB only.** A lead on ClickHouse has no Fleet folder and collects
   no data; a probe on ClickHouse sends none.
@@ -1225,7 +1413,10 @@ with real data from both.
 - a lead with `FLEET_LEAD_MODE=dedicated`, and a lead with no probe of its
   own;
 - a real certificate renewal (60 days after joining);
-- taking the root key offline and restoring it.
+- taking the root key offline and restoring it;
+- a standby lead on a real Pi (tested in-process with two real leads, and
+  the commands with a stubbed Docker), and approving one with the root key
+  offline.
 
 ## Planned, not built
 
@@ -1238,14 +1429,14 @@ Stated plainly, so nothing here is mistaken for a feature:
 - **Decoupled planes.** Grafana and the stored data on a separate machine
   (a rented server, say), with every Pi only measuring and sending. Today
   the lead is a Smoking Pi, and the views live on it.
-- **An elected lead**, chosen among several candidate probes, and **moving
-  the lead role** or **adding a second lead** by command. The protocol, the
-  certificate authority and the groundwork are in: one version of the lead
-  list for the whole fleet, a roster of the fleet's leads, probes that
-  insist on the leads' signing certificates, and a lead that stops serving
-  once it learns it was replaced
-  ([the reference](fleet-reference.md#the-lead-roster-and-the-epoch)). The
-  commands do not exist.
+- **Moving the lead role** to a standby, planned (both leads up) or after
+  the active lead is lost, and **an elected lead** chosen among several
+  candidate probes. A second lead can be added as a standby
+  ([A second lead](#a-second-lead)), with its own signing certificate, in
+  every probe's list, keeping a copy of the registry; nothing makes it the
+  lead yet, and if the active lead is lost the fleet waits for it. Losing
+  the active lead today: restore its backup on the same address
+  ([A lead restored from an older backup](#a-lead-restored-from-an-older-backup)).
 - **Fleet views for ClickHouse**, and sending data from a ClickHouse probe.
 - **A lead that does not measure at all**, and **remote access to the lead
   set up for you** (it is explained in [Reaching the lead](#reaching-the-lead),

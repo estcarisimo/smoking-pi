@@ -158,6 +158,13 @@ CERT_LIFETIME_DAYS = 90
 
 #: The join string's prefix, which is also its format version.
 JOIN_PREFIX = "spfleet1_"
+#: A lead join string: what `smoking-pi fleet lead token` prints for a
+#: second lead (LeadJoinString). Its own prefix, so one is never mistaken
+#: for the other.
+LEAD_JOIN_PREFIX = "spfleetlead1_"
+#: The routes between leads (docs/fleet-reference.md, "A standby lead").
+LEAD_ENROLL_PATH = "/fleet/lead/enroll"
+LEAD_SNAPSHOT_PATH = "/fleet/lead/snapshot"
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.ASCII)
 _TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", re.ASCII)
@@ -572,6 +579,54 @@ class JoinString:
 
     def __str__(self) -> str:  # a join string printed by accident stays secret
         return f"JoinString(fleet_id={self.fleet_id}, token=<redacted>)"
+
+
+@dataclass(frozen=True, kw_only=True)
+class LeadJoinString:
+    """What ``smoking-pi fleet lead token`` prints on the active lead and
+    ``fleet lead join`` takes on the host that becomes a standby lead:
+    ``spfleetlead1_`` + base64url (unpadded) of a compact JSON object with
+    these fields. Like a node's join string, single use and short-lived (the
+    lead keeps its SHA-256 only), and it pins the fleet root."""
+
+    fleet_id: str = spec("uuid", "The fleet's id.")
+    lead_urls: tuple = spec(
+        "list", "The active lead's base URLs, in order of preference.",
+        of=Spec("https_url", ""), min=1, max=8)
+    token: Secret = spec(
+        "secret", "Single-use token (32-128 base64url characters).",
+        pattern=_JOIN_TOKEN, max_len=128, secret=True)
+    root_sha256: str = spec(
+        "str", "SHA-256 of the fleet root certificate's DER, lowercase hex.",
+        pattern=_SHA256)
+    expires_at: str | None = spec(
+        "time", "When the token expires (informative: the lead decides).",
+        required=False)
+
+    def to_string(self) -> str:
+        raw = json.dumps(encode(self), separators=(",", ":"), sort_keys=True).encode()
+        return LEAD_JOIN_PREFIX + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+    @classmethod
+    def parse(cls, text: str) -> "LeadJoinString":
+        if not isinstance(text, str):
+            raise ValidationError(["lead join string: must be text"])
+        text = text.strip()
+        if not text.startswith(LEAD_JOIN_PREFIX):
+            raise ValidationError(["lead join string: unknown format (expected "
+                                   "spfleetlead1_...)"])
+        body = text[len(LEAD_JOIN_PREFIX):]
+        if len(body) > 4096 or not _full(r"[A-Za-z0-9_-]+", body):
+            raise ValidationError(["lead join string: malformed"])
+        try:
+            raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
+            data = json.loads(raw)
+        except (binascii.Error, ValueError, UnicodeDecodeError):
+            raise ValidationError(["lead join string: malformed"]) from None
+        return decode(cls, data)
+
+    def __str__(self) -> str:
+        return f"LeadJoinString(fleet_id={self.fleet_id}, token=<redacted>)"
 
 
 # ---------------------------------------------------------------------------
@@ -1051,6 +1106,69 @@ class LeaveResponse:
     state: str = spec("token", "The node's state on the lead now.", values=("left",))
 
 
+@dataclass(frozen=True, kw_only=True)
+class RosterEntry:
+    """One lead of the fleet's roster, as a standby receives it (enrollment,
+    registry copy). Public: no key, no token."""
+
+    lead_id: str = spec("uuid", "The lead's id.")
+    role: str = spec("token", "Its role (open).", values=("active", "standby", "retired"))
+    urls: tuple = spec("list", "Its base URLs.", of=Spec("https_url", ""), min=1, max=8)
+    intermediate_sha256: str = spec("str", "SHA-256 of its intermediate's DER.",
+                                    pattern=_SHA256)
+    intermediate_pem: str | None = spec("pem", "Its intermediate certificate.",
+                                        required=False)
+    name: str | None = spec("name", "The name it was added under.", required=False)
+
+
+@dataclass(frozen=True, kw_only=True)
+class LeadEnrollRequest:
+    """``POST /fleet/lead/enroll`` from a host becoming a standby lead, over
+    TLS verified against the pinned root, with the lead join string's
+    token. The CSR is for the standby's own intermediate: its key is made
+    on the standby and never leaves it. Sent again, unchanged, until the
+    answer is ``approved``: the token is spent only then. The active lead
+    never signs it itself: a person approves it on the active lead
+    (`smoking-pi fleet lead approve`), where the root key is (or is brought
+    on stdin)."""
+
+    protocol: int = _protocol_field()
+    protocol_min: int = _protocol_min_field()
+    join_token: Secret = spec("secret", "The lead join string's token.", pattern=_JOIN_TOKEN,
+                              max_len=128, secret=True)
+    fleet_id: str = spec("uuid", "The fleet the lead join string names.")
+    lead_id: str = spec("uuid", "The new lead's id, made by it.")
+    lead_name: str = spec("name", "Its name in the roster.")
+    urls: tuple = spec("list", "Where probes would reach it (its FLEET_LEAD_URLS).",
+                       of=Spec("https_url", ""), min=1, max=8)
+    csr_pem: str = spec("csr", "P-256 request for its intermediate.")
+    software: Software = spec("object", "What it runs.", of=Software)
+
+    _validate = _check_range
+
+
+@dataclass(frozen=True, kw_only=True)
+class LeadEnrollResponse:
+    """``pending``: nobody approved it yet; send the same request again
+    after ``retry_after``. ``approved``: the intermediate the root signed,
+    the roster with this lead in it as a standby, and the lead list (a new
+    epoch) the active lead now hands its probes."""
+
+    protocol: int = spec("int", "Version of this answer.", min=1, max=65535)
+    fleet_id: str = spec("uuid", "The fleet.")
+    lead_id: str = spec("uuid", "Echoes the request.")
+    state: str = spec("token", "pending or approved.", values=("pending", "approved"))
+    retry_after: int | None = spec("int", "pending: seconds before asking again.",
+                                   required=False, min=1, max=3600)
+    fleet_name: str | None = spec("name", "approved: the fleet's name.", required=False)
+    intermediate_pem: str | None = spec("pem", "approved: this lead's intermediate.",
+                                        required=False)
+    leads: tuple = spec("list", "approved: the roster.", of=Spec("object", "", of=RosterEntry),
+                        required=False, max=16)
+    lead_endpoints: LeadEndpoints | None = spec(
+        "object", "approved: the lead list now published.", of=LeadEndpoints, required=False)
+
+
 #: Error code -> HTTP status.
 ERROR_STATUS: dict[str, int] = {
     "bad_request": 400,
@@ -1060,6 +1178,7 @@ ERROR_STATUS: dict[str, int] = {
     "revoked": 403,
     "node_exists": 409,
     "duplicate_node": 409,
+    "lead_exists": 409,
     "not_current_lead": 421,
     "too_large": 413,
     "rate_limited": 429,
@@ -1076,6 +1195,7 @@ ERROR_MESSAGE: dict[str, str] = {
     "revoked": "This node is revoked.",
     "node_exists": "A node with this id is already enrolled.",
     "duplicate_node": "Two installations are using this node id.",
+    "lead_exists": "That lead id or address is already one of this fleet's leads.",
     "not_current_lead": "This lead is not the current one.",
     "too_large": "The request body is too large.",
     "rate_limited": "Too many requests.",
@@ -1096,6 +1216,7 @@ ERROR_ACTION: dict[str, str] = {
     "revoked": "stop",
     "node_exists": "stop",
     "duplicate_node": "stop",
+    "lead_exists": "stop",
     "not_current_lead": "next_lead",
     "too_large": "fix_request",
     "rate_limited": "backoff",
@@ -1153,7 +1274,8 @@ REFERENCE: tuple[type, ...] = (
     HeartbeatRequest, Inventory, DoctorSummary, Freshness, Uplink, ReplicationState,
     SeedProgress, DirectiveResult, HeartbeatResponse,
     Revoked, RepointStore, SetLeadEndpoints, RenewNow, StartSeed,
-    RenewRequest, RenewResponse, LeaveRequest, LeaveResponse, ErrorResponse,
+    RenewRequest, RenewResponse, LeaveRequest, LeaveResponse,
+    LeadJoinString, LeadEnrollRequest, LeadEnrollResponse, RosterEntry, ErrorResponse,
 )
 
 _KIND_TEXT = {

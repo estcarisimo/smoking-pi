@@ -975,6 +975,12 @@ FLEET_LEAD_STATUS = "/var/lib/fleet/status.json"
 #: A refused catch-up warns this long after it happened (then the lead's
 #: own log keeps it).
 FLEET_REFUSAL_RECENT = 24 * 3600
+#: A standby's copy of the active lead's registry is taken every 10 minutes;
+#: older than this, the doctor warns (docs/fleet.md, "A second lead").
+FLEET_COPY_STALE = 3600
+#: A lead's signing certificate (its intermediate, five years) warns this
+#: long before it expires: renewing it needs the root key.
+FLEET_INTERMEDIATE_WARN = 90 * 86400
 
 
 def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckResult:
@@ -1022,7 +1028,34 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
     if role == "unlisted":
         return result(name, [Finding(
             "this lead is missing from its own fleet's lead roster (fleet.json), so it "
-            "serves no probe (docs/fleet.md, \"The doctor's Fleet warnings\")")], "")
+            "serves no probe: a standby removed from the fleet (then: sudo smoking-pi fleet "
+            "lead leave), or a fleet.json from another lead (docs/fleet.md, \"The doctor's "
+            "Fleet warnings\")")], "")
+    until = _epoch(lead.get("intermediate_not_after") or "")
+    if until is not None and until - now() < FLEET_INTERMEDIATE_WARN:
+        return result(name, [Finding(
+            f"this lead's signing certificate expires at {lead.get('intermediate_not_after')}: "
+            "after that it cannot sign probes' certificates, and pinning probes refuse it. "
+            "There is no command to renew it yet (docs/fleet.md, \"Planned, not built\")")],
+            "", status=Status.WARN)
+    if role == "standby":
+        copy = lead.get("copy") or {}
+        taken = _epoch(copy.get("taken_at") or "")
+        if copy.get("state") == "refused":
+            return result(name, [Finding(
+                f"this standby's copy of the registry is refused by the active lead "
+                f"({copy.get('last_error')}): it was removed from the fleet's leads. "
+                "sudo smoking-pi fleet lead leave turns it off (docs/fleet.md, \"A second "
+                "lead\")")], "", status=Status.WARN)
+        if taken is None or now() - taken > FLEET_COPY_STALE:
+            age = "never taken" if taken is None else f"last taken at {copy.get('taken_at')}"
+            return result(name, [Finding(
+                f"this standby's copy of the active lead's registry is {age} "
+                f"({copy.get('last_error') or 'no error reported'}): if the active lead were "
+                "lost now, its copy would be that old (docs/fleet.md, \"A second lead\")")],
+                "", status=Status.WARN)
+        return result(name, [], f"standby lead, lead list epoch {epoch}, registry copied "
+                                f"{copy.get('taken_at')}")
     ahead = lead.get("nodes_ahead") or 0
     last = lead.get("catch_up_refused_last")
     at = _epoch(last.get("at")) if isinstance(last, dict) and last.get("at") else None

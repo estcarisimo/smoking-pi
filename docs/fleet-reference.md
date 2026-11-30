@@ -221,18 +221,16 @@ intermediate signs every node certificate. `smoking-pi fleet ca
 restore-root FILE` puts it back, after checking it is the same key; a file
 that is not the root key changes nothing either way.
 
-**A second lead, or moving the role** (not built yet; the groundwork is:
-[The lead roster and the epoch](#the-lead-roster-and-the-epoch)). The
-procedure will be: the new lead creates its own intermediate key and a
-request for it; whoever holds the root key signs it with the root
-(`fleet/pki.py` has both steps, `intermediate_csr` and `sign_intermediate`,
-tested); the new lead installs the root and its intermediate, joins the
-roster as a standby (a new epoch, which pins its intermediate on every
-node), takes a copy of the registry, and becomes the active lead with one
-more epoch. Nodes keep trusting the same root, their certificates from the
-old lead stay valid until they renew, and the new lead asks them to renew
-from its own intermediate (`renew_now` for a certificate another
-intermediate issued). The commands for this do not exist yet.
+**A second lead** is built as a standby ([A standby lead](#a-standby-lead)):
+the new lead creates its own intermediate key and a request for it, a
+person approves it on the active lead where the root signs it
+(`pki.sign_intermediate`), and the standby joins the roster (a new epoch,
+which pins its intermediate on every node) and copies the registry.
+**Moving the role** is not built: the standby would become the active lead
+with one more epoch; nodes keep trusting the same root, their certificates
+from the old lead stay valid until they renew, and the new lead asks them
+to renew from its own intermediate (`renew_now` for a certificate another
+intermediate issued).
 
 ## The lead roster and the epoch
 
@@ -337,6 +335,113 @@ node's InfluxDB and removes the store and any history-copy request from the
 enrollment, keeping the key, the certificate, the root and the lead list.
 For a node that becomes its fleet's lead: its data is then the lead's own
 bucket, and a lead never gives its own installation a store.
+
+## A standby lead
+
+A second lead of the fleet, in the roster with role `standby`
+([The lead roster and the epoch](#the-lead-roster-and-the-epoch)). The
+guide's [A second lead](fleet.md#a-second-lead) has the commands.
+
+**Joining** (`fleet/standby.py`, run by `smoking-pi fleet lead join` in the
+fleet image, in the `fleet-lead` volume, the lead join string on stdin):
+
+1. Refused when the host already has lead state (a lead, a standby, or one
+   left over: `fleet lead leave` first), runs ClickHouse, is a probe of
+   another fleet (the command compares the string's `fleet_id` with its
+   agent's enrollment), or gives the active lead's own URLs. Basic and
+   Standard have no Fleet at all.
+2. The root is fetched from the active lead and refused, before anything is
+   sent, unless its SHA-256 is the string's (the node join's check).
+3. The new lead makes its intermediate key (it never leaves the host) and a
+   request whose subject names the fleet, and sends `POST
+   /fleet/lead/enroll` with the token, its new `lead_id`, its name and its
+   URLs. The active lead checks the token **first** (an invalid one is
+   throttled like a node's, and nothing about the roster is said without a
+   valid one), then the request (P-256, this fleet), then that neither the
+   id nor a URL is already in the roster (`lead_exists`), and records the
+   request: `pending`. The same request is sent again every `retry_after`
+   (10 s) until approved or the join gives up (`--wait`, 30 minutes by
+   default); the token is spent only when the approved intermediate is
+   fetched.
+4. A person runs `smoking-pi fleet lead approve` on the active lead
+   (`fleet.admin lead-approve`): it shows the request (name, URLs, the
+   SHA-256 of its public key) and, once the name is typed, signs it with the
+   root key, from the lead's volume or streamed on stdin from `--root-key
+   FILE` (held in memory for that call, never written, never logged). Only
+   the signed certificate is recorded. The serving lead never holds the
+   root key.
+5. At the next ask, the active lead answers `approved`: it adds the
+   standby to the roster (its `lead_id`, URLs, intermediate SHA-256 and
+   certificate, name), publishes the list at the next epoch (its URLs, then
+   the standby's; both intermediates pinned), spends the token, and sends
+   the intermediate, the roster and the list. The standby checks them (the
+   intermediate signed by the pinned root, for its key, a CA; itself in the
+   roster as a standby with that intermediate; its URLs in the list) and
+   writes its state in a scratch directory renamed into place. If anything
+   fails after the token was spent, the standby keeps nothing: `fleet lead
+   remove` on the active lead, and join again with a new string.
+
+**The routes between leads** are served by the active lead only (a lead
+that does not serve answers `not_current_lead`, as every probe route):
+
+| Route | Checks | Answer |
+| --- | --- | --- |
+| `POST /fleet/lead/enroll` | as above | `LeadEnrollResponse`; `token_invalid`/`rate_limited`, `bad_request`, `lead_exists` |
+| `GET /fleet/lead/snapshot` | a client certificate the handshake verified against the root, naming a lead (`urn:smoking-pi:lead:<id>`, never a node's), whose roster entry is a `standby`, issued by that entry's intermediate, unexpired | the registry copy; `unauthenticated` otherwise (a node's certificate, a removed standby) |
+
+The standby's **lead client certificate** is issued by its own
+intermediate (30 days, clientAuth only, renewed by the standby itself
+10 days before it ends) and kept with its key in one 0600 file
+(`lead/tls/lead-client.pem`). It opens nothing else: the node routes look a
+certificate up in the registry by fingerprint, and it is in none.
+
+**The registry copy** is JSON, at most 16 MiB:
+
+| Key | What |
+| --- | --- |
+| `snapshot` | `1`, the format |
+| `fleet_id`, `fleet_name`, `taken_at` | the fleet, and when |
+| `lead_list` | the list as published (`LeadEndpoints`) |
+| `leads` | the roster |
+| `registry.sites` | `site_id`, `name`, `created_at` |
+| `registry.nodes` | `node_id`, `node_name`, `name_by_operator`, `site_id`, `site_by_operator`, `state`, `state_reason`, `state_at`, `enrolled_at`, `last_seen`, `instance_id`, `version`, `edition`, `lead_epoch` |
+| `registry.certs` | `fingerprint`, `node_id`, `serial`, `issuer` (the issuing intermediate's SHA-256), `issued_at`, `not_after`, `revoked` |
+| `registry.instances` | `node_id`, `instance_id`, `replaced_at` |
+
+Not in it: any key, the join tokens and lead requests (not even their
+hashes), the failed-token counts, the store's facts (`node_stores`, the
+store id, token ids to delete: a lead that takes over has its own
+InfluxDB), and the probes' last reports. The standby takes one every
+`SNAPSHOT_SECONDS` (600) from the leads in its list (the active one
+first; never itself), over mTLS pinned to the list's intermediates, keeps
+it in `lead/snapshot.json` (0600, atomic) and, when the copy's list has a
+higher epoch than its own, takes the roster and list from it (so it points
+probes at the current lead, and learns when it was removed: its role is
+then `unlisted`). The active lead records when each standby last took one
+(`snapshot_at`, shown by `fleet lead list` and in `fleet status`). A
+standby runs neither the node directory nor the store's chores.
+
+**Removing** (`smoking-pi fleet lead remove`, `fleet.admin lead-remove`):
+with the active lead's service stopped, the entry goes from `fleet.json`;
+at its start the lead publishes the list without it at the next epoch
+(`roster.ensure`). The active lead is never removed.
+`smoking-pi fleet lead leave` on the standby turns its service off and
+deletes its volume; it refuses on the active lead.
+
+**What the registry stores** for this (`lead_requests`, one row per lead
+join token): the token's SHA-256, its id and expiry, the state (`open`,
+`pending`, `approved`, `done`), the request (lead id, name, URLs, CSR),
+the signed certificate, and when it was asked, approved, fetched and last
+copied. The table is added to the registry without changing its schema
+number, so a lead taken back to an older release opens the file as before.
+
+**Compatibility.** Probes of any version handle the two-lead list: the
+active lead's URLs come first, so they use it as before; one that reaches
+the standby (the active lead away) gets `not_current_lead` with the list,
+tries the others, and backs off; its data stays queued (the standby's
+store route answers `unavailable`). Probes of PR 1's release and later pin
+both intermediates. A lead of v2.58.0 or older has no standby routes: a
+`fleet lead join` against it fails at the enrollment and keeps nothing.
 
 ## Heartbeats and directives
 
@@ -945,6 +1050,8 @@ HTTPS with JSON bodies. The routes:
 | `POST /fleet/renew` | mTLS | `RenewRequest` → `RenewResponse` |
 | `POST /fleet/leave` | mTLS | `LeaveRequest` → `LeaveResponse` |
 | `POST /fleet/store/api/v2/write` | mTLS, then the node's write token (checked by InfluxDB) | InfluxDB's write call → InfluxDB's answer ([The store route](#the-store-route)) |
+| `POST /fleet/lead/enroll` | TLS against the pinned root, plus the lead join token | `LeadEnrollRequest` → `LeadEnrollResponse` ([A standby lead](#a-standby-lead)) |
+| `GET /fleet/lead/snapshot` | mTLS with a standby's lead client certificate | → the registry copy (JSON, [A standby lead](#a-standby-lead)) |
 
 Any other answer is an `ErrorResponse`.
 
@@ -1358,6 +1465,63 @@ Copy local history in [since, until) to the store, at most ``max_bytes_per_secon
 | `protocol` | integer | yes | Version of this answer. (1..65535) |
 | `state` | token | yes | The node's state on the lead now. (known: `left`) |
 
+#### LeadJoinString
+
+What ``smoking-pi fleet lead token`` prints on the active lead and ``fleet lead join`` takes on the host that becomes a standby lead: ``spfleetlead1_`` + base64url (unpadded) of a compact JSON object with these fields. Like a node's join string, single use and short-lived (the lead keeps its SHA-256 only), and it pins the fleet root.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `fleet_id` | UUID | yes | The fleet's id. |
+| `lead_urls` | list of https URL | yes | The active lead's base URLs, in order of preference. (1..8 items) |
+| `token` | string, secret | yes | Single-use token (32-128 base64url characters). (≤ 128 chars) |
+| `root_sha256` | string | yes | SHA-256 of the fleet root certificate's DER, lowercase hex. |
+| `expires_at` | time | no | When the token expires (informative: the lead decides). |
+
+#### LeadEnrollRequest
+
+``POST /fleet/lead/enroll`` from a host becoming a standby lead, over TLS verified against the pinned root, with the lead join string's token. The CSR is for the standby's own intermediate: its key is made on the standby and never leaves it. Sent again, unchanged, until the answer is ``approved``: the token is spent only then. The active lead never signs it itself: a person approves it on the active lead (`smoking-pi fleet lead approve`), where the root key is (or is brought on stdin).
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `protocol` | integer | yes | Highest protocol version the sender speaks. (1..65535) |
+| `protocol_min` | integer | yes | Lowest protocol version the sender speaks. (1..65535) |
+| `join_token` | string, secret | yes | The lead join string's token. (≤ 128 chars) |
+| `fleet_id` | UUID | yes | The fleet the lead join string names. |
+| `lead_id` | UUID | yes | The new lead's id, made by it. |
+| `lead_name` | name | yes | Its name in the roster. |
+| `urls` | list of https URL | yes | Where probes would reach it (its FLEET_LEAD_URLS). (1..8 items) |
+| `csr_pem` | PEM CSR | yes | P-256 request for its intermediate. |
+| `software` | `Software` | yes | What it runs. |
+
+#### LeadEnrollResponse
+
+``pending``: nobody approved it yet; send the same request again after ``retry_after``. ``approved``: the intermediate the root signed, the roster with this lead in it as a standby, and the lead list (a new epoch) the active lead now hands its probes.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `protocol` | integer | yes | Version of this answer. (1..65535) |
+| `fleet_id` | UUID | yes | The fleet. |
+| `lead_id` | UUID | yes | Echoes the request. |
+| `state` | token | yes | pending or approved. (known: `pending`, `approved`) |
+| `retry_after` | integer | no | pending: seconds before asking again. (1..3600) |
+| `fleet_name` | name | no | approved: the fleet's name. |
+| `intermediate_pem` | PEM certificate | no | approved: this lead's intermediate. |
+| `leads` | list of `RosterEntry` | no | approved: the roster. (0..16 items) |
+| `lead_endpoints` | `LeadEndpoints` | no | approved: the lead list now published. |
+
+#### RosterEntry
+
+One lead of the fleet's roster, as a standby receives it (enrollment, registry copy). Public: no key, no token.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `lead_id` | UUID | yes | The lead's id. |
+| `role` | token | yes | Its role (open). (known: `active`, `standby`, `retired`) |
+| `urls` | list of https URL | yes | Its base URLs. (1..8 items) |
+| `intermediate_sha256` | string | yes | SHA-256 of its intermediate's DER. |
+| `intermediate_pem` | PEM certificate | no | Its intermediate certificate. |
+| `name` | name | no | The name it was added under. |
+
 #### ErrorResponse
 
 Every non-2xx body. ``message`` is a fixed sentence chosen by ``code``, never derived from an exception; ``error_id`` finds the detail in the sender's log. The optional fields belong to specific codes.
@@ -1365,7 +1529,7 @@ Every non-2xx body. ``message`` is a fixed sentence chosen by ``code``, never de
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
 | `protocol` | integer | yes | Version of this answer. (1..65535) |
-| `code` | token | yes | What went wrong (open; unknown = internal). (known: `bad_request`, `protocol_unsupported`, `unauthenticated`, `token_invalid`, `revoked`, `node_exists`, `duplicate_node`, `not_current_lead`, `too_large`, `rate_limited`, `internal`, `unavailable`) |
+| `code` | token | yes | What went wrong (open; unknown = internal). (known: `bad_request`, `protocol_unsupported`, `unauthenticated`, `token_invalid`, `revoked`, `node_exists`, `duplicate_node`, `lead_exists`, `not_current_lead`, `too_large`, `rate_limited`, `internal`, `unavailable`) |
 | `message` | string | yes | A fixed, human sentence. (≤ 300 chars) |
 | `error_id` | string | yes | Find the detail in the sender's log. |
 | `reasons` | list of string | no | bad_request: which fields failed (schema paths). (0..32 items) |
@@ -1385,6 +1549,7 @@ Every non-2xx body. ``message`` is a fixed sentence chosen by ``code``, never de
 | `revoked` | 403 | stop | This node is revoked. |
 | `node_exists` | 409 | stop | A node with this id is already enrolled. |
 | `duplicate_node` | 409 | stop | Two installations are using this node id. |
+| `lead_exists` | 409 | stop | That lead id or address is already one of this fleet's leads. |
 | `not_current_lead` | 421 | next_lead | This lead is not the current one. |
 | `too_large` | 413 | fix_request | The request body is too large. |
 | `rate_limited` | 429 | backoff | Too many requests. |
@@ -1399,13 +1564,13 @@ The guide's [Planned, not built](fleet.md#planned-not-built) is the short list. 
 
 - **On the node**: reporting the doctor's counts, measurement freshness
   and the uplink interface in heartbeats.
-- **Moving the lead role and a second lead**: the commands to sign another
-  lead's intermediate with the root, to add it to the roster as a standby
-  and to hand the registry over. The CA layout and the signing step are
-  built and tested ([The root key](#the-root-key-and-a-second-lead)), and so
-  are the fleet-wide epoch, the roster, the refusals of a lead that does not
-  serve, superseded detection, pinning on the nodes and dropping a node's
-  store ([The lead roster and the epoch](#the-lead-roster-and-the-epoch)).
+- **Moving the lead role**: promoting a standby to active (planned, and
+  after the active lead is lost), importing its registry copy, and the
+  re-seed of every probe's history on the new lead. A standby can be added
+  ([A standby lead](#a-standby-lead)); the fleet-wide epoch, the roster,
+  the refusals of a lead that does not serve, superseded detection,
+  pinning on the nodes and dropping a node's store are built
+  ([The lead roster and the epoch](#the-lead-roster-and-the-epoch)).
 - **Renewing the intermediate**: it lasts five years, and there is no
   command to renew it, nor to replace one that expired; with the root key
   offline that will mean restoring the root key first.

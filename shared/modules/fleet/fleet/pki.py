@@ -46,6 +46,11 @@ BACKDATE = dt.timedelta(minutes=5)
 
 ORG = "Smoking Pi Fleet"
 NODE_URN_PREFIX = "urn:smoking-pi:node:"
+#: A lead's client certificate (a standby fetching the registry copy from
+#: the active lead) names the lead by this URN; never a node's.
+LEAD_URN_PREFIX = "urn:smoking-pi:lead:"
+LEAD_CLIENT_LIFETIME_DAYS = 30
+LEAD_CLIENT_RENEW_DAYS = 10
 
 
 class CsrRejected(ValueError):
@@ -241,6 +246,21 @@ def sign_intermediate(csr: x509.CertificateSigningRequest, root_cert: x509.Certi
             .sign(root_key, hashes.SHA256()))
 
 
+def load_intermediate_csr(pem: str, fleet_id: str) -> x509.CertificateSigningRequest:
+    """A standby's request for its intermediate, checked before anyone is
+    asked to approve it: PEM, P-256, a signature that verifies, and a
+    subject for this fleet (sign_intermediate checks it again)."""
+    try:
+        csr = x509.load_pem_x509_csr(pem.encode())
+    except (ValueError, TypeError):
+        raise CsrRejected("csr: not a PEM certificate request") from None
+    _check_p256_csr(csr)
+    ou = csr.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)
+    if not ou or ou[0].value != f"fleet {fleet_id}":
+        raise CsrRejected("intermediate request: not for this fleet")
+    return csr
+
+
 def _check_p256_csr(csr: x509.CertificateSigningRequest) -> None:
     try:
         public = csr.public_key()
@@ -319,6 +339,61 @@ def node_id_of(cert: x509.Certificate) -> str | None:
     ids = [u[len(NODE_URN_PREFIX):] for u in san.get_values_for_type(
         x509.UniformResourceIdentifier) if u.startswith(NODE_URN_PREFIX)]
     return ids[0] if len(ids) == 1 else None
+
+
+def issue_lead_client_cert(lead_id: str, key: ec.EllipticCurvePrivateKey,
+                           issuer_cert: x509.Certificate,
+                           issuer_key: ec.EllipticCurvePrivateKey) -> x509.Certificate:
+    """A lead's own client certificate, issued by its own intermediate: 30
+    days, clientAuth only, SAN ``urn:smoking-pi:lead:<id>``. The active lead
+    accepts it only on the registry-copy route, and only from a lead of its
+    roster whose intermediate issued it (fleet/service.py)."""
+    subject = x509.Name([
+        x509.NameAttribute(NameOID.ORGANIZATION_NAME, ORG),
+        x509.NameAttribute(NameOID.COMMON_NAME, f"lead-client-{lead_id[:8]}"),
+    ])
+    days = min(LEAD_CLIENT_LIFETIME_DAYS, max(1, (not_after(issuer_cert) - _now()).days))
+    return (_builder(subject, issuer_cert.subject, key.public_key(), days)
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(_leaf_usage(), critical=True)
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]),
+                           critical=False)
+            .add_extension(x509.SubjectAlternativeName(
+                [x509.UniformResourceIdentifier(LEAD_URN_PREFIX + lead_id)]), critical=False)
+            .add_extension(_aki(issuer_cert), critical=False)
+            .sign(issuer_key, hashes.SHA256()))
+
+
+def lead_id_of(cert: x509.Certificate) -> str | None:
+    """The lead id a lead client certificate was issued for (its SAN URN)."""
+    try:
+        san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    except (x509.ExtensionNotFound, ValueError):
+        return None
+    ids = [u[len(LEAD_URN_PREFIX):] for u in san.get_values_for_type(
+        x509.UniformResourceIdentifier) if u.startswith(LEAD_URN_PREFIX)]
+    return ids[0] if len(ids) == 1 else None
+
+
+def ensure_lead_client(paths, ca: "CA", lead_id: str, now: dt.datetime | None = None) -> bool:
+    """This lead's client key and certificate (one 0600 file: key, leaf,
+    intermediate), re-issued with a new key when missing, not this
+    intermediate's, or within LEAD_CLIENT_RENEW_DAYS of expiry. True when
+    it wrote a new one."""
+    now = now or _now()
+    try:
+        _key, current, inter = read_server_pair(paths.lead_client)
+        fresh = (not_after(current) - now > dt.timedelta(days=LEAD_CLIENT_RENEW_DAYS)
+                 and inter == ca.intermediate and verify_issued_by(current, ca.intermediate)
+                 and lead_id_of(current) == lead_id)
+    except (OSError, ValueError, TypeError):
+        fresh = False
+    if fresh:
+        return False
+    key = new_key()
+    cert = issue_lead_client_cert(lead_id, key, ca.intermediate, ca.intermediate_key)
+    write_private(paths.lead_client, key_pem(key) + "".join(ca.chain(cert)).encode())
+    return True
 
 
 def url_hosts(urls) -> list[str]:

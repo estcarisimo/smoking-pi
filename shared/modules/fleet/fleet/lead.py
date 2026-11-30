@@ -95,9 +95,23 @@ def make_store(cfg: settings.Settings, ca: pki.CA, registry: Registry,
 
 def lead_facts(paths: LeadPaths, ca: pki.CA | None, registry: Registry | None,
                store: store_mod.Store | None = None,
-               lead_state: roster.LeadState | None = None) -> dict:
+               lead_state: roster.LeadState | None = None, copy=None) -> dict:
     """The non-secret facts `fleet status` shows about this lead."""
     out: dict = {}
+    if copy is not None:
+        # A standby's copy of the active lead's registry (fleet/standby.py).
+        out["copy"] = copy.facts()
+    if lead_state is not None and registry is not None and lead_state.serving:
+        try:
+            done = {r["lead_id"]: r.get("snapshot_at") for r in registry.lead_requests()
+                    if r["state"] == "done"}
+        except Exception:  # a locked registry must not stop the status
+            done = {}
+        out["standbys"] = [
+            {"lead_id": e["lead_id"], "name": e.get("name"), "urls": e["urls"],
+             "copied_at": pki.rfc3339(_utc(done[e["lead_id"]]))
+             if done.get(e["lead_id"]) else None}
+            for e in lead_state.roster if e["role"] == "standby"]
     if store is not None:
         out["store"] = store.facts()
     if lead_state is not None:
@@ -126,6 +140,11 @@ def lead_facts(paths: LeadPaths, ca: pki.CA | None, registry: Registry | None,
         except Exception:  # a locked or damaged registry must not stop the status
             out["nodes"] = None
     return out
+
+
+def _utc(ts):
+    import datetime as dt
+    return dt.datetime.fromtimestamp(int(ts), dt.timezone.utc)
 
 
 def describe(cfg: settings.Settings, paths=None) -> tuple[dict, str]:
@@ -179,7 +198,7 @@ def housekeeping(report: dict, paths: LeadPaths, ca: pki.CA, lead_id: str,
                  hosts: list[str], registry: Registry, stop: threading.Event,
                  tick: float = status.TICK_SECONDS,
                  store: store_mod.Store | None = None,
-                 lead_state: roster.LeadState | None = None) -> None:
+                 lead_state: roster.LeadState | None = None, copy=None) -> None:
     """Runs in the serving worker: the status file every tick (the
     healthcheck reads it), the server certificate every hour, and the
     store's chores (asking InfluxDB again when it was away, deleting the
@@ -193,7 +212,10 @@ def housekeeping(report: dict, paths: LeadPaths, ca: pki.CA, lead_id: str,
     retention_applied = False
     while True:
         try:
-            if store is not None and store.configured:
+            # The store's chores are a serving lead's: a standby keeps no
+            # node data (docs/fleet.md, "A second lead").
+            if (store is not None and store.configured
+                    and (lead_state is None or lead_state.serving)):
                 if store.ready():
                     if not retention_applied:
                         store.apply_retention()
@@ -210,7 +232,7 @@ def housekeeping(report: dict, paths: LeadPaths, ca: pki.CA, lead_id: str,
             status.write(dict(report, at=time.time(),
                               lead=dict(report.get("lead") or {},
                                         **lead_facts(paths, ca, registry, store,
-                                                     lead_state))),
+                                                     lead_state, copy))),
                          paths.root)
         except Exception as err:  # keep serving; the healthcheck will tell
             log.warning("housekeeping failed (%s)", type(err).__name__)
@@ -288,14 +310,27 @@ def main() -> int:
     from .admin import node_views
 
     def worker_started(_worker) -> None:
+        from . import standby
+
         store = service.store
-        directory = Directory(store, views=lambda: node_views(registry, cfg, store))
+        copy = None
+        if not service.lead.serving and service.lead.superseded is None:
+            # A standby: it keeps a copy of the active lead's registry.
+            copy = standby.CopyState()
+            threading.Thread(target=standby.copy_loop, name="fleet-standby-copy",
+                             daemon=True,
+                             args=(paths, service.lead, fleet.fleet_id, ca, copy,
+                                   tuple(cfg.lead_urls), threading.Event())).start()
         threading.Thread(target=housekeeping, name="fleet-housekeeping", daemon=True,
                          args=(report, paths, ca, fleet.lead_id, hosts, registry,
                                threading.Event()),
-                         kwargs={"store": store, "lead_state": service.lead}).start()
-        threading.Thread(target=directory_loop, name="fleet-directory", daemon=True,
-                         args=(directory, store, threading.Event())).start()
+                         kwargs={"store": store, "lead_state": service.lead,
+                                 "copy": copy}).start()
+        if service.lead.serving:
+            # The node directory the Fleet views read: a serving lead's only.
+            directory = Directory(store, views=lambda: node_views(registry, cfg, store))
+            threading.Thread(target=directory_loop, name="fleet-directory", daemon=True,
+                             args=(directory, store, threading.Event())).start()
 
     server.serve(service, paths, worker_started)
     return 0

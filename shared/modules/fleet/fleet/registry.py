@@ -125,6 +125,38 @@ CREATE TABLE IF NOT EXISTS node_stores (
 CREATE TABLE IF NOT EXISTS token_deletions (
     auth_id TEXT PRIMARY KEY, node_id TEXT NOT NULL, since INTEGER NOT NULL);
 """
+#: Requests from hosts becoming standby leads (`smoking-pi fleet lead
+#: token|join|approve`): the lead join token (SHA-256 only), what the host
+#: asked for, the intermediate the root signed once a person approved, and
+#: when the standby last copied the registry. Added to any schema-2 file by
+#: migrate() WITHOUT changing the schema number: a lead taken back to an
+#: older release opens the file as before and ignores the table.
+_LEAD_REQUESTS = """
+CREATE TABLE IF NOT EXISTS lead_requests (
+    token_hash TEXT PRIMARY KEY,
+    token_id TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    token_name TEXT,
+    state TEXT NOT NULL,
+    lead_id TEXT,
+    lead_name TEXT,
+    urls TEXT,
+    csr_pem TEXT,
+    cert_pem TEXT,
+    requested_at INTEGER,
+    approved_at INTEGER,
+    done_at INTEGER,
+    snapshot_at INTEGER
+)
+"""
+#: How long an approved request waits for its standby to fetch the
+#: intermediate (the join polls; a person may also run it again).
+LEAD_PICKUP_SECONDS = 24 * 3600
+#: The default life of a lead join token: long enough for a person to
+#: approve it on the active lead.
+LEAD_TOKEN_TTL_DEFAULT = 60 * 60
+
 _NODE_COLUMNS_2 = (("reported_store_id", "TEXT"), ("replication", "TEXT"),
                    ("replication_at", "INTEGER"), ("seed_report", "TEXT"),
                    ("seed_report_at", "INTEGER"))
@@ -232,6 +264,7 @@ class Registry:
             row = conn.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
             if row is None or row["value"] not in KNOWN_SCHEMAS:
                 raise RegistryUnreadable()
+            conn.execute(_LEAD_REQUESTS)
             if row["value"] == str(SCHEMA_VERSION):
                 return False
             for statement in _SCHEMA_2.split(";"):
@@ -688,6 +721,115 @@ class Registry:
                              (row["auth_id"], node_id, self.now()))
             conn.execute("DELETE FROM node_stores WHERE node_id = ?", (node_id,))
         return "deleted"
+
+    # -- leads (standbys) -----------------------------------------------------
+
+    def add_lead_token(self, ttl: int, name: str | None = None) -> tuple[str, dict]:
+        """A new single-use lead join token: (the token, its record, without
+        the hash). Only the SHA-256 is kept."""
+        if not 60 <= ttl <= TOKEN_TTL_MAX:
+            raise ValueError("ttl out of range")
+        token = new_join_token()
+        record = {"token_id": secrets.token_hex(4), "token_name": name,
+                  "expires_at": self.now() + ttl}
+        with self._db(write=True) as conn:
+            conn.execute("DELETE FROM lead_requests WHERE state IN ('open', 'pending')"
+                         " AND expires_at < ?", (self.now() - 7 * 86400,))
+            conn.execute(
+                "INSERT INTO lead_requests (token_hash, token_id, created_at, expires_at,"
+                " token_name, state) VALUES (?, ?, ?, ?, ?, 'open')",
+                (token_hash(token), record["token_id"], self.now(), record["expires_at"],
+                 name))
+        return token, record
+
+    def lead_request(self, token: str, lead_id: str, lead_name: str, urls: list[str],
+                     csr_pem: str) -> tuple[str, dict]:
+        """A standby's enrollment, sent again until approved. ("ok", row)
+        with the row's state (pending or approved), or ("token_invalid",
+        {}): unknown, expired before approval, already fetched, or the same
+        token used for another request."""
+        now = self.now()
+        urls_json = json.dumps(list(urls))
+        with self._db(write=True) as conn:
+            row = conn.execute("SELECT * FROM lead_requests WHERE token_hash = ?",
+                               (token_hash(token),)).fetchone()
+            if row is None or row["state"] == "done":
+                return "token_invalid", {}
+            if row["state"] == "open":
+                if row["expires_at"] < now:
+                    return "token_invalid", {}
+                conn.execute(
+                    "UPDATE lead_requests SET state = 'pending', lead_id = ?, lead_name = ?,"
+                    " urls = ?, csr_pem = ?, requested_at = ? WHERE token_hash = ?",
+                    (lead_id, lead_name, urls_json, csr_pem, now, row["token_hash"]))
+            elif (row["lead_id"] != lead_id or row["csr_pem"] != csr_pem
+                  or row["urls"] != urls_json or row["lead_name"] != lead_name):
+                return "token_invalid", {}
+            elif row["state"] == "pending" and row["expires_at"] < now:
+                return "token_invalid", {}
+            elif (row["state"] == "approved"
+                  and now - (row["approved_at"] or 0) > LEAD_PICKUP_SECONDS):
+                return "token_invalid", {}
+            row = conn.execute("SELECT * FROM lead_requests WHERE token_hash = ?",
+                               (row["token_hash"],)).fetchone()
+        return "ok", self._lead_row(row)
+
+    @staticmethod
+    def _lead_row(row) -> dict:
+        out = {k: row[k] for k in row.keys() if k != "token_hash"}
+        out["urls"] = json.loads(out["urls"]) if out.get("urls") else []
+        return out
+
+    def lead_requests(self) -> list[dict]:
+        """Every lead request, newest first, without its token hash."""
+        with self._db() as conn:
+            rows = conn.execute(
+                "SELECT * FROM lead_requests ORDER BY created_at DESC").fetchall()
+        return [self._lead_row(r) for r in rows]
+
+    def approve_lead(self, token_id: str, lead_id: str, cert_pem: str) -> bool:
+        """Record the intermediate the root signed for a pending request;
+        False when it is no longer pending (or expired)."""
+        with self._db(write=True) as conn:
+            cur = conn.execute(
+                "UPDATE lead_requests SET state = 'approved', cert_pem = ?, approved_at = ?"
+                " WHERE token_id = ? AND lead_id = ? AND state = 'pending' AND expires_at >= ?",
+                (cert_pem, self.now(), token_id, lead_id, self.now()))
+            return cur.rowcount == 1
+
+    def finish_lead(self, token: str, lead_id: str) -> None:
+        """The standby fetched its intermediate: the token is spent."""
+        with self._db(write=True) as conn:
+            conn.execute(
+                "UPDATE lead_requests SET state = 'done', done_at = ? WHERE token_hash = ?"
+                " AND lead_id = ? AND state = 'approved'",
+                (self.now(), token_hash(token), lead_id))
+
+    def lead_snapshot_taken(self, lead_id: str) -> None:
+        with self._db(write=True) as conn:
+            conn.execute("UPDATE lead_requests SET snapshot_at = ? WHERE lead_id = ?"
+                         " AND state = 'done'", (self.now(), lead_id))
+
+    def snapshot(self) -> dict:
+        """The registry as a standby keeps a copy of it: sites, nodes (who
+        they are, their state and labels, which list they hold), every
+        certificate issued (fingerprints, serials, revocations) and the
+        instance ids seen. Never a join token (not even its hash), never a
+        store's facts (buckets, write-token ids, the store's id: a promoted
+        lead has its own InfluxDB), never another lead's request."""
+        with self._db() as conn:
+            sites = [dict(r) for r in conn.execute(
+                "SELECT site_id, name, created_at FROM sites ORDER BY created_at")]
+            nodes = [dict(r) for r in conn.execute(
+                "SELECT node_id, node_name, name_by_operator, site_id, site_by_operator,"
+                " state, state_reason, state_at, enrolled_at, last_seen, instance_id,"
+                " version, edition, lead_epoch FROM nodes ORDER BY enrolled_at")]
+            certs = [dict(r) for r in conn.execute(
+                "SELECT fingerprint, node_id, serial, issuer, issued_at, not_after, revoked"
+                " FROM certs ORDER BY issued_at")]
+            instances = [dict(r) for r in conn.execute(
+                "SELECT node_id, instance_id, replaced_at FROM instances")]
+        return {"sites": sites, "nodes": nodes, "certs": certs, "instances": instances}
 
     def find(self, ref: str) -> list[dict]:
         """Nodes matching a reference: the whole id, a prefix of at least 8

@@ -1,0 +1,390 @@
+"""A second lead, end to end in-process: a lead join token on the active
+lead, the join on the new host (waiting while a person approves it), the
+roster and lead list that follow, the standby's refusals, its registry
+copy, the offline root key, removal, and every refusal on the way. Two
+real leads in temporary directories; their HTTP goes through the WSGI
+application in memory (no socket)."""
+
+import io
+import json
+import os
+import stat
+
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from leadkit import (LEAD_URL, NODE, Clock, FakeTLSSocket, cfg, enroll, heartbeat_body,
+                     make_lead)
+
+from fleet import admin, layout, lead, pki, protocol, roster, settings, standby
+from fleet.registry import Registry
+from fleet.transport import TransportError
+
+STANDBY_URL = "https://standby.example:8443"
+
+
+class Wsgi:
+    """A transport to in-process leads by base URL; the client certificate
+    the 'handshake' verified is the leaf of the Tls chain file, if any."""
+
+    def __init__(self, **leads):
+        self.leads = {url: svc for url, svc in leads.items()}
+        self.calls = []
+
+    def request(self, method, url, body, tls):
+        base = next((b for b in self.leads if url.startswith(b + "/")), None)
+        self.calls.append((method, url))
+        if base is None:
+            raise TransportError("refused")
+        der = None
+        if tls.chain is not None:
+            pem = tls.chain.read_bytes()
+            first = pem[pem.index(b"-----BEGIN CERTIFICATE-----"):]
+            der = x509.load_pem_x509_certificate(first).public_bytes(
+                serialization.Encoding.DER)
+        data = body or b""
+        environ = {"REQUEST_METHOD": method, "PATH_INFO": url[len(base):],
+                   "REMOTE_ADDR": "192.0.2.9", "CONTENT_LENGTH": str(len(data)),
+                   "wsgi.input": io.BytesIO(data), "gunicorn.socket": FakeTLSSocket(der)}
+        seen = {}
+
+        def start_response(status, headers):
+            seen["status"] = int(status.split()[0])
+
+        out = b"".join(self.leads[base](environ, start_response))
+        return seen["status"], out
+
+
+def mode(path):
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
+@pytest.fixture
+def active(tmp_path):
+    clock = Clock()
+    paths, service = make_lead(tmp_path / "active", clock=clock)
+    service.paths = paths
+    return paths, service, clock
+
+
+def token(paths, name="Staging"):
+    text, _about = admin.lead_token(paths, cfg(), 3600, name)
+    return protocol.LeadJoinString.parse(text)
+
+
+def standby_cfg(urls=(STANDBY_URL,)):
+    return settings.load({"FLEET_LEAD_URLS": ",".join(urls), "FLEET_NODE_NAME": "Staging"})
+
+
+def run_join(tmp_path, active_paths, service, js, *, approve=True, root_key=None,
+             name="Staging", wait=60, urls=(STANDBY_URL,)):
+    """Join; at the first wait, a person approves it on the active lead."""
+    spaths = layout.lead_paths(tmp_path / "standby")
+    transport = Wsgi(**{LEAD_URL: service})
+    approved = {}
+
+    def sleep(_seconds):
+        if approve and not approved:
+            ref = admin.lead_approve(active_paths, name, None)
+            approved.update(admin.lead_approve(active_paths, name, ref["lead_id"], root_key))
+        clock.t += _seconds
+
+    class _C:
+        t = 0.0
+
+        def __call__(self):
+            return self.t
+
+    clock = _C()
+    said = []
+    result = standby.join(js, standby_cfg(urls), spaths, transport, name, wait, said.append,
+                          clock=clock, sleep=sleep)
+    return spaths, result, approved, said
+
+
+def standby_service(spaths, clock=None):
+    service, *_ = lead.build(standby_cfg(), spaths)
+    service.paths = spaths
+    if clock is not None:
+        service.clock = clock
+    return service
+
+
+def fleet_json(paths):
+    return json.loads(paths.fleet.read_text())
+
+
+# -- joining --------------------------------------------------------------------
+
+
+def test_a_standby_joins_after_a_person_approves_it(tmp_path, active):
+    apaths, service, clock = active
+    _key, resp = enroll(service, apaths)  # a probe, before the standby
+    js = token(apaths)
+    spaths, result, approved, said = run_join(tmp_path, apaths, service, js)
+    assert result["joined"] and result["role"] == "standby" and result["epoch"] == 2
+    assert approved["approved"] and approved["lead_name"] == "Staging"
+    assert any("fleet lead approve Staging" in line for line in said)
+    # The active lead: the standby in its roster, the list at the next epoch.
+    leads = fleet_json(apaths)["leads"]
+    assert [e["role"] for e in leads] == ["active", "standby"]
+    assert leads[1]["urls"] == [STANDBY_URL] and leads[1]["name"] == "Staging"
+    e = service.endpoints
+    assert e.epoch == 2 and e.current == LEAD_URL and e.urls == (LEAD_URL, STANDBY_URL)
+    assert e.lead_intermediates == (pki.fingerprint(service.ca.intermediate),
+                                    result["intermediate_sha256"])
+    assert Registry(apaths.registry).legacy_epoch() == 2
+    # The standby: its own CA under the same root, files where and as they should be.
+    sf = fleet_json(spaths)
+    assert sf["fleet_id"] == fleet_json(apaths)["fleet_id"] and sf["lead_id"] == result["lead_id"]
+    assert sf["lead_list"]["epoch"] == 2
+    ca = pki.load(spaths)
+    assert ca.root == service.ca.root and ca.root_key is None
+    assert not spaths.root_key.exists()  # the root key never goes to a standby
+    for name in ("intermediate_key", "registry", "server_key", "lead_client"):
+        assert mode(getattr(spaths, name)) == 0o600, name
+    assert [p.name for p in spaths.root.iterdir()] == ["lead"]  # no scratch left
+    # A probe heartbeating there now gets the new list (epoch 2).
+    status, out = _beat(service, resp, 1)
+    (d,) = protocol.HeartbeatResponse.from_wire(out).directives
+    assert d.lead_endpoints.urls == (LEAD_URL, STANDBY_URL)
+
+
+def _beat(service, resp, epoch):
+    from leadkit import call
+    return call(service, "POST", "/fleet/heartbeat", heartbeat_body(epoch=epoch),
+                cert_pem=resp.cert_chain[0])
+
+
+def test_the_standby_serves_nothing_but_where_the_lead_is(tmp_path, active):
+    apaths, service, clock = active
+    _key, resp = enroll(service, apaths)
+    spaths, result, _a, _s = run_join(tmp_path, apaths, service, token(apaths))
+    sb = standby_service(spaths)
+    assert sb.lead.role == "standby" and not sb.lead.serving
+    status, out = _beat(sb, resp, 2)
+    assert status == 421 and out["lead_endpoints"]["current"] == LEAD_URL
+    # Its start publishes nothing and writes nothing new.
+    assert fleet_json(spaths)["lead_list"]["epoch"] == 2
+
+
+def test_the_root_key_offline_comes_on_stdin_and_is_never_written(tmp_path, active):
+    apaths, service, clock = active
+    root_key = apaths.root_key.read_bytes()
+    apaths.root_key.unlink()  # offline, as `fleet ca offline-root` leaves it
+    js = token(apaths)
+    with pytest.raises(admin.Refusal):  # no key: nothing signed
+        run_join(tmp_path / "a", apaths, service, js)
+    # Two requests named alike would be ambiguous: the retry has its own name.
+    spaths, result, approved, _ = run_join(tmp_path / "b", apaths, service,
+                                           token(apaths, "Staging2"), root_key=root_key,
+                                           name="Staging2")
+    assert approved["approved"] and result["joined"]
+    assert not apaths.root_key.exists()
+    assert not any(b"PRIVATE KEY" in p.read_bytes() for p in apaths.root.rglob("*")
+                   if p.is_file() and p.name not in ("intermediate-key.pem",
+                                                     "server-key.pem"))
+    with pytest.raises(admin.Refusal):
+        admin.lead_approve(apaths, "x", None)
+    # A key that is not the root's signs nothing.
+    js3 = token(apaths, "Other")
+    other = pki.key_pem(pki.new_key())
+    with pytest.raises(admin.Refusal):
+        run_join(tmp_path / "c", apaths, service, js3, root_key=other, name="Other",
+                 urls=("https://other.example:8443",))
+
+
+def test_nobody_approves_in_time_and_nothing_is_kept(tmp_path, active):
+    apaths, service, _clock = active
+    js = token(apaths)
+    with pytest.raises(standby.StandbyFailed) as err:
+        run_join(tmp_path, apaths, service, js, approve=False, wait=30)
+    assert err.value.code == "not_approved"
+    assert not (tmp_path / "standby" / "lead").exists()
+    assert [e["role"] for e in fleet_json(apaths)["leads"]] == ["active"]
+
+
+@pytest.mark.parametrize("case", ["wrong_root", "used", "expired", "twice", "same_urls",
+                                  "other_fleet"])
+def test_the_refusals(tmp_path, active, case):
+    apaths, service, clock = active
+    js = token(apaths)
+    if case == "wrong_root":
+        js = protocol.LeadJoinString(fleet_id=js.fleet_id, lead_urls=js.lead_urls,
+                                     token=js.token, root_sha256="ab" * 32)
+        code = "root_mismatch"
+    elif case == "used":
+        run_join(tmp_path / "first", apaths, service, js)
+        code = "token_invalid"
+    elif case == "expired":
+        service.registry.clock = lambda: clock() + 7200
+        code = "token_invalid"
+    elif case == "twice":
+        run_join(tmp_path, apaths, service, js)
+        js = token(apaths, "Again")
+        code = "already_lead"
+    elif case == "same_urls":
+        code = "same_urls"
+    else:
+        js = protocol.LeadJoinString(fleet_id="0b1e2f3a-0000-4000-8000-0000000000ff",
+                                     lead_urls=js.lead_urls, token=js.token,
+                                     root_sha256=js.root_sha256)
+        code = "token_invalid"
+    with pytest.raises(standby.StandbyFailed) as err:
+        run_join(tmp_path, apaths, service, js,
+                 urls=(LEAD_URL,) if case == "same_urls" else (STANDBY_URL,),
+                 name="Again" if case == "twice" else "Staging")
+    assert err.value.code == code
+    assert "token" not in err.value.message.lower() or "spfleetlead1_" not in err.value.message
+
+
+def test_a_url_already_in_the_roster_is_refused(tmp_path, active):
+    apaths, service, clock = active
+    run_join(tmp_path / "a", apaths, service, token(apaths))
+    with pytest.raises(standby.StandbyFailed) as err:
+        run_join(tmp_path / "b", apaths, service, token(apaths, "Twin"), name="Twin")
+    assert err.value.code == "lead_exists"
+
+
+def test_only_the_active_lead_hands_out_lead_tokens(tmp_path, active):
+    apaths, service, clock = active
+    spaths, *_ = run_join(tmp_path, apaths, service, token(apaths))
+    with pytest.raises(admin.Refusal):
+        admin.lead_token(spaths, standby_cfg(), 3600, "x")
+    with pytest.raises(admin.Refusal):
+        admin.lead_remove(spaths, "Staging", None)
+
+
+# -- the registry copy --------------------------------------------------------------
+
+
+def test_the_registry_copy_holds_no_key_and_no_token(tmp_path, active):
+    apaths, service, clock = active
+    _key, resp = enroll(service, apaths)
+    admin.revoke(apaths, NODE, cfg())
+    spaths, result, _a, _s = run_join(tmp_path, apaths, service, token(apaths))
+    sb = standby_service(spaths)
+    copy = standby.CopyState()
+    ca = pki.load(spaths)
+    transport = Wsgi(**{LEAD_URL: service})
+    standby.copy_once(spaths, sb.lead, sb.fleet.fleet_id, ca, transport, copy, (STANDBY_URL,))
+    assert copy.state == "ok" and copy.nodes == 1 and copy.from_url == LEAD_URL
+    assert mode(spaths.snapshot) == 0o600
+    text = spaths.snapshot.read_text()
+    data = json.loads(text)
+    assert set(data["registry"]) == {"sites", "nodes", "certs", "instances"}
+    (node,) = data["registry"]["nodes"]
+    assert node["node_id"] == NODE and node["state"] == "revoked"
+    assert all(c["revoked"] == 1 for c in data["registry"]["certs"])
+    for forbidden in ("PRIVATE KEY", "token_hash", "auth_id", "bucket_id", "store_id",
+                      "join_token"):
+        assert forbidden not in text, forbidden
+    # The active lead knows when it was last copied.
+    (done,) = [r for r in Registry(apaths.registry).lead_requests() if r["state"] == "done"]
+    assert done["snapshot_at"] is not None
+    facts = lead.lead_facts(apaths, service.ca, service.registry, None, service.lead)
+    assert facts["standbys"][0]["copied_at"] is not None
+
+
+def test_a_node_certificate_cannot_take_the_copy(tmp_path, active):
+    from leadkit import call
+    apaths, service, clock = active
+    _key, resp = enroll(service, apaths)
+    run_join(tmp_path, apaths, service, token(apaths))
+    status, out = call(service, "GET", protocol.LEAD_SNAPSHOT_PATH,
+                       cert_pem=resp.cert_chain[0])
+    assert status == 401 and out["code"] == "unauthenticated"
+    status, out = call(service, "GET", protocol.LEAD_SNAPSHOT_PATH)
+    assert status == 401
+
+
+def test_a_removed_standby_is_refused_the_copy_and_drops_from_the_list(tmp_path, active):
+    apaths, service, clock = active
+    spaths, result, _a, _s = run_join(tmp_path, apaths, service, token(apaths))
+    about = admin.lead_remove(apaths, "Staging", None)
+    assert about["removed"] is False and about["role"] == "standby"
+    with pytest.raises(admin.Refusal):
+        admin.lead_remove(apaths, "Staging", "wrong-id")
+    assert admin.lead_remove(apaths, "Staging", result["lead_id"])["removed"]
+    from leadkit import rebuild
+    again = rebuild(apaths, clock=clock)
+    again.paths = apaths
+    assert again.endpoints.epoch == 3 and again.endpoints.urls == (LEAD_URL,)
+    assert len(again.endpoints.lead_intermediates) == 1
+    sb = standby_service(spaths)
+    copy = standby.CopyState()
+    standby.copy_once(spaths, sb.lead, sb.fleet.fleet_id, pki.load(spaths),
+                      Wsgi(**{LEAD_URL: again}), copy, (STANDBY_URL,))
+    assert copy.state == "refused"
+    with pytest.raises(admin.Refusal):  # the active lead itself is never removed
+        admin.lead_remove(apaths, again.lead.lead_id, None)
+
+
+def test_the_standby_follows_a_newer_list_from_its_copy(tmp_path, active):
+    from leadkit import rebuild
+    apaths, service, clock = active
+    spaths, *_ = run_join(tmp_path, apaths, service, token(apaths))
+    moved = rebuild(apaths, urls=("https://new.example:8443", LEAD_URL), clock=clock)
+    moved.paths = apaths
+    sb = standby_service(spaths)
+    assert sb.endpoints.epoch == 2
+    copy = standby.CopyState()
+    standby.copy_once(spaths, sb.lead, sb.fleet.fleet_id, pki.load(spaths),
+                      Wsgi(**{"https://new.example:8443": moved, LEAD_URL: moved}), copy,
+                      (STANDBY_URL,))
+    assert copy.state == "ok"
+    assert sb.endpoints.epoch == 3 and sb.endpoints.current == "https://new.example:8443"
+    assert fleet_json(spaths)["lead_list"]["epoch"] == 3 and sb.lead.role == "standby"
+
+
+def test_lead_list_on_both(tmp_path, active):
+    apaths, service, clock = active
+    enroll(service, apaths)
+    js = token(apaths)
+    waiting = admin.lead_list(apaths)["waiting"]
+    assert waiting[0]["state"] == "token not used yet" and waiting[0]["lead_name"] == "Staging"
+    spaths, result, *_ = run_join(tmp_path, apaths, service, js)
+    out = admin.lead_list(apaths)
+    assert out["epoch"] == 2 and out["waiting"] == []
+    assert [(e["role"], e["this_lead"]) for e in out["leads"]] == [("active", True),
+                                                                  ("standby", False)]
+    assert out["leads"][1]["intermediate_not_after"]
+    assert out["probes"] == {"active": 1, "on_epoch": 0}
+    on_standby = admin.lead_list(spaths)
+    assert [(e["role"], e["this_lead"]) for e in on_standby["leads"]] == [
+        ("active", False), ("standby", True)]
+
+
+def test_the_join_entry_point_reads_the_string_from_stdin_only(tmp_path, active, monkeypatch):
+    apaths, service, clock = active
+    monkeypatch.setenv("FLEET_LEAD_URLS", STANDBY_URL)
+    out, err = io.StringIO(), io.StringIO()
+    code = standby.main(["join"], stdin=io.StringIO("spfleet1_notalead\n"), stdout=out,
+                        stderr=err, paths=layout.lead_paths(tmp_path / "s"))
+    assert code == 2 and json.loads(out.getvalue()) == {"joined": False,
+                                                        "code": "bad_join_string"}
+    js = token(apaths)
+    out, err = io.StringIO(), io.StringIO()
+    code = standby.main(["join", "--wait", "10"], stdin=io.StringIO(js.to_string() + "\n"),
+                        stdout=out, stderr=err, paths=layout.lead_paths(tmp_path / "s"),
+                        transport=Wsgi(**{LEAD_URL: service}), sleep=lambda s: None)
+    assert code == 1 and json.loads(out.getvalue())["code"] == "not_approved"
+    assert js.token.reveal() not in out.getvalue() + err.getvalue()
+
+
+def test_the_active_leads_tls_accepts_a_standbys_client_certificate(tmp_path, active):
+    """A real handshake, in memory, with gunicorn's own TLS context of the
+    active lead: the standby's chain (its client certificate, its own
+    intermediate) verifies against the fleet root alone."""
+    import ssl
+
+    from test_lead_tls import _server_context, handshake
+
+    apaths, service, clock = active
+    spaths, result, *_ = run_join(tmp_path, apaths, service, token(apaths))
+    client = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+    client.load_verify_locations(cafile=str(spaths.root_cert))
+    client.load_cert_chain(certfile=str(spaths.lead_client), keyfile=str(spaths.lead_client))
+    der = handshake(_server_context(apaths), client, hostname="lead.example")
+    cert = x509.load_der_x509_certificate(der)
+    assert pki.lead_id_of(cert) == result["lead_id"] and pki.node_id_of(cert) is None
