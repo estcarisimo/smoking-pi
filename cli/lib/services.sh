@@ -130,11 +130,25 @@ cmd_services() {
             alerts) [ -n "$(env_get NOTIFY_MODE)" ] || echo "Alerts are on but go nowhere yet: $(cli_name) alerts --telegram (or --openclaw, --webhook)." ;;
             mcp) echo "Next: $(cli_name) connect (an assistant) or $(cli_name) openclaw (OpenClaw on this machine)." ;;
             pathmeter) echo "The first paths arrive about two minutes after start; what they cost shows in '$(cli_name) budget' after the first cycle." ;;
-            fleet) echo "The agent idles until this node joins a fleet: '$(cli_name) fleet join'. '$(cli_name) fleet status' shows it." ;;
+            # Not after a join (fleet join turns it on). Otherwise whether
+            # this node is enrolled is not known here (FLEET_LEAD_URLS is
+            # also a former lead's, kept on purpose): said conditionally.
+            fleet) [ -n "${FLEET_JUST_JOINED:-}" ] \
+                       || echo "If this node has not joined a fleet, the agent idles until it does: '$(cli_name) fleet join'. '$(cli_name) fleet status' shows which." ;;
             fleet-lead) echo "The lead serves nodes once a fleet exists ('$(cli_name) fleet init' creates one); '$(cli_name) fleet status' shows it."
                         profile_on clickhouse || echo "Grafana was restarted once to add the Fleet folder (Fleet – Nodes, Fleet – Compare): docs/fleet.md, \"Seeing the fleet\"." ;;
         esac
     done
+    # The lead off: Grafana was recreated without the Fleet provider, which
+    # took the Fleet dashboards; their folder goes too when nothing else is
+    # in it. The fleet itself (its CA, registry, the probes' buckets) stays,
+    # and so does FLEET_LEAD_URLS, so that enabling the lead resumes it.
+    if [ "$action" = disable ] && [[ " ${changed[*]} " == *" fleet-lead "* ]]; then
+        profile_on clickhouse || fleet_views_folder_cleanup || true
+        echo "The fleet stays in the lead's volume (its certificates, its probes, their data in InfluxDB),"
+        echo "and FLEET_LEAD_URLS stays set: '$(cli_name) enable fleet-lead' serves it again. The probes keep"
+        echo "measuring on their own meanwhile (docs/fleet.md, \"What remains after disable\")."
+    fi
     # The OpenClaw automations' checks call the MCP server: without it, every
     # one of their runs would be an error.
     if [ "$action" = disable ] && [[ " ${changed[*]} " == *" mcp "* ]]; then

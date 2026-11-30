@@ -159,7 +159,30 @@ def test_a_lead_not_yet_joined_to_its_own_fleet_is_listed_too(lead_store):
     assert views[0]["data"]["state"] == "local"
     assert views[1]["data"]["state"] == "token_sent" and not views[1]["is_lead"]
     text = admin.nodes_text(views, 0)
-    assert "Lead Pi (this lead)" in text and "local bucket" in text and "not joined" in text
+    # STATE as the Fleet views say it (directory.state_text), not "not joined".
+    row = next(line for line in text.splitlines() if "Lead Pi" in line)
+    assert "this lead" in row and "local bucket" in row and "not joined" not in text
+    assert "Lead Pi (this lead)" not in text
+    # Its names are this host's own settings: `fleet label` says so, by id,
+    # by its first characters or by its name, and changes nothing.
+    for ref in (NODE2, NODE2[:8], "Lead Pi"):
+        with pytest.raises(admin.Refusal, match="config set FLEET_NODE_NAME"):
+            admin.label(paths, ref, "Casa", None, False, lead_cfg)
+    assert admin.nodes(paths, lead_cfg, service.store)[0]["node_name"] == "Lead Pi"
+    # Another node is labeled as before.
+    assert "win over" in admin.label(paths, NODE, "Cocina", None, False, lead_cfg)
+
+
+def test_a_lead_joined_to_its_own_fleet_reads_active_this_lead(lead_store):
+    _clock, paths, service, _fake = lead_store
+    service.store.lead_node_id = NODE
+    lead_cfg = settings.load({"FLEET_LEAD_URLS": LEAD_URL, "FLEET_NODE_ID": NODE})
+    join_node(service, paths)
+    beat(service)
+    text = admin.nodes_text(admin.nodes(paths, lead_cfg, service.store), 0)
+    assert "active (this lead)" in text
+    # Joined, it is in the registry: a label works on it like on any node.
+    assert "win over" in admin.label(paths, NODE[:8], "Cocina", None, False, lead_cfg)
 
 
 def test_clickhouse_lead_has_no_store_and_says_so(tmp_path):

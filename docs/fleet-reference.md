@@ -617,10 +617,10 @@ smoking-pi fleet nodes
 ```
 
 ```text
-NODE      NAME                      SITE    STATE   LAST SEEN  VERSION  DATA           CERTIFICATE UNTIL
-0b1e2f3a  Lead Pi (this lead)       Home    active  12 s ago   2.56.0   local bucket   2027-02-25
-6f1c2a3b  Kitchen Pi                Home    active  40 s ago   2.56.0   replicating    2027-02-25
-7a2b3c4d  Office *                  Work *  active  2 min ago  2.55.0   token sent     2027-02-20
+NODE      NAME        SITE    STATE               LAST SEEN  VERSION  DATA           CERTIFICATE UNTIL
+0b1e2f3a  Lead Pi     Home    active (this lead)  12 s ago   2.56.0   local bucket   2027-02-25
+6f1c2a3b  Kitchen Pi  Home    active              40 s ago   2.56.0   replicating    2027-02-25
+7a2b3c4d  Office *    Work *  active              2 min ago  2.55.0   token sent     2027-02-20
 * set on this lead (smoking-pi fleet label), whatever the node calls itself
 ```
 
@@ -672,9 +672,12 @@ joined its fleet, which is listed all the same), `last_seen`, `version`,
 
 With `FLEET_LEAD_MODE=node` (the default) the lead is a node of its own
 fleet. Its data is its own bucket: it gets no `node-` bucket and no token,
-and it never replicates to itself. `fleet nodes` lists it first, marked
-`(this lead)`, with `local bucket` as its data, whether or not its own
-agent has joined.
+and it never replicates to itself. `fleet nodes` lists it first, its STATE
+`this lead` (or `active (this lead)` once its own agent joined), as the Fleet
+views write it (`directory.state_text`), with `local bucket` as its data.
+Until its agent joins it is in no registry, so its name and site are its
+`FLEET_NODE_NAME`/`FLEET_SITE_NAME`, and `fleet label` refuses it with
+that sentence.
 
 ### A lead on ClickHouse
 

@@ -1285,3 +1285,43 @@ def test_an_old_image_or_no_config_manager_skips():
         FakeDocker({PS_CM: (0, "")})).status == Status.SKIP
     assert live_checks.check_targets_labeled(
         FakeDocker({}, present=False)).status == Status.SKIP
+
+
+class _RecordingDocker(live_checks.Docker):
+    """The real lookup, with `docker` answered from a table of containers
+    as (name, service, project), filtered as the daemon would."""
+
+    def __init__(self, containers, **kwargs):
+        super().__init__(**kwargs)
+        self.containers = containers
+        self.calls = []
+
+    def run(self, args):
+        self.calls.append(args)
+        labels = [args[i + 1].removeprefix("label=")
+                  for i, a in enumerate(args) if a == "--filter"]
+        names = []
+        for name, service, project in self.containers:
+            have = {f"{live_checks.COMPOSE_SERVICE_LABEL}={service}",
+                    f"{live_checks.COMPOSE_PROJECT_LABEL}={project}"}
+            if all(label in have for label in labels):
+                names.append(name)
+        return 0, "\n".join(names) + "\n"
+
+
+def test_a_service_is_looked_up_in_this_installation_s_project_only(monkeypatch):
+    """Another Compose project on the host with an `influxdb` service of its
+    own was listed first, and monitor-radio read it (staging, v2.56.0-rc.1)."""
+    containers = [("other-influxdb-1", "influxdb", "other"),
+                  ("pro-influxdb-1", "influxdb", "pro")]
+    monkeypatch.setenv(live_checks.PROJECT_ENV, "pro")
+    docker = _RecordingDocker(containers)
+    assert docker.container_for_service("influxdb") == "pro-influxdb-1"
+    assert f"label={live_checks.COMPOSE_PROJECT_LABEL}=pro" in docker.calls[-1]
+    # This project has no such service running: none, not the other's.
+    assert docker.container_for_service("grafana") is None
+    # The project unknown (the doctor run by hand): the service alone, as before.
+    monkeypatch.delenv(live_checks.PROJECT_ENV)
+    docker = _RecordingDocker(containers)
+    assert docker.container_for_service("influxdb") == "other-influxdb-1"
+    assert not any(live_checks.COMPOSE_PROJECT_LABEL in a for a in docker.calls[-1])

@@ -269,7 +269,13 @@ run_doctor() {
         # package's /opt tree, which dpkg does not own and never removes.
         # SMOKING_PI_CLI_DIR: a package install has no cli/ under the home;
         # the doctor reads the watchdog's writes from the command's lib/.
-        ( cd "$SMOKING_PI_HOME" && PYTHONDONTWRITEBYTECODE=1 SMOKING_PI_CLI_DIR="$CLI_DIR" PYTHONPATH="$SMOKING_PI_HOME/shared/modules/doctor${PYTHONPATH:+:$PYTHONPATH}" "$py" -m doctor --repo-root . "$@" )
+        # SMOKING_PI_COMPOSE_PROJECT: the live checks find this stack's
+        # containers by service AND project, never another project's
+        # service of the same name. Empty when Compose cannot say: then by
+        # service alone.
+        local proj=""
+        [[ " $* " != *" --live "* ]] || proj="$(project 2>/dev/null)" || proj=""
+        ( cd "$SMOKING_PI_HOME" && PYTHONDONTWRITEBYTECODE=1 SMOKING_PI_CLI_DIR="$CLI_DIR" SMOKING_PI_COMPOSE_PROJECT="$proj" PYTHONPATH="$SMOKING_PI_HOME/shared/modules/doctor${PYTHONPATH:+:$PYTHONPATH}" "$py" -m doctor --repo-root . "$@" )
     else
         echo "(doctor skipped: PyYAML not installed -- apt install python3-yaml)"
     fi

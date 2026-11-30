@@ -217,8 +217,10 @@ def test_init_refuses_without_urls_or_over_an_existing_fleet(tmp_path):
     paths = layout.lead_paths(tmp_path)
     with pytest.raises(admin.Refusal, match="at least one URL"):
         admin.init(paths, cfg(urls=()), "x")
-    with pytest.raises(admin.Refusal, match="FLEET_LEAD_URLS"):
+    with pytest.raises(admin.Refusal, match="FLEET_LEAD_URLS") as refused:
         admin.init(paths, cfg(urls=("http://lead.example",)), "x")
+    # The setting named once, not "FLEET_LEAD_URLS: FLEET_LEAD_URLS: ...".
+    assert str(refused.value).count("FLEET_LEAD_URLS") == 1, str(refused.value)
     with pytest.raises(admin.Refusal, match="fleet name"):
         admin.init(paths, cfg(), "bad\nname")
     made = admin.init(paths, cfg(), "Home")

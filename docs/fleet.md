@@ -144,7 +144,10 @@ This Pi's name in the fleet [node-<the first 8 characters of its id>]: Lead Pi
 Its site (a house, an office, a city) [default]: Home
 ```
 
-An address or name you type becomes `https://ADDRESS:8443`. Names may use
+An address or name you type becomes `https://ADDRESS:8443` (`FLEET_LEAD_PORT`).
+`--url` takes the same: `192.168.1.10`, `fleet.example.net`,
+`fleet.example.net:9000` (that port), an IPv6 address (`2001:db8::10`), or a
+full `https://` URL as it is. Names may use
 letters of any script, digits, spaces and `. _ - ( )`, up to 64 characters.
 Then:
 
@@ -176,12 +179,12 @@ The same in one line, for a script (nothing is asked with `--yes` or
 without a terminal):
 
 ```bash
-sudo smoking-pi fleet init --url https://192.168.1.10:8443 --name "Home fleet" --yes
+sudo smoking-pi fleet init --url 192.168.1.10 --name "Home fleet" --yes
 ```
 
 | Option | Meaning |
 | --- | --- |
-| `--url URL` | Where probes reach the lead. Repeat it for each address (a local address for the probes at home, a public name for the others): the lead's certificate names them all. |
+| `--url URL` | Where probes reach the lead: an address or a name (`https://` on `FLEET_LEAD_PORT`), `HOST:PORT`, or a full `https://` URL. Repeat it for each address (a local address for the probes at home, a public name for the others): the lead's certificate names them all. Checked before anything is created: one the probes cannot use (`http://`, a link-local `fe80::` address, a path with a query) is refused. |
 | `--name NAME` | The fleet's own name (`fleet` unless given). |
 | `--yes` | Ask nothing. |
 
@@ -339,7 +342,8 @@ The *heartbeat* is the probe's short report to the lead
 #### When the join does not go through
 
 A join that fails keeps nothing: the probe is as it was, and goes on
-measuring alone. The message says what to do:
+measuring alone (the empty `fleet-agent-state` volume the attempt made is
+removed too). The message says what to do:
 
 | What went wrong | What to do |
 | --- | --- |
@@ -576,16 +580,17 @@ sudo smoking-pi fleet nodes
 ```
 
 ```text
-NODE      NAME                 SITE    STATE            LAST SEEN  VERSION  DATA          CERTIFICATE UNTIL
-0b1e2f3a  Lead Pi (this lead)  Home    not joined       never      ?        local bucket  -
-6f1c2a3b  Cabin                Lake    active           40 s ago   2.56.0   replicating   2027-02-27
-7a2b3c4d  Office *             Work *  active (silent)  2 h ago    2.56.0   replicating   2027-02-20
+NODE      NAME      SITE    STATE            LAST SEEN  VERSION  DATA          CERTIFICATE UNTIL
+0b1e2f3a  Lead Pi   Home    this lead        never      ?        local bucket  -
+6f1c2a3b  Cabin     Lake    active           40 s ago   2.56.0   replicating   2027-02-27
+7a2b3c4d  Office *  Work *  active (silent)  2 h ago    2.56.0   replicating   2027-02-20
 * set on this lead (smoking-pi fleet label), whatever the node calls itself
 ```
 
-The lead comes first when it measures. Its own row says `not joined`
-unless its own Fleet service joined the fleet too, which it does not need:
-its data is its own InfluxDB bucket either way. `active (silent)` is a probe
+The lead comes first when it measures. Its own row says `this lead`, as
+the Fleet views do (`active (this lead)` if its own Fleet service joined the
+fleet too, which it does not need: its data is its own InfluxDB bucket
+either way). `active (silent)` is a probe
 not heard from in 5 minutes. The **DATA** column:
 
 | Value | Means |
@@ -637,9 +642,14 @@ The status is a snapshot the Fleet service writes about once a minute, so
 right after a change it can lag by that much. Every other line it can show,
 and what it means, is under [Troubleshooting](#troubleshooting).
 
-On the lead, `fleet status` adds what the lead serves:
+On the lead, the role line says what the lead mode means, no join is
+suggested (a lead does not join), and `fleet status` adds what the lead
+serves:
 
 ```text
+  role:       lead, lead mode node (its own measurements are in the Fleet views)
+  leads:      https://192.168.1.10:8443
+  enrolled:   not needed (this host is the lead)
   lead:       serving fleet 0b1e2f3a-5c6d-4e7f-8a9b-0c1d2e3f4a5b (Home fleet) on port 8443: 2 active
   store:      ready: each node in its own bucket node-<id>, kept forever (smoking-pi fleet nodes)
   directory:  written every minute for the Fleet views (Grafana, folder Fleet)
@@ -656,6 +666,15 @@ afterwards, the lead shows yours, marked `*` in `fleet nodes`.
 ```bash
 sudo smoking-pi fleet label Cabin --name "Lake cabin" --site "Lake Tahoe"
 sudo smoking-pi fleet label 6f1c2a3b --reset     # back to what the probe proposes
+```
+
+The lead's own row is not a label: its name and site are the lead's own
+settings, the ones it would join with, and `fleet label` on it says so. Set
+them on the lead:
+
+```bash
+sudo smoking-pi config set FLEET_NODE_NAME "Lead Pi"
+sudo smoking-pi config set FLEET_SITE_NAME Home
 ```
 
 `fleet token --name N --site S` sets the same labels before the probe even
@@ -742,6 +761,37 @@ Type the node name (Cabin) to delete its data:
 
 `--yes` skips the question, for a script. A probe that rejoins while you
 type keeps its data. Nothing on the probe itself is touched.
+
+### What remains after disable
+
+`smoking-pi disable fleet` and `smoking-pi disable fleet-lead` stop a
+service; they do not leave or end the fleet.
+
+On the lead, `disable fleet-lead`:
+
+- stops the `fleet-lead` service: probes cannot reach it and keep their
+  measurements queued, and measuring, on their own;
+- recreates Grafana without the Fleet views: the Fleet dashboards go, and
+  so does the folder titled **Fleet** when nothing else is in it (no
+  dashboard, subfolder, alert rule or library panel). A folder that holds
+  anything of yours is kept, and the command says so; when Grafana cannot
+  be asked, the command says to delete the empty folder in Grafana;
+- **keeps** the fleet: its certificate authority, its registry of probes
+  (the `fleet-lead-state` volume) and every probe's data in InfluxDB;
+- **keeps** `FLEET_LEAD_URLS`, so that `smoking-pi enable fleet-lead`
+  serves the same fleet again. Meanwhile `fleet status` shows the setting
+  as kept, not in use:
+
+```text
+  role:       none (Fleet is off: smoking-pi enable fleet)
+  leads:      none in use (FLEET_LEAD_URLS keeps https://192.168.1.10:8443 for when Fleet is turned on again)
+```
+
+On a probe, `disable fleet` stops its Fleet service and keeps its
+enrollment: `smoking-pi enable fleet` resumes reporting. To end a probe's
+membership, `smoking-pi fleet leave`; to cut it off from the lead,
+`smoking-pi fleet revoke`. Nothing of the fleet is deleted except by
+`fleet delete-data` (a probe's data on the lead) and `smoking-pi purge`.
 
 ## The history copy
 
@@ -1020,7 +1070,8 @@ explains every answer a write can get and what happens to it.
 | `store: none: this lead runs ClickHouse` | Fleet collects data only on InfluxDB | nothing to fix; probes still report in |
 | `store: unreachable` | the lead's InfluxDB is away; probes queue meanwhile | it recovers by itself; the lead asks again every minute |
 | `fleet token` says `the lead is off` | the `fleet-lead` service is off | `smoking-pi enable fleet-lead` |
-| The **Fleet** folder stays after `smoking-pi disable fleet-lead` | Grafana kept it | delete the folder in Grafana: nothing else uses it |
+| The **Fleet** folder stays after `smoking-pi disable fleet-lead` | it holds dashboards of yours (the command keeps it and says so), or Grafana did not answer in time | move or delete yours, then delete the folder in Grafana |
+| `fleet label` on the lead's own row: `That is this lead's own installation` | its name and site are the lead's settings, not a label | `smoking-pi config set FLEET_NODE_NAME "NAME"` (and `FLEET_SITE_NAME`) on the lead |
 
 ## Settings
 
@@ -1032,7 +1083,7 @@ In the env file's `## Fleet` section, changed with `smoking-pi config set`;
 | `FLEET_NODE_ID` | created once | every Pi | This installation's id. Never set by hand (`config set` refuses it). |
 | `FLEET_NODE_NAME` | `node-<first 8 of the id>` | every Pi | The name it proposes to the lead. |
 | `FLEET_SITE_NAME` | `default` | every Pi | The site it proposes. |
-| `FLEET_LEAD_URLS` | empty | both | On a probe: written by `fleet join`, cleared by `fleet leave`. On the lead: where probes reach it (`fleet init --url`); a change re-issues its certificate and is sent to every probe. |
+| `FLEET_LEAD_URLS` | empty | both | On a probe: written by `fleet join`, cleared by `fleet leave`. On the lead: where probes reach it (`fleet init --url`); a change re-issues its certificate and is sent to every probe. Kept by `disable fleet-lead`, so `enable fleet-lead` resumes ([What remains after disable](#what-remains-after-disable)). |
 | `FLEET_LEAD_MODE` | `node` | lead | `node`: the lead measures too and shows itself in the Fleet views; `dedicated`: its own data stays out of the Fleet views. |
 | `FLEET_LEAD_PORT` | `8443` | lead | The port probes connect to. It must be the port in `FLEET_LEAD_URLS`, unless something in front of the lead forwards another one to it; nothing checks that they match. |
 | `FLEET_STORE_RETENTION_DAYS` | `0` (keep forever) | lead | Days each probe's copy is kept. **Setting or lowering it deletes older data on the lead** (never on a probe) ([Retention](#retention-what-the-lead-keeps)). |
@@ -1044,7 +1095,7 @@ Fleet's two services are Compose profiles, handled by the fleet commands:
 
 | Service | Profile | Turned on by | What it is |
 | --- | --- | --- | --- |
-| `fleet-agent` | `fleet` | `fleet join` (or `smoking-pi enable fleet`, which only makes it wait for a join) | A probe's side: reports to the lead and sends its data. |
+| `fleet-agent` | `fleet` | `fleet join` (or `smoking-pi enable fleet`: on a probe that has not joined, it only waits for a join) | A probe's side: reports to the lead and sends its data. |
 | `fleet-lead` | `fleet-lead` | `fleet init` (or `smoking-pi enable fleet-lead` for a fleet that exists) | The lead: probes connect here, on `FLEET_LEAD_PORT`. |
 
 ## Known limits
