@@ -3659,6 +3659,14 @@ case "\$*" in
     *"ps -q --status running config-manager"*) echo "docker \$*" >> "\$DOCKER_LOG"; [ -z "\${STUB_CM_RUNNING:-}" ] || echo cm123; exit 0 ;;
     *"exec -T config-manager python wizard_adopt.py"*) echo "docker \$*" >> "\$DOCKER_LOG"; echo "Would add 230 targets for 46 services"; exit 0 ;;
     *"exec -T dns-observer python connection_test.py"*) echo "docker \$*" >> "\$DOCKER_LOG"; echo "FAIL  router forwards to the Pi: 0/10"; exit "\${STUB_DNS_TEST_RC:-0}" ;;
+    # The conf volume through a one-off observer container: the kept copy
+    # is AdGuardHome.yaml.schema-\$STUB_DNS_COPY (unset = none).
+    *"run --rm --no-deps -T --entrypoint sh dns-observer -c test -f "*)
+        echo "docker \$*" >> "\$DOCKER_LOG"
+        case "\$*" in *".schema-\${STUB_DNS_COPY:-none}") exit 0 ;; *) exit 1 ;; esac ;;
+    *"run --rm --no-deps -T --entrypoint sh dns-observer -c cd "*)
+        echo "docker \$*" >> "\$DOCKER_LOG"; echo "schema_version: 35"
+        [ -z "\${STUB_DNS_COPY:-}" ] && echo "no kept copies" || echo "-rw------- 1 root root 3903 AdGuardHome.yaml.schema-\$STUB_DNS_COPY"; exit 0 ;;
 esac
 exec "$BATS_TEST_TMPDIR/bin/docker" "\$@"
 STUB
@@ -3713,6 +3721,45 @@ STUB
     [ "$status" -eq 0 ]
     [[ "$output" == *"point it back"* ]]
     grep -qx 'COMPOSE_PROFILES=influxdb,mcp' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "dns config-restore lists the kept copies, through the observer's own image and volume" {
+    dns_setup
+    export STUB_DNS_COPY=34
+    run "$CLI" dns config-restore
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"schema_version: 35"* ]]
+    [[ "$output" == *"AdGuardHome.yaml.schema-34"* ]]
+    grep -q 'compose.* run --rm --no-deps -T --entrypoint sh dns-observer -c cd /opt/adguardhome/conf' "$DOCKER_LOG"
+    if grep -q 'alpine\|volume ls' "$DOCKER_LOG"; then false; fi
+}
+
+@test "dns config-restore N asks first, then stops the observer and puts the copy back, leaving it stopped" {
+    dns_setup
+    export STUB_DNS_COPY=34
+    run "$CLI" dns config-restore 34 < /dev/null
+    [ "$status" -eq 2 ]
+    if grep -q 'stop dns-observer\|cp -p' "$DOCKER_LOG"; then false; fi
+    run "$CLI" dns config-restore 34 --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"install the older release"* ]]
+    grep -q 'stop dns-observer' "$DOCKER_LOG"
+    grep -q -- '-c cp -p /opt/adguardhome/conf/AdGuardHome.yaml.schema-34 /opt/adguardhome/conf/AdGuardHome.yaml$' "$DOCKER_LOG"
+    # stop comes before the copy, and nothing starts it again
+    [ "$(grep -n 'stop dns-observer' "$DOCKER_LOG" | cut -d: -f1)" -lt "$(grep -n -- '-c cp -p' "$DOCKER_LOG" | cut -d: -f1)" ]
+    if grep -q 'up -d dns-observer\|start dns-observer\|restart dns-observer' "$DOCKER_LOG"; then false; fi
+}
+
+@test "dns config-restore refuses a copy that is not there, and anything but a number" {
+    dns_setup
+    export STUB_DNS_COPY=34
+    run "$CLI" dns config-restore 29 --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"No AdGuardHome.yaml.schema-29"* ]]
+    if grep -q 'stop dns-observer\|cp -p' "$DOCKER_LOG"; then false; fi
+    run "$CLI" dns config-restore '34;rm' --yes
+    [ "$status" -eq 2 ]
+    if grep -q 'stop dns-observer\|cp -p' "$DOCKER_LOG"; then false; fi
 }
 
 @test "dns status: the observer's own verdict when running, 'down' and why when not" {

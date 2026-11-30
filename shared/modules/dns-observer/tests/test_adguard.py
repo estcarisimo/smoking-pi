@@ -89,21 +89,77 @@ def test_the_dockerfile_pins_the_adguard_whose_schema_we_write():
     assert pins == [adguard.ADGUARD_VERSION]
 
 
-def test_an_older_schema_is_kept_before_it_moves(env):
-    cfg = Config.from_env(env)
-    os.makedirs(os.path.dirname(cfg.adguard_conf))
-    old = "schema_version: 34\nlanguage: es\n# AdGuard's own comment\n"
+def _write(cfg, text):
+    os.makedirs(os.path.dirname(cfg.adguard_conf), exist_ok=True)
     with open(cfg.adguard_conf, "w") as fh:
-        fh.write(old)
+        fh.write(text)
+
+
+@pytest.mark.parametrize("schema", [34, 29])
+def test_an_older_schema_is_kept_and_left_for_adguard_to_migrate(env, schema):
+    """The copy is the file as it was; the merged file keeps its schema, so
+    AdGuard runs its own migrations (30-35 do real work) instead of being
+    told they already ran."""
+    cfg = Config.from_env(env)
+    old = f"schema_version: {schema}\nlanguage: es\n# AdGuard's own comment\n"
+    _write(cfg, old)
     assert adguard.write_config(cfg) is False
-    keep = f"{cfg.adguard_conf}.schema-34"
+    keep = f"{cfg.adguard_conf}.schema-{schema}"
     with open(keep) as fh:
         assert fh.read() == old  # byte for byte: the previous AdGuard's file
     assert os.stat(keep).st_mode & 0o777 == 0o600
     with open(cfg.adguard_conf) as fh:
         doc = yaml.safe_load(fh)
-    assert doc["schema_version"] == adguard.SCHEMA_VERSION
+    assert doc["schema_version"] == schema
     assert doc["language"] == "es"
+    assert doc["dns"]["refuse_any"] is True  # our keys merged all the same
+
+
+def test_a_file_that_declares_no_schema_gets_the_current_one(env):
+    """Without it AdGuard would migrate from schema 0 over current-shape keys
+    ("cannot construct !!seq into string")."""
+    cfg = Config.from_env(env)
+    _write(cfg, "language: es\n")
+    adguard.write_config(cfg)
+    with open(cfg.adguard_conf) as fh:
+        assert yaml.safe_load(fh)["schema_version"] == adguard.SCHEMA_VERSION
+
+
+def test_a_copy_that_cannot_be_written_does_not_stop_the_start(env, caplog):
+    """A full or read-only volume costs the way back, never DNS: the merge
+    goes ahead, it is logged, and no partial copy or tmp file is left."""
+    cfg = Config.from_env(env)
+    _write(cfg, "schema_version: 34\n")
+    keep = f"{cfg.adguard_conf}.schema-34"
+    os.makedirs(keep)  # os.replace onto a directory fails
+    assert adguard.write_config(cfg) is False
+    assert os.path.isdir(keep)
+    assert not os.path.exists(f"{keep}.tmp")
+    with open(cfg.adguard_conf) as fh:
+        assert yaml.safe_load(fh)["dns"]["refuse_any"] is True
+    assert "could not keep AdGuard Home's schema-34 config" in caplog.text
+
+
+def test_a_failed_copy_leaves_the_previous_copy_whole(env, monkeypatch):
+    cfg = Config.from_env(env)
+    _write(cfg, "schema_version: 34\nlanguage: es\n")
+    keep = f"{cfg.adguard_conf}.schema-34"
+    with open(keep, "w") as fh:
+        fh.write("schema_version: 34\nlanguage: en\n")
+
+    def disk_full(fd):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(adguard.os, "fsync", disk_full)
+    adguard.write_config(cfg)
+    with open(keep) as fh:
+        assert fh.read() == "schema_version: 34\nlanguage: en\n"
+    assert not os.path.exists(f"{keep}.tmp")
+
+
+@pytest.mark.parametrize("doc", [None, [], ["a"], "text", {"schema_version": "x"}, {}])
+def test_schema_of_a_file_that_is_not_a_versioned_mapping_is_zero(doc):
+    assert adguard.schema_of(doc) == 0
 
 
 def test_a_current_or_new_file_leaves_no_copy(env):

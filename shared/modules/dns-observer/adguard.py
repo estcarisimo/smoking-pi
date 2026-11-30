@@ -9,6 +9,7 @@ file is new -- someone who turns blocking on in the UI keeps it.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 from typing import Any
@@ -22,10 +23,16 @@ from config import Config
 log = logging.getLogger("dns-observer")
 
 # The AdGuard Home the Dockerfile pins, and the config schema it writes.
-# Without the schema AdGuard runs every migration from schema 0 over our file
-# and fails to parse the result (tried: "cannot construct !!seq into
-# string"). They change together: a test fails when the Dockerfile's FROM
-# names another version, so a bump cannot arrive as a one-line PR.
+# They change together: a test fails when the Dockerfile's FROM names
+# another version, so a bump cannot arrive as a one-line PR.
+#
+# SCHEMA_VERSION is written only into a file that declares none (a new
+# one): without it AdGuard runs every migration from schema 0 over our
+# current-shape keys and fails to parse the result (tried: "cannot
+# construct !!seq into string"). A file that declares one keeps it, and
+# AdGuard migrates it on start -- relabeling it would skip migrations that
+# do real work (30-34 add cache_enabled, the optimistic-cache TTLs,
+# ignored_enabled, the DoH routes).
 #
 # The schema only moves forward. v1.0.0 writes 35 (its release notes say it
 # keeps "the same configuration schema as v0.107.x"; its source says 35, a
@@ -37,11 +44,41 @@ SCHEMA_VERSION = 35
 
 
 def schema_of(doc: dict[str, Any] | None) -> int:
-    """The schema_version a parsed AdGuard file declares (0 when it has none)."""
+    """The schema_version a parsed AdGuard file declares (0 when it has none,
+    or when the file is not a mapping at all)."""
+    if not isinstance(doc, dict):
+        return 0
     try:
-        return int((doc or {}).get("schema_version", 0) or 0)
+        return int(doc.get("schema_version", 0) or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def keep_copy(path: str, raw: bytes, schema: int) -> str | None:
+    """Write ``raw`` to ``<path>.schema-<schema>``: tmp, fsync, rename, so a
+    power cut leaves the previous copy or the whole new one, never half a
+    file. None when it could not be written (logged): the copy is the way
+    back, not a condition for answering DNS, so a full or read-only volume
+    must not keep AdGuard from starting."""
+    keep = f"{path}.schema-{schema}"
+    tmp = f"{keep}.tmp"
+    try:
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, keep)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        log.warning(
+            "could not keep AdGuard Home's schema-%s config as %s (%s); AdGuard "
+            "starts anyway and migrates it, and going back to an older AdGuard "
+            "Home then means renumbering the file by hand (docs/upgrades.md)",
+            schema, keep, exc,
+        )
+        return None
+    return keep
 
 
 def _password_hash(cfg: Config, current: list[dict]) -> str:
@@ -61,7 +98,8 @@ def render(cfg: Config, existing: dict[str, Any] | None) -> dict[str, Any]:
     """The YAML AdGuard Home should start with."""
     new = not existing
     doc: dict[str, Any] = dict(existing or {})
-    doc["schema_version"] = max(schema_of(doc), SCHEMA_VERSION)
+    if not schema_of(doc):
+        doc["schema_version"] = SCHEMA_VERSION
 
     http = dict(doc.get("http") or {})
     # The admin UI and API listen on loopback only: the supervisor reads the
@@ -133,9 +171,10 @@ def write_config(cfg: Config) -> bool:
     """Merge our keys into AdGuard's file; True when the file was new.
 
     A file at an older schema is first copied, byte for byte, to
-    ``AdGuardHome.yaml.schema-<N>``: once this merge has moved it to
-    SCHEMA_VERSION the previous AdGuard Home refuses it, and that copy is
-    what lets the previous release start again."""
+    ``AdGuardHome.yaml.schema-<N>`` (keep_copy): once AdGuard has migrated
+    it to SCHEMA_VERSION the previous AdGuard Home refuses it, and that copy
+    is what lets the previous release start again. A copy that cannot be
+    written is logged and skipped; the merge and the start go ahead."""
     existing: dict[str, Any] | None = None
     raw = b""
     try:
@@ -148,11 +187,11 @@ def write_config(cfg: Config) -> bool:
     os.makedirs(os.path.dirname(cfg.adguard_conf), exist_ok=True)
     found = schema_of(existing)
     if existing is not None and found < SCHEMA_VERSION:
-        keep = f"{cfg.adguard_conf}.schema-{found}"
-        with open(os.open(keep, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as fh:
-            fh.write(raw)
-        log.info("AdGuard Home's config moves from schema %s to %s; the file "
-                 "as it was is kept as %s", found, SCHEMA_VERSION, keep)
+        keep = keep_copy(cfg.adguard_conf, raw, found)
+        if keep:
+            log.info("AdGuard Home's config is at schema %s, which AdGuard Home %s "
+                     "migrates to %s; the file as it is now is kept as %s",
+                     found, ADGUARD_VERSION, SCHEMA_VERSION, keep)
     tmp = f"{cfg.adguard_conf}.tmp"
     with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
         yaml.safe_dump(doc, fh, sort_keys=False)

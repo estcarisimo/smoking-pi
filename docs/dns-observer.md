@@ -34,8 +34,9 @@ until the router points at it, it changes nothing about the house's DNS.
 from AdGuard Home v0.107.80 to v1.0.0 moves its config file from schema 34
 to 35, and v0.107.80 will not start on that file. The query log and
 statistics carry over both ways. The supervisor keeps the file as it was
-(`AdGuardHome.yaml.schema-34`, in the `dns-observer-conf` volume); going
-back to an older release means putting that copy back:
+(`AdGuardHome.yaml.schema-34`, in the `dns-observer-conf` volume). To go
+back to an older release, put that copy back first with
+`smoking-pi dns config-restore 34`, then install the older release:
 [Upgrades, *AdGuard Home*](upgrades.md#adguard-home).
 
 ## Setup guide

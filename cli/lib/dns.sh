@@ -72,6 +72,53 @@ port53_holder() {
     ss -Hlnup 'sport = :53' 2>/dev/null | grep -v '127\.0\.0\.5[34]' | head -1 || true
 }
 
+dns_conf_sh() {
+    # A shell command in a one-off container of the observer's own image,
+    # on the project's own dns-observer-conf volume: nothing to pull while
+    # DNS may be down, no volume name to guess, works while it crash-loops.
+    compose run --rm --no-deps -T --entrypoint sh dns-observer -c "$1"
+}
+
+dns_config_restore() {
+    # The copies the supervisor keeps of AdGuard Home's config before a
+    # schema migration (AdGuardHome.yaml.schema-N), and putting one back:
+    # the way to an older release whose AdGuard Home refuses the migrated
+    # file (docs/upgrades.md, *AdGuard Home*). Run on THIS release, before
+    # going back: an older release's command has no config-restore. A copy
+    # is always an older schema than the running image's, which any newer
+    # AdGuard reads, so there is nothing to refuse on that account.
+    local schema="" yes=0 a conf=/opt/adguardhome/conf/AdGuardHome.yaml
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --yes|-y) yes=1 ;;
+            *[!0-9]*|"") echo "unknown option $1 (a schema number, or --yes)" >&2; return 2 ;;
+            *) schema="$1" ;;
+        esac
+        shift
+    done
+    if [ -z "$schema" ]; then
+        dns_conf_sh "cd /opt/adguardhome/conf && grep -m1 '^schema_version' AdGuardHome.yaml; ls -l AdGuardHome.yaml.schema-* 2>/dev/null || echo 'no kept copies'"
+        echo "'smoking-pi dns config-restore N' puts AdGuardHome.yaml.schema-N back (docs/upgrades.md)."
+        return 0
+    fi
+    if ! dns_conf_sh "test -f $conf.schema-$schema"; then
+        echo "No AdGuardHome.yaml.schema-$schema in the dns-observer-conf volume ('smoking-pi dns config-restore' lists them)." >&2
+        return 1
+    fi
+    echo "This stops the DNS observer and puts AdGuardHome.yaml.schema-$schema back over its config;"
+    echo "settings changed in AdGuard's own UI since that copy are lost. If the router forwards"
+    echo "DNS to this Pi, the house has no DNS until the older release starts the observer again."
+    if [ "$yes" = 0 ]; then
+        [ -t 0 ] || { echo "Confirm with --yes." >&2; return 2; }
+        read -r -p "Restore the schema-$schema config? [y/N] " a
+        case "$a" in y|Y|yes) ;; *) echo "Nothing changed."; return 1 ;; esac
+    fi
+    compose stop dns-observer
+    dns_conf_sh "cp -p $conf.schema-$schema $conf"
+    echo "Restored, and the observer is left stopped: install the older release now, and its"
+    echo "'smoking-pi upgrade' starts it. (Started on this release, it would migrate the file again.)"
+}
+
 cmd_dns() {
     local action="${1:-status}"; [ $# -gt 0 ] && shift
     need_edition
@@ -84,12 +131,13 @@ cmd_dns() {
         status) dns_status "$@"; return ;;
         test) dns_test "$@"; return ;;
         adopt) dns_adopt "$@"; return ;;
+        config-restore) dns_config_restore "$@"; return ;;
         enable|disable)
             while [ $# -gt 0 ]; do
                 case "$1" in --yes|-y) yes=1; shift ;; *) echo "unknown option $1" >&2; return 2 ;; esac
             done ;;
         -h|--help) usage; return 0 ;;
-        *) echo "unknown dns action: $action (status, test, adopt, enable, disable)" >&2; return 2 ;;
+        *) echo "unknown dns action: $action (status, test, adopt, config-restore, enable, disable)" >&2; return 2 ;;
     esac
 
     if [ "$action" = disable ]; then

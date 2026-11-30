@@ -108,6 +108,13 @@ updates:
       # no CI job has an existing conf volume. So every AdGuard bump is done
       # by hand with adguard.ADGUARD_VERSION/SCHEMA_VERSION (a test fails
       # if the FROM moves without them): docs/upgrades.md, *AdGuard Home*.
+      # Security fixes do not arrive through Dependabot either way: its
+      # security updates follow the GitHub Advisory Database, whose
+      # ecosystems (pip, npm, Go modules...) do not include Docker images,
+      # so no security PR was ever coming for this FROM line. Watch
+      # AdGuard Home's releases and advisories
+      # (github.com/AdguardTeam/AdGuardHome/releases, .../security) and
+      # bump by hand when one matters to a DNS server on the LAN.
       - dependency-name: "adguard/adguardhome"
         update-types:
           - "version-update:semver-major"

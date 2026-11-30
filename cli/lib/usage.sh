@@ -241,7 +241,7 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      target's label, 'reset' goes back to the default
                      (both need database mode; a note that starts with '-'
                      is --note=TEXT). docs/taxonomy.md.
-  dns [status [--json] | test [--via ROUTER] [--json] | adopt [--dry-run] [--force] | enable [--yes] | disable [--yes]]
+  dns [status [--json] | test [--via ROUTER] [--json] | adopt [--dry-run] [--force] | config-restore [N] [--yes] | enable [--yes] | disable [--yes]]
                      The DNS observer (Pro): AdGuard Home on port 53, for the
                      router to forward the house's DNS to. 'enable' turns on
                      the dns profile, starts it and says what to set on the
@@ -260,6 +260,10 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      measurement budget; over it, adopting is refused unless
                      --force. --retire-only only deactivates.
                      'disable' asks you to point the router back first.
+                     'config-restore' lists the copies of AdGuard Home's
+                     config kept before a schema migration; with N, stops the
+                     observer and puts AdGuardHome.yaml.schema-N back, for
+                     going back to an older release (docs/upgrades.md).
                      docs/dns-observer.md.
   watchdog [status | enable [--no-reboot] | disable | check [--no-reboot] [--dry-run]]
                      Recover by itself from what used to need a power cycle:

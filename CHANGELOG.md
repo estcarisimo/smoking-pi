@@ -23,15 +23,22 @@ version gets a matching GitHub release and git tag.
   without DNS. Now the pin, `adguard.ADGUARD_VERSION` and
   `SCHEMA_VERSION` (35) move together, and a test fails when the `FROM`
   moves alone. When the supervisor finds the file at an older schema it
-  keeps it as it was, `AdGuardHome.yaml.schema-34` next to it, and
-  docs/upgrades.md (*AdGuard Home*) says how to put it back. Dependabot
-  leaves `adguard/adguardhome` alone, patches included: the schema went
-  29 → 34 across v0.107.x patch releases. Tried on Docker volumes written
-  by v0.107.80 first: v1.0.0 starts, the merged file differs only in
-  `schema_version` and stays the same across restarts, the query log
-  written before the upgrade is still served, `/control/querylog` and
-  `/control/stats` keep the fields the observer reads, and the self-test's
-  `ANY` query still gets NOTIMP.
+  keeps it as it was, `AdGuardHome.yaml.schema-34` next to it (written
+  whole or not at all; a copy that cannot be written is logged and never
+  keeps AdGuard from starting), and `smoking-pi dns config-restore 34`
+  puts it back before going to an older release (docs/upgrades.md,
+  *AdGuard Home*). The supervisor also stopped relabeling an existing
+  file to the current schema: a file at schema 29 had AdGuard's
+  migrations 30–34 skipped (the cache, optimistic-cache and DoH-route
+  defaults they add); now AdGuard runs them. Dependabot leaves
+  `adguard/adguardhome` alone, patches included: the schema went 29 → 34
+  across v0.107.x patch releases. Tried on Docker volumes written by
+  v0.107.80 first: v1.0.0 starts and migrates the file itself, the result
+  differs only in `schema_version` and stays byte-identical across
+  restarts, the query log written before the upgrade is still served,
+  `/control/querylog` and `/control/stats` keep the fields the observer
+  reads, the self-test's `ANY` query still gets NOTIMP, and v0.107.80
+  starts again on the restored copy.
 
 - **The per-hop reply time screenshot no longer names the networks on the
   path.** `docs/img/path-hop-rtt.png` showed a real congestion event with

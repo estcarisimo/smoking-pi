@@ -223,34 +223,66 @@ version other than `adguard.ADGUARD_VERSION`.
 
 ### The copy the supervisor keeps
 
-When the supervisor finds the file at a schema older than the one its
-AdGuard writes, it copies the file as it was to
-`AdGuardHome.yaml.schema-<N>`, next to it, before merging. The upgrade to
-v1.0.0 leaves `AdGuardHome.yaml.schema-34`, and the log says so:
+The supervisor never moves the schema itself: it merges its keys into the
+file and leaves `schema_version` as the file has it, and AdGuard runs its
+own migrations on start (`config_migrator: upgrade yaml from=34 to=35`).
+Only a file that declares no schema (a new one) gets the current number.
+Before that start, when the file is at an older schema than the pinned
+AdGuard writes, the supervisor copies it as it is to
+`AdGuardHome.yaml.schema-<N>` next to it (written to a temporary file,
+synced, then renamed, so a power cut never leaves half a copy). The
+upgrade to v1.0.0 leaves `AdGuardHome.yaml.schema-34`, and the log says so:
 
 ```
-AdGuard Home's config moves from schema 34 to 35; the file as it was is kept as /opt/adguardhome/conf/AdGuardHome.yaml.schema-34
+AdGuard Home's config is at schema 34, which AdGuard Home v1.0.0 migrates to 35; the file as it is now is kept as /opt/adguardhome/conf/AdGuardHome.yaml.schema-34
 ```
+
+If the copy cannot be written (a full or read-only volume), the log says
+`could not keep AdGuard Home's schema-34 config` and AdGuard starts
+anyway: DNS for the house matters more than the way back. Going back then
+means renumbering the file, below. `smoking-pi backup` also copies the
+volume, as it copies every volume of the stack.
 
 ### Going back to an AdGuard Home before 1.0
 
 A release older than this one runs v0.107.80, which needs a schema-34
-file. Put the copy back before (or right after) it starts:
+file. Put the copy back **before** going back, with this release's
+command (an older release's has no `config-restore`):
 
 ```bash
-vol=$(docker volume ls -q --filter name=dns-observer-conf)
-docker run --rm -v "$vol":/c alpine:3.20 \
-  cp -p /c/AdGuardHome.yaml.schema-34 /c/AdGuardHome.yaml
+smoking-pi dns config-restore        # the schema now, and the copies kept
+smoking-pi dns config-restore 34     # stops the observer, puts the copy back
+```
+
+It asks first, stops the observer and leaves it stopped, because started
+on this release it would migrate the file again. Then install the older
+release; its `smoking-pi upgrade` starts the observer on the restored
+file. If the router forwards DNS to the Pi, the house has no DNS between
+the two, so point the router at its secondary first, as for `dns
+disable`. Settings changed in AdGuard's own UI since the upgrade are
+lost.
+
+**Interim, when the older release is already running** (its AdGuard
+logs `unknown current schema version 35` and restarts): its command has
+no `config-restore`, so do by hand what it does, with the observer's own
+image (no pull while DNS is down) and the project's exact volume (a
+label filter, not a name match):
+
+```bash
+vol=$(docker volume ls -q --filter label=com.docker.compose.volume=dns-observer-conf)
+img=$(docker inspect -f '{{.Config.Image}}' "$(docker ps -aq --filter label=com.docker.compose.service=dns-observer | head -1)")
+docker run --rm --entrypoint sh -v "$vol":/c "$img" -c \
+  'cp -p /c/AdGuardHome.yaml.schema-34 /c/AdGuardHome.yaml'
 smoking-pi restart dns-observer
 ```
 
-Settings changed in AdGuard's own UI since the upgrade are lost that way.
-To keep them, renumber the current file instead; for 35 → 34 the two
-schemas differ by nothing else:
+With no copy, renumber the current file instead (keeps settings changed
+in the UI). For 35 → 34 the two schemas differ by nothing else, unless
+AdGuard was run with `--no-etc-hosts`, which the observer never does:
 
 ```bash
-docker run --rm -v "$vol":/c alpine:3.20 \
-  sed -i 's/^schema_version: 35$/schema_version: 34/' /c/AdGuardHome.yaml
+docker run --rm --entrypoint sh -v "$vol":/c "$img" -c \
+  "sed -i 's/^schema_version: 35\$/schema_version: 34/' /c/AdGuardHome.yaml"
 smoking-pi restart dns-observer
 ```
 
