@@ -5233,7 +5233,7 @@ assert d["fleet_id"] == "0b1e2f3a-0000-4000-8000-000000000001", d
 @test "fleet: Pro only, every subcommand known, help reads nothing" {
     run "$CLI" fleet promote
     [ "$status" -eq 2 ]
-    [[ "$output" == *"unknown fleet command: promote (one of: status, join, leave, init, token, nodes, label, revoke, delete-data, ca)"* ]]
+    [[ "$output" == *"unknown fleet command: promote (one of: status, join, leave, init, token, nodes, label, revoke, delete-data, ca, lead)"* ]]
     run "$CLI" fleet
     [ "$status" -eq 0 ]
     [[ "$output" == *"fleet status [--json]"* ]]
@@ -5567,6 +5567,38 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     [ "$status" -eq 1 ]
     [[ "$output" == *"revoke it first"* ]]
     if grep -q -- '--confirm' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet lead catch-up shows the probes, asks, and restarts the lead around the change" {
+    export STUB_FLEET_ADMIN_OUT='{"epoch": 1, "target": 201, "done": false, "nodes": [{"node_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "node_name": "Kitchen Pi", "lead_epoch": 200}]}\n'
+    # Not on a terminal and no --yes: told what would happen, nothing changed.
+    run bash -c "'$CLI' fleet lead catch-up < /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"This lead publishes lead list epoch 1"* ]]
+    [[ "$output" == *"Kitchen Pi (6f1c2a3b): epoch 200"* ]]
+    [[ "$output" == *"It will publish epoch 201"* ]]
+    [[ "$output" == *"--yes"* ]]
+    if grep -q -- '--confirm' "$DOCKER_LOG"; then false; fi
+    if compose_calls | grep -q 'stop fleet-lead'; then false; fi
+    # With --yes, on a running lead: stopped, set, started again, in that order.
+    export STUB_FLEET_LEAD_ID=abc123
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead catch-up --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"This lead now publishes lead list epoch 201."* ]]
+    compose_calls | grep -n 'stop fleet-lead\|fleet.admin catch-up --confirm 201\|up -d --no-deps fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
+    grep -c . "$BATS_TEST_TMPDIR/order" | grep -qx 3
+    head -1 "$BATS_TEST_TMPDIR/order" | grep -q 'stop fleet-lead'
+    tail -1 "$BATS_TEST_TMPDIR/order" | grep -q 'up -d --no-deps fleet-lead'
+    # The lead refuses (no probe ahead): nothing is stopped.
+    : > "$DOCKER_LOG"
+    export STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_OUT='' STUB_FLEET_ADMIN_ERR='No active probe holds a newer lead list than this lead'"'"'s (epoch 1): nothing to catch up with.\n'
+    run "$CLI" fleet lead catch-up --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"nothing to catch up with"* ]]
+    if compose_calls | grep -q 'stop fleet-lead'; then false; fi
+    run "$CLI" fleet lead bogus
+    [ "$status" -eq 2 ]
 }
 
 @test "fleet ca offline-root refuses a RAM-backed path: the only copy would vanish at reboot" {

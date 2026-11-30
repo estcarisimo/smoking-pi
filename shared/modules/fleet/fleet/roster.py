@@ -44,6 +44,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -136,8 +137,16 @@ class LeadState:
     superseded: dict | None = None
     #: Every lead id of the roster (this one included).
     roster_ids: frozenset = frozenset()
-    #: Catch-ups refused since start (catch_up): the doctor warns.
+    #: Catch-ups refused since start (catch_up), and the last one: when
+    #: (RFC 3339), which node, which epoch it claimed. The doctor warns
+    #: while the last one is recent.
     catch_up_refused: int = 0
+    last_refused: dict | None = None
+    #: When this lead last caught up (time.time()): at most one per
+    #: CATCH_UP_EVERY.
+    last_catch_up_at: float | None = None
+    #: (node, claimed epoch) already logged: one line each, not one a minute.
+    _logged: set = field(default_factory=set, repr=False)
     migrated_from: int | None = None  # the registry's epoch, when this start migrated it
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -152,6 +161,8 @@ class LeadState:
         return {"role": self.role, "epoch": self.endpoints.epoch,
                 "superseded": dict(self.superseded) if self.superseded else None,
                 "catch_up_refused": self.catch_up_refused,
+                "catch_up_refused_last": dict(self.last_refused) if self.last_refused
+                else None,
                 "pinned": bool(self.endpoints.lead_intermediates)}
 
 
@@ -235,50 +246,109 @@ def check(fleet: dict) -> None:
 #: (URLs, lead mode, roster) made after the backup this lead was restored
 #: from: a handful. A larger claim is a bug or a hostile probe, and acting
 #: on it would spend the epoch's range for nothing (it is never lowered).
+#: A lead restored from an older backup still is brought up by a person:
+#: `smoking-pi fleet lead catch-up` (fleet.admin catch_up_to).
 CATCH_UP_MAX = 64
 #: Never catch up into the last part of the range: the lead must always
 #: have room left for its own changes.
 EPOCH_LIMIT = EPOCH_MAX - 2**20
+#: At most one catch-up per this many seconds. One is all a restored lead
+#: needs (its list then sits above what every probe holds); without the
+#: limit, a probe repeating a claim 64 ahead would move the epoch, rewrite
+#: fleet.json and hand every probe a new list at each heartbeat.
+CATCH_UP_EVERY = 600
 
 
-def catch_up(paths, state: LeadState, registry, seen: int, urls: tuple[str, ...]) -> bool:
+def _rfc(t: float) -> str:
+    import datetime as dt
+    return dt.datetime.fromtimestamp(int(t), dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _once(state: LeadState, node_id: str, seen: int) -> bool:
+    key = (node_id, seen)
+    if key in state._logged:
+        return False
+    if len(state._logged) > 10000:
+        state._logged.clear()
+    state._logged.add(key)
+    return True
+
+
+def catch_up(paths, state: LeadState, registry, seen: int, urls: tuple[str, ...],
+             node_id: str = "?", now: float | None = None) -> str:
     """A probe holds a list of this very lead with a higher epoch than this
     lead knows (it was restored from an older backup): publish the same
     list at ``seen + 1``, so the probe takes this lead's current one.
 
-    Refused (False, logged, counted in :meth:`LeadState.facts` for the
-    doctor) when the claim is more than CATCH_UP_MAX above this lead's
-    epoch or would reach EPOCH_LIMIT, or when fleet.json cannot be
-    written. The file is written first and the list in memory replaced
-    only after, so a disk error never leaves the lead publishing what it
-    did not keep."""
+    Returns ``done`` (or nothing was needed), ``refused`` (the claim is
+    more than CATCH_UP_MAX above this lead's epoch, or would reach
+    EPOCH_LIMIT: logged once per node and epoch, counted and recorded in
+    :meth:`LeadState.facts` for the doctor), ``later`` (a catch-up was made
+    less than CATCH_UP_EVERY ago) or ``failed`` (fleet.json could not be
+    read or written). The file is written first and the list in memory
+    replaced only after, so a disk error never leaves the lead publishing
+    what it did not keep."""
+    now = time.time() if now is None else now
     with state._lock:
         own = state.endpoints.epoch
         if seen < own:
-            return True
+            return "done"
         if seen - own > CATCH_UP_MAX or seen + 1 > EPOCH_LIMIT:
             state.catch_up_refused += 1
-            log.error("a probe claims this lead's own list at epoch %d, %d above this lead's "
-                      "%d: more than a restored backup can explain (at most %d); not acted "
-                      "on (refused %d time(s) since start)", seen, seen - own, own,
-                      CATCH_UP_MAX, state.catch_up_refused)
-            return False
+            state.last_refused = {"at": _rfc(now), "node_id": node_id, "epoch": seen}
+            if _once(state, node_id, seen):
+                log.error("node %s claims this lead's own list at epoch %d, %d above this "
+                          "lead's %d: more than a restored backup's few list changes explain "
+                          "(at most %d); not acted on. If this lead was restored from an old "
+                          "backup: smoking-pi fleet lead catch-up", node_id, seen, seen - own,
+                          own, CATCH_UP_MAX)
+            return "refused"
+        if (state.last_catch_up_at is not None
+                and now - state.last_catch_up_at < CATCH_UP_EVERY):
+            if _once(state, node_id, seen):
+                log.warning("node %s holds this lead's own list at epoch %d, above this "
+                            "lead's %d; this lead caught up less than %d s ago and does not "
+                            "again before then", node_id, seen, own, CATCH_UP_EVERY)
+            return "later"
         read = statefile.read_object(paths.fleet)
         if not isinstance(read, dict):
-            return False
+            return "failed"
         new = _with_epoch(state.endpoints, seen + 1)
         try:
             _write(paths, dict(read, lead_list=protocol.encode(new)))
         except OSError as err:
             log.error("could not write fleet.json to catch up with epoch %d (%s); the lead "
                       "keeps publishing epoch %d", seen, type(err).__name__, own)
-            return False
+            return "failed"
         state.endpoints = new
+        state.last_catch_up_at = now
         registry.mirror_epoch(new.epoch, urls, new.lead_mode)
-        log.warning("a probe held this lead's list at epoch %d, above this lead's own (an "
+        log.warning("node %s held this lead's list at epoch %d, above this lead's own (an "
                     "older backup restored here?); publishing it again at epoch %d",
-                    seen, new.epoch)
-        return True
+                    node_id, seen, new.epoch)
+        return "done"
+
+
+def catch_up_to(paths, registry, lead_id: str, epoch: int, urls: tuple[str, ...]) -> int:
+    """`smoking-pi fleet lead catch-up`: a person, with this lead's service
+    stopped, sets the epoch this lead publishes to ``epoch`` (above what
+    its probes hold). Only on the active, not superseded lead, only
+    upwards, never into the last part of the range. Returns the new epoch;
+    raises RosterError (nothing written) otherwise."""
+    read = statefile.read_object(paths.fleet)
+    if not isinstance(read, dict):
+        raise RosterError()
+    roster = roster_of(read) or []
+    held = _held_list(read)
+    me = next((e for e in roster if e["lead_id"] == lead_id), None)
+    if (held is None or me is None or me["role"] != "active" or read.get("superseded")
+            or epoch <= max(held.epoch, registry.legacy_epoch()) or epoch > EPOCH_LIMIT):
+        raise RosterError()
+    _write(paths, dict(read, lead_list=protocol.encode(_with_epoch(held, epoch))))
+    registry.mirror_epoch(epoch, urls, held.lead_mode)
+    log.warning("lead list epoch set to %d by a person (smoking-pi fleet lead catch-up)",
+                epoch)
+    return epoch
 
 
 def supersede(paths, state: LeadState, epoch: int, by_lead: str, node_id: str,

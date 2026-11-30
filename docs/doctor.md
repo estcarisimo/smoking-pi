@@ -469,11 +469,13 @@ fleet published a newer list of lead addresses (the lead then refuses every
 probe and collects no data, but keeps running), or when the lead is missing
 from its own fleet's lead roster; it **warns** when probes hold a newer list
 than the lead's own, which they can only have from an older copy of this
-lead or from another one:
+lead or from another one, and, for a day after it happened, when a probe
+claimed this lead's own list too far ahead for the lead to act on (the
+line says when, which probe, and which epoch):
 
 ```text
 [warn] fleet-lead-role                1 problem
-          - 1 probe(s) hold a lead list newer than this lead's (epoch 3): this lead may have been restored from an older backup, or replaced; smoking-pi fleet nodes --json shows each probe's lead_epoch (docs/fleet.md, "The doctor's Fleet warnings")
+          - 1 probe(s) hold a lead list newer than this lead's (epoch 3): this lead may have been restored from an older backup, or replaced; smoking-pi fleet nodes --json shows each probe's lead_epoch, and sudo smoking-pi fleet lead catch-up brings a restored lead above them (docs/fleet.md, "The doctor's Fleet warnings")
 ```
 
 A lead of v2.58.0 or older reports no role, and the check skips. What to do

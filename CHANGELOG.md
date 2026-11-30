@@ -35,8 +35,10 @@ version gets a matching GitHub release and git tag.
   published a newer list stops serving for good and the doctor fails on it
   (`fleet-lead-role`), while a probe holding this lead's own list at a
   higher epoch (an older backup restored) makes the lead publish above it,
-  at most 64 versions ahead (a larger claim is ignored, logged and counted,
-  so a broken or hostile probe cannot spend the epoch's range).
+  at most 64 versions ahead and once in 10 minutes (a larger claim is
+  ignored, logged once and recorded for the doctor, so a broken or hostile
+  probe cannot spend the epoch's range); a lead restored from an older
+  backup than that is brought up by `sudo smoking-pi fleet lead catch-up`.
   Agents of v2.56.0–v2.58.0 work unchanged against the new lead, and new
   agents against an older lead. A node can also drop its store and stay in
   the fleet (`python -m fleet.dropstore`, for the coming command that

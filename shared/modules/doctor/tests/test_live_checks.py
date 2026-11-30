@@ -1362,11 +1362,20 @@ def test_an_unsaved_supersede_says_a_restart_would_serve_again():
     assert res.status == Status.FAIL and "restart would serve again" in res.findings[0].message
 
 
-def test_refused_catch_ups_warn():
-    res = live_checks.check_fleet_lead_role(_lead({"role": "active", "epoch": 2,
-                                                   "superseded": None, "nodes_ahead": 1,
-                                                   "catch_up_refused": 3}))
-    assert res.status == Status.WARN and "3 time(s)" in res.findings[0].message
+def test_a_recent_refused_catch_up_warns_with_when_and_which_probe():
+    lead = {"role": "active", "epoch": 2, "superseded": None, "nodes_ahead": 0,
+            "catch_up_refused": 3,
+            "catch_up_refused_last": {"at": "2027-01-15T08:00:00Z", "node_id": "6f1c2a3b",
+                                      "epoch": 900}}
+    at = live_checks._epoch("2027-01-15T08:00:00Z")
+    res = live_checks.check_fleet_lead_role(_lead(lead), now=lambda: at + 3600)
+    assert res.status == Status.WARN
+    msg = res.findings[0].message
+    assert "2027-01-15T08:00:00Z" in msg and "6f1c2a3b" in msg and "epoch 900" in msg
+    assert "fleet lead catch-up" in msg
+    # A day later it no longer warns: one bad heartbeat is not a standing problem.
+    res = live_checks.check_fleet_lead_role(_lead(lead), now=lambda: at + 25 * 3600)
+    assert res.status == Status.OK
 
 
 def test_a_lead_missing_from_its_roster_fails():

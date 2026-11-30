@@ -8,10 +8,10 @@ import json
 import uuid
 
 import pytest
-from leadkit import (LEAD_URL, NODE, Clock, call, enroll, heartbeat_body, make_lead,
-                     rebuild, store_write)
+from leadkit import (LEAD_URL, NODE, Clock, call, cfg, enroll, heartbeat_body,
+                     make_lead, rebuild, store_write)
 
-from fleet import lead, pki, protocol, roster, statefile
+from fleet import admin, lead, pki, protocol, roster, statefile
 from fleet.registry import Registry
 
 OTHER_LEAD = "9e8d7c6b-5a49-4382-a716-151413121110"
@@ -345,7 +345,7 @@ def test_a_claim_at_the_end_of_the_range_is_refused_and_counted(joined, caplog):
     assert service.lead.catch_up_refused == 1
     facts = lead.lead_facts(paths, service.ca, service.registry, None, service.lead)
     assert facts["catch_up_refused"] == 1 and facts["nodes_ahead"] == 1
-    assert any("more than a restored backup can explain" in r.getMessage()
+    assert any("more than a restored backup" in r.getMessage()
                for r in caplog.records)
     # The lead's own changes still have their room.
     assert rebuild(paths, urls=("https://new.example",), clock=clock).endpoints.epoch == 2
@@ -367,8 +367,8 @@ def test_no_catch_up_into_the_last_part_of_the_range(tmp_path):
     as_v258(paths, roster.EPOCH_LIMIT - 5)
     service = rebuild(paths)
     own = service.endpoints.epoch
-    assert not roster.catch_up(paths, service.lead, service.registry, roster.EPOCH_LIMIT,
-                               (LEAD_URL,))
+    assert roster.catch_up(paths, service.lead, service.registry, roster.EPOCH_LIMIT,
+                           (LEAD_URL,)) == "refused"
     assert service.endpoints.epoch == own
 
 
@@ -424,3 +424,83 @@ def test_a_supersede_with_fleet_json_unreadable_stops_serving_and_stays_stopped(
     assert status == 421 and not service.lead.serving
     report, _line = lead.describe(lead.settings.load({"FLEET_LEAD_URLS": LEAD_URL}), paths)
     assert report["state"] == "state_corrupt"  # a restart does not serve either
+
+
+# -- second pass: one line per claim, one catch-up per window, a way out ----------
+
+
+def test_a_refused_claim_is_logged_once_and_recorded_with_its_node(joined, caplog):
+    paths, service, clock, resp = joined
+    me = service.lead.lead_id
+    for _ in range(3):
+        beat(service, resp, 500, lead_id=me)
+    assert sum("claims this lead's own list" in r.getMessage() for r in caplog.records) == 1
+    assert service.lead.catch_up_refused == 3
+    last = service.lead.last_refused
+    assert last["node_id"] == NODE and last["epoch"] == 500 and last["at"].endswith("Z")
+    facts = lead.lead_facts(paths, service.ca, service.registry, None, service.lead)
+    assert facts["catch_up_refused_last"] == last
+    beat(service, resp, 501, lead_id=me)  # another claim: its own line
+    assert sum("claims this lead's own list" in r.getMessage() for r in caplog.records) == 2
+
+
+def test_at_most_one_catch_up_per_window(joined):
+    paths, service, clock, resp = joined
+    me = service.lead.lead_id
+    beat(service, resp, 5, lead_id=me)
+    assert service.endpoints.epoch == 6
+    before = paths.fleet.read_bytes()
+    status, out = beat(service, resp, 9, lead_id=me)  # within 10 minutes
+    assert status == 200 and service.endpoints.epoch == 6
+    assert paths.fleet.read_bytes() == before
+    assert service.lead.catch_up_refused == 0  # not a refusal: later
+    clock.advance(roster.CATCH_UP_EVERY + 1)
+    status, out = beat(service, resp, 9, lead_id=me)
+    assert service.endpoints.epoch == 10
+    (d,) = protocol.HeartbeatResponse.from_wire(out).directives
+    assert d.lead_endpoints.epoch == 10
+
+
+def test_a_restored_lead_is_caught_up_by_a_person(joined):
+    paths, service, clock, resp = joined
+    beat(service, resp, 200)  # probes hold a list far ahead (no lead_id: v2.58)
+    about = admin.catch_up(paths, cfg())
+    assert about == {"epoch": 1, "target": 201, "done": False, "nodes": [
+        {"node_id": NODE, "node_name": "Kitchen Pi", "lead_epoch": 200}]}
+    assert fleet_file(paths)["lead_list"]["epoch"] == 1  # nothing written yet
+    with pytest.raises(admin.Refusal):
+        admin.catch_up(paths, cfg(), confirm="202")
+    assert admin.catch_up(paths, cfg(), confirm="201")["done"] is True
+    assert fleet_file(paths)["lead_list"]["epoch"] == 201
+    assert Registry(paths.registry).legacy_epoch() == 201
+    again = rebuild(paths, clock=clock)
+    assert again.endpoints.epoch == 201 and again.endpoints.lead_intermediates
+    status, out = beat(again, resp, 200)
+    (d,) = protocol.HeartbeatResponse.from_wire(out).directives
+    assert d.lead_endpoints.epoch == 201
+    # Nothing left to catch up with.
+    beat(again, resp, 201)
+    with pytest.raises(admin.Refusal):
+        admin.catch_up(paths, cfg())
+
+
+def test_the_person_catch_up_refuses_a_lead_that_does_not_serve(joined):
+    paths, service, clock, resp = joined
+    beat(service, resp, 50)
+    f = fleet_file(paths)
+    f["superseded"] = {"epoch": 60, "lead_id": OTHER_LEAD, "at": "x", "node_id": NODE}
+    paths.fleet.write_text(json.dumps(f))
+    with pytest.raises(admin.Refusal):
+        admin.catch_up(paths, cfg())
+    assert fleet_file(paths)["lead_list"]["epoch"] == 1
+
+
+def test_the_person_catch_up_through_the_admin_entry_point(joined, monkeypatch, capsys):
+    paths, service, clock, resp = joined
+    beat(service, resp, 70)
+    monkeypatch.setenv("FLEET_STATE_DIR", str(paths.root))
+    monkeypatch.setenv("FLEET_LEAD_URLS", LEAD_URL)
+    assert admin.main(["catch-up"]) == 0
+    assert json.loads(capsys.readouterr().out)["target"] == 71
+    assert admin.main(["catch-up", "--confirm", "71"]) == 0
+    assert fleet_file(paths)["lead_list"]["epoch"] == 71

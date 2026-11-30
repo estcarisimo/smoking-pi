@@ -335,8 +335,10 @@ class LeadService:
         holds, or a lead this roster does not know): nothing changes,
         logged once per node and epoch, and counted for the doctor."""
         if req.lead_id is not None and req.lead_id == self.lead.lead_id:
-            if self.paths is not None and roster.catch_up(
-                    self.paths, self.lead, self.registry, req.lead_epoch, self.lead_urls):
+            if self.paths is not None:
+                # It logs and counts what it does not do (roster.catch_up).
+                roster.catch_up(self.paths, self.lead, self.registry, req.lead_epoch,
+                                self.lead_urls, req.node_id, self.clock())
                 return
         elif (req.lead_id is not None and req.lead_id in self.lead.roster_ids
               and self.paths is not None):
@@ -350,8 +352,6 @@ class LeadService:
                 self._ahead_logged.clear()
             self._ahead_logged.add(key)
             source = ("an agent that does not say whose list" if req.lead_id is None
-                      else "this lead's own list, too far ahead to catch up with"
-                      if req.lead_id == self.lead.lead_id
                       else "a lead this fleet's roster does not list")
             log.warning("node %s holds lead list epoch %d, above this lead's %d, from %s; "
                         "nothing changes (docs/fleet.md, \"The doctor's Fleet warnings\")",

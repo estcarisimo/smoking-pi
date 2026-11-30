@@ -1149,6 +1149,71 @@ PY
     esac
 }
 
+# fleet lead catch-up [--yes]: probes hold a newer lead list than this
+# lead's (a lead restored from a backup older than more list changes than it
+# catches up with by itself: docs/fleet.md, "The doctor's Fleet warnings").
+# Shows the probes and the epoch it would publish, asks, stops the lead's
+# service (so it never writes fleet.json at the same time), sets the epoch,
+# starts it again. Probes queue their data meanwhile.
+fleet_lead() {
+    local action="${1:-}"; shift || true
+    case "$action" in
+        catch-up) fleet_lead_catch_up "$@" ;;
+        ""|-h|--help) command_help fleet ;;
+        *) echo "unknown fleet lead command: $action (one of: catch-up)" >&2; return 2 ;;
+    esac
+}
+
+fleet_lead_catch_up() {
+    local yes=0 about answer target own was_on=0 rc=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --yes) yes=1; shift ;;
+            -h|--help) command_help fleet; return 0 ;;
+            *) echo "unknown option $1" >&2; return 2 ;;
+        esac
+    done
+    about="$(fleet_admin catch-up)" || return 1
+    IFS=$'\t' read -r own target < <(FLEET_ABOUT="$about" python3 -c '
+import json, os
+a = json.loads(os.environ["FLEET_ABOUT"])
+print("%d\t%d" % (int(a["epoch"]), int(a["target"])))
+' 2>/dev/null) || true
+    [[ "$target" =~ ^[0-9]+$ ]] || { echo "The lead did not say which epoch; nothing changed." >&2; return 1; }
+    echo "This lead publishes lead list epoch $own. Probes that hold a newer one:"
+    FLEET_ABOUT="$about" python3 -c '
+import json, os
+for n in json.loads(os.environ["FLEET_ABOUT"])["nodes"]:
+    print("  %s (%s): epoch %d" % (n["node_name"], n["node_id"][:8], int(n["lead_epoch"])))
+'
+    echo "It will publish epoch $target, one above the highest, and every probe takes it at"
+    echo "its next report. Do this only if this Pi is the fleet's lead and was restored from"
+    echo "an older backup. Its Fleet service restarts (probes keep their data queued)."
+    if [ "$yes" -ne 1 ]; then
+        if [ ! -t 0 ]; then
+            echo "Not on a terminal: run it again with --yes." >&2
+            return 1
+        fi
+        printf 'Type the new epoch (%s) to go ahead: ' "$target"
+        IFS= read -r answer || answer=""
+        if [ "$answer" != "$target" ]; then
+            echo "Nothing changed." >&2
+            return 1
+        fi
+    fi
+    if [ -n "$(compose ps -q --status running fleet-lead 2>/dev/null)" ]; then
+        was_on=1
+        compose stop fleet-lead >/dev/null 2>&1 || true
+    fi
+    fleet_admin catch-up --confirm "$target" > /dev/null || rc=1
+    if [ "$was_on" = 1 ] && ! compose up -d --no-deps fleet-lead >/dev/null 2>&1; then
+        echo "The lead's Fleet service did not start again: $(cli_name) up" >&2
+        rc=1
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "This lead now publishes lead list epoch $target."
+}
+
 # fleet label NODE [--name NAME] [--site SITE] [--reset]: the lead's own
 # labels for a node, which win over what the node calls itself.
 fleet_label() {
@@ -1236,7 +1301,8 @@ cmd_fleet() {
         label) fleet_label "$@" ;;
         delete-data) fleet_delete_data "$@" ;;
         ca) fleet_ca "$@" ;;
+        lead) fleet_lead "$@" ;;
         ""|-h|--help) command_help fleet ;;
-        *) echo "unknown fleet command: $sub (one of: status, join, leave, init, token, nodes, label, revoke, delete-data, ca)" >&2; return 2 ;;
+        *) echo "unknown fleet command: $sub (one of: status, join, leave, init, token, nodes, label, revoke, delete-data, ca, lead)" >&2; return 2 ;;
     esac
 }

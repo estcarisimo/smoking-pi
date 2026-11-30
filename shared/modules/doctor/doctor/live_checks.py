@@ -972,7 +972,12 @@ def run_all(repo, docker: Docker | None = None) -> list[CheckResult]:
 FLEET_LEAD_STATUS = "/var/lib/fleet/status.json"
 
 
-def check_fleet_lead_role(docker: Docker | None = None) -> CheckResult:
+#: A refused catch-up warns this long after it happened (then the lead's
+#: own log keeps it).
+FLEET_REFUSAL_RECENT = 24 * 3600
+
+
+def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckResult:
     """A fleet lead that still runs is the fleet's current one.
 
     Since the lead roster (docs/fleet-reference.md, "The lead roster and the
@@ -1019,18 +1024,23 @@ def check_fleet_lead_role(docker: Docker | None = None) -> CheckResult:
             "this lead is missing from its own fleet's lead roster (fleet.json), so it "
             "serves no probe (docs/fleet.md, \"The doctor's Fleet warnings\")")], "")
     ahead = lead.get("nodes_ahead") or 0
-    refused = lead.get("catch_up_refused") or 0
-    if role == "active" and refused:
+    last = lead.get("catch_up_refused_last")
+    at = _epoch(last.get("at")) if isinstance(last, dict) and last.get("at") else None
+    if role == "active" and at is not None and now() - at < FLEET_REFUSAL_RECENT:
         return result(name, [Finding(
-            f"{refused} time(s) since it started, a probe claimed this lead's own lead list "
-            f"far above its epoch {epoch}, more than a restored backup explains; the lead did "
-            "not act on it. smoking-pi logs fleet-lead names the probe; check its agent "
-            "(docs/fleet.md, \"The doctor's Fleet warnings\")")], "", status=Status.WARN)
+            f"at {last.get('at')}, probe {last.get('node_id')} claimed this lead's own lead "
+            f"list at epoch {last.get('epoch')}, far above this lead's {epoch}: more than a "
+            "restored backup explains, so the lead did not act on it "
+            f"({lead.get('catch_up_refused') or 0} such report(s) since it started). Look at "
+            "that probe; if this lead was restored from an old backup: sudo smoking-pi fleet "
+            "lead catch-up (docs/fleet.md, \"The doctor's Fleet warnings\")")], "",
+            status=Status.WARN)
     if role == "active" and ahead:
         return result(name, [Finding(
             f"{ahead} probe(s) hold a lead list newer than this lead's (epoch {epoch}): this "
             "lead may have been restored from an older backup, or replaced; smoking-pi fleet "
-            "nodes --json shows each probe's lead_epoch (docs/fleet.md, \"The doctor's Fleet "
+            "nodes --json shows each probe's lead_epoch, and sudo smoking-pi fleet lead "
+            "catch-up brings a restored lead above them (docs/fleet.md, \"The doctor's Fleet "
             "warnings\")")], "", status=Status.WARN)
     return result(name, [], f"{role} lead, lead list epoch {epoch}")
 
