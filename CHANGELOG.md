@@ -9,6 +9,17 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Changed
+
+- **The per-hop reply time screenshot no longer names the networks on the
+  path.** `docs/img/path-hop-rtt.png` showed a real congestion event with
+  the address and AS of every transit hop readable, next to a red "starts
+  here" cell. A hop that replies late is a place to look, not a verdict,
+  and a documentation picture that pairs a named network with that cell
+  reads as an accusation the data does not support. Every hop label in the
+  picture is now blurred, not only the house's own; the panels themselves
+  are unchanged and still name each hop on your own install.
+
 ## [2.57.1] — 2026-11-30
 
 This patch fixes the Fleet views on a lead that no probe has joined yet.
