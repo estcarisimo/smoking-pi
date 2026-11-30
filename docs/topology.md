@@ -113,6 +113,12 @@ per hop per cycle.
   axis, with the *Path changed (experimental)* annotation. A latency step
   that lines up with a confirmed change is worth reading together; one that
   does not happened on a path the traces did not see change.
+- **Jitter, as Jitterbug sees it**: the same destination's jitter as the
+  congestion detector's KS test reads it, under the RTT and loss ([what it
+  is, and what it is not](target-detail.md#jitter-as-jitterbug-sees-it)).
+
+![Path evolution on UBA, 2026-11-26/27: RTT, loss and jitter on one time
+axis](img/topology-jitter.png)
 
 ## What it cannot say
 

@@ -1052,7 +1052,8 @@
           "custom": {
             "lineWidth": 1,
             "fillOpacity": 0,
-            "spanNulls": false
+            "spanNulls": false,
+            "axisWidth": 60
           }
         },
         "overrides": [
@@ -1208,6 +1209,136 @@
       }
     },
     {
+      "id": 27,
+      "type": "timeseries",
+      "title": "ICMP – ${target} – jitter, as Jitterbug sees it (ms)",
+      "description": "The jitter that Jitterbug's KS test compares (the persistent-congestion detector of the experimental inference service, run as published): rtt[i+1] − rtt[i] between consecutive stored pings, in the order Jitterbug reads them. SmokePing stores each 5-minute cycle's pings sorted, and they reach Jitterbug as ping1, ping10, ping2 … ping9, then the next cycle. So this is not the jitter between pings in the order they were sent (that order is not stored): it grows with the spread of the pings inside each cycle, whose range appears once as a positive sample and once as a negative one, and with steps of the floor between cycles. A flat median can hide a wide spread. Shade: 10th–90th percentile of the samples in each point's window (15 minutes, Jitterbug's bin, or longer on a long range); line: mean |jitter|. Computed here from the stored pings, so it is there with the inference service off. It never feeds an alert.",
+      "gridPos": {
+        "h": 8,
+        "w": 16,
+        "x": 0,
+        "y": 19
+      },
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"math\"\nimport \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\n// The jitter Jitterbug's KS test compares: rtt[i+1] - rtt[i] between consecutive\n// stored pings, in the order Jitterbug reads them. The inference service reads\n// ping1..pingN one field table at a time, in the database's (lexicographic) order,\n// then sorts by time keeping that order: inside a cycle, ping1, ping10, ping2 .. ping9.\n// sort() on the field name is that same lexicographic order, so difference() gives\n// Jitterbug's samples exactly (checked against jitterbug-inference 2.6.0).\nevery = if int(v: v.windowPeriod) > int(v: 15m) then v.windowPeriod else 15m\nj = from(bucket: \"smokeping\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"latency\" and r.target =~ re and r._field =~ /^ping[0-9]+$/)\n  |> keep(columns: [\"_time\", \"_field\", \"_value\", \"target\"])\n  |> group(columns: [\"target\"])\n  |> sort(columns: [\"_time\", \"_field\"])\n  |> difference()\n  |> map(fn: (r) => ({r with _value: r._value * 1000.0}))\npct = (q, name) => j\n  |> aggregateWindow(every: every, fn: (column, tables=<-) => tables |> quantile(q: q, column: column, method: \"exact_mean\"), createEmpty: false)\n  |> set(key: \"_field\", value: name)\nmeanAbs = j\n  |> map(fn: (r) => ({r with _value: math.abs(x: r._value)}))\n  |> aggregateWindow(every: every, fn: mean, createEmpty: false)\n  |> set(key: \"_field\", value: \"mean_abs\")\nunion(tables: [pct(q: 0.1, name: \"p10\"), pct(q: 0.9, name: \"p90\"), meanAbs])\n  |> keep(columns: [\"_time\", \"_value\", \"_field\"])\n  |> group(columns: [\"_field\"])\n  |> sort(columns: [\"_time\"])"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "noValue": "No ICMP pings of this target in the range.",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false,
+            "showPoints": "never",
+            "axisWidth": 60
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "mean_abs"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "mean |jitter|"
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 2
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "p90"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "p90"
+              },
+              {
+                "id": "custom.fillBelowTo",
+                "value": "p10"
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 35
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 0
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#F2B36D"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "p10"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "p10"
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 0
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#F2B36D"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
       "type": "row",
       "title": "TCP handshake",
       "collapsed": false,
@@ -1215,7 +1346,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 19
+        "y": 27
       },
       "panels": [],
       "id": 9,
@@ -1232,7 +1363,7 @@
         "h": 8,
         "w": 16,
         "x": 0,
-        "y": 20
+        "y": 28
       },
       "targets": [
         {
@@ -1377,7 +1508,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 20
+        "y": 28
       },
       "targets": [
         {
@@ -1433,7 +1564,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 28
+        "y": 36
       },
       "panels": [],
       "id": 12,
@@ -1450,7 +1581,7 @@
         "h": 8,
         "w": 16,
         "x": 0,
-        "y": 29
+        "y": 37
       },
       "targets": [
         {
@@ -1535,7 +1666,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 29
+        "y": 37
       },
       "targets": [
         {
@@ -1622,7 +1753,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 37
+        "y": 45
       },
       "panels": [],
       "id": 15,
@@ -1639,7 +1770,7 @@
         "h": 8,
         "w": 16,
         "x": 0,
-        "y": 38
+        "y": 46
       },
       "targets": [
         {
@@ -1785,7 +1916,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 38
+        "y": 46
       },
       "targets": [
         {
@@ -1843,7 +1974,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 46
+        "y": 54
       },
       "panels": [
         {
@@ -1859,7 +1990,7 @@
             "h": 10,
             "w": 12,
             "x": 0,
-            "y": 47
+            "y": 55
           },
           "targets": [
             {
@@ -2093,7 +2224,7 @@
             "h": 10,
             "w": 12,
             "x": 12,
-            "y": 47
+            "y": 55
           },
           "targets": [
             {
@@ -2193,7 +2324,7 @@
             "h": 7,
             "w": 24,
             "x": 0,
-            "y": 57
+            "y": 65
           },
           "targets": [
             {
@@ -2244,7 +2375,7 @@
             "h": 18,
             "w": 24,
             "x": 0,
-            "y": 64
+            "y": 72
           },
           "targets": [
             {
@@ -2644,7 +2775,7 @@
             "h": 13,
             "w": 24,
             "x": 0,
-            "y": 82
+            "y": 90
           },
           "targets": [
             {

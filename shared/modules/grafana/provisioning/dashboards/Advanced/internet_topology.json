@@ -1251,6 +1251,136 @@
           "mode": "single"
         }
       }
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "${focus}: jitter, as Jitterbug sees it",
+      "description": "The jitter that Jitterbug's KS test compares (the persistent-congestion detector of the experimental inference service, run as published): rtt[i+1] − rtt[i] between consecutive stored pings, in the order Jitterbug reads them. SmokePing stores each 5-minute cycle's pings sorted, and they reach Jitterbug as ping1, ping10, ping2 … ping9, then the next cycle. So this is not the jitter between pings in the order they were sent (that order is not stored): it grows with the spread of the pings inside each cycle, whose range appears once as a positive sample and once as a negative one, and with steps of the floor between cycles. A flat median can hide a wide spread. Shade: 10th–90th percentile of the samples in each point's window (15 minutes, Jitterbug's bin, or longer on a long range); line: mean |jitter|. Computed here from the stored pings, so it is there with the inference service off. It never feeds an alert.",
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 81
+      },
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"math\"\nimport \"regexp\"\n// The ICMP probe of the same destination: the traces are ICMP too.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${focus}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_icmp)?$\")\n// The jitter Jitterbug's KS test compares: rtt[i+1] - rtt[i] between consecutive\n// stored pings, in the order Jitterbug reads them. The inference service reads\n// ping1..pingN one field table at a time, in the database's (lexicographic) order,\n// then sorts by time keeping that order: inside a cycle, ping1, ping10, ping2 .. ping9.\n// sort() on the field name is that same lexicographic order, so difference() gives\n// Jitterbug's samples exactly (checked against jitterbug-inference 2.6.0).\nevery = if int(v: v.windowPeriod) > int(v: 15m) then v.windowPeriod else 15m\nj = from(bucket: \"smokeping\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"latency\" and r.target =~ re and r._field =~ /^ping[0-9]+$/)\n  |> keep(columns: [\"_time\", \"_field\", \"_value\", \"target\"])\n  |> group(columns: [\"target\"])\n  |> sort(columns: [\"_time\", \"_field\"])\n  |> difference()\n  |> map(fn: (r) => ({r with _value: r._value * 1000.0}))\npct = (q, name) => j\n  |> aggregateWindow(every: every, fn: (column, tables=<-) => tables |> quantile(q: q, column: column, method: \"exact_mean\"), createEmpty: false)\n  |> set(key: \"_field\", value: name)\nmeanAbs = j\n  |> map(fn: (r) => ({r with _value: math.abs(x: r._value)}))\n  |> aggregateWindow(every: every, fn: mean, createEmpty: false)\n  |> set(key: \"_field\", value: \"mean_abs\")\nunion(tables: [pct(q: 0.1, name: \"p10\"), pct(q: 0.9, name: \"p90\"), meanAbs])\n  |> keep(columns: [\"_time\", \"_value\", \"_field\"])\n  |> group(columns: [\"_field\"])\n  |> sort(columns: [\"_time\"])"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "noValue": "No ICMP measurement of this destination in the range.",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false,
+            "showPoints": "never",
+            "axisWidth": 140
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "mean_abs"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "mean |jitter|"
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 2
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "p90"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "p90"
+              },
+              {
+                "id": "custom.fillBelowTo",
+                "value": "p10"
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 35
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 0
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#F2B36D"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "p10"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "p10"
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 0
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#F2B36D"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
     }
   ]
 }
