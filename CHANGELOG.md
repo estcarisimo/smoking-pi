@@ -9,6 +9,20 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.57.1] — 2026-11-30
+
+This patch fixes the Fleet views on a lead that no probe has joined yet.
+It was found on the production lead the day Fleet was turned on there:
+Fleet – Nodes showed join errors, and `doctor --live` went from 0 to 1
+failure. The Fleet views had only ever been accepted on a lead with a
+probe already joined. Before the candidate, the fixed queries were run
+read-only against the production lead's InfluxDB: 3 failures on main, 0
+of 191 on the fix. They have not yet been seen in Grafana on a released
+build; that is the candidate's acceptance on the staging Pi, and the
+release notes' Validation section says what it showed. The only other
+change is AdGuard Home v1.0.0 in the DNS observer image. Nothing to do
+on upgrade.
+
 ### Fixed
 
 - **A lead that no probe had joined yet showed errors on Fleet – Nodes.**
@@ -28,6 +42,11 @@ version gets a matching GitHub release and git tag.
   replaced `v.timeRangeStart` with a duration where Grafana sends a time. It
   now sends times, and its fixtures add an upgrade window and a lead no
   probe has joined.
+
+### Changed
+
+- The DNS observer image is built on AdGuard Home v1.0.0 (was v0.107.80;
+  Dependabot #472).
 
 ## [2.57.0] — 2026-11-29
 
