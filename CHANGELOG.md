@@ -12,7 +12,8 @@ version gets a matching GitHub release and git tag.
 ## [2.57.0] — 2026-11-29
 
 This release puts the signal behind Jitterbug's congestion verdict next
-to the verdict. Target Detail and Internet Topology gain a jitter chart,
+to the verdict. Target Detail (and its Fleet per-node copy) and Internet
+Topology gain a jitter chart,
 computed in Flux from the pings already stored, so it covers the whole
 history with or without the experimental inference service. It also
 corrects the docs about what that jitter is. SmokePing stores each
