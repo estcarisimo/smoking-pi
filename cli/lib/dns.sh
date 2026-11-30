@@ -84,39 +84,59 @@ dns_config_restore() {
     # schema migration (AdGuardHome.yaml.schema-N), and putting one back:
     # the way to an older release whose AdGuard Home refuses the migrated
     # file (docs/upgrades.md, *AdGuard Home*). Run on THIS release, before
-    # going back: an older release's command has no config-restore. A copy
-    # is always an older schema than the running image's, which any newer
-    # AdGuard reads, so there is nothing to refuse on that account.
-    local schema="" yes=0 a conf=/opt/adguardhome/conf/AdGuardHome.yaml
+    # going back: an older release's command has no config-restore. The
+    # live file is kept under its own schema first, so the restore can be
+    # undone the same way (config-restore <its N>).
+    local schema="" yes=0 a cur d=/opt/adguardhome/conf
+    local num="sed -n 's/^schema_version: *\([0-9][0-9]*\).*/\1/p' $d/AdGuardHome.yaml | head -n1"
     while [ $# -gt 0 ]; do
         case "$1" in
             --yes|-y) yes=1 ;;
+            -h|--help) usage; return 0 ;;
             *[!0-9]*|"") echo "unknown option $1 (a schema number, or --yes)" >&2; return 2 ;;
-            *) schema="$1" ;;
+            *) [ -z "$schema" ] || { echo "one schema number, not several" >&2; return 2; }; schema="$1" ;;
         esac
         shift
     done
     if [ -z "$schema" ]; then
-        dns_conf_sh "cd /opt/adguardhome/conf && grep -m1 '^schema_version' AdGuardHome.yaml; ls -l AdGuardHome.yaml.schema-* 2>/dev/null || echo 'no kept copies'"
+        dns_conf_sh "cd $d && grep -m1 '^schema_version' AdGuardHome.yaml; ls -l AdGuardHome.yaml.schema-* 2>/dev/null || echo 'no kept copies'"
         echo "'smoking-pi dns config-restore N' puts AdGuardHome.yaml.schema-N back (docs/upgrades.md)."
         return 0
     fi
-    if ! dns_conf_sh "test -f $conf.schema-$schema"; then
-        echo "No AdGuardHome.yaml.schema-$schema in the dns-observer-conf volume ('smoking-pi dns config-restore' lists them)." >&2
+    # A copy that is there and not empty, and the live file's own number.
+    if ! cur="$(dns_conf_sh "test -s $d/AdGuardHome.yaml.schema-$schema && $num")"; then
+        echo "No AdGuardHome.yaml.schema-$schema (or it is empty) in the dns-observer-conf volume ('smoking-pi dns config-restore' lists them)." >&2
         return 1
     fi
-    echo "This stops the DNS observer and puts AdGuardHome.yaml.schema-$schema back over its config;"
-    echo "settings changed in AdGuard's own UI since that copy are lost. If the router forwards"
-    echo "DNS to this Pi, the house has no DNS until the older release starts the observer again."
+    case "$cur" in ''|*[!0-9]*) echo "AdGuardHome.yaml declares no schema_version; nothing changed." >&2; return 1 ;; esac
+    [ "$cur" != "$schema" ] || { echo "AdGuardHome.yaml is already at schema $schema; nothing changed." >&2; return 1; }
+    echo "This stops the DNS observer and puts AdGuardHome.yaml.schema-$schema back over its config"
+    echo "(the current file is kept as AdGuardHome.yaml.schema-$cur). If the router forwards DNS to"
+    echo "this Pi, the house has no DNS until the older release starts the observer again."
     if [ "$yes" = 0 ]; then
         [ -t 0 ] || { echo "Confirm with --yes." >&2; return 2; }
         read -r -p "Restore the schema-$schema config? [y/N] " a
         case "$a" in y|Y|yes) ;; *) echo "Nothing changed."; return 1 ;; esac
     fi
-    compose stop dns-observer
-    dns_conf_sh "cp -p $conf.schema-$schema $conf"
-    echo "Restored, and the observer is left stopped: install the older release now, and its"
-    echo "'smoking-pi upgrade' starts it. (Started on this release, it would migrate the file again.)"
+    if ! compose stop dns-observer; then
+        echo "Could not stop the observer; nothing restored." >&2; return 1
+    fi
+    # Both copies through a tmp file in the same directory, then a rename:
+    # the live file is either the old one or the whole restored one.
+    if ! dns_conf_sh "set -e; cd $d; trap 'rm -f keep.tmp restore.tmp' EXIT
+        cp -p AdGuardHome.yaml keep.tmp; sync; mv keep.tmp AdGuardHome.yaml.schema-$cur
+        cp -p AdGuardHome.yaml.schema-$schema restore.tmp; sync; mv restore.tmp AdGuardHome.yaml"; then
+        echo "The restore failed. DNS is DOWN: the observer is stopped. AdGuardHome.yaml is as it was" >&2
+        echo "(or a whole copy of it is kept as AdGuardHome.yaml.schema-$cur). 'smoking-pi up' starts the observer again." >&2
+        return 1
+    fi
+    echo "Restored schema $schema; the schema-$cur file is kept as AdGuardHome.yaml.schema-$cur."
+    echo "DNS is DOWN now: the observer is stopped. Install the older release next; its"
+    echo "'smoking-pi upgrade' starts the observer. Until then do not reboot (an enabled watchdog"
+    echo "reboots on a Wi-Fi hang: 'smoking-pi watchdog disable') and do not run 'smoking-pi up',"
+    echo "'upgrade' or 'enable' here: this release's AdGuard Home would start and migrate the file"
+    echo "again. To give up going back:"
+    echo "  smoking-pi dns config-restore $cur --yes && smoking-pi up"
 }
 
 cmd_dns() {

@@ -26,7 +26,8 @@ version gets a matching GitHub release and git tag.
   keeps it as it was, `AdGuardHome.yaml.schema-34` next to it (written
   whole or not at all; a copy that cannot be written is logged and never
   keeps AdGuard from starting), and `smoking-pi dns config-restore 34`
-  puts it back before going to an older release (docs/upgrades.md,
+  puts it back before going to an older release, keeping the live file
+  as `.schema-35` so the restore can itself be undone (docs/upgrades.md,
   *AdGuard Home*). The supervisor also stopped relabeling an existing
   file to the current schema: a file at schema 29 had AdGuard's
   migrations 30–34 skipped (the cache, optimistic-cache and DoH-route
@@ -37,8 +38,10 @@ version gets a matching GitHub release and git tag.
   differs only in `schema_version` and stays byte-identical across
   restarts, the query log written before the upgrade is still served,
   `/control/querylog` and `/control/stats` keep the fields the observer
-  reads, the self-test's `ANY` query still gets NOTIMP, and v0.107.80
-  starts again on the restored copy.
+  reads, and the self-test's `ANY` query still gets NOTIMP. Then, on
+  the staging Pi, v0.107.80 started again on the copy put back by hand
+  (the command itself is tested with a stubbed Docker, and its copy
+  script was run under `sh` on a scratch directory).
 
 - **The per-hop reply time screenshot no longer names the networks on the
   path.** `docs/img/path-hop-rtt.png` showed a real congestion event with

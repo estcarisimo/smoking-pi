@@ -254,13 +254,31 @@ smoking-pi dns config-restore        # the schema now, and the copies kept
 smoking-pi dns config-restore 34     # stops the observer, puts the copy back
 ```
 
-It asks first, stops the observer and leaves it stopped, because started
-on this release it would migrate the file again. Then install the older
-release; its `smoking-pi upgrade` starts the observer on the restored
-file. If the router forwards DNS to the Pi, the house has no DNS between
-the two, so point the router at its secondary first, as for `dns
-disable`. Settings changed in AdGuard's own UI since the upgrade are
-lost.
+It asks first, then stops the observer. It keeps the live file under its
+own schema (`AdGuardHome.yaml.schema-35`) and puts the copy back through
+a temporary file and a rename, so the live file is always either the old
+one or the whole restored one. It refuses a missing or empty copy. If the
+copy fails, it says so; the observer is still stopped and `smoking-pi up`
+starts it again.
+
+**DNS is down from here until the older release starts the observer.**
+If the router forwards DNS to the Pi, point it at its secondary first, as
+for `dns disable`. Install the older release next; its `smoking-pi
+upgrade` starts the observer on the restored file. In between, nothing
+may start this release's stack: no reboot (the systemd unit runs `up`; an
+enabled [watchdog](watchdog.md) reboots on a Wi-Fi hang, so
+`smoking-pi watchdog disable` first), and no `smoking-pi up`, `upgrade`
+or `enable`. Any of those starts AdGuard Home v1.0.0, which migrates the
+restored file to 35 again (and keeps a fresh `.schema-34` copy, so you
+can repeat the restore). Settings changed in AdGuard's own UI since the
+upgrade are lost on the way back.
+
+To give up going back, put the schema-35 file back and start the stack
+as it was:
+
+```bash
+smoking-pi dns config-restore 35 --yes && smoking-pi up
+```
 
 **Interim, when the older release is already running** (its AdGuard
 logs `unknown current schema version 35` and restarts): its command has

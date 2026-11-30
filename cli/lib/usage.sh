@@ -262,8 +262,10 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      'disable' asks you to point the router back first.
                      'config-restore' lists the copies of AdGuard Home's
                      config kept before a schema migration; with N, stops the
-                     observer and puts AdGuardHome.yaml.schema-N back, for
-                     going back to an older release (docs/upgrades.md).
+                     observer, keeps the live file under its own schema and
+                     puts AdGuardHome.yaml.schema-N back, for going back to an
+                     older release. DNS stays down until that release starts
+                     it (docs/upgrades.md).
                      docs/dns-observer.md.
   watchdog [status | enable [--no-reboot] | disable | check [--no-reboot] [--dry-run]]
                      Recover by itself from what used to need a power cycle:
