@@ -329,3 +329,98 @@ def test_fleet_json_keeps_its_mode_and_holds_no_secret(tmp_path):
     text = paths.fleet.read_text()
     assert "PRIVATE KEY" not in text
     assert statefile.read_object(paths.fleet)["fleet_id"]
+
+
+# -- the review's findings: bounds and failures ------------------------------------
+
+
+def test_a_claim_at_the_end_of_the_range_is_refused_and_counted(joined, caplog):
+    paths, service, clock, resp = joined
+    me = service.lead.lead_id
+    status, out = beat(service, resp, 2**53 - 1, lead_id=me)
+    assert status == 200 and service.lead.serving
+    assert protocol.HeartbeatResponse.from_wire(out).directives == ()
+    assert service.endpoints.epoch == 1 and fleet_file(paths)["lead_list"]["epoch"] == 1
+    assert Registry(paths.registry).legacy_epoch() == 1
+    assert service.lead.catch_up_refused == 1
+    facts = lead.lead_facts(paths, service.ca, service.registry, None, service.lead)
+    assert facts["catch_up_refused"] == 1 and facts["nodes_ahead"] == 1
+    assert any("more than a restored backup can explain" in r.getMessage()
+               for r in caplog.records)
+    # The lead's own changes still have their room.
+    assert rebuild(paths, urls=("https://new.example",), clock=clock).endpoints.epoch == 2
+
+
+def test_the_catch_up_bound_edge(joined):
+    paths, service, _clock, resp = joined
+    me = service.lead.lead_id
+    status, _out = beat(service, resp, 1 + roster.CATCH_UP_MAX + 1, lead_id=me)
+    assert service.endpoints.epoch == 1 and service.lead.catch_up_refused == 1
+    status, out = beat(service, resp, 1 + roster.CATCH_UP_MAX, lead_id=me)
+    assert status == 200 and service.endpoints.epoch == roster.CATCH_UP_MAX + 2
+    (d,) = protocol.HeartbeatResponse.from_wire(out).directives
+    assert d.lead_endpoints.epoch == roster.CATCH_UP_MAX + 2
+
+
+def test_no_catch_up_into_the_last_part_of_the_range(tmp_path):
+    paths, service = make_lead(tmp_path / "lead")
+    as_v258(paths, roster.EPOCH_LIMIT - 5)
+    service = rebuild(paths)
+    own = service.endpoints.epoch
+    assert not roster.catch_up(paths, service.lead, service.registry, roster.EPOCH_LIMIT,
+                               (LEAD_URL,))
+    assert service.endpoints.epoch == own
+
+
+def test_a_catch_up_that_cannot_be_written_changes_nothing_in_memory(joined, monkeypatch):
+    paths, service, _clock, resp = joined
+
+    def broken(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(roster, "_write", broken)
+    status, out = beat(service, resp, 3, lead_id=service.lead.lead_id)
+    assert status == 200 and service.endpoints.epoch == 1
+    assert protocol.HeartbeatResponse.from_wire(out).directives == ()
+    assert fleet_file(paths)["lead_list"]["epoch"] == 1
+
+
+def test_a_supersede_that_cannot_be_written_still_stops_serving(joined, monkeypatch, caplog):
+    paths, service, clock, resp = joined
+    f = fleet_file(paths)
+    set_roster(paths, f["leads"] + [{"lead_id": OTHER_LEAD, "role": "standby",
+                                     "urls": ["https://lead2.example:8443"],
+                                     "intermediate_sha256": "ab" * 32}])
+    service = rebuild(paths, clock=clock)
+
+    def broken(*_a, **_k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(roster, "_write", broken)
+    status, out = beat(service, resp, 9, lead_id=OTHER_LEAD)
+    assert status == 421 and not service.lead.serving
+    assert service.lead.superseded["saved"] is False
+    assert "superseded" not in fleet_file(paths)
+    facts = lead.lead_facts(paths, service.ca, service.registry, None, service.lead)
+    assert facts["superseded"]["lead_id"] == OTHER_LEAD  # the doctor fails on it
+    assert any(r.levelname == "CRITICAL" for r in caplog.records)
+    # After a restart the next such heartbeat supersedes it again.
+    monkeypatch.undo()
+    again = rebuild(paths, clock=clock)
+    assert again.lead.serving
+    status, _out = beat(again, resp, 9, lead_id=OTHER_LEAD)
+    assert status == 421 and fleet_file(paths)["superseded"]["epoch"] == 9
+
+
+def test_a_supersede_with_fleet_json_unreadable_stops_serving_and_stays_stopped(joined):
+    paths, service, clock, resp = joined
+    f = fleet_file(paths)
+    set_roster(paths, f["leads"] + [{"lead_id": OTHER_LEAD, "role": "standby",
+                                     "urls": ["https://lead2.example:8443"],
+                                     "intermediate_sha256": "ab" * 32}])
+    service = rebuild(paths, clock=clock)
+    paths.fleet.write_text("{not json")
+    status, _out = beat(service, resp, 9, lead_id=OTHER_LEAD)
+    assert status == 421 and not service.lead.serving
+    report, _line = lead.describe(lead.settings.load({"FLEET_LEAD_URLS": LEAD_URL}), paths)
+    assert report["state"] == "state_corrupt"  # a restart does not serve either

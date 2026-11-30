@@ -279,9 +279,11 @@ it holds no pins yet, so nothing can keep it out. The lead logs the move
 ("lead list epoch moved from the registry to fleet.json").
 
 **Pinning.** A node whose list has `lead_intermediates` talks only to a lead
-whose TLS chain carries one of them: the control routes and the store
-writes alike (`transport.check_pins`, after the handshake and before
-anything is sent). Any other lead whose chain reaches the fleet root (a
+whose verified TLS chain carries one of them as an intermediate: the
+control routes and the store writes alike (`transport.check_pins`, after
+the handshake and before anything is sent). Only intermediates match: the
+leaf and the root at the chain's end never do, so a root listed by mistake
+pins nothing. `fleet status` on the probe names a lead refused this way. Any other lead whose chain reaches the fleet root (a
 retired lead, one the fleet does not list) fails as `not_pinned`, and the
 node tries the next lead. A list without the field (from an older lead)
 pins nothing: the node trusts any lead of its fleet's root, as before. The
@@ -310,8 +312,8 @@ When the epoch is above the lead's own:
 
 | The node's list is | The lead |
 | --- | --- |
-| this lead's own (`lead_id` is its id): an older copy of this lead, say a backup restored here | publishes its list again at the node's epoch + 1, and sends it: the node takes this lead's current list |
-| another lead's of this fleet's roster | **was replaced**: it records `superseded` in `fleet.json`, answers that heartbeat and every later request as a lead that does not serve, and stays so across restarts, publishing nothing. The doctor fails on it |
+| this lead's own (`lead_id` is its id): an older copy of this lead, say a backup restored here | publishes its list again at the node's epoch + 1, and sends it: the node takes this lead's current list. Only up to 64 epochs ahead (`CATCH_UP_MAX`: a restored backup is behind by the few list changes made since), and never into the last 2²⁰ of the range; a larger claim is ignored, logged as an error and counted (`catch_up_refused`; the doctor warns), because the epoch is never lowered and a hostile or broken probe could otherwise spend its whole range. `fleet.json` is written first: a disk error leaves the lead publishing what it kept |
+| another lead's of this fleet's roster | **was replaced**: it records `superseded` in `fleet.json`, answers that heartbeat and every later request as a lead that does not serve, and stays so across restarts, publishing nothing. The doctor fails on it. It fails closed: when the record cannot be written it stops serving all the same and says so (`saved: false`, a critical log line, the doctor's failure); after a restart it would serve again only until the next heartbeat of a probe holding the newer list, and a `fleet.json` it cannot read keeps it from serving at all |
 | unknown: an agent of v2.58.0 or older (no `lead_id`), or a lead the roster does not list | changes nothing, as before; logs it once per node and epoch, and counts the node (`nodes_ahead` in its status; the doctor warns) |
 
 Only a node can tell a lead it was replaced, and only by naming a lead of

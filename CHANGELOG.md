@@ -34,7 +34,9 @@ version gets a matching GitHub release and git tag.
   it holds; a lead told by a probe that another lead of its roster
   published a newer list stops serving for good and the doctor fails on it
   (`fleet-lead-role`), while a probe holding this lead's own list at a
-  higher epoch (an older backup restored) makes the lead publish above it.
+  higher epoch (an older backup restored) makes the lead publish above it,
+  at most 64 versions ahead (a larger claim is ignored, logged and counted,
+  so a broken or hostile probe cannot spend the epoch's range).
   Agents of v2.56.0–v2.58.0 work unchanged against the new lead, and new
   agents against an older lead. A node can also drop its store and stay in
   the fleet (`python -m fleet.dropstore`, for the coming command that

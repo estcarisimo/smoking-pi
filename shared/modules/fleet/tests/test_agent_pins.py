@@ -119,6 +119,22 @@ def test_an_unpinned_lead_is_skipped_for_the_next(paths):
     assert lead.to("/fleet/heartbeat")[-1].url == LEAD2 + "/fleet/heartbeat"
 
 
+def test_fleet_status_says_which_lead_was_refused_for_pinning(paths):
+    lead = enrolled(paths)
+    lead.directives.append([directive(pinned_list())])
+    a = make(paths, lead)
+    a.step()
+    a.next_attempt = 0
+
+    def refuse(method, url, body, tls):
+        raise TransportError("not_pinned")
+
+    a.transport = pinning_transport(refuse)
+    a.step()
+    err = a.report()["last_error"]
+    assert LEAD in err and "certificate the lead list does not name" in err
+
+
 class pinning_transport:
     def __init__(self, fn):
         self.request = fn
@@ -190,9 +206,16 @@ def test_the_root_alone_is_never_a_pin(lead_tls):
     client = handshake(server_ctx, transport.context(Tls(root=paths.root_cert)))
     root = pki.fingerprint(service.ca.root)
     leaf = hashlib.sha256(bytes(client.get_verified_chain()[0])).hexdigest()
+    chain = client.get_verified_chain()
+    assert len(chain) == 3  # leaf, the intermediate the lead sends, the root
+    assert hashlib.sha256(bytes(chain[-1])).hexdigest() == root
+    # The root's hash in the pins does not pin, nor does the leaf's.
     for pin in (root, leaf):
-        assert not transport.chain_pinned(client.get_verified_chain()[:1], {pin})
-    assert not transport.chain_pinned(client.get_verified_chain(), {leaf})
+        assert not transport.chain_pinned(chain, {pin})
+        with pytest.raises(TransportError):
+            transport.check_pins(client, Tls(root=paths.root_cert, pins=(pin,)))
+    # A chain without an intermediate is never pinned.
+    assert not transport.chain_pinned([chain[0], chain[-1]], {root})
 
 
 class FakeConn:
@@ -248,3 +271,14 @@ def test_the_forwarder_checks_pins_before_sending(monkeypatch, tmp_path):
     with pytest.raises(TransportError) as err:
         up.connect(LEAD + "/fleet/store", Tls(root=tmp_path, pins=(inter,)))
     assert err.value.reason == "not_pinned" and conn2.closed
+
+
+def test_an_agent_not_enrolled_never_connects_so_nothing_is_pinned_or_sent(paths):
+    # A lead in mode node whose own agent never joined its fleet
+    # (`enrolled: not needed (this host is the lead)`): idle as before.
+    lead = FakeLead()
+    lead.serve_all(LEAD)
+    a = make(paths, lead)
+    for _ in range(3):
+        a.step()
+    assert lead.calls == [] and a.report()["state"] == "not_enrolled"

@@ -1009,14 +1009,23 @@ def check_fleet_lead_role(docker: Docker | None = None) -> CheckResult:
         return result(name, [Finding(
             f"this lead was replaced: a probe reported lead list epoch {sup.get('epoch')} "
             f"from lead {sup.get('lead_id')}, above this lead's {epoch} (at {sup.get('at')}). "
-            "It refuses every probe and serves no data; stop it (smoking-pi disable "
-            "fleet-lead) or make it a standby again (docs/fleet.md, \"The doctor's Fleet "
-            "warnings\")")], "")
+            "It refuses every probe and serves no data; stop it: smoking-pi disable "
+            "fleet-lead (docs/fleet.md, \"The doctor's Fleet warnings\")"
+            + ("" if sup.get("saved", True) else
+               ". It could not record this on its disk: a restart would serve again until "
+               "a probe tells it again"))], "")
     if role == "unlisted":
         return result(name, [Finding(
             "this lead is missing from its own fleet's lead roster (fleet.json), so it "
             "serves no probe (docs/fleet.md, \"The doctor's Fleet warnings\")")], "")
     ahead = lead.get("nodes_ahead") or 0
+    refused = lead.get("catch_up_refused") or 0
+    if role == "active" and refused:
+        return result(name, [Finding(
+            f"{refused} time(s) since it started, a probe claimed this lead's own lead list "
+            f"far above its epoch {epoch}, more than a restored backup explains; the lead did "
+            "not act on it. smoking-pi logs fleet-lead names the probe; check its agent "
+            "(docs/fleet.md, \"The doctor's Fleet warnings\")")], "", status=Status.WARN)
     if role == "active" and ahead:
         return result(name, [Finding(
             f"{ahead} probe(s) hold a lead list newer than this lead's (epoch {epoch}): this "

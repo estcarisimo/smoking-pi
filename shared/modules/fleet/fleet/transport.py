@@ -99,9 +99,12 @@ def context(tls: Tls) -> ssl.SSLContext:
 
 
 def chain_pinned(der_chain, pins) -> bool:
-    """Whether a certificate above the leaf of a verified chain (DER, leaf
-    first) is one of ``pins``."""
-    return any(hashlib.sha256(bytes(der)).hexdigest() in pins for der in list(der_chain)[1:])
+    """Whether an intermediate of a verified chain (DER, leaf first, the
+    trust anchor last) is one of ``pins``. Pins name intermediates: the
+    leaf and the root are never matched, so a root listed by mistake pins
+    nothing, and a chain without an intermediate is never pinned."""
+    chain = list(der_chain)
+    return any(hashlib.sha256(bytes(der)).hexdigest() in pins for der in chain[1:-1])
 
 
 def check_pins(sock, tls: Tls) -> None:

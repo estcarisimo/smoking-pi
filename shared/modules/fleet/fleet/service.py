@@ -349,11 +349,13 @@ class LeadService:
             if len(self._ahead_logged) > 10000:
                 self._ahead_logged.clear()
             self._ahead_logged.add(key)
+            source = ("an agent that does not say whose list" if req.lead_id is None
+                      else "this lead's own list, too far ahead to catch up with"
+                      if req.lead_id == self.lead.lead_id
+                      else "a lead this fleet's roster does not list")
             log.warning("node %s holds lead list epoch %d, above this lead's %d, from %s; "
                         "nothing changes (docs/fleet.md, \"The doctor's Fleet warnings\")",
-                        req.node_id, req.lead_epoch, self.endpoints.epoch,
-                        "an agent that does not say whose list" if req.lead_id is None
-                        else "a lead this fleet's roster does not list")
+                        req.node_id, req.lead_epoch, self.endpoints.epoch, source)
 
     def root(self, environ: dict):
         return 200, protocol.RootResponse(

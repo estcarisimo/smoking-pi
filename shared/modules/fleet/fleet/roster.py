@@ -136,6 +136,8 @@ class LeadState:
     superseded: dict | None = None
     #: Every lead id of the roster (this one included).
     roster_ids: frozenset = frozenset()
+    #: Catch-ups refused since start (catch_up): the doctor warns.
+    catch_up_refused: int = 0
     migrated_from: int | None = None  # the registry's epoch, when this start migrated it
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -149,6 +151,7 @@ class LeadState:
         """The non-secret facts `fleet status` and the doctor read."""
         return {"role": self.role, "epoch": self.endpoints.epoch,
                 "superseded": dict(self.superseded) if self.superseded else None,
+                "catch_up_refused": self.catch_up_refused,
                 "pinned": bool(self.endpoints.lead_intermediates)}
 
 
@@ -227,25 +230,54 @@ def check(fleet: dict) -> None:
     _held_list(fleet)
 
 
+#: How far above this lead's own epoch a probe's claim may be for the lead
+#: to catch up with it. A legitimate gap is the number of list changes
+#: (URLs, lead mode, roster) made after the backup this lead was restored
+#: from: a handful. A larger claim is a bug or a hostile probe, and acting
+#: on it would spend the epoch's range for nothing (it is never lowered).
+CATCH_UP_MAX = 64
+#: Never catch up into the last part of the range: the lead must always
+#: have room left for its own changes.
+EPOCH_LIMIT = EPOCH_MAX - 2**20
+
+
 def catch_up(paths, state: LeadState, registry, seen: int, urls: tuple[str, ...]) -> bool:
     """A probe holds a list of this very lead with a higher epoch than this
     lead knows (it was restored from an older backup): publish the same
     list at ``seen + 1``, so the probe takes this lead's current one.
-    False when ``seen`` leaves no room."""
+
+    Refused (False, logged, counted in :meth:`LeadState.facts` for the
+    doctor) when the claim is more than CATCH_UP_MAX above this lead's
+    epoch or would reach EPOCH_LIMIT, or when fleet.json cannot be
+    written. The file is written first and the list in memory replaced
+    only after, so a disk error never leaves the lead publishing what it
+    did not keep."""
     with state._lock:
-        if seen < state.endpoints.epoch:
+        own = state.endpoints.epoch
+        if seen < own:
             return True
-        if seen + 1 > EPOCH_MAX:
+        if seen - own > CATCH_UP_MAX or seen + 1 > EPOCH_LIMIT:
+            state.catch_up_refused += 1
+            log.error("a probe claims this lead's own list at epoch %d, %d above this lead's "
+                      "%d: more than a restored backup can explain (at most %d); not acted "
+                      "on (refused %d time(s) since start)", seen, seen - own, own,
+                      CATCH_UP_MAX, state.catch_up_refused)
             return False
         read = statefile.read_object(paths.fleet)
         if not isinstance(read, dict):
             return False
-        state.endpoints = _with_epoch(state.endpoints, seen + 1)
-        _write(paths, dict(read, lead_list=protocol.encode(state.endpoints)))
-        registry.mirror_epoch(state.endpoints.epoch, urls, state.endpoints.lead_mode)
+        new = _with_epoch(state.endpoints, seen + 1)
+        try:
+            _write(paths, dict(read, lead_list=protocol.encode(new)))
+        except OSError as err:
+            log.error("could not write fleet.json to catch up with epoch %d (%s); the lead "
+                      "keeps publishing epoch %d", seen, type(err).__name__, own)
+            return False
+        state.endpoints = new
+        registry.mirror_epoch(new.epoch, urls, new.lead_mode)
         log.warning("a probe held this lead's list at epoch %d, above this lead's own (an "
                     "older backup restored here?); publishing it again at epoch %d",
-                    seen, state.endpoints.epoch)
+                    seen, new.epoch)
         return True
 
 
@@ -253,14 +285,35 @@ def supersede(paths, state: LeadState, epoch: int, by_lead: str, node_id: str,
               at: str) -> None:
     """Another lead of the roster published a newer list (a probe's
     heartbeat says so): this lead stops serving, for good, until a person
-    acts. Recorded in fleet.json so a restart does not resume serving."""
+    acts. Recorded in fleet.json so a restart does not resume serving.
+
+    Fails closed: the lead stops serving at once, whether or not the
+    record reaches the disk. When it cannot (fleet.json unreadable, a disk
+    error), the record says ``saved: false``, the log says so at the
+    highest level, and the doctor fails on it all the same. After a
+    restart such a lead serves again only until the next heartbeat of a
+    probe holding the newer list, which supersedes it again; and a
+    fleet.json that cannot be read keeps it from serving at all
+    (``state_corrupt``)."""
     with state._lock:
         if state.superseded is not None:
             return
-        state.superseded = {"at": at, "epoch": epoch, "lead_id": by_lead, "node_id": node_id}
+        record = {"at": at, "epoch": epoch, "lead_id": by_lead, "node_id": node_id}
+        saved = False
         read = statefile.read_object(paths.fleet)
         if isinstance(read, dict):
-            _write(paths, dict(read, superseded=state.superseded))
+            try:
+                _write(paths, dict(read, superseded=record))
+                saved = True
+            except OSError as err:
+                log.critical("could not record in fleet.json that this lead was replaced "
+                             "(%s): it stops serving now, and a restart would serve again "
+                             "until a probe says so again", type(err).__name__)
+        else:
+            log.critical("could not record that this lead was replaced: fleet.json is "
+                         "unreadable (a restart will not serve on it either); it stops "
+                         "serving now")
+        state.superseded = dict(record, saved=saved) if not saved else record
         log.error("lead %s published lead list epoch %d, above this lead's %d (reported by "
                   "node %s): this lead was replaced and refuses every probe from now on",
                   by_lead, epoch, state.endpoints.epoch, node_id)

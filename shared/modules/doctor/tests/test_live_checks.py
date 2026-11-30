@@ -1355,6 +1355,20 @@ def test_a_superseded_lead_that_still_runs_fails():
     assert "replaced" in res.findings[0].message and "epoch 5" in res.findings[0].message
 
 
+def test_an_unsaved_supersede_says_a_restart_would_serve_again():
+    res = live_checks.check_fleet_lead_role(_lead({
+        "role": "active", "epoch": 4,
+        "superseded": {"epoch": 5, "lead_id": "x", "at": "t", "saved": False}}))
+    assert res.status == Status.FAIL and "restart would serve again" in res.findings[0].message
+
+
+def test_refused_catch_ups_warn():
+    res = live_checks.check_fleet_lead_role(_lead({"role": "active", "epoch": 2,
+                                                   "superseded": None, "nodes_ahead": 1,
+                                                   "catch_up_refused": 3}))
+    assert res.status == Status.WARN and "3 time(s)" in res.findings[0].message
+
+
 def test_a_lead_missing_from_its_roster_fails():
     res = live_checks.check_fleet_lead_role(_lead({"role": "unlisted", "epoch": 2}))
     assert res.status == Status.FAIL

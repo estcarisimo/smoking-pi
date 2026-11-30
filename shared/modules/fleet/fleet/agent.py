@@ -245,6 +245,9 @@ class Outcome:
     response: Any = None
     code: str | None = None
     retry_after: int | None = None
+    #: Leads refused because their certificate is not one the lead list
+    #: names (transport ``not_pinned``): said in `fleet status`.
+    not_pinned: tuple = ()
 
 
 class Agent:
@@ -460,6 +463,7 @@ class Agent:
         leads = self.lead_order(self.local.endpoints)
         renegotiated = False
         restarts = 0
+        unpinned: list[str] = []
         i = 0
         while i < len(leads):
             url = leads[i]
@@ -468,8 +472,15 @@ class Agent:
                                  self._tls())
                 return Outcome("ok", url=url, response=resp)
             except TransportError as err:
-                self._say(f"unreachable:{url}:{err.reason}",
-                          "lead %s did not answer (%s)", url, err.reason)
+                if err.reason == "not_pinned":
+                    unpinned.append(url)
+                    self._say(f"unreachable:{url}:{err.reason}",
+                              "lead %s presented a certificate the lead list does not name "
+                              "(not one of this fleet's current leads); not used",
+                              url, level=logging.ERROR)
+                else:
+                    self._say(f"unreachable:{url}:{err.reason}",
+                              "lead %s did not answer (%s)", url, err.reason)
             except BadAnswer as err:
                 self._say(f"bad:{url}", "lead %s answered outside the protocol: %s",
                           url, "; ".join(err.reasons[:5]))
@@ -495,7 +506,7 @@ class Agent:
                 else:
                     return Outcome("stop", url=url, code=code)
             i += 1
-        return Outcome("unreachable")
+        return Outcome("unreachable", not_pinned=tuple(unpinned))
 
     def _take_endpoints(self, new: protocol.LeadEndpoints) -> bool:
         """Replace the lead list durably if ``new`` has a higher epoch."""
@@ -564,6 +575,12 @@ class Agent:
             delay = max(delay, float(out.retry_after or 0))
             self.in_use = out.url  # the protocol says: retry the same lead
             self.last_error = f"{what}: the lead answered '{out.code}'"
+        elif out.not_pinned:
+            self.last_error = (
+                f"{what}: no lead answered as one of this fleet's current leads: "
+                f"{', '.join(out.not_pinned)} presented a certificate the lead list does not "
+                "name (a former lead, or something else at its address); the probe keeps "
+                "trying the others (docs/fleet.md, \"A probe went silent\")")
         else:
             self.last_error = f"{what}: no lead answered"
         self.next_attempt = now + delay
