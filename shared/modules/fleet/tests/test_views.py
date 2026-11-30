@@ -476,3 +476,19 @@ def test_the_flux_check_also_runs_on_a_lead_no_node_has_joined():
     assert lines["fleet"] and all(l.startswith("fleet_node,") for l in lines["fleet"])
     assert all("this lead" in l and "last_seen" not in l and "queue_bytes" not in l
                for l in lines["fleet"])
+
+
+def test_the_flux_check_sends_the_range_as_times_like_grafana_and_has_an_upgrade():
+    """Production, 2026-11-30: the Upgrades annotation compares r._time with
+    v.timeRangeStart. Grafana sends a time; the check sent -24h, a duration,
+    which InfluxDB refused only once an upgrade marker reached the filter."""
+    chk = _checker()
+    v = chk.grafana_v(1_800_000_000)
+    assert v["v.timeRangeStart"] == "2027-01-14T08:00:00Z"
+    assert v["v.timeRangeStop"] == "2027-01-15T08:00:00Z"
+    flux = chk.substitute("r._time >= v.timeRangeStart and r._time < v.timeRangeStop", {})
+    assert "-24h" not in flux and "now()" not in flux and re.search(r">= \d{4}-\d\d-\d\dT", flux)
+    for scenario in chk.SCENARIOS:
+        local = chk.fixture_lines(1_800_000_000, scenario)[chk.LOCAL]
+        assert any(l.startswith("upgrade,") and "phase=start" in l for l in local), scenario
+        assert any(l.startswith("upgrade,") and "phase=end" in l for l in local), scenario

@@ -33,6 +33,14 @@ version gets a matching GitHub release and git tag.
   maintainer's `check-fleet-flux.py --fixture` now also runs every query
   on a lead no probe has joined (it reproduced all 13 failures before the
   fix and passes all 388 queries after it).
+- **`check-fleet-flux.py` reported the Overview's Upgrades annotation as
+  failing on any lead with an upgrade marker; Grafana runs it fine.** The
+  check stood in for Grafana's `v.timeRangeStart` with `-24h`, a duration,
+  where Grafana sends a time: `r._time >= v.timeRangeStart` then failed
+  ("time >= duration"), only once a marker reached the filter, so the
+  fixture (no markers) never saw it and production did. A false failure in
+  the one tool meant to catch real ones. The check now sends the range as
+  times, and its fixture has an upgrade window.
 
 ## [2.57.0] — 2026-11-29
 

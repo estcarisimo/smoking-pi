@@ -58,9 +58,20 @@ NODE_A = "node-5a1d0c2e-1111-4222-8333-444455556666"
 NODE_B = "node-7b2e1d3f-2222-4333-8444-555566667777"
 LOCAL = "smokeping"
 
-#: What Grafana sends as v.* when it runs a panel.
-GRAFANA_V = {"v.timeRangeStart": "-24h", "v.timeRangeStop": "now()",
-             "v.windowPeriod": "5m"}
+#: The range Grafana's v.* stand for: the dashboards' default, 24 hours.
+RANGE_S = 86400
+
+
+def grafana_v(now: float | None = None) -> dict[str, str]:
+    """What Grafana sends as v.* when it runs a panel: the range as TIMES
+    (RFC 3339 literals), never durations. A duration compiles in range()
+    but not in a comparison: `r._time >= v.timeRangeStart` (the Upgrades
+    annotation) failed here, and only once a row reached it, while it runs
+    in Grafana."""
+    now = int(time.time() if now is None else now)
+    stamp = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))  # noqa: E731
+    return {"v.timeRangeStart": stamp(now - RANGE_S), "v.timeRangeStop": stamp(now),
+            "v.windowPeriod": "5m"}
 
 # ---------------------------------------------------------------------------
 # HTTP (one seam: request(method, path, body, content_type) -> (status, text))
@@ -184,6 +195,14 @@ def _node_points(P, now: int, with_step: bool) -> list[str]:
             if with_step:
                 pt.field("step", 300)
             out.append(pt.line(at))
+    # One `smoking-pi upgrade` window (cli/lib/lifecycle.sh): the Overview's
+    # Upgrades annotation only runs its last filter when a marker exists.
+    for phase, at, result in (("start", now - 3600, None), ("end", now - 3540, "ok")):
+        pt = (P("upgrade").tag("phase", phase).tag("from_version", "2.56.0")
+              .tag("to_version", "2.57.0").field("value", 1.0))
+        if result:
+            pt.tag("result", result)
+        out.append(pt.line(at))
     return out
 
 
@@ -258,7 +277,7 @@ def substitute(text: str, values: dict[str, list[tuple[str, str]]]) -> str:
             return ",".join(v for v, _t in picked)
         return picked[0][0] if picked else ""
     text = _VAR.sub(one, text)
-    for key, value in GRAFANA_V.items():
+    for key, value in grafana_v().items():
         text = text.replace(key, value)
     return text
 
