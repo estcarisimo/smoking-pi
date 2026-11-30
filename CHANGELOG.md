@@ -9,6 +9,22 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.57.0] — 2026-11-29
+
+This release puts the signal behind Jitterbug's congestion verdict next
+to the verdict. Target Detail (and its Fleet per-node copy) and Internet
+Topology gain a jitter chart,
+computed in Flux from the pings already stored, so it covers the whole
+history with or without the experimental inference service. It also
+corrects the docs about what that jitter is. SmokePing stores each
+cycle's pings sorted, so the KS test reads the spread within each cycle,
+not the ping-to-ping jitter of the paper. The detector itself is
+unchanged. Nothing to do on upgrade: the dashboards are provisioned and
+there is no new setting and no new service. Before the candidate, the
+chart was tried against a local Grafana holding a copy of the production
+Pi's UBA pings. The release notes' Validation section says what the
+candidate showed on the staging Pi.
+
 ### Added
 
 - **Target Detail and Internet Topology draw the jitter Jitterbug tests.**
