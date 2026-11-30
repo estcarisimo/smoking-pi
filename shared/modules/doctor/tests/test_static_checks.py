@@ -859,6 +859,30 @@ def test_this_repository_is_clean():
     assert report.exit_code == 0, textwrap.indent(report.render_text(), "  ")
 
 
+def test_panel_ids_are_unique_in_every_dashboard():
+    """A collapsed row keeps its panels nested: a new panel can take an id
+    that one of them already has, and Grafana then drops one or opens the
+    wrong one on viewPanel. The jitter chart nearly shipped as a second 27."""
+    root = _real_repo_root()
+    if root is None:  # pragma: no cover - running outside a checkout
+        pytest.skip("not inside a smoking-pi checkout")
+    provisioning = root / "shared/modules/grafana/provisioning"
+
+    def ids(panels):
+        for p in panels:
+            if p.get("id") is not None:
+                yield p["id"]
+            yield from ids(p.get("panels", []))
+
+    clashes = {}
+    for path in sorted(provisioning.glob("dashboards*/**/*.json")):
+        found = list(ids(json.loads(path.read_text()).get("panels", [])))
+        repeated = sorted({i for i in found if found.count(i) > 1})
+        if repeated:
+            clashes[str(path.relative_to(root))] = repeated
+    assert clashes == {}
+
+
 # ---------------------------------------------------------------------------
 # The MCP tool table
 # ---------------------------------------------------------------------------

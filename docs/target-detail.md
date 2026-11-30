@@ -90,8 +90,9 @@ and loss of the destination it follows.
 stacked](img/target-detail-jitter.png)
 
 Over eleven days the same chart shows all three of UBA's congestion humps
-(2026-11-18, 19 and 26), including the first one, which Jitterbug's persistent-congestion verdict
-did not report: the jitter rose there as much as in the other two.
+(2026-11-18, 19 and 26), including the first one, which Jitterbug's
+persistent-congestion verdict did not report: the jitter rose there as
+much as in the other two.
 
 ![Target Detail on UBA, 2026-11-17 to 11-27: three humps in latency, loss
 and jitter](img/target-detail-jitter-11d.png)

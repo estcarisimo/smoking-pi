@@ -24,7 +24,7 @@ version gets a matching GitHub release and git tag.
   stored pings (identical, sample for sample, to `jitterbug-inference`
   2.6.0's own computation on the module's input), so it needs no inference
   service and covers the whole history; on the production Pi it costs
-  0.13 s at 24 h, 0.8 s at 7 days and 3.0 s at 30 days. On UBA all three
+  about 0.15 s at 24 h, 0.9 s at 7 days and 3.2 s at 30 days. On UBA all three
   humps raise it ten- to twentyfold, including the 11-18 one that
   Jitterbug's verdict did not report.
 
@@ -35,8 +35,10 @@ version gets a matching GitHub release and git tag.
   consecutive pings, and SmokePing stores each cycle's pings sorted, then
   the module hands them over as `ping1, ping10, ping2 … ping9`. So the
   jitter tested is a measure of each cycle's spread, not the ping-to-ping
-  jitter of the paper. `docs/inference.md` and the module's docstring now
-  say so; the detector itself is unchanged.
+  jitter of the paper. Read as the paper's jitter, a congestion verdict (or
+  its absence) gets trusted or dismissed for a reason the detector never
+  tested. `docs/inference.md` and the module's docstring now say what it
+  tests; the detector itself is unchanged.
 
 ## [2.56.0] — 2026-11-29
 
