@@ -19,8 +19,7 @@ probe already joined. Before the candidate, the fixed queries were run
 read-only against the production lead's InfluxDB: 3 failures on main, 0
 of 191 on the fix. They have not yet been seen in Grafana on a released
 build; that is the candidate's acceptance on the staging Pi, and the
-release notes' Validation section says what it showed. The only other
-change is AdGuard Home v1.0.0 in the DNS observer image. Nothing to do
+release notes' Validation section says what it showed. Nothing to do
 on upgrade.
 
 ### Fixed
@@ -42,11 +41,6 @@ on upgrade.
   replaced `v.timeRangeStart` with a duration where Grafana sends a time. It
   now sends times, and its fixtures add an upgrade window and a lead no
   probe has joined.
-
-### Changed
-
-- The DNS observer image is built on AdGuard Home v1.0.0 (was v0.107.80;
-  Dependabot #472).
 
 ## [2.57.0] — 2026-11-29
 
