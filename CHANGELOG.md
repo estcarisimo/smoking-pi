@@ -9,6 +9,44 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Added
+
+- **A fleet has one version of its lead list, a roster of its leads, and
+  probes that insist on the leads' signing certificates: the groundwork
+  for moving the lead role and adding a second lead.** Until now each lead
+  counted the version (epoch) of the lead list it hands its probes in its
+  own registry. With two leads, two counters could each publish the same
+  number with different contents, and a probe would keep whichever came
+  first; a former lead, or anything holding a certificate of the fleet,
+  could still answer probes, and a lead never learned it had been replaced,
+  so two leads could each take part of the fleet's data. The epoch now
+  lives in the fleet's identity (`fleet.json`) beside a roster of the
+  fleet's leads (`fleet/roster.py`), moved there from the registry on the
+  first start in one atomic write that keeps the number probes hold; the
+  list now names the active lead and every lead's intermediate, so the
+  first start publishes it once more at the next epoch, and each probe
+  takes it at its next report and pins those intermediates (control and
+  store connections alike; a list from an older lead pins nothing). A lead
+  that does not serve (standby, retired, missing from its roster, or
+  replaced) answers only where the lead is: `not_current_lead` on the
+  control routes, and `unavailable` with `Retry-After` on the store route,
+  which every agent since v2.56.0 keeps queued. A probe now says whose list
+  it holds; a lead told by a probe that another lead of its roster
+  published a newer list stops serving for good and the doctor fails on it
+  (`fleet-lead-role`), while a probe holding this lead's own list at a
+  higher epoch (an older backup restored) makes the lead publish above it,
+  at most 64 versions ahead and once in 10 minutes (a larger claim is
+  ignored, logged once and recorded for the doctor, so a broken or hostile
+  probe cannot spend the epoch's range); a lead restored from an older
+  backup than that is brought up by `sudo smoking-pi fleet lead catch-up`.
+  Agents of v2.56.0–v2.58.0 work unchanged against the new lead, and new
+  agents against an older lead. A node can also drop its store and stay in
+  the fleet (`python -m fleet.dropstore`, for the coming command that
+  moves the lead role). With one lead, as every fleet has today, nothing
+  else changes: `fleet status` on the lead shows the `lead list` epoch, and
+  `fleet nodes --json` each probe's `lead_epoch`
+  (docs/fleet-reference.md, "The lead roster and the epoch").
+
 ## [2.58.0] — 2026-11-30
 
 This release moves the DNS observer to AdGuard Home v1.0.0 and keeps the

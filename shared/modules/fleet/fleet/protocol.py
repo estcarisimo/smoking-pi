@@ -594,6 +594,14 @@ class LeadEndpoints:
     lead_mode: str = spec(
         "token", "How the lead role is held (open: an unknown value means 'other').",
         values=("dedicated", "node", "elected"))
+    lead_id: str | None = spec(
+        "uuid", "The lead `current` belongs to: its id in the fleet's lead roster. An agent "
+        "reports it back in its heartbeats (`HeartbeatRequest.lead_id`).", required=False)
+    lead_intermediates: tuple = spec(
+        "list", "SHA-256 (DER, lowercase hex) of the intermediate of every lead in `urls`. "
+        "When present, the agent talks only to a lead whose TLS chain carries one of them; "
+        "absent or empty, any lead whose chain reaches the fleet root.",
+        of=Spec("str", "", pattern=_SHA256), required=False, max=16)
 
     def _validate(self) -> list[str]:
         return [] if self.current in self.urls else ["current: not in urls"]
@@ -923,6 +931,9 @@ class HeartbeatRequest:
     instance_id: str = spec("uuid", "This agent process's id.")
     sent_at: str = spec("time", "When the agent sent it.")
     lead_epoch: int = spec("int", "Epoch of the lead list the agent holds.", min=0, max=2**53)
+    lead_id: str | None = spec(
+        "uuid", "`lead_id` of the lead list the agent holds; absent when that list has none.",
+        required=False)
     store_id: str | None = spec("uuid", "Store the agent replicates to, if any.",
                                 required=False)
     inventory: Inventory = spec("object", "What the node is.", of=Inventory)

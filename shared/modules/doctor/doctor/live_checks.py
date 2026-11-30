@@ -962,8 +962,87 @@ def run_all(repo, docker: Docker | None = None) -> list[CheckResult]:
         check_uplink_interface(),
         check_avahi_host_name(),
         check_disk_free(docker),
+        check_fleet_lead_role(docker),
         dashboard_queries.check_dashboard_queries_run(repo, docker),
     ]
+
+
+#: The fleet lead's status file, in its own volume (fleet/status.py); no
+#: secret is ever written to it (fleet/tests/test_secrets.py).
+FLEET_LEAD_STATUS = "/var/lib/fleet/status.json"
+
+
+#: A refused catch-up warns this long after it happened (then the lead's
+#: own log keeps it).
+FLEET_REFUSAL_RECENT = 24 * 3600
+
+
+def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckResult:
+    """A fleet lead that still runs is the fleet's current one.
+
+    Since the lead roster (docs/fleet-reference.md, "The lead roster and the
+    epoch"), a lead that a probe proves was replaced (another lead of its
+    roster published a newer lead list) stops serving and says so in its
+    status. It still runs, answering probes with where the lead is; left
+    running unnoticed, it is a second lead nobody looks at. A lead whose
+    probes hold a newer list than its own (from an agent that does not say
+    whose) is warned about: it may have been restored from an older backup.
+    """
+    name = "fleet-lead-role"
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, "docker is not available here")
+    container = docker.container_for_service("fleet-lead")
+    if not container:
+        return skipped(name, "no fleet lead runs here")
+    code, out = docker.run(["exec", container, "cat", FLEET_LEAD_STATUS])
+    try:
+        report = json.loads(out) if code == 0 else None
+    except ValueError:
+        report = None
+    if not isinstance(report, dict):
+        return result(name, [Finding("could not read the fleet lead's status; see "
+                                     "smoking-pi logs fleet-lead")], "", status=Status.WARN)
+    if report.get("state") != "serving":
+        return skipped(name, f"the fleet lead is not serving ({report.get('state')})")
+    lead = report.get("lead") or {}
+    role, epoch = lead.get("role"), lead.get("epoch")
+    if role is None:
+        return skipped(name, "the fleet lead has not reported its role yet")
+    sup = lead.get("superseded")
+    if isinstance(sup, dict):
+        return result(name, [Finding(
+            f"this lead was replaced: a probe reported lead list epoch {sup.get('epoch')} "
+            f"from lead {sup.get('lead_id')}, above this lead's {epoch} (at {sup.get('at')}). "
+            "It refuses every probe and serves no data; stop it: smoking-pi disable "
+            "fleet-lead (docs/fleet.md, \"The doctor's Fleet warnings\")"
+            + ("" if sup.get("saved", True) else
+               ". It could not record this on its disk: a restart would serve again until "
+               "a probe tells it again"))], "")
+    if role == "unlisted":
+        return result(name, [Finding(
+            "this lead is missing from its own fleet's lead roster (fleet.json), so it "
+            "serves no probe (docs/fleet.md, \"The doctor's Fleet warnings\")")], "")
+    ahead = lead.get("nodes_ahead") or 0
+    last = lead.get("catch_up_refused_last")
+    at = _epoch(last.get("at")) if isinstance(last, dict) and last.get("at") else None
+    if role == "active" and at is not None and now() - at < FLEET_REFUSAL_RECENT:
+        return result(name, [Finding(
+            f"at {last.get('at')}, probe {last.get('node_id')} claimed this lead's own lead "
+            f"list at epoch {last.get('epoch')}, far above this lead's {epoch}: more than a "
+            "restored backup explains, so the lead did not act on it "
+            f"({lead.get('catch_up_refused') or 0} such report(s) since it started). Look at "
+            "that probe; if this lead was restored from an old backup: sudo smoking-pi fleet "
+            "lead catch-up (docs/fleet.md, \"The doctor's Fleet warnings\")")], "",
+            status=Status.WARN)
+    if role == "active" and ahead:
+        return result(name, [Finding(
+            f"{ahead} probe(s) hold a lead list newer than this lead's (epoch {epoch}): this "
+            "lead may have been restored from an older backup, or replaced; smoking-pi fleet "
+            "nodes --json shows each probe's lead_epoch, and sudo smoking-pi fleet lead "
+            "catch-up brings a restored lead above them (docs/fleet.md, \"The doctor's Fleet "
+            "warnings\")")], "", status=Status.WARN)
+    return result(name, [], f"{role} lead, lead list epoch {epoch}")
 
 
 PROC_ROUTE = pathlib.Path("/proc/net/route")

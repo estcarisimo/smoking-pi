@@ -1,0 +1,389 @@
+"""The fleet's leads and the epoch of the lead list, kept in ``fleet.json``.
+
+Until v2.58.0 the epoch lived in each lead's registry (``meta``), one
+counter per lead. A fleet with more than one lead needs one order for the
+whole fleet, so it now lives in the fleet's identity (``fleet.json``),
+beside the **roster**: every lead the fleet has, each with its role.
+
+``fleet.json`` gains three keys (docs/fleet-reference.md, "The lead roster
+and the epoch"):
+
+* ``leads``: the roster, a list of ``{"lead_id", "role", "urls",
+  "intermediate_sha256"}``. ``role`` is ``active`` (the one lead probes
+  report to), ``standby`` (listed after it, serves nothing but the root and
+  where the lead is) or ``retired`` (a former lead: redirects only, and its
+  intermediate is no longer pinned). A fleet that never adds a lead has one
+  entry, itself, ``active``.
+* ``lead_list``: the lead list as last published (``LeadEndpoints``, its
+  epoch included). A new epoch is published only when the list's content
+  changes: the active lead's URLs, the lead mode, the roster.
+* ``superseded``: present once a probe proved that another lead of the
+  roster published a newer list (fleet/service.py). Such a lead refuses
+  every probe from then on, across restarts.
+
+The migration from the registry is one atomic write of ``fleet.json``
+(statefile.write_bytes), so a restart in the middle finds either the old
+file or the new one and runs it again: idempotent. It never lowers the
+epoch: the base is the higher of ``fleet.json``'s and the registry's
+(``Registry.legacy_epoch``), which also covers a lead downgraded to an
+older release and upgraded again. The first list a migrated lead publishes
+adds ``lead_id`` and ``lead_intermediates``, so its content differs from
+the old one and it gets the next epoch: every probe receives it once, as
+an ordinary ``lead_endpoints`` directive, and only then pins the lead's
+intermediate. The registry keeps a mirror of the epoch (``meta``) in its
+old form, so a lead downgraded to v2.58 or older carries on from the same
+number.
+
+Only the ``active`` lead ever raises the epoch. Everything here is
+in-process with the serving lead (one worker, fleet/server.py); the
+command-line admin only reads it.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from . import protocol, statefile
+
+log = logging.getLogger("fleet")
+
+ROLES = ("active", "standby", "retired")
+
+#: The highest epoch the protocol carries (LeadEndpoints.epoch).
+EPOCH_MAX = 2**53
+
+
+class RosterError(ValueError):
+    """fleet.json's roster or lead list cannot be used. No message: the
+    sentence a person reads is :data:`ROSTER_PROBLEM`."""
+
+
+ROSTER_PROBLEM = "fleet.json's lead roster or lead list is not usable"
+
+
+def _entry_ok(e: Any) -> bool:
+    return (isinstance(e, dict) and protocol.valid_uuid(str(e.get("lead_id", "")))
+            and e.get("role") in ROLES and isinstance(e.get("urls"), list)
+            and all(isinstance(u, str) and protocol.valid_https_url(u) for u in e["urls"])
+            and isinstance(e.get("intermediate_sha256"), str))
+
+
+def roster_of(fleet: dict) -> list[dict] | None:
+    """The roster, or None when fleet.json has none yet (a fleet created
+    by v2.58.0 or older). Raises RosterError when it is there but malformed."""
+    leads = fleet.get("leads")
+    if leads is None:
+        return None
+    if not isinstance(leads, list) or not all(_entry_ok(e) for e in leads):
+        raise RosterError()
+    if sum(1 for e in leads if e["role"] == "active") > 1:
+        raise RosterError()
+    return [dict(e) for e in leads]
+
+
+def _held_list(fleet: dict) -> protocol.LeadEndpoints | None:
+    data = fleet.get("lead_list")
+    if data is None:
+        return None
+    try:
+        return protocol.decode(protocol.LeadEndpoints, data)
+    except protocol.ValidationError:
+        raise RosterError() from None
+
+
+def _epoch_of(fleet: dict) -> int:
+    held = _held_list(fleet)
+    return held.epoch if held is not None else 0
+
+
+def list_for(roster: list[dict], lead_mode: str, epoch: int) -> protocol.LeadEndpoints | None:
+    """The lead list the roster gives: the active lead's URLs first, then
+    each standby's; the active and standby intermediates pinned. None when
+    the roster has no active lead."""
+    active = next((e for e in roster if e["role"] == "active"), None)
+    if active is None or not active["urls"]:
+        return None
+    urls: list[str] = []
+    pins: list[str] = []
+    for e in [active, *(e for e in roster if e["role"] == "standby")]:
+        for u in e["urls"]:
+            if u not in urls:
+                urls.append(u)
+        if e["intermediate_sha256"] not in pins:
+            pins.append(e["intermediate_sha256"])
+    return protocol.LeadEndpoints(
+        epoch=epoch, current=active["urls"][0], urls=tuple(urls[:16]), lead_mode=lead_mode,
+        lead_id=active["lead_id"], lead_intermediates=tuple(pins[:16]))
+
+
+def _content(e: protocol.LeadEndpoints) -> dict:
+    d = protocol.encode(e)
+    d.pop("epoch", None)
+    return d
+
+
+@dataclass
+class LeadState:
+    """This lead's place in its fleet, as the serving lead holds it."""
+
+    lead_id: str
+    role: str                      # a ROLES value, or "unlisted"
+    endpoints: protocol.LeadEndpoints
+    superseded: dict | None = None
+    #: Every lead id of the roster (this one included).
+    roster_ids: frozenset = frozenset()
+    #: Catch-ups refused since start (catch_up), and the last one: when
+    #: (RFC 3339), which node, which epoch it claimed. The doctor warns
+    #: while the last one is recent.
+    catch_up_refused: int = 0
+    last_refused: dict | None = None
+    #: When this lead last caught up (time.time()): at most one per
+    #: CATCH_UP_EVERY.
+    last_catch_up_at: float | None = None
+    #: (node, claimed epoch) already logged: one line each, not one a minute.
+    _logged: set = field(default_factory=set, repr=False)
+    migrated_from: int | None = None  # the registry's epoch, when this start migrated it
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    @property
+    def serving(self) -> bool:
+        """Whether probes are served here (enroll, heartbeat, renew, leave,
+        store). Otherwise every one of them is told where the lead is."""
+        return self.role == "active" and self.superseded is None
+
+    def facts(self) -> dict:
+        """The non-secret facts `fleet status` and the doctor read."""
+        return {"role": self.role, "epoch": self.endpoints.epoch,
+                "superseded": dict(self.superseded) if self.superseded else None,
+                "catch_up_refused": self.catch_up_refused,
+                "catch_up_refused_last": dict(self.last_refused) if self.last_refused
+                else None,
+                "pinned": bool(self.endpoints.lead_intermediates)}
+
+
+def _write(paths, fleet: dict) -> None:
+    # fleet.json holds no secret; it keeps the mode `fleet init` gave it.
+    statefile.write_bytes(paths.fleet, (json.dumps(fleet, indent=1) + "\n").encode(), 0o644)
+
+
+def ensure(paths, fleet: dict, registry, lead_id: str, urls: tuple[str, ...],
+           lead_mode: str, intermediate_sha256: str) -> LeadState:
+    """Bring fleet.json's roster and lead list up to date for this start,
+    and return this lead's state. One write at most, then the registry's
+    mirror. Raises RosterError on a malformed roster (nothing is written)."""
+    if not urls:
+        raise ValueError("a lead needs at least one URL")
+    fleet = dict(fleet)
+    roster = roster_of(fleet)
+    held_epoch = _epoch_of(fleet)
+    legacy = registry.legacy_epoch()
+    migrated_from = legacy if "lead_list" not in fleet else None
+    base = max(held_epoch, legacy)
+    if roster is None:
+        roster = [{"lead_id": lead_id, "role": "active", "urls": list(urls),
+                   "intermediate_sha256": intermediate_sha256}]
+    me = next((e for e in roster if e["lead_id"] == lead_id), None)
+    if me is None:
+        role = "unlisted"
+    else:
+        role = me["role"]
+        if role == "active":
+            # This lead's own facts are always the running ones.
+            me["urls"] = list(urls)
+            me["intermediate_sha256"] = intermediate_sha256
+    superseded = fleet.get("superseded") if isinstance(fleet.get("superseded"), dict) else None
+    held = _held_list(fleet)
+    endpoints = held
+    publishes = role == "active" and superseded is None
+    if publishes:
+        fresh = list_for(roster, lead_mode, 1)
+        assert fresh is not None
+        # A new epoch when the content changed, and when the registry's
+        # mirror is ahead of fleet.json (this lead ran an older release in
+        # between, which may have published that number with other content).
+        if held is None or _content(held) != _content(fresh) or base > held.epoch:
+            endpoints = _with_epoch(fresh, base + 1)
+    if endpoints is None:
+        # A standby, retired or unlisted lead that never published: it still
+        # needs a list to point probes at; the roster's, never a new epoch.
+        endpoints = list_for(roster, lead_mode, max(base, 1)) or protocol.LeadEndpoints(
+            epoch=max(base, 1), current=urls[0], urls=tuple(urls[:16]), lead_mode=lead_mode)
+    if endpoints.epoch > EPOCH_MAX:
+        raise RosterError()
+    new = dict(fleet, leads=roster, lead_list=protocol.encode(endpoints))
+    if new != fleet:
+        _write(paths, new)
+    if publishes:
+        registry.mirror_epoch(endpoints.epoch, urls, lead_mode)
+    if migrated_from is not None:
+        log.info("lead list epoch moved from the registry to fleet.json (it was %d; this "
+                 "lead now publishes %d)", migrated_from, endpoints.epoch)
+    return LeadState(lead_id=lead_id, role=role, endpoints=endpoints,
+                     superseded=superseded, migrated_from=migrated_from,
+                     roster_ids=frozenset(e["lead_id"] for e in roster))
+
+
+def _with_epoch(e: protocol.LeadEndpoints, epoch: int) -> protocol.LeadEndpoints:
+    return protocol.LeadEndpoints(epoch=epoch, current=e.current, urls=e.urls,
+                                  lead_mode=e.lead_mode, lead_id=e.lead_id,
+                                  lead_intermediates=e.lead_intermediates)
+
+
+def check(fleet: dict) -> None:
+    """Raise RosterError when fleet.json's roster or lead list is there
+    but cannot be used (absent is fine: the first start writes them)."""
+    roster_of(fleet)
+    _held_list(fleet)
+
+
+#: How far above this lead's own epoch a probe's claim may be for the lead
+#: to catch up with it. A legitimate gap is the number of list changes
+#: (URLs, lead mode, roster) made after the backup this lead was restored
+#: from: a handful. A larger claim is a bug or a hostile probe, and acting
+#: on it would spend the epoch's range for nothing (it is never lowered).
+#: A lead restored from an older backup still is brought up by a person:
+#: `smoking-pi fleet lead catch-up` (fleet.admin catch_up_to).
+CATCH_UP_MAX = 64
+#: Never catch up into the last part of the range: the lead must always
+#: have room left for its own changes.
+EPOCH_LIMIT = EPOCH_MAX - 2**20
+#: At most one catch-up per this many seconds. One is all a restored lead
+#: needs (its list then sits above what every probe holds); without the
+#: limit, a probe repeating a claim 64 ahead would move the epoch, rewrite
+#: fleet.json and hand every probe a new list at each heartbeat.
+CATCH_UP_EVERY = 600
+
+
+def _rfc(t: float) -> str:
+    import datetime as dt
+    return dt.datetime.fromtimestamp(int(t), dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _once(state: LeadState, node_id: str, seen: int) -> bool:
+    key = (node_id, seen)
+    if key in state._logged:
+        return False
+    if len(state._logged) > 10000:
+        state._logged.clear()
+    state._logged.add(key)
+    return True
+
+
+def catch_up(paths, state: LeadState, registry, seen: int, urls: tuple[str, ...],
+             node_id: str = "?", now: float | None = None) -> str:
+    """A probe holds a list of this very lead with a higher epoch than this
+    lead knows (it was restored from an older backup): publish the same
+    list at ``seen + 1``, so the probe takes this lead's current one.
+
+    Returns ``done`` (or nothing was needed), ``refused`` (the claim is
+    more than CATCH_UP_MAX above this lead's epoch, or would reach
+    EPOCH_LIMIT: logged once per node and epoch, counted and recorded in
+    :meth:`LeadState.facts` for the doctor), ``later`` (a catch-up was made
+    less than CATCH_UP_EVERY ago) or ``failed`` (fleet.json could not be
+    read or written). The file is written first and the list in memory
+    replaced only after, so a disk error never leaves the lead publishing
+    what it did not keep."""
+    now = time.time() if now is None else now
+    with state._lock:
+        own = state.endpoints.epoch
+        if seen < own:
+            return "done"
+        if seen - own > CATCH_UP_MAX or seen + 1 > EPOCH_LIMIT:
+            state.catch_up_refused += 1
+            state.last_refused = {"at": _rfc(now), "node_id": node_id, "epoch": seen}
+            if _once(state, node_id, seen):
+                log.error("node %s claims this lead's own list at epoch %d, %d above this "
+                          "lead's %d: more than a restored backup's few list changes explain "
+                          "(at most %d); not acted on. If this lead was restored from an old "
+                          "backup: smoking-pi fleet lead catch-up", node_id, seen, seen - own,
+                          own, CATCH_UP_MAX)
+            return "refused"
+        if (state.last_catch_up_at is not None
+                and now - state.last_catch_up_at < CATCH_UP_EVERY):
+            if _once(state, node_id, seen):
+                log.warning("node %s holds this lead's own list at epoch %d, above this "
+                            "lead's %d; this lead caught up less than %d s ago and does not "
+                            "again before then", node_id, seen, own, CATCH_UP_EVERY)
+            return "later"
+        read = statefile.read_object(paths.fleet)
+        if not isinstance(read, dict):
+            return "failed"
+        new = _with_epoch(state.endpoints, seen + 1)
+        try:
+            _write(paths, dict(read, lead_list=protocol.encode(new)))
+        except OSError as err:
+            log.error("could not write fleet.json to catch up with epoch %d (%s); the lead "
+                      "keeps publishing epoch %d", seen, type(err).__name__, own)
+            return "failed"
+        state.endpoints = new
+        state.last_catch_up_at = now
+        registry.mirror_epoch(new.epoch, urls, new.lead_mode)
+        log.warning("node %s held this lead's list at epoch %d, above this lead's own (an "
+                    "older backup restored here?); publishing it again at epoch %d",
+                    node_id, seen, new.epoch)
+        return "done"
+
+
+def catch_up_to(paths, registry, lead_id: str, epoch: int, urls: tuple[str, ...]) -> int:
+    """`smoking-pi fleet lead catch-up`: a person, with this lead's service
+    stopped, sets the epoch this lead publishes to ``epoch`` (above what
+    its probes hold). Only on the active, not superseded lead, only
+    upwards, never into the last part of the range. Returns the new epoch;
+    raises RosterError (nothing written) otherwise."""
+    read = statefile.read_object(paths.fleet)
+    if not isinstance(read, dict):
+        raise RosterError()
+    roster = roster_of(read) or []
+    held = _held_list(read)
+    me = next((e for e in roster if e["lead_id"] == lead_id), None)
+    if (held is None or me is None or me["role"] != "active" or read.get("superseded")
+            or epoch <= max(held.epoch, registry.legacy_epoch()) or epoch > EPOCH_LIMIT):
+        raise RosterError()
+    _write(paths, dict(read, lead_list=protocol.encode(_with_epoch(held, epoch))))
+    registry.mirror_epoch(epoch, urls, held.lead_mode)
+    log.warning("lead list epoch set to %d by a person (smoking-pi fleet lead catch-up)",
+                epoch)
+    return epoch
+
+
+def supersede(paths, state: LeadState, epoch: int, by_lead: str, node_id: str,
+              at: str) -> None:
+    """Another lead of the roster published a newer list (a probe's
+    heartbeat says so): this lead stops serving, for good, until a person
+    acts. Recorded in fleet.json so a restart does not resume serving.
+
+    Fails closed: the lead stops serving at once, whether or not the
+    record reaches the disk. When it cannot (fleet.json unreadable, a disk
+    error), the record says ``saved: false``, the log says so at the
+    highest level, and the doctor fails on it all the same. After a
+    restart such a lead serves again only until the next heartbeat of a
+    probe holding the newer list, which supersedes it again; and a
+    fleet.json that cannot be read keeps it from serving at all
+    (``state_corrupt``)."""
+    with state._lock:
+        if state.superseded is not None:
+            return
+        record = {"at": at, "epoch": epoch, "lead_id": by_lead, "node_id": node_id}
+        saved = False
+        read = statefile.read_object(paths.fleet)
+        if isinstance(read, dict):
+            try:
+                _write(paths, dict(read, superseded=record))
+                saved = True
+            except OSError as err:
+                log.critical("could not record in fleet.json that this lead was replaced "
+                             "(%s): it stops serving now, and a restart would serve again "
+                             "until a probe says so again", type(err).__name__)
+        else:
+            log.critical("could not record that this lead was replaced: fleet.json is "
+                         "unreadable (a restart will not serve on it either); it stops "
+                         "serving now")
+        state.superseded = dict(record, saved=saved) if not saved else record
+        log.error("lead %s published lead list epoch %d, above this lead's %d (reported by "
+                  "node %s): this lead was replaced and refuses every probe from now on",
+                  by_lead, epoch, state.endpoints.epoch, node_id)

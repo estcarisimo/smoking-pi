@@ -658,10 +658,17 @@ serves:
   leads:      https://192.168.1.10:8443
   enrolled:   not needed (this host is the lead)
   lead:       serving fleet 0b1e2f3a-5c6d-4e7f-8a9b-0c1d2e3f4a5b (Home fleet) on port 8443: 2 active
+  lead list:  epoch 3
   store:      ready: each node in its own bucket node-<id>, kept forever (smoking-pi fleet nodes)
   directory:  written every minute for the Fleet views (Grafana, folder Fleet)
   root key:   on this lead; take it offline: smoking-pi fleet ca offline-root FILE
 ```
+
+`lead list` is the version of the list of lead addresses the lead hands
+its probes (its **epoch**): it goes up by one whenever the lead's addresses
+or lead mode change, and each probe takes the new list at its next report
+([the reference](fleet-reference.md#the-lead-roster-and-the-epoch) has the
+rules).
 
 ### Naming probes
 
@@ -694,7 +701,14 @@ The lead and the probes are upgraded one at a time, each with
 `smoking-pi upgrade`, in any order: every request says which protocol
 versions it speaks, so an older probe and a newer lead still understand
 each other. While the lead is being upgraded the probes keep their data
-queued and send it when it is back. A probe's id lives in its env file,
+queued and send it when it is back.
+
+The first time a lead is upgraded to a release with the lead roster (the
+release after v2.58.0), its `lead list` epoch goes up by one, once, and each
+probe takes the new list at its next report: the list now names the lead's
+signing certificate, which the probes then insist on
+([Security in plain words](#security-in-plain-words)). Nothing to do; the
+lead's log says "lead list epoch moved from the registry to fleet.json". A probe's id lives in its env file,
 which upgrades never rewrite and `smoking-pi backup` and `restore` carry.
 
 ## Leaving, revoking and deleting
@@ -938,6 +952,13 @@ probe, a new join string from the lead, `smoking-pi fleet join`.
   hopeless.
 - **Revoking** a probe refuses its certificate on the very next request and
   deletes its write key.
+- **Probes know which leads are the fleet's.** The list of lead addresses a
+  lead hands its probes names each lead's signing certificate, and a probe
+  talks only to a lead that presents one of them. A former lead, or any
+  other machine that somehow holds a certificate of the fleet, is refused
+  even if it takes over a lead's address. (A list from a lead of v2.58.0 or
+  older names none; the probe then trusts any lead of its fleet, as
+  before.)
 
 What to protect:
 
@@ -1031,6 +1052,51 @@ Any other error in a Fleet dashboard is a real failure. (On a Pi on its
 own, an empty Overview is a failure too: there it means the Pi stopped
 measuring.)
 
+The doctor also checks that the lead is the fleet's current one
+(`fleet-lead-role`, [doctor](doctor.md#fleet-lead-role)):
+
+| Result | Means | What to do |
+| --- | --- | --- |
+| `ok … active lead, lead list epoch 3` | this lead serves the fleet | nothing |
+| warning: `2 probe(s) hold a lead list newer than this lead's` | probes hold a list this lead never published: it was restored from an older backup, or another lead replaced it | `smoking-pi fleet nodes --json` shows each probe's `lead_epoch`. If this lead was restored from a backup: [A lead restored from an older backup](#a-lead-restored-from-an-older-backup) |
+| warning: `at …, probe … claimed this lead's own lead list at epoch …, far above` | within the last day, a probe reported this lead's list more than 64 versions ahead, which a restored backup rarely explains; the lead did not act on it | look at that probe (`smoking-pi fleet status` there; `smoking-pi logs fleet-lead` has every such report), and revoke it if you do not trust it. If this lead really was restored from a backup that old: [A lead restored from an older backup](#a-lead-restored-from-an-older-backup). The warning goes after a day without another such report |
+| failure: `this lead was replaced` | a probe reported a newer list from another lead of this fleet: this lead refuses every probe and collects no data | Today no fleet can have a second lead (there is no command to add one), so this needs a `fleet.json` edited by hand or restored from another lead. Stop it: `sudo smoking-pi disable fleet-lead` (probes keep measuring and queue their data). There is no command yet to make it serve again; restoring this lead's own backup from before the change (`smoking-pi restore`) brings back its `fleet.json`. The commands that add and move a lead, when they exist, will be the way back |
+| failure: `this lead is missing from its own fleet's lead roster` | its `fleet.json` was edited or restored from another lead | restore this lead's own backup |
+
+### A lead restored from an older backup
+
+The lead hands its probes a list of lead addresses with a version number
+(its **epoch**), which goes up each time the lead's addresses or lead mode
+change, and a probe never takes a list older than the one it holds. A lead
+restored from a backup made before such changes publishes an older number
+than its probes hold. A probe of this release or later says so in its next
+report, and the lead publishes its list again above it, by itself, once in
+any 10 minutes, as long as the gap is at most 64 versions. Nothing to do.
+
+Two cases need a person: probes of v2.58.0 or older (they do not say whose
+list they hold), and a gap of more than 64 (more address changes than a
+backup normally misses; the lead does not trust a probe for that). The
+doctor warns in both. On the lead, once you have checked that it is the
+fleet's lead and that the probes are yours:
+
+```bash
+sudo smoking-pi fleet lead catch-up
+```
+
+```text
+This lead publishes lead list epoch 3. Probes that hold a newer one:
+  Kitchen Pi (6f1c2a3b): epoch 70
+It will publish epoch 71, one above the highest, and every probe takes it at
+its next report. Do this only if this Pi is the fleet's lead and was restored from
+an older backup. Its Fleet service restarts (probes keep their data queued).
+Type the new epoch (71) to go ahead: 71
+This lead now publishes lead list epoch 71.
+```
+
+It takes the number from what the active probes reported (`fleet nodes
+--json`, `lead_epoch`), only ever raises it, and refuses on a lead that is
+not the fleet's serving one. `--yes` skips the question, for a script.
+
 ### A probe went silent
 
 On the lead, `fleet nodes` shows `active (silent)` and **Fleet – Nodes**
@@ -1055,6 +1121,7 @@ On the lead, `fleet nodes` shows `active (silent)` and **Fleet – Nodes**
 | `data error: … refused INFLUX_TOKEN (401)` | the env file's `INFLUX_TOKEN` is not this probe's InfluxDB token | `smoking-pi doctor` |
 | `queue:` growing, last answer `none (the store cannot be reached)` | the probe cannot reach the lead's port | [Reaching the lead](#reaching-the-lead); the lead's firewall |
 | `unreachable:` line | no lead could take a write | as above |
+| `failing: … presented a certificate the lead list does not name` | something answers at a lead's address with a certificate of this fleet that is not a current lead's: a former lead, or another machine given that address. The probe does not use it, sends nothing there, and keeps trying the other leads | find what answers at that address (`smoking-pi fleet status` on it); give the lead back its address, or, if the lead itself was restored from a backup older than its last address change, see [A lead restored from an older backup](#a-lead-restored-from-an-older-backup) |
 | `refused:` line | the lead refuses this probe's writes (the code is in quotes: `revoked`, `unauthenticated`, `bad_request`, `too_large`) | `smoking-pi fleet status` on both ends; a revoked probe leaves and joins again. A `bad_request` that keeps showing is a bug: report it |
 | `token:` line | the lead's InfluxDB refused this probe's write key | usually nothing: the lead sends a new one within 15 minutes and the queue drains. If it stays: `smoking-pi fleet nodes` on the lead; as a last resort `smoking-pi fleet leave` on the probe, then a new join |
 | `rejected:` line | the lead's InfluxDB refused some data as invalid; it is missing from the lead's copy only | report it, with the error id from `smoking-pi logs fleet-agent` |
@@ -1078,6 +1145,8 @@ explains every answer a write can get and what happens to it.
 | `store: unreachable` | the lead's InfluxDB is away; probes queue meanwhile | it recovers by itself; the lead asks again every minute |
 | `fleet token` says `the lead is off` | the `fleet-lead` service is off | `smoking-pi enable fleet-lead` |
 | The **Fleet** folder stays after `smoking-pi disable fleet-lead` | it holds dashboards of yours (the command keeps it and says so), or Grafana did not answer in time | move or delete yours, then delete the folder in Grafana |
+| `lead list:  REPLACED: a probe reported epoch …` | another lead of the fleet published a newer list; this lead serves no probe | see [The doctor's Fleet warnings](#the-doctors-fleet-warnings) |
+| `lead list:  epoch 3; 2 probe(s) hold a newer one` | probes hold a list this lead never published (an older backup restored here?) | see [A lead restored from an older backup](#a-lead-restored-from-an-older-backup) |
 | `fleet label` on the lead's own row: `That is this lead's own installation` | its name and site are the lead's settings, not a label | `smoking-pi config set FLEET_NODE_NAME "NAME"` (and `FLEET_SITE_NAME`) on the lead |
 
 ## Settings
@@ -1170,8 +1239,13 @@ Stated plainly, so nothing here is mistaken for a feature:
   (a rented server, say), with every Pi only measuring and sending. Today
   the lead is a Smoking Pi, and the views live on it.
 - **An elected lead**, chosen among several candidate probes, and **moving
-  the lead role** or **adding a second lead** by command. The protocol and
-  the certificate authority are ready for them; the commands do not exist.
+  the lead role** or **adding a second lead** by command. The protocol, the
+  certificate authority and the groundwork are in: one version of the lead
+  list for the whole fleet, a roster of the fleet's leads, probes that
+  insist on the leads' signing certificates, and a lead that stops serving
+  once it learns it was replaced
+  ([the reference](fleet-reference.md#the-lead-roster-and-the-epoch)). The
+  commands do not exist.
 - **Fleet views for ClickHouse**, and sending data from a ClickHouse probe.
 - **A lead that does not measure at all**, and **remote access to the lead
   set up for you** (it is explained in [Reaching the lead](#reaching-the-lead),

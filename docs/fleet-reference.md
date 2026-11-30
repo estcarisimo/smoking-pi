@@ -221,17 +221,122 @@ intermediate signs every node certificate. `smoking-pi fleet ca
 restore-root FILE` puts it back, after checking it is the same key; a file
 that is not the root key changes nothing either way.
 
-**A second lead, or moving the role** (not built yet; the layout is ready
-for it). The procedure will be: the new lead creates its own intermediate
-key and a request for it; whoever holds the root key signs it with the root
+**A second lead, or moving the role** (not built yet; the groundwork is:
+[The lead roster and the epoch](#the-lead-roster-and-the-epoch)). The
+procedure will be: the new lead creates its own intermediate key and a
+request for it; whoever holds the root key signs it with the root
 (`fleet/pki.py` has both steps, `intermediate_csr` and `sign_intermediate`,
-tested); the new lead installs the root and its intermediate, takes a copy
-of the registry, and nodes find it through the lead list (a new epoch).
-Nodes keep trusting the same root, their certificates from the old lead
-stay valid until they renew, and the new lead asks them to renew from its
-own intermediate (`renew_now` for a certificate another intermediate
-issued). The commands for this (`fleet ca sign-lead`, `fleet promote`) do
-not exist yet.
+tested); the new lead installs the root and its intermediate, joins the
+roster as a standby (a new epoch, which pins its intermediate on every
+node), takes a copy of the registry, and becomes the active lead with one
+more epoch. Nodes keep trusting the same root, their certificates from the
+old lead stay valid until they renew, and the new lead asks them to renew
+from its own intermediate (`renew_now` for a certificate another
+intermediate issued). The commands for this do not exist yet.
+
+## The lead roster and the epoch
+
+The lead list a node holds (`LeadEndpoints`) is versioned by its `epoch`,
+and a node replaces its copy only with a higher one. Until v2.58.0 each
+lead counted its epoch in its own registry. A fleet with more than one lead
+needs **one order for the whole fleet**, so the epoch now lives in the
+fleet's identity, `lead/fleet.json` (`fleet/roster.py`), beside the
+**roster** of the fleet's leads. A fleet that never adds a second lead has a
+roster of one, itself, and behaves exactly as before.
+
+What `fleet.json` holds now, besides the fleet's id, name and this lead's
+id (none of it secret; mode 0644 as before):
+
+| Key | What |
+| --- | --- |
+| `leads` | The roster: each lead's `lead_id`, `role` (`active`, `standby` or `retired`), `urls` and `intermediate_sha256` (the SHA-256 of its intermediate certificate). Exactly one is `active`. |
+| `lead_list` | The lead list as last published, epoch included. |
+| `superseded` | Present only on a lead that was replaced (below): when, which lead, at which epoch, reported by which node. |
+
+**What the list carries.** The active lead's URLs first, then each
+standby's; `lead_id`, the active lead's id; and `lead_intermediates`, the
+intermediates of the active lead and of every standby (never a retired
+lead's). Both fields are optional in the protocol, so an agent of
+v2.56.0–v2.58.0 ignores them.
+
+**When the epoch moves.** Only the active lead publishes, and only when the
+list's content changes: its URLs (`FLEET_LEAD_URLS`), the lead mode, or the
+roster. It starts from the higher of `fleet.json`'s epoch and the registry's
+(so it never goes below a number a node may hold), and adds one. The
+registry keeps a copy of the epoch in its old form, so a lead taken back to
+v2.58.0 or older carries on from the same number. A restart with nothing
+changed publishes the same epoch and writes nothing.
+
+**The first start after the upgrade** moves the epoch from the registry to
+`fleet.json` in one atomic write (a crash before it leaves the old file and
+the next start does it again; a crash after it finds the job done). It keeps
+the number the nodes hold, N, and publishes the list once more at **N + 1**,
+because the list now carries `lead_id` and `lead_intermediates`. Every node
+receives it once, at its next heartbeat, as an ordinary `lead_endpoints`
+directive, and from then on pins the lead's intermediate. A node that was
+offline gets it whenever it comes back: the lead's URLs are unchanged, and
+it holds no pins yet, so nothing can keep it out. The lead logs the move
+("lead list epoch moved from the registry to fleet.json").
+
+**Pinning.** A node whose list has `lead_intermediates` talks only to a lead
+whose verified TLS chain carries one of them as an intermediate: the
+control routes and the store writes alike (`transport.check_pins`, after
+the handshake and before anything is sent). Only intermediates match: the
+leaf and the root at the chain's end never do, so a root listed by mistake
+pins nothing. `fleet status` on the probe names a lead refused this way. Any other lead whose chain reaches the fleet root (a
+retired lead, one the fleet does not list) fails as `not_pinned`, and the
+node tries the next lead. A list without the field (from an older lead)
+pins nothing: the node trusts any lead of its fleet's root, as before. The
+consequence for the future: a lead's intermediate must be in the list
+before the lead uses it; replacing a lead's intermediate (not built) will
+have to announce the new one first.
+
+**A lead that does not serve** (a standby, a retired lead, a lead missing
+from its own roster, or a superseded one) still answers `GET /fleet/root`.
+Every other route is refused:
+
+| Route | Answer | What a node of any version does |
+| --- | --- | --- |
+| enroll, heartbeat, renew, leave | `not_current_lead` (421), with the lead list when the client presented a certificate the handshake verified (without one, the refusal only: the leads' addresses are not for anyone who reaches the port) | tries the next lead in its order, and takes the list if its epoch is higher (`not_current_lead` → `next_lead` since v2.56.0) |
+| the store route | `unavailable` (503, `Retry-After: 60`, `X-Fleet-Refused`) | holds the write queued: the forwarder answers its InfluxDB 429 with the same `Retry-After`, the path measured on the staging Pi ([What happens to a write the lead does not take](#what-happens-to-a-write-the-lead-does-not-take)) |
+
+The store route answers 503, not 421, on purpose. A forwarder since v2.56.0
+holds every lead refusal it does not pass on as a 429, so a 421 would be
+held too; but only the 503 path has been measured end to end, and what
+InfluxDB's replication would do with a raw 421 has not been tried on a
+live InfluxDB.
+
+**A node ahead of its lead.** Each heartbeat says which epoch the node holds
+and, from this release on, whose list it is (`HeartbeatRequest.lead_id`).
+When the epoch is above the lead's own:
+
+| The node's list is | The lead |
+| --- | --- |
+| this lead's own (`lead_id` is its id): an older copy of this lead, say a backup restored here | publishes its list again at the node's epoch + 1, and sends it: the node takes this lead's current list. Only up to 64 epochs ahead (`CATCH_UP_MAX`: a restored backup is behind by the few list changes made since), never into the last 2²⁰ of the range, and at most once in 10 minutes (`CATCH_UP_EVERY`: one catch-up is all a restored lead needs, and a probe repeating a claim would otherwise move the epoch and hand every probe a new list at each heartbeat). A larger claim is ignored, logged once per node and claimed epoch, counted, and recorded with its time, node and epoch (`catch_up_refused`, `catch_up_refused_last`; the doctor warns for a day after the last one), because the epoch is never lowered and a hostile or broken probe could otherwise spend its whole range. A lead restored from a backup older than that is brought up by a person: `smoking-pi fleet lead catch-up` (with the lead's service stopped, it publishes one above the highest `lead_epoch` an active probe reported; [the guide](fleet.md#a-lead-restored-from-an-older-backup)). `fleet.json` is written first: a disk error leaves the lead publishing what it kept |
+| another lead's of this fleet's roster | **was replaced**: it records `superseded` in `fleet.json`, answers that heartbeat and every later request as a lead that does not serve, and stays so across restarts, publishing nothing. The doctor fails on it. It fails closed: when the record cannot be written it stops serving all the same and says so (`saved: false`, a critical log line, the doctor's failure); after a restart it would serve again only until the next heartbeat of a probe holding the newer list, and a `fleet.json` it cannot read keeps it from serving at all |
+| unknown: an agent of v2.58.0 or older (no `lead_id`), or a lead the roster does not list | changes nothing, as before; logs it once per node and epoch, and counts the node (`nodes_ahead` in its status; the doctor warns) |
+
+Only a node can tell a lead it was replaced, and only by naming a lead of
+the roster: a lead never trusts an epoch alone (a buggy or hostile node could
+send any number), and it never sends the other leads' ids to nodes. Today
+no fleet has a second lead in its roster, so no lead can be superseded yet;
+the commands that add or move a lead will also be the way back from it.
+
+**Compatibility, both ways:**
+
+| | Lead of v2.56.0–v2.58.0 | Lead of this release |
+| --- | --- | --- |
+| **Agent of v2.56.0–v2.58.0** | as before | takes the pinned list once (N + 1) and ignores `lead_id` and the pins; sends no `lead_id`, so it can never make a lead catch up or step down (it is only counted when ahead) |
+| **Agent of this release** | the list has no `lead_id` or pins: nothing is pinned and no `lead_id` is sent; the lead ignores the field anyway | pins the lead's intermediate, reports `lead_id` |
+
+**Dropping the store, staying in the fleet.** `python -m fleet.dropstore`
+(nothing a person runs yet: the command that moves the lead role will) is
+`fleet leave` without the leaving: with the agent stopped and the queue
+drained (or `--force`), it deletes the replication and the remote from the
+node's InfluxDB and removes the store and any history-copy request from the
+enrollment, keeping the key, the certificate, the root and the lead list.
+For a node that becomes its fleet's lead: its data is then the lead's own
+bucket, and a lead never gives its own installation a store.
 
 ## Heartbeats and directives
 
@@ -644,7 +749,9 @@ The **DATA** column:
 `name_set_by`/`site_set_by`: `operator` or `node`), `state` (`active`,
 `revoked`, `left`, `conflict`; `null` for a lead whose own agent has not
 joined its fleet, which is listed all the same), `last_seen`, `version`,
-`is_lead` (`true` for this lead's own installation), and
+`lead_epoch` (the epoch of the lead list its last heartbeat said it holds:
+[The lead roster and the epoch](#the-lead-roster-and-the-epoch)), `is_lead`
+(`true` for this lead's own installation), and
 
 | Field | What |
 | --- | --- |
@@ -1029,6 +1136,8 @@ Where the leads are. Agents never assume a single lead: they hold this list, sen
 | `current` | https URL | yes | The lead to send to now. |
 | `urls` | list of https URL | yes | Every lead endpoint, in order of preference; contains `current`. (1..16 items) |
 | `lead_mode` | token | yes | How the lead role is held (open: an unknown value means 'other'). (known: `dedicated`, `node`, `elected`) |
+| `lead_id` | UUID | no | The lead `current` belongs to: its id in the fleet's lead roster. An agent reports it back in its heartbeats (`HeartbeatRequest.lead_id`). |
+| `lead_intermediates` | list of string | no | SHA-256 (DER, lowercase hex) of the intermediate of every lead in `urls`. When present, the agent talks only to a lead whose TLS chain carries one of them; absent or empty, any lead whose chain reaches the fleet root. (0..16 items) |
 
 #### StoreDescriptor
 
@@ -1057,6 +1166,7 @@ Where a node replicates (InfluxDB 2 native replication) and with what. The write
 | `instance_id` | UUID | yes | This agent process's id. |
 | `sent_at` | time | yes | When the agent sent it. |
 | `lead_epoch` | integer | yes | Epoch of the lead list the agent holds. (0..9007199254740992) |
+| `lead_id` | UUID | no | `lead_id` of the lead list the agent holds; absent when that list has none. |
 | `store_id` | UUID | no | Store the agent replicates to, if any. |
 | `inventory` | `Inventory` | yes | What the node is. |
 | `replication` | `ReplicationState` | no | Replication state; null when not replicating. |
@@ -1290,9 +1400,12 @@ The guide's [Planned, not built](fleet.md#planned-not-built) is the short list. 
 - **On the node**: reporting the doctor's counts, measurement freshness
   and the uplink interface in heartbeats.
 - **Moving the lead role and a second lead**: the commands to sign another
-  lead's intermediate with the root and to hand the registry over
-  (`fleet ca sign-lead`, `fleet promote`). The CA layout and the signing
-  step are built and tested ([The root key](#the-root-key-and-a-second-lead)).
+  lead's intermediate with the root, to add it to the roster as a standby
+  and to hand the registry over. The CA layout and the signing step are
+  built and tested ([The root key](#the-root-key-and-a-second-lead)), and so
+  are the fleet-wide epoch, the roster, the refusals of a lead that does not
+  serve, superseded detection, pinning on the nodes and dropping a node's
+  store ([The lead roster and the epoch](#the-lead-roster-and-the-epoch)).
 - **Renewing the intermediate**: it lasts five years, and there is no
   command to renew it, nor to replace one that expired; with the root key
   offline that will mean restoring the root key first.

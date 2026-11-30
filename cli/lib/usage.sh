@@ -90,6 +90,10 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
   fleet ca status | offline-root FILE | restore-root FILE
                      On the lead: the fleet CA; move the root key to FILE (0600)
                      and off the lead once the copy is checked, or put it back.
+  fleet lead catch-up [--yes]
+                     On a lead restored from an older backup whose probes hold a
+                     newer lead list: publish one above it (asks first; the
+                     lead's Fleet service restarts).
   tunnel [status | start [--yes] | stop]
                      Cloudflare quick tunnels: public trycloudflare.com URLs
                      for the web pages, no account needed. Anyone with a URL

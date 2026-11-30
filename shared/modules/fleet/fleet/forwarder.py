@@ -322,6 +322,10 @@ class HttpsUpstream:
         try:
             conn.connect()
             conn.sock.settimeout(self.timeout)
+            transport.check_pins(conn.sock, tls)
+        except TransportError:
+            conn.close()
+            raise
         except (OSError, ssl.SSLError, http.client.HTTPException) as err:
             conn.close()
             raise TransportError(transport.failure_kind(err)) from None

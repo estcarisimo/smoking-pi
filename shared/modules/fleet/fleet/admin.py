@@ -1,6 +1,6 @@
 """The lead's administration: ``python -m fleet.admin <command>``.
 
-Run by ``smoking-pi fleet init|token|nodes|label|revoke|delete-data|ca``
+Run by ``smoking-pi fleet init|token|nodes|label|revoke|delete-data|ca|lead catch-up``
 (cli/lib/fleet.sh)
 inside the fleet-lead container (``compose exec``, or ``compose run`` when
 it is not running), because that is where the lead's volume and
@@ -27,7 +27,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import pki, protocol, settings
+from . import pki, protocol, roster, settings
 from . import store as store_mod
 from .directory import DATA_TEXT as _DATA_TEXT
 from .influx import InfluxError
@@ -136,12 +136,15 @@ def init(paths: LeadPaths, cfg: settings.Settings, name: str) -> dict:
         staged = LeadPaths(scratch)
         fleet_id, lead_id = str(uuid.uuid4()), str(uuid.uuid4())
         ca = pki.create(staged, fleet_id, lead_id)
-        Registry(staged.registry).create()
-        Registry(staged.registry).lead_epoch(cfg.lead_urls, cfg.lead_mode)
+        registry = Registry(staged.registry)
+        registry.create()
         pki.ensure_server_cert(staged, ca, lead_id, pki.url_hosts(cfg.lead_urls))
         fleet = {"fleet_id": fleet_id, "lead_id": lead_id, "name": name,
                  "created_at": protocol.now_rfc3339()}
-        pki.write_public(staged.fleet, (json.dumps(fleet, indent=1) + "\n").encode())
+        # fleet.json with its roster (this lead, active) and the first lead
+        # list (epoch 1): fleet/roster.py.
+        roster.ensure(staged, fleet, registry, lead_id, tuple(cfg.lead_urls), cfg.lead_mode,
+                      pki.fingerprint(ca.intermediate))
         os.rename(staged.fleet.parent, target)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -226,6 +229,7 @@ def node_view(node: dict, now: float, row: dict | None = None,
         "is_lead": False,
         "enrolled_at": _rfc(node["enrolled_at"]), "last_seen": _rfc(node.get("last_seen")),
         "version": node.get("version"), "edition": node.get("edition"),
+        "lead_epoch": node.get("lead_epoch"),
         "cert_not_after": _rfc(node.get("cert_not_after")),
         "instance_id": node["instance_id"], "last_heartbeat": last,
         "data": {
@@ -259,7 +263,8 @@ def lead_view(view: dict | None, cfg: settings.Settings, store: store_mod.Store)
             "node_id": cfg.node_id, "node_name": cfg.node_name, "name_set_by": "node",
             "site_id": None, "site_name": cfg.site_name, "site_set_by": "node",
             "state": None, "state_reason": None, "stale": False, "enrolled_at": None,
-            "last_seen": None, "version": None, "edition": "pro", "cert_not_after": None,
+            "last_seen": None, "version": None, "edition": "pro", "lead_epoch": None,
+            "cert_not_after": None,
             "instance_id": None, "last_heartbeat": None, "replication": None, "seed": None,
             "seed_requested": None}
     local = store.cfg.backend == "influxdb"
@@ -393,6 +398,60 @@ def label(paths: LeadPaths, ref: str, name: str | None, site: str | None,
                if name is not None or site is not None else "."))
 
 
+def catch_up(paths: LeadPaths, cfg: settings.Settings, confirm: str | None = None) -> dict:
+    """`smoking-pi fleet lead catch-up`: probes hold a newer lead list than
+    this lead's, more than the lead catches up with by itself (a lead
+    restored from a backup older than many list changes: roster.CATCH_UP_MAX).
+    Without ``confirm``: what would happen, nothing written. With
+    ``confirm`` equal to the epoch it announced: the lead publishes that
+    epoch, one above the highest any active probe reported. The command
+    stops the lead's service first and starts it after."""
+    fleet, _ca, registry = _loaded(paths)
+    if not cfg.lead_urls:
+        raise Refusal("FLEET_LEAD_URLS is empty: this lead serves no probe.")
+    lead_id = str(fleet.get("lead_id", ""))
+    try:
+        roster_list = roster.roster_of(fleet) or []
+        held = roster._held_list(fleet)
+    except roster.RosterError:
+        raise Refusal("This lead's fleet.json has an unusable lead roster or lead list; "
+                      "nothing is changed (docs/fleet.md).") from None
+    me = next((e for e in roster_list if e["lead_id"] == lead_id), None)
+    if held is None or me is None:
+        raise Refusal("This lead has not published a lead list yet: start it once "
+                      "(smoking-pi up) and try again.")
+    if me["role"] != "active" or fleet.get("superseded"):
+        raise Refusal("This lead is not the fleet's serving lead (its role is "
+                      f"{me['role']}{', replaced' if fleet.get('superseded') else ''}); "
+                      "it does not publish a lead list.")
+    own = max(held.epoch, registry.legacy_epoch())
+    ahead = sorted(({"node_id": n["node_id"], "node_name": n["node_name"],
+                     "lead_epoch": int(n["lead_epoch"])}
+                    for n in registry.nodes()
+                    if n.get("state") == "active" and (n.get("lead_epoch") or 0) > own),
+                   key=lambda v: -v["lead_epoch"])
+    if not ahead:
+        raise Refusal(f"No active probe holds a newer lead list than this lead's (epoch {own}): "
+                      "nothing to catch up with.")
+    target = ahead[0]["lead_epoch"] + 1
+    if target > roster.EPOCH_LIMIT:
+        raise Refusal(f"A probe reported epoch {ahead[0]['lead_epoch']}, too close to the end "
+                      f"of the range to go above it; look at that probe "
+                      f"({ahead[0]['node_name']}) before anything else.")
+    about = {"epoch": own, "target": target, "nodes": ahead, "done": False}
+    if confirm is None:
+        return about
+    if confirm != str(target):
+        raise Refusal("The probes' lead list epochs changed since this was shown; nothing "
+                      "is changed. Run it again.")
+    try:
+        roster.catch_up_to(paths, registry, lead_id, target, tuple(cfg.lead_urls))
+    except roster.RosterError:
+        raise Refusal("This lead's state changed since this was shown; nothing is "
+                      "changed. Run it again.") from None
+    return dict(about, done=True)
+
+
 def delete_data(paths: LeadPaths, cfg: settings.Settings, ref: str,
                 confirm: str | None) -> dict:
     """Without ``confirm``: what would be deleted (nothing is). With
@@ -513,6 +572,8 @@ def _parser() -> argparse.ArgumentParser:
     dd = sub.add_parser("delete-data")
     dd.add_argument("node")
     dd.add_argument("--confirm")
+    cu = sub.add_parser("catch-up")
+    cu.add_argument("--confirm")
     c = sub.add_parser("ca")
     c.add_argument("action", choices=("status", "export-root-key", "remove-root-key",
                                       "restore-root-key"))
@@ -543,6 +604,8 @@ def main(argv: list[str] | None = None) -> int:
             print(revoke(paths, args.node, cfg))
         elif args.command == "label":
             print(label(paths, args.node, args.name, args.site, args.reset, cfg))
+        elif args.command == "catch-up":
+            print(json.dumps(catch_up(paths, cfg, args.confirm)))
         elif args.command == "delete-data":
             print(json.dumps(delete_data(paths, cfg, args.node, args.confirm)))
         elif args.action == "status":
