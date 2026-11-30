@@ -9,6 +9,37 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Added
+
+- **Target Detail and Internet Topology draw the jitter Jitterbug tests.**
+  Jitterbug's persistent-congestion verdict rests on a KS test of the
+  jitter, and that signal was nowhere to be seen: on UBA (2026-11-18, 19
+  and 26) three congestion humps came and went, and only the latency and
+  loss charts could be read next to the verdict, which caught two of the
+  three. A new chart under ICMP latency and loss (Target Detail) and under
+  the followed destination's RTT and loss (Internet Topology's *Path
+  evolution*) draws `rtt[i+1] − rtt[i]` over the stored pings, in the order
+  Jitterbug reads them: mean |jitter| as a line, the 10th–90th percentile as
+  a band, per window of at least 15 minutes. It is computed in Flux from the
+  stored pings (identical, sample for sample, to `jitterbug-inference`
+  2.6.0's own computation on the module's input), so it needs no inference
+  service and covers the whole history; on the production Pi it costs
+  about 0.15 s at 24 h, 0.9 s at 7 days and 3.2 s at 30 days. On UBA all three
+  humps raise it ten- to twentyfold, including the 11-18 one that
+  Jitterbug's verdict did not report.
+
+### Fixed
+
+- **The docs said Jitterbug's KS test does not depend on the order of the
+  pings; it does.** It compares the distribution of differences between
+  consecutive pings, and SmokePing stores each cycle's pings sorted, then
+  the module hands them over as `ping1, ping10, ping2 … ping9`. So the
+  jitter tested is a measure of each cycle's spread, not the ping-to-ping
+  jitter of the paper. Read as the paper's jitter, a congestion verdict (or
+  its absence) gets trusted or dismissed for a reason the detector never
+  tested. `docs/inference.md` and the module's docstring now say what it
+  tests; the detector itself is unchanged.
+
 ## [2.56.0] — 2026-11-29
 
 This release adds Fleet: several Smoking Pis, each still measuring on its
