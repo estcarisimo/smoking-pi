@@ -9,6 +9,26 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A lead that no probe had joined yet showed errors on Fleet – Nodes.**
+  The **Nodes** table said "table is missing label last_seen" and **Queued
+  on each node for this lead** "cannot join on an empty table", in Grafana
+  and as a `doctor --live` failure, on every new lead until its first probe
+  joined, and again once every probe left; the per-node charts and Fleet –
+  Compare's "Who measures" and category charts failed the same way while
+  nothing had been written. Flux's `join.left()` refuses a side with no row,
+  or a column no row has. Every join on Fleet – Nodes and Fleet – Compare
+  now pads both sides with a row holding every column it reads, and drops
+  it after the join: an empty lead lists its own row ("this lead", "—" for
+  heartbeat and queue), and its charts say why they are empty. A test fails
+  on a join side without its pad.
+- **`check-fleet-flux.py` reported the Overview's Upgrades annotation as
+  failing on any lead with an upgrade marker, which Grafana runs fine.** It
+  replaced `v.timeRangeStart` with a duration where Grafana sends a time. It
+  now sends times, and its fixtures add an upgrade window and a lead no
+  probe has joined.
+
 ## [2.57.0] — 2026-11-29
 
 This release puts the signal behind Jitterbug's congestion verdict next
