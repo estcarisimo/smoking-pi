@@ -223,13 +223,16 @@ def _bucket_id(client: Client, org_id: str, name: str) -> str | None:
     return None
 
 
-def load_fixture(client: Client, scenario: str = "fleet") -> list[str]:
-    """Create and fill the buckets; the ids of those created (to delete)."""
+def load_fixture(client: Client, scenario: str = "fleet",
+                 created: list[str] | None = None) -> list[str]:
+    """Create and fill the buckets; the ids of those created (to delete).
+    Each id goes into ``created`` as soon as its bucket exists, so a caller
+    that passes its own list can delete them even when a later step fails."""
     org_id = _org_id(client)
     if _bucket_id(client, org_id, "fleet"):
         raise SystemExit("a 'fleet' bucket exists: this looks like a real lead. --fixture is "
                          "for a throwaway InfluxDB; run without it to check read-only.")
-    created = []
+    created = [] if created is None else created
     now = int(time.time())
     for bucket, lines in fixture_lines(now, scenario).items():
         bid = _bucket_id(client, org_id, bucket)
@@ -398,12 +401,14 @@ def main(argv: list[str] | None = None, client: Client | None = None) -> int:
         if args.fixture:
             report = Report()
             for scenario in SCENARIOS:
-                created = load_fixture(client, scenario)
+                # Filled as each bucket is made: the finally below deletes
+                # them even when loading fails halfway.
+                load_fixture(client, scenario, created)
                 report.prefix = scenario
                 check(client, [LOCAL, NODE_A, NODE_B] if scenario == "fleet" else [LOCAL],
                       report)
                 drop_buckets(client, created)
-                created = []
+                created.clear()
         else:
             error, rows = client.query(
                 'from(bucket: "fleet") |> range(start: -10m) |> filter(fn: (r) => '

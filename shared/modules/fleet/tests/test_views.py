@@ -351,34 +351,73 @@ def _fleet_queries():
                 yield f"{name}: {panel['title']}", target["query"]
 
 
-def _pad_rows(query: str) -> list[set[str]]:
-    """The columns of every array.from() row of a query."""
-    return [set(re.findall(r"([A-Za-z_]+):", row))
-            for row in re.findall(r"array\.from\(rows: \[\{([^}]*)\}", query)]
+#: A padded side: union(tables: [<stream>, array.from(rows: [{<pad>}])]).
+_PADDED = re.compile(r"^union\(tables: \[\w+, array\.from\(rows: \[\{([^}]*)\}\]\)\]\)")
 
 
-def test_every_join_has_a_pad_row_with_every_column_it_reads_and_drops_it():
+def _pad_columns(statement: str) -> set[str] | None:
+    """The pad row's columns when the statement is a padded union, else None."""
+    found = _PADDED.match(statement)
+    return set(re.findall(r"([A-Za-z_]+):", found.group(1))) if found else None
+
+
+def _side(query: str, name: str) -> set[str] | None:
+    """The pad columns of the definition ``name = union(...)``."""
+    found = re.search(rf"^{name} = (.*)$", query, re.MULTILINE)
+    return _pad_columns(found.group(1)) if found else None
+
+
+def _join_sides(query: str) -> tuple[set[str] | None, set[str] | None, str]:
+    """(left pad, right pad, the join and what follows) of the query's join.
+    The left side is ``left: <name>``, or the statement piped into the join
+    (it starts at the last unindented line before it)."""
+    at = query.index("join.left(")
+    body = query[at:]
+    right = _side(query, re.search(r"right: (\w+)", body).group(1))
+    named = re.match(r"join\.left\(left: (\w+)", body)
+    if named:
+        left = _side(query, named.group(1))
+    else:
+        lines = query[:at].split("\n")
+        first = max(i for i, line in enumerate(lines) if line and not line[0].isspace())
+        left = _pad_columns(lines[first])
+    return left, right, body
+
+
+def test_every_join_pads_each_side_with_every_column_it_reads_and_drops_the_pad():
+    """Each side of each join is a union with its own pad row (traced to that
+    side, not just anywhere in the query), the pad has every column the join
+    reads from that side, and a filter drops it right after the join."""
     gen = _generator()
     joins = 0
     for where, query in _fleet_queries():
         if "join.left(" not in query:
             continue
         joins += 1
-        body = query[query.index("join.left("):]
-        pads = _pad_rows(query)
-        # Both sides padded: the left one by a union before the join, the
-        # right one (names, labels, quality) by its own.
-        assert len(pads) >= 2, where
-        keyed = [row for row in pads if "node_id" in row]
-        read_l = set(re.findall(r"\bl\.([A-Za-z_]+)", body))
-        read_r = set(re.findall(r"\br\.([A-Za-z_]+)", body.split("as:", 1)[1].split("}))", 1)[0]))
-        assert any(read_l <= row for row in keyed), (where, read_l - set.union(*keyed))
-        assert any(read_r <= row for row in keyed), (where, read_r - set.union(*keyed))
-        # The pad row never reaches the panel: filtered right after the join.
+        left, right, body = _join_sides(query)
+        assert left is not None, f"{where}: the left side has no pad row"
+        assert right is not None, f"{where}: the right side has no pad row"
+        assert "node_id" in left and "node_id" in right, where
+        fn = body.split("as:", 1)[1].split("}))", 1)[0]
+        read_l = set(re.findall(r"\bl\.([A-Za-z_]+)", fn))
+        read_r = set(re.findall(r"\br\.([A-Za-z_]+)", fn))
+        assert read_l <= left, (where, "left", read_l - left)
+        assert read_r <= right, (where, "right", read_r - right)
         after = body.split("}))", 1)[1]
         assert re.search(r'filter\(fn: \(r\) => r\.(NodeId|node_id) != "%s"\)' % gen.PAD_ID,
                          after), where
     assert joins == 7   # Nodes table and its 3 charts; Who measures and 2 category charts
+
+
+def test_the_pad_check_catches_a_side_whose_pad_is_gone():
+    # The right side keeps a pad with the same columns: still caught.
+    query = ('labels = union(tables: [named, array.from(rows: [{node_id: "", _value: ""}])]) |> group()\n'
+             'series = from(bucket: "fleet") |> range(start: -1h)\n'
+             'series\n'
+             '  |> join.left(right: labels, on: (l, r) => l.node_id == r.node_id,\n'
+             '      as: (l, r) => ({_value: l._value, node: r._value}))\n')
+    left, right, _ = _join_sides(query)
+    assert left is None and right == {"node_id", "_value"}
 
 
 def test_the_nodes_pad_row_has_every_directory_field_of_the_type_the_lead_writes():
@@ -492,3 +531,32 @@ def test_the_flux_check_sends_the_range_as_times_like_grafana_and_has_an_upgrade
         local = chk.fixture_lines(1_800_000_000, scenario)[chk.LOCAL]
         assert any(l.startswith("upgrade,") and "phase=start" in l for l in local), scenario
         assert any(l.startswith("upgrade,") and "phase=end" in l for l in local), scenario
+
+
+def test_the_flux_check_deletes_the_buckets_it_made_when_loading_fails():
+    chk = _checker()
+
+    class Fake(chk.Client):
+        def __init__(self):
+            super().__init__("http://x", "t", "smokeping")
+            self.made, self.deleted = 0, []
+
+        def request(self, method, path, body=None, content_type="application/json"):
+            if path.startswith("/api/v2/orgs"):
+                return 200, '{"orgs": [{"id": "o"}]}'
+            if method == "GET" and path.startswith("/api/v2/buckets"):
+                return 200, '{"buckets": []}'
+            if method == "POST" and path == "/api/v2/buckets":
+                self.made += 1
+                return 201, '{"id": "b%d"}' % self.made
+            if path.startswith("/api/v2/write"):
+                return 500, "refused"        # the first write fails
+            if method == "DELETE":
+                self.deleted.append(path.rsplit("/", 1)[1])
+                return 204, ""
+            raise AssertionError(path)
+
+    fake = Fake()
+    with pytest.raises(SystemExit):
+        chk.main(["--fixture"], client=fake)
+    assert fake.made == 1 and fake.deleted == ["b1"]
