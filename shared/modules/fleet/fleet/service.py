@@ -36,7 +36,7 @@ from urllib.parse import parse_qs
 
 from cryptography import x509
 
-from . import pki, protocol
+from . import pki, protocol, roster
 from . import registry as registry_mod
 from .registry import Registry
 from .store import Store
@@ -66,7 +66,8 @@ STORE_CONCURRENCY = 4
 STORE_READ_TIMEOUT = 15
 STORE_BODY_DEADLINE = 120
 #: What a store refusal of each kind asks the node to wait, seconds.
-STORE_RETRY_AFTER = {"busy": 5, "influx": 10, "stalled": 10, "no_store": 300}
+STORE_RETRY_AFTER = {"busy": 5, "influx": 10, "stalled": 10, "no_store": 300,
+                     "not_lead": 60}
 #: The most a gzip body may inflate to (InfluxDB is not relied on to bound
 #: it); counted as the body streams through, never held in memory.
 MAX_STORE_DECODED_BYTES = 256 * 1024 * 1024
@@ -151,11 +152,22 @@ class Fleet:
 
 class LeadService:
     """The WSGI application. Built once per process from the loaded CA, the
-    registry and the settings; the lead list's epoch is fixed at start (a
-    change of FLEET_LEAD_URLS or FLEET_LEAD_MODE recreates the container)."""
+    registry and this lead's place in its fleet (:class:`roster.LeadState`:
+    its role and the lead list, fixed at start except for the two changes a
+    heartbeat can make, fleet/roster.py: catching up with an epoch a probe
+    holds, and being superseded). A change of FLEET_LEAD_URLS or
+    FLEET_LEAD_MODE recreates the container.
+
+    A lead that is not serving (not the roster's active lead, or
+    superseded) answers ``GET /fleet/root`` and refuses everything else:
+    ``not_current_lead`` (421) on the control routes, with the lead list to
+    a client whose certificate the handshake verified, and ``unavailable``
+    (503, ``Retry-After``) on the store route, which every agent since
+    v2.56.0 keeps queued (docs/fleet-reference.md, "The lead roster and the
+    epoch")."""
 
     def __init__(self, fleet: Fleet, ca: pki.CA, registry: Registry,
-                 lead_urls: tuple[str, ...], lead_mode: str,
+                 lead_state: roster.LeadState, lead_urls: tuple[str, ...], paths=None,
                  heartbeat_interval: int = protocol.HEARTBEAT_DEFAULT,
                  clock: Callable[[], float] = time.time, store: Store | None = None):
         if not lead_urls:
@@ -163,16 +175,17 @@ class LeadService:
         self.fleet = fleet
         self.ca = ca
         self.registry = registry
+        self.lead = lead_state
+        self.lead_urls = tuple(lead_urls)
+        self.paths = paths
         self.clock = clock
         self.store = store
         self._store_slots = threading.BoundedSemaphore(STORE_CONCURRENCY)
         self._store_logged: dict[tuple[str, str], float] = {}
+        self._ahead_logged: set[tuple[str, int]] = set()
         self.monotonic = time.monotonic
         self.heartbeat_interval = heartbeat_interval
         self.intermediate_sha256 = pki.fingerprint(ca.intermediate)
-        epoch = registry.lead_epoch(tuple(lead_urls), lead_mode)
-        self.endpoints = protocol.LeadEndpoints(
-            epoch=epoch, current=lead_urls[0], urls=tuple(lead_urls), lead_mode=lead_mode)
         self.routes = {
             ("GET", "/fleet/root"): self.root,
             ("POST", "/fleet/enroll"): self.enroll,
@@ -190,6 +203,8 @@ class LeadService:
             return self.store_write(environ, start_response)
         handler = self.routes.get((method, path))
         route = path if handler else "?"
+        if handler is not None and path != "/fleet/root" and not self.lead.serving:
+            handler = self.not_current
         version = protocol.PROTOCOL_MAX
         try:
             if handler is None:
@@ -297,6 +312,49 @@ class LeadService:
 
     # -- routes -------------------------------------------------------------
 
+    @property
+    def endpoints(self) -> protocol.LeadEndpoints:
+        return self.lead.endpoints
+
+    def not_current(self, environ: dict):
+        """Every probe route of a lead that does not serve: where the lead
+        is, to a client whose certificate chains to the fleet root (the
+        handshake checked it); without a certificate, only the refusal."""
+        why = ("superseded by a newer lead list" if self.lead.superseded
+               else f"this lead's role is {self.lead.role}")
+        if peer_cert_der(environ) is None:
+            raise Refused("not_current_lead", why)
+        raise Refused("not_current_lead", why, lead_endpoints=self.endpoints)
+
+    def _ahead(self, req: protocol.HeartbeatRequest) -> None:
+        """The probe holds a list with a higher epoch than this lead's.
+        Its own list, from an older copy of this lead (a backup restored
+        here): publish ours above it. Another lead's of this fleet's
+        roster: this lead was replaced, and stops serving. Anything else
+        (an agent older than the roster, which does not say whose list it
+        holds, or a lead this roster does not know): nothing changes,
+        logged once per node and epoch, and counted for the doctor."""
+        if req.lead_id is not None and req.lead_id == self.lead.lead_id:
+            if self.paths is not None and roster.catch_up(
+                    self.paths, self.lead, self.registry, req.lead_epoch, self.lead_urls):
+                return
+        elif (req.lead_id is not None and req.lead_id in self.lead.roster_ids
+              and self.paths is not None):
+            roster.supersede(self.paths, self.lead, req.lead_epoch, req.lead_id,
+                             req.node_id, self._server_time())
+            raise Refused("not_current_lead", "superseded by a newer lead list",
+                          lead_endpoints=self.endpoints)
+        key = (req.node_id, req.lead_epoch)
+        if key not in self._ahead_logged:
+            if len(self._ahead_logged) > 10000:
+                self._ahead_logged.clear()
+            self._ahead_logged.add(key)
+            log.warning("node %s holds lead list epoch %d, above this lead's %d, from %s; "
+                        "nothing changes (docs/fleet.md, \"The doctor's Fleet warnings\")",
+                        req.node_id, req.lead_epoch, self.endpoints.epoch,
+                        "an agent that does not say whose list" if req.lead_id is None
+                        else "a lead this fleet's roster does not list")
+
     def root(self, environ: dict):
         return 200, protocol.RootResponse(
             protocol=protocol.PROTOCOL_MAX, protocol_min=protocol.PROTOCOL_MIN,
@@ -371,6 +429,8 @@ class LeadService:
                 protocol=version, server_time=self._server_time(),
                 next_heartbeat=protocol.HEARTBEAT_MAX,
                 directives=(protocol.Revoked(id=directive_id(), reason=reason),))
+        if req.lead_epoch > self.endpoints.epoch:
+            self._ahead(req)
         if self.registry.claim_instance(req.node_id, req.instance_id) != "ok":
             raise Refused("duplicate_node", f"node {req.node_id}: a replaced instance spoke "
                           "again, two installations share this node id", _version=version)
@@ -520,6 +580,11 @@ class LeadService:
         if environ.get("REQUEST_METHOD") != "POST":
             raise Refused("bad_request", "store route: not POST",
                           reasons=("method: POST only",))
+        if not self.lead.serving:
+            # 503 with Retry-After, not 421: every agent since v2.56.0 holds
+            # it (a 429 to its InfluxDB), so the write stays queued.
+            raise Refused("unavailable", "store write to a lead that does not serve",
+                          retry_after=STORE_RETRY_AFTER["not_lead"])
         der = peer_cert_der(environ)
         if der is None:
             raise Refused("unauthenticated", "store write without a client certificate")

@@ -460,6 +460,25 @@ needs the env file, so run it as `sudo smoking-pi doctor --live`; it
 skips without Docker, where no Grafana runs (Basic and Standard), when
 Grafana does not answer, and without an admin password.
 
+### `fleet-lead-role`
+
+On a [fleet](fleet.md) lead only (it skips where no `fleet-lead` service
+runs): whether this lead is still the fleet's current one. It reads the
+lead's status. It **fails** when a probe proved that another lead of the
+fleet published a newer list of lead addresses (the lead then refuses every
+probe and collects no data, but keeps running), or when the lead is missing
+from its own fleet's lead roster; it **warns** when probes hold a newer list
+than the lead's own, which they can only have from an older copy of this
+lead or from another one:
+
+```text
+[warn] fleet-lead-role                1 problem
+          - 1 probe(s) hold a lead list newer than this lead's (epoch 3): this lead may have been restored from an older backup, or replaced; smoking-pi fleet nodes --json shows each probe's lead_epoch (docs/fleet.md, "The doctor's Fleet warnings")
+```
+
+A lead of v2.58.0 or older reports no role, and the check skips. What to do
+for each result: [The doctor's Fleet warnings](fleet.md#the-doctors-fleet-warnings).
+
 ### What each live check covers, by edition and backend
 
 | Check | Basic | Standard | Pro, InfluxDB | Pro, ClickHouse |
@@ -475,6 +494,7 @@ Grafana does not answer, and without an admin password.
 | `uplink-interface` | yes | yes | yes | yes |
 | `avahi-host-name` | where Avahi runs | where Avahi runs | where Avahi runs | where Avahi runs |
 | `disk-free` | yes | yes | yes | yes |
+| `fleet-lead-role` | skips (no Fleet) | skips (no Fleet) | on a fleet lead | on a fleet lead |
 | `dashboard-queries-run` | skips (no Grafana) | skips (no Grafana) | yes | yes, the ClickHouse tree |
 
 The three checks that read the TSDB read InfluxDB only: on ClickHouse they

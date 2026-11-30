@@ -14,6 +14,7 @@ can make a join fail, never succeed.
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import socket
 import ssl
@@ -27,16 +28,21 @@ from . import protocol
 
 @dataclass(frozen=True)
 class Tls:
-    """How to talk to a lead. ``root`` None: unverified (the root fetch only)."""
+    """How to talk to a lead. ``root`` None: unverified (the root fetch only).
+    ``pins``: SHA-256 of the intermediates a lead's chain must carry one of
+    (the lead list's ``lead_intermediates``); empty, any chain to the root."""
 
     root: Path | None
     chain: Path | None = None
     key: Path | None = None
+    pins: tuple[str, ...] = ()
 
 
 #: Why no HTTP answer came, as a literal kind (:func:`failure_kind`).
+#: ``not_pinned``: the lead's chain reaches the fleet root, through an
+#: intermediate the lead list does not pin (a retired or unknown lead).
 FAILURE_KINDS = ("hostname", "certificate", "tls", "timeout", "refused", "dns",
-                 "local_credentials", "network")
+                 "local_credentials", "network", "not_pinned")
 
 #: OpenSSL's X509_V_ERR_HOSTNAME_MISMATCH and X509_V_ERR_IP_ADDRESS_MISMATCH.
 _NAME_MISMATCH = (62, 64)
@@ -92,6 +98,25 @@ def context(tls: Tls) -> ssl.SSLContext:
     return ctx
 
 
+def chain_pinned(der_chain, pins) -> bool:
+    """Whether a certificate above the leaf of a verified chain (DER, leaf
+    first) is one of ``pins``."""
+    return any(hashlib.sha256(bytes(der)).hexdigest() in pins for der in list(der_chain)[1:])
+
+
+def check_pins(sock, tls: Tls) -> None:
+    """After the handshake: refuse a lead whose verified chain carries none
+    of the pinned intermediates. Nothing to check without pins."""
+    if not tls.pins:
+        return
+    try:
+        chain = sock.get_verified_chain()
+    except (AttributeError, ValueError, ssl.SSLError):
+        raise TransportError("not_pinned") from None
+    if not chain_pinned(chain or (), set(tls.pins)):
+        raise TransportError("not_pinned")
+
+
 class HttpsTransport:
     def __init__(self, timeout: float = 20.0):
         self.timeout = timeout
@@ -109,6 +134,8 @@ class HttpsTransport:
         if body is not None:
             headers["Content-Type"] = "application/json"
         try:
+            conn.connect()
+            check_pins(conn.sock, tls)
             conn.request(method, parts.path or "/", body=body, headers=headers)
             resp = conn.getresponse()
             return resp.status, resp.read(protocol.MAX_BODY_BYTES + 1)

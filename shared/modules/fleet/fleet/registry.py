@@ -2,7 +2,8 @@
 
 Nodes, the certificates issued to them, the instance ids seen per node (for
 "Two installations, one node id"), sites, join tokens (SHA-256 only, single
-use, expiring), failed-token attempts (lockout), the lead list's epoch, and
+use, expiring), failed-token attempts (lockout), a mirror of the lead list's
+epoch (its home is fleet.json now: fleet/roster.py), and
 (schema 2) each node's place in the store: its bucket, the InfluxDB id of
 its current write token (never the token: InfluxDB shows it only once, and
 it goes to the node), the history seed asked for, and the replication and
@@ -259,19 +260,24 @@ class Registry:
 
     # -- lead list epoch ----------------------------------------------------
 
-    def lead_epoch(self, urls: tuple[str, ...], mode: str) -> int:
-        """The epoch of (urls, mode): unchanged while they are, one higher
-        when they changed since the last call."""
+    def legacy_epoch(self) -> int:
+        """The epoch kept here until v2.58.0 (and mirrored since): 0 when
+        none. The fleet's epoch lives in fleet.json now (fleet/roster.py)."""
+        with self._db() as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key = 'epoch'").fetchone()
+        try:
+            return max(0, int(row["value"])) if row is not None else 0
+        except (TypeError, ValueError):
+            return 0
+
+    def mirror_epoch(self, epoch: int, urls: tuple[str, ...], mode: str) -> None:
+        """Keep the epoch here in its old form, so a lead downgraded to
+        v2.58.0 or older carries on from the same number for the same URLs
+        and mode (it bumps it only when they differ)."""
         current = json.dumps({"urls": list(urls), "mode": mode}, sort_keys=True)
         with self._db(write=True) as conn:
-            rows = dict(conn.execute(
-                "SELECT key, value FROM meta WHERE key IN ('epoch', 'endpoints')").fetchall())
-            epoch = int(rows.get("epoch", "0"))
-            if rows.get("endpoints") != current:
-                epoch += 1
-                conn.execute("INSERT OR REPLACE INTO meta VALUES ('epoch', ?)", (str(epoch),))
-                conn.execute("INSERT OR REPLACE INTO meta VALUES ('endpoints', ?)", (current,))
-        return epoch
+            conn.execute("INSERT OR REPLACE INTO meta VALUES ('epoch', ?)", (str(epoch),))
+            conn.execute("INSERT OR REPLACE INTO meta VALUES ('endpoints', ?)", (current,))
 
     # -- tokens -------------------------------------------------------------
 

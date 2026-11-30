@@ -5604,6 +5604,32 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     [ "$status" -eq 2 ]
 }
 
+@test "fleet status shows the lead's role and lead list" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    base='"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001"'
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"active\", \"epoch\": 4, \"nodes_ahead\": 0}}"
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"lead list:  epoch 4"* ]]
+    [[ "$output" != *"newer one"* ]]
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"active\", \"epoch\": 4, \"nodes_ahead\": 2}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"lead list:  epoch 4; 2 probe(s) hold a newer one (smoking-pi doctor --live)"* ]]
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"active\", \"epoch\": 4, \"superseded\": {\"epoch\": 5, \"lead_id\": \"9e8d7c6b-5a49-4382-a716-151413121110\"}}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"lead list:  REPLACED: a probe reported epoch 5 from lead 9e8d7c6b-5a49-4382-a716-151413121110, above this lead's 4; this lead serves no probe"* ]]
+    run bash -c "'$CLI' fleet status --json 2>/dev/null"
+    echo "$output" | python3 -c 'import json,sys; d=json.load(sys.stdin)["lead"]; assert d["superseded"]["epoch"] == 5 and d["epoch"] == 4, d'
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"standby\", \"epoch\": 4}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"lead list:  epoch 4; this lead is standby: it serves no probe"* ]]
+    # A lead of v2.58 or older reports neither: nothing is shown.
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}}}"
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"lead list:"* && "$output" != *"REPLACED"* && "$output" != *"serves no probe"* ]]
+}
+
 @test "fleet status shows what the lead serves" {
     printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_PORT=9443\n' > "$SMOKING_PI_ENV_FILE"
     run "$CLI" fleet status

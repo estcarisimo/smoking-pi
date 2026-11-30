@@ -446,7 +446,12 @@ class Agent:
         return order
 
     def _tls(self) -> Tls:
-        return Tls(root=self.paths.root_cert, chain=self.paths.chain, key=self.paths.key)
+        """The node's mTLS, pinned to the lead list's intermediates when it
+        has them (a list from a lead older than the roster has none)."""
+        endpoints = self.local.endpoints if self.local is not None else None
+        pins = tuple(endpoints.lead_intermediates) if endpoints is not None else ()
+        return Tls(root=self.paths.root_cert, chain=self.paths.chain, key=self.paths.key,
+                   pins=pins)
 
     def exchange(self, route: str, message: Any, response_cls: type) -> Outcome:
         """Send to each lead in order until one answers what the protocol
@@ -510,7 +515,8 @@ class Agent:
         message = protocol.HeartbeatRequest(
             protocol=protocol.PROTOCOL_MAX, protocol_min=protocol.PROTOCOL_MIN,
             node_id=self.cfg.node_id, instance_id=self.instance_id, sent_at=iso(now),
-            lead_epoch=local.endpoints.epoch, inventory=self.inventory(),
+            lead_epoch=local.endpoints.epoch, lead_id=local.endpoints.lead_id,
+            inventory=self.inventory(),
             directive_results=tuple(self.pending), **self.data_heartbeat())
         out = self.exchange("/fleet/heartbeat", message, protocol.HeartbeatResponse)
         if out.kind == "ok":

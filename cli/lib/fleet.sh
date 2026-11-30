@@ -171,6 +171,13 @@ if "lead" in role:
         "nodes": facts.get("nodes"),
         "root_key_online": facts.get("root_key_online"),
         "root_sha256": facts.get("root_sha256"),
+        # Its place in the fleet's lead roster and the lead list it
+        # publishes (fleet/roster.py; absent from a lead of v2.58 or older).
+        "role": facts.get("role"),
+        "epoch": facts.get("epoch"),
+        "superseded": facts.get("superseded") if isinstance(facts.get("superseded"), dict)
+        else None,
+        "nodes_ahead": facts.get("nodes_ahead"),
         # The store nodes replicate to (fleet/store.py facts; no secret).
         "store": facts.get("store") if isinstance(facts.get("store"), dict) else None,
         "port": int(e["FLEET_PORT"]) if e["FLEET_PORT"].isdigit() else e["FLEET_PORT"],
@@ -352,6 +359,18 @@ if lead is not None:
     else:
         text = f"not serving ({state}): " + "; ".join(lead["problems"] or ["see its log"])
     print(f"  lead:       {text}")
+    sup = lead["superseded"]
+    if state == "serving" and sup:
+        print(f"  lead list:  REPLACED: a probe reported epoch {sup.get('epoch')} from lead "
+              f"{sup.get('lead_id')}, above this lead's {lead['epoch']}; this lead serves no "
+              "probe (docs/fleet.md, \"The doctor's Fleet warnings\")")
+    elif state == "serving" and lead["role"] and lead["role"] != "active":
+        print(f"  lead list:  epoch {lead['epoch']}; this lead is {lead['role']}: it serves no "
+              "probe, and tells each where the lead is")
+    elif state == "serving" and lead["epoch"]:
+        ahead = lead["nodes_ahead"] or 0
+        print(f"  lead list:  epoch {lead['epoch']}"
+              + (f"; {ahead} probe(s) hold a newer one ({cli} doctor --live)" if ahead else ""))
     store = lead["store"]
     if state == "serving" and store:
         kept = (f"{store.get('retention_days')} days" if store.get("retention_days")

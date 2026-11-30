@@ -348,6 +348,7 @@ def test_run_all_returns_every_check(repo, host_resolv):
         "uplink-interface",
         "avahi-host-name",
         "disk-free",
+        "fleet-lead-role",
         "dashboard-queries-run",
     ]
     # Without a daemon the two Docker checks skip rather than report a broken
@@ -1325,3 +1326,54 @@ def test_a_service_is_looked_up_in_this_installation_s_project_only(monkeypatch)
     docker = _RecordingDocker(containers)
     assert docker.container_for_service("influxdb") == "other-influxdb-1"
     assert not any(live_checks.COMPOSE_PROJECT_LABEL in a for a in docker.calls[-1])
+
+
+# -- fleet-lead-role -----------------------------------------------------------------
+
+PS_LEAD = "ps --filter label=com.docker.compose.service=fleet-lead --format {{.Names}}"
+EXEC_LEAD = "exec pro-fleet-lead-1 cat /var/lib/fleet/status.json"
+
+
+def _lead(lead: dict | None, state: str = "serving", rc: int = 0) -> FakeDocker:
+    report = {"role": "lead", "state": state, "lead": lead}
+    return FakeDocker({PS_LEAD: (0, "pro-fleet-lead-1\n"),
+                       EXEC_LEAD: (rc, json.dumps(report) if rc == 0 else "")})
+
+
+def test_the_current_lead_is_ok():
+    res = live_checks.check_fleet_lead_role(_lead({"role": "active", "epoch": 4,
+                                                   "superseded": None, "nodes_ahead": 0}))
+    assert res.status == Status.OK and "epoch 4" in res.summary
+
+
+def test_a_superseded_lead_that_still_runs_fails():
+    res = live_checks.check_fleet_lead_role(_lead({
+        "role": "active", "epoch": 4, "nodes_ahead": 1,
+        "superseded": {"epoch": 5, "lead_id": "9e8d7c6b-5a49-4382-a716-151413121110",
+                       "at": "2027-01-15T08:00:00Z", "node_id": "n"}}))
+    assert res.status == Status.FAIL
+    assert "replaced" in res.findings[0].message and "epoch 5" in res.findings[0].message
+
+
+def test_a_lead_missing_from_its_roster_fails():
+    res = live_checks.check_fleet_lead_role(_lead({"role": "unlisted", "epoch": 2}))
+    assert res.status == Status.FAIL
+
+
+def test_probes_ahead_of_the_lead_warn():
+    res = live_checks.check_fleet_lead_role(_lead({"role": "active", "epoch": 2,
+                                                   "superseded": None, "nodes_ahead": 2}))
+    assert res.status == Status.WARN and "2 probe(s)" in res.findings[0].message
+
+
+def test_no_lead_a_lead_not_serving_or_an_older_lead_skips():
+    assert live_checks.check_fleet_lead_role(FakeDocker({PS_LEAD: (0, "")})).status == Status.SKIP
+    assert live_checks.check_fleet_lead_role(
+        FakeDocker({}, present=False)).status == Status.SKIP
+    assert live_checks.check_fleet_lead_role(_lead(None, state="no_fleet")).status == Status.SKIP
+    # A lead of v2.58 or older reports no role.
+    assert live_checks.check_fleet_lead_role(_lead({"nodes": {}})).status == Status.SKIP
+
+
+def test_an_unreadable_status_warns():
+    assert live_checks.check_fleet_lead_role(_lead(None, rc=1)).status == Status.WARN

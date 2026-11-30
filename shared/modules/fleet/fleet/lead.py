@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 
-from . import pki, protocol, runner, settings, statefile, status
+from . import pki, protocol, roster, runner, settings, statefile, status
 from . import store as store_mod
 from .directory import Directory
 from .layout import LeadPaths, lead_paths
@@ -94,11 +94,24 @@ def make_store(cfg: settings.Settings, ca: pki.CA, registry: Registry,
 
 
 def lead_facts(paths: LeadPaths, ca: pki.CA | None, registry: Registry | None,
-               store: store_mod.Store | None = None) -> dict:
+               store: store_mod.Store | None = None,
+               lead_state: roster.LeadState | None = None) -> dict:
     """The non-secret facts `fleet status` shows about this lead."""
     out: dict = {}
     if store is not None:
         out["store"] = store.facts()
+    if lead_state is not None:
+        out.update(lead_state.facts())
+        if registry is not None:
+            try:
+                # Probes that hold a newer lead list than this lead's: the
+                # doctor warns (docs/fleet.md, "The doctor's Fleet warnings").
+                out["nodes_ahead"] = sum(
+                    1 for n in registry.nodes()
+                    if n.get("state") == "active"
+                    and (n.get("lead_epoch") or 0) > lead_state.endpoints.epoch)
+            except Exception:  # a locked registry must not stop the status
+                out["nodes_ahead"] = None
     if ca is not None:
         out.update(root_sha256=ca.root_sha256, root_key_online=paths.root_key.exists(),
                    intermediate_not_after=pki.rfc3339(pki.not_after(ca.intermediate)))
@@ -132,6 +145,11 @@ def describe(cfg: settings.Settings, paths=None) -> tuple[dict, str]:
                 "served: 'smoking-pi fleet init' creates one. Idle.")
     else:
         ca, registry, problem = open_state(paths)
+        if problem is None:
+            try:
+                roster.check(fleet)
+            except roster.RosterError:
+                problem = roster.ROSTER_PROBLEM
         if problem is not None:
             state = "ca_broken"
             problems.append("lead state: " + problem)
@@ -160,7 +178,8 @@ def describe(cfg: settings.Settings, paths=None) -> tuple[dict, str]:
 def housekeeping(report: dict, paths: LeadPaths, ca: pki.CA, lead_id: str,
                  hosts: list[str], registry: Registry, stop: threading.Event,
                  tick: float = status.TICK_SECONDS,
-                 store: store_mod.Store | None = None) -> None:
+                 store: store_mod.Store | None = None,
+                 lead_state: roster.LeadState | None = None) -> None:
     """Runs in the serving worker: the status file every tick (the
     healthcheck reads it), the server certificate every hour, and the
     store's chores (asking InfluxDB again when it was away, deleting the
@@ -190,7 +209,8 @@ def housekeeping(report: dict, paths: LeadPaths, ca: pki.CA, lead_id: str,
                     log.info("re-issued this lead's server certificate")
             status.write(dict(report, at=time.time(),
                               lead=dict(report.get("lead") or {},
-                                        **lead_facts(paths, ca, registry, store))),
+                                        **lead_facts(paths, ca, registry, store,
+                                                     lead_state))),
                          paths.root)
         except Exception as err:  # keep serving; the healthcheck will tell
             log.warning("housekeeping failed (%s)", type(err).__name__)
@@ -231,11 +251,19 @@ def build(cfg: settings.Settings, paths: LeadPaths):
     hosts = pki.url_hosts(cfg.lead_urls)
     if pki.ensure_server_cert(paths, ca, fleet.lead_id, hosts):
         log.info("issued this lead's server certificate for %s", ", ".join(hosts))
+    lead_state = roster.ensure(paths, fleet_file, registry, fleet.lead_id,
+                               tuple(cfg.lead_urls), cfg.lead_mode,
+                               pki.fingerprint(ca.intermediate))
+    if not lead_state.serving:
+        log.warning("this lead does not serve probes (%s): it answers where the lead is, "
+                    "and nothing else", "superseded" if lead_state.superseded
+                    else f"its role in the roster is {lead_state.role}")
     store = make_store(cfg, ca, registry)
     for problem in store.cfg.problems:
         log.warning("store setting ignored: %s", problem)
     log.info("store: %s (%s)", store.state, store.detail)
-    service = LeadService(fleet, ca, registry, cfg.lead_urls, cfg.lead_mode, store=store)
+    service = LeadService(fleet, ca, registry, lead_state, cfg.lead_urls, paths=paths,
+                          store=store)
     return service, ca, registry, fleet, hosts
 
 
@@ -265,7 +293,7 @@ def main() -> int:
         threading.Thread(target=housekeeping, name="fleet-housekeeping", daemon=True,
                          args=(report, paths, ca, fleet.lead_id, hosts, registry,
                                threading.Event()),
-                         kwargs={"store": store}).start()
+                         kwargs={"store": store, "lead_state": service.lead}).start()
         threading.Thread(target=directory_loop, name="fleet-directory", daemon=True,
                          args=(directory, store, threading.Event())).start()
 

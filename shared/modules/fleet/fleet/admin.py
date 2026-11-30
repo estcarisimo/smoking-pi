@@ -27,7 +27,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import pki, protocol, settings
+from . import pki, protocol, roster, settings
 from . import store as store_mod
 from .directory import DATA_TEXT as _DATA_TEXT
 from .influx import InfluxError
@@ -136,12 +136,15 @@ def init(paths: LeadPaths, cfg: settings.Settings, name: str) -> dict:
         staged = LeadPaths(scratch)
         fleet_id, lead_id = str(uuid.uuid4()), str(uuid.uuid4())
         ca = pki.create(staged, fleet_id, lead_id)
-        Registry(staged.registry).create()
-        Registry(staged.registry).lead_epoch(cfg.lead_urls, cfg.lead_mode)
+        registry = Registry(staged.registry)
+        registry.create()
         pki.ensure_server_cert(staged, ca, lead_id, pki.url_hosts(cfg.lead_urls))
         fleet = {"fleet_id": fleet_id, "lead_id": lead_id, "name": name,
                  "created_at": protocol.now_rfc3339()}
-        pki.write_public(staged.fleet, (json.dumps(fleet, indent=1) + "\n").encode())
+        # fleet.json with its roster (this lead, active) and the first lead
+        # list (epoch 1): fleet/roster.py.
+        roster.ensure(staged, fleet, registry, lead_id, tuple(cfg.lead_urls), cfg.lead_mode,
+                      pki.fingerprint(ca.intermediate))
         os.rename(staged.fleet.parent, target)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -226,6 +229,7 @@ def node_view(node: dict, now: float, row: dict | None = None,
         "is_lead": False,
         "enrolled_at": _rfc(node["enrolled_at"]), "last_seen": _rfc(node.get("last_seen")),
         "version": node.get("version"), "edition": node.get("edition"),
+        "lead_epoch": node.get("lead_epoch"),
         "cert_not_after": _rfc(node.get("cert_not_after")),
         "instance_id": node["instance_id"], "last_heartbeat": last,
         "data": {
@@ -259,7 +263,8 @@ def lead_view(view: dict | None, cfg: settings.Settings, store: store_mod.Store)
             "node_id": cfg.node_id, "node_name": cfg.node_name, "name_set_by": "node",
             "site_id": None, "site_name": cfg.site_name, "site_set_by": "node",
             "state": None, "state_reason": None, "stale": False, "enrolled_at": None,
-            "last_seen": None, "version": None, "edition": "pro", "cert_not_after": None,
+            "last_seen": None, "version": None, "edition": "pro", "lead_epoch": None,
+            "cert_not_after": None,
             "instance_id": None, "last_heartbeat": None, "replication": None, "seed": None,
             "seed_requested": None}
     local = store.cfg.backend == "influxdb"
