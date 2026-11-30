@@ -251,7 +251,7 @@ cmd_install() {
     fleet_urls=""
     for fleet_u in "${fleet_given[@]}"; do
         fleet_v="$(fleet_url_from "$fleet_u")"
-        fleet_valid url "$fleet_v" || { echo "--fleet-url $fleet_u: not an address other probes can use (https://HOST:PORT, a name or an IP address)." >&2; exit 2; }
+        { [ -n "$fleet_v" ] && fleet_valid url "$fleet_v"; } || { echo "--fleet-url $(fleet_url_shown "$fleet_u"): not an address other probes can use (https://HOST:PORT, a name or an IP address, without a path or credentials)." >&2; exit 2; }
         if fleet_why="$(fleet_lead_url_problem "$fleet_v")"; then
             echo "--fleet-url $fleet_u: $fleet_why" >&2; exit 2
         fi

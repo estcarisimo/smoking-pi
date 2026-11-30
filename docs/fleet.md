@@ -580,7 +580,7 @@ sudo smoking-pi fleet nodes
 ```
 
 ```text
-NODE      NAME                 SITE    STATE            LAST SEEN  VERSION  DATA          CERTIFICATE UNTIL
+NODE      NAME      SITE    STATE            LAST SEEN  VERSION  DATA          CERTIFICATE UNTIL
 0b1e2f3a  Lead Pi   Home    this lead        never      ?        local bucket  -
 6f1c2a3b  Cabin     Lake    active           40 s ago   2.56.0   replicating   2027-02-27
 7a2b3c4d  Office *  Work *  active (silent)  2 h ago    2.56.0   replicating   2027-02-20
@@ -772,8 +772,10 @@ On the lead, `disable fleet-lead`:
 - stops the `fleet-lead` service: probes cannot reach it and keep their
   measurements queued, and measuring, on their own;
 - recreates Grafana without the Fleet views: the Fleet dashboards go, and
-  so does the **Fleet** folder when nothing else is in it. A folder that
-  holds a dashboard of yours is kept, and the command says so;
+  so does the folder titled **Fleet** when nothing else is in it (no
+  dashboard, subfolder, alert rule or library panel). A folder that holds
+  anything of yours is kept, and the command says so; when Grafana cannot
+  be asked, the command says to delete the empty folder in Grafana;
 - **keeps** the fleet: its certificate authority, its registry of probes
   (the `fleet-lead-state` volume) and every probe's data in InfluxDB;
 - **keeps** `FLEET_LEAD_URLS`, so that `smoking-pi enable fleet-lead`

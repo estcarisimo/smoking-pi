@@ -379,8 +379,9 @@ a probe replicates every write to a lead.
     while the install's `--fleet-url` and the prompt take a bare address.
     `--url` now takes the same forms (a name, an IPv4 or IPv6 address,
     `host:port`, as `https://` on `FLEET_LEAD_PORT`; a URL as it is), and
-    refuses one the probes cannot use before anything runs; the lead names
-    the setting once.
+    refuses one the probes cannot use (a bare token with a path or
+    credentials included, never echoed back) before anything runs; the
+    lead names the setting once.
   - `fleet label` on the lead's own row answered "No node matches". Until
     its own agent joins, that row is in no registry and its names are the
     lead's `FLEET_NODE_NAME`/`FLEET_SITE_NAME`, by design; `fleet label`
@@ -388,29 +389,33 @@ a probe replicates every write to a lead.
     `fleet nodes` writes that row's STATE as the Fleet views do, `this
     lead` (or `active (this lead)`), not `not joined`.
   - A successful join (`fleet join`, and the install's) ended with "The
-    agent idles until this node joins a fleet". `enable fleet` says that
-    only on a node that has not joined; on one that has, that it reports
-    to its fleet.
+    agent idles until this node joins a fleet". Not after a join any more;
+    `enable fleet` says it conditionally ("if this node has not joined"),
+    since whether it has is not known there.
   - `fleet status` on a lead suggested joining a fleet and `enable fleet`.
     A lead does not join (its own data is local either way): the join hint
     shows only on a Pi that is neither lead nor enrolled, the role line
     says what the lead mode means, and "enrolled" reads "not needed".
   - After `disable fleet-lead` an empty Grafana folder "Fleet" stayed, and
     `fleet status` showed the kept `FLEET_LEAD_URLS` as "leads". The same
-    step now removes the folder when nothing but Fleet's own dashboards was
-    in it (one with a dashboard of yours stays, and it says so); the
+    step now removes the folder titled Fleet when nothing but Fleet's own
+    dashboards was in it (no other dashboard, subfolder, alert rule or
+    library panel: any keeps it, and it says so; a Grafana that refuses the
+    login or does not answer is said, with what to do by hand); the
     setting and the fleet's volume are kept on purpose so `enable
     fleet-lead` resumes, the command says so, and `fleet status` shows the
     setting as "none in use". docs/fleet.md, "What remains after disable".
   - A failed or refused join left an empty `fleet-agent-state` volume,
     although it said "nothing was changed" (and the install, "nothing of
-    the fleet is … kept"). It is removed when the attempt created it and
-    it holds no enrollment.
+    the fleet is … kept"). It is removed when the attempt created it and a
+    check that ran says it holds no enrollment; a check that could not run
+    keeps it and says so.
   - `smoking-pi purge` reported the OpenClaw heartbeat automation "could
     not be removed" while the gateway had removed it (the next `openclaw
     automations` created it anew): the command trusted `rm`'s exit status.
-    It now checks the gateway's list, removes every job of the name (a
-    duplicate too), and shows OpenClaw's own words when one really stays.
+    It now checks the gateway's list (once, after every `rm`), removes every
+    job of the name (a duplicate too), and shows OpenClaw's own words when
+    one really stays.
     `restore` names `smoking-pi openclaw automations` when the agent push
     was set up: the automations are not in a backup, and without them the
     weekly was sent by nobody. (`openclaw automations` already updated a

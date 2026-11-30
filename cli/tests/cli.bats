@@ -96,7 +96,10 @@ case "$*" in
         if [ -n "${STUB_FLEET_VOLUME:-}" ] || [ -f "$DOCKER_LOG.fleet-stdin" ]; then
             echo pro_fleet-agent-state
         fi ;;
-    *"fleet-agent python -c"*) [ -n "${STUB_FLEET_ENROLLED:-}" ] && echo enrolled || echo no ;;
+    # (STUB_FLEET_ENROLLED_FAIL: that container does not run.)
+    *"fleet-agent python -c"*)
+        [ -z "${STUB_FLEET_ENROLLED_FAIL:-}" ] || exit 1
+        [ -n "${STUB_FLEET_ENROLLED:-}" ] && echo enrolled || echo no ;;
     # The fleet lead: its status (STUB_FLEET_LEAD; unset = not running),
     # whether it runs (STUB_FLEET_LEAD_ID; unset = no), and its admin
     # command: stdout STUB_FLEET_ADMIN_OUT, stderr STUB_FLEET_ADMIN_ERR,
@@ -6028,11 +6031,25 @@ os.execvp("bash", ["bash", "-c", sys.argv[1]])' "$1"
     # Not an address the probes can use: refused before any container runs
     # (no image pulled, no node id created).
     printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"; : > "$DOCKER_LOG"
-    for bad in 'fe80::1' 'http://lead.example' 'lead.example/x?y=1'; do
+    for bad in 'fe80::1' 'http://lead.example' 'lead.example/x?y=1' 'lead.example/x'; do
         run "$CLI" fleet init --url "$bad"
         [ "$status" -eq 2 ]
         [[ "$output" == *"--url $bad: not an address other probes can use"* ]]
     done
+    # Credentials are refused and never shown back.
+    run "$CLI" fleet init --url 'ana:s3cret@lead.example'
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"--url <credentials removed>@lead.example: not an address"* ]]
+    [[ "$output" != *s3cret* ]]
+    run "$CLI" fleet init --url 'https://ana:s3cret@lead.example:8443'
+    [ "$status" -eq 2 ]
+    [[ "$output" != *s3cret* ]]
+    # From the env file: named as such, not as --url.
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_LEAD_URLS=http://lead.example\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet init --yes
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"FLEET_LEAD_URLS (the env file): http://lead.example: not an address"* ]]
+    printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
     if grep -q 'fleet.admin' "$DOCKER_LOG"; then false; fi
     if grep -q '^FLEET_' "$SMOKING_PI_ENV_FILE"; then false; fi
 }
@@ -6045,16 +6062,17 @@ os.execvp("bash", ["bash", "-c", sys.argv[1]])' "$1"
     [[ "$output" == *"Joined fleet"* ]]
     [[ "$output" != *"idles until"* ]]
     [[ "$output" != *"fleet join'"* ]]
-    # enable fleet on a node that joined before (disabled meanwhile).
-    run "$CLI" disable fleet
-    run "$CLI" enable fleet
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"The agent reports to the fleet this node joined"* ]]
-    [[ "$output" != *"idles until"* ]]
-    # Never joined: the hint, as before.
-    printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
-    run "$CLI" enable fleet
-    [[ "$output" == *"The agent idles until this node joins a fleet"* ]]
+    # enable fleet otherwise: whether the node joined is not known there
+    # (FLEET_LEAD_URLS is also a former lead's, kept on purpose), so the
+    # hint is conditional, never "it reports to its fleet".
+    for env in 'COMPOSE_PROFILES=influxdb\n' \
+               'COMPOSE_PROFILES=influxdb\nFLEET_LEAD_URLS=https://192.0.2.10:8443\n'; do
+        printf "$env" > "$SMOKING_PI_ENV_FILE"
+        run "$CLI" enable fleet
+        [ "$status" -eq 0 ]
+        [[ "$output" == *"If this node has not joined a fleet, the agent idles until it does: 'smoking-pi fleet join'"* ]]
+        [[ "$output" != *"reports to"* ]]
+    done
     # The install's join is the same fleet join.
     rm -f "$SMOKING_PI_ENV_FILE"; rm -f "$DOCKER_LOG.fleet-stdin"
     fleet_lib
@@ -6095,7 +6113,9 @@ echo "GRAFANA $req ${url#http://127.0.0.1:3000}" >> "$DOCKER_LOG"
 case "$req ${url#http://127.0.0.1:3000}" in
     "GET /api/folders") printf '[{"uid":"net","title":"Network"},{"uid":"flt","title":"Fleet"}]\n200' ;;
     "GET /api/search?folderUIDs=flt") cat "$BATS_TEST_TMPDIR/fleet-folder" 2>/dev/null || printf '[]'; printf '\n200' ;;
-    "DELETE /api/folders/flt") printf '{}\n200' ;;
+    "DELETE /api/folders/flt?forceDeleteRules=false") printf '{}\n200' ;;
+    "GET /api/v1/provisioning/alert-rules") cat "$BATS_TEST_TMPDIR/alert-rules" 2>/dev/null || printf '[]'; printf '\n200' ;;
+    "GET /api/library-elements?folderFilterUIDs=flt&perPage=1") printf '{"result":{"totalCount":%s}}\n200' "${STUB_LIBRARY:-0}" ;;
     *) printf '\n404' ;;
 esac
 STUB
@@ -6111,7 +6131,7 @@ STUB
     sed -i 's|^echo "sleep \$\*" >> .*|&\nrm -f "$BATS_TEST_TMPDIR/fleet-folder"|' "$BATS_TEST_TMPDIR/bin/sleep"
     run "$CLI" disable fleet-lead
     [ "$status" -eq 0 ]
-    grep -q '^GRAFANA DELETE /api/folders/flt' "$DOCKER_LOG"
+    grep -q '^GRAFANA DELETE /api/folders/flt?forceDeleteRules=false' "$DOCKER_LOG"
     [[ "$output" == *"Removed the empty Grafana folder Fleet."* ]]
     [[ "$output" == *"FLEET_LEAD_URLS stays set: 'smoking-pi enable fleet-lead' serves it again"* ]]
     grep -qx 'FLEET_LEAD_URLS=https://192.0.2.10:8443' "$SMOKING_PI_ENV_FILE"
@@ -6122,6 +6142,17 @@ STUB
     run "$CLI" disable fleet-lead
     [ "$status" -eq 0 ]
     [[ "$output" == *"holds dashboards of yours: it stays"* ]]
+    if grep -q '^GRAFANA DELETE' "$DOCKER_LOG"; then false; fi
+    # An alert rule or a library panel in it: kept, and said.
+    rm -f "$BATS_TEST_TMPDIR/fleet-folder"
+    cp "$BATS_TEST_TMPDIR/env.lead" "$SMOKING_PI_ENV_FILE"; : > "$DOCKER_LOG"
+    printf '[{"uid":"r1","folderUID":"flt"}]' > "$BATS_TEST_TMPDIR/alert-rules"
+    run "$CLI" disable fleet-lead
+    [[ "$output" == *"holds alert rules"*"it stays"* ]]
+    rm -f "$BATS_TEST_TMPDIR/alert-rules"
+    cp "$BATS_TEST_TMPDIR/env.lead" "$SMOKING_PI_ENV_FILE"
+    STUB_LIBRARY=2 run "$CLI" disable fleet-lead
+    [[ "$output" == *"holds library panels"*"it stays"* ]]
     if grep -q '^GRAFANA DELETE' "$DOCKER_LOG"; then false; fi
     # A ClickHouse lead never had the folder: Grafana is not asked.
     printf 'COMPOSE_PROFILES=clickhouse,fleet-lead\nGF_SECURITY_ADMIN_PASSWORD=pw\n' > "$SMOKING_PI_ENV_FILE"; : > "$DOCKER_LOG"
@@ -6145,6 +6176,33 @@ STUB
     STUB_FLEET_ENROLLED=1 run bash -c "printf 'spfleet1_abc\n' | '$CLI' fleet join"
     [ "$status" -eq 1 ]
     if grep -q 'volume rm' "$DOCKER_LOG"; then false; fi
+    # Created by the attempt, but the check could not run: unknown is
+    # kept (it may hold an enrolled node's key), and said.
+    rm -f "$DOCKER_LOG.fleet-stdin"; : > "$DOCKER_LOG"
+    STUB_FLEET_ENROLLED_FAIL=1 run bash -c "printf 'spfleet1_abc\n' | '$CLI' fleet join"
+    [ "$status" -eq 1 ]
+    if grep -q 'volume rm' "$DOCKER_LOG"; then false; fi
+    [[ "$output" == *"pro_fleet-agent-state is kept: whether it holds an enrollment could not be checked"* ]]
+}
+
+@test "disable fleet-lead never ends silently: a refused login or a Grafana that does not answer says what to do" {
+    printf '#!/bin/sh\ncat >/dev/null\necho "GRAFANA call" >> "$DOCKER_LOG"\nprintf "\\n401"\n' > "$BATS_TEST_TMPDIR/bin/curl"
+    chmod +x "$BATS_TEST_TMPDIR/bin/curl"
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nGF_SECURITY_ADMIN_PASSWORD=pw\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" disable fleet-lead
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Could not check Grafana's Fleet folder (Grafana refused the admin login, HTTP 401)"*"delete it in Grafana"* ]]
+    # At once: no waiting on a refusal.
+    if grep -q '^sleep' "$DOCKER_LOG"; then false; fi
+    # Nothing listening: six tries, then said.
+    printf '#!/bin/sh\ncat >/dev/null\nprintf "\\n000"\n' > "$BATS_TEST_TMPDIR/bin/curl"
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nGF_SECURITY_ADMIN_PASSWORD=pw\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" disable fleet-lead
+    [[ "$output" == *"Could not check Grafana's Fleet folder (Grafana did not answer)"* ]]
+    # No admin password in the env file: said too.
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" disable fleet-lead
+    [[ "$output" == *"Could not check Grafana's Fleet folder"* ]]
 }
 
 @test "install --fleet-join that fails keeps nothing of the fleet: the agent volume goes too" {

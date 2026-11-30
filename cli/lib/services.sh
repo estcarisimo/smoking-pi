@@ -130,15 +130,11 @@ cmd_services() {
             alerts) [ -n "$(env_get NOTIFY_MODE)" ] || echo "Alerts are on but go nowhere yet: $(cli_name) alerts --telegram (or --openclaw, --webhook)." ;;
             mcp) echo "Next: $(cli_name) connect (an assistant) or $(cli_name) openclaw (OpenClaw on this machine)." ;;
             pathmeter) echo "The first paths arrive about two minutes after start; what they cost shows in '$(cli_name) budget' after the first cycle." ;;
-            # Not after a join (fleet join turns it on), and not on a node
-            # that is enrolled already: its lead list is set, and the agent
-            # reports to it (a lead's own list is the lead's, not a join).
-            fleet) if [ -n "${FLEET_JUST_JOINED:-}" ]; then :
-                   elif [ -n "$(env_get FLEET_LEAD_URLS)" ] && ! profile_on fleet-lead; then
-                       echo "The agent reports to the fleet this node joined (FLEET_LEAD_URLS); '$(cli_name) fleet status' shows it."
-                   else
-                       echo "The agent idles until this node joins a fleet: '$(cli_name) fleet join'. '$(cli_name) fleet status' shows it."
-                   fi ;;
+            # Not after a join (fleet join turns it on). Otherwise whether
+            # this node is enrolled is not known here (FLEET_LEAD_URLS is
+            # also a former lead's, kept on purpose): said conditionally.
+            fleet) [ -n "${FLEET_JUST_JOINED:-}" ] \
+                       || echo "If this node has not joined a fleet, the agent idles until it does: '$(cli_name) fleet join'. '$(cli_name) fleet status' shows which." ;;
             fleet-lead) echo "The lead serves nodes once a fleet exists ('$(cli_name) fleet init' creates one); '$(cli_name) fleet status' shows it."
                         profile_on clickhouse || echo "Grafana was restarted once to add the Fleet folder (Fleet – Nodes, Fleet – Compare): docs/fleet.md, \"Seeing the fleet\"." ;;
         esac
