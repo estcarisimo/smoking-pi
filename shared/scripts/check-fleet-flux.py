@@ -18,10 +18,13 @@ Two modes:
         On a THROWAWAY InfluxDB 2.9 (never a real lead: it refuses when a
         ``fleet`` bucket exists): creates the ``fleet`` bucket, two node
         buckets and the lead's ``smokeping`` bucket when absent, writes a
-        small fixture with the awkward cases (a lone lead with no queue,
-        seed or last-heartbeat fields; a node with no data yet; a node
-        whose points have no ``step``; names in Spanish and Japanese), runs
-        everything, and deletes the buckets it created.
+        small fixture with the awkward cases (a lead with no queue, seed or
+        last-heartbeat fields; a node with no data yet; a node whose points
+        have no ``step``; names in Spanish and Japanese), runs everything,
+        and deletes the buckets it created. Then the same again on a second
+        fixture: a lead that no node has joined yet (the lead's own directory
+        row, nothing else: no summary, no target, no queue anywhere), what
+        ``smoking-pi fleet init`` leaves until the first probe joins.
 
     INFLUX_TOKEN=... python3 shared/scripts/check-fleet-flux.py
         Read-only, on a lead as it is: runs everything, writes nothing.
@@ -105,15 +108,22 @@ class Client:
 # ---------------------------------------------------------------------------
 
 
-def fixture_lines(now: int) -> dict[str, list[str]]:
-    """bucket -> line protocol. NODE_B has a bucket and no measurement."""
+#: The fixtures --fixture runs, one after the other: a fleet with nodes, and a
+#: lead no node has joined yet.
+SCENARIOS = ("fleet", "lone-lead")
+
+
+def fixture_lines(now: int, scenario: str = "fleet") -> dict[str, list[str]]:
+    """bucket -> line protocol. "fleet": NODE_B has a bucket and no
+    measurement. "lone-lead": the lead's own directory row and nothing else
+    in the fleet bucket, as on a lead before its first probe joins."""
     P = directory.Point
     lead_id, a_id, b_id = ("0b1e2f3a-5c6d-4e7f-8a9b-0c1d2e3f4a5b",
                            NODE_A[5:], NODE_B[5:])
     fleet: list[str] = []
     for k in range(0, 6):
         at = now - k * 60
-        # A lone lead: no queue, seed or last_seen fields at all.
+        # The lead: no queue, seed or last_seen fields at all.
         fleet.append(P("fleet_node").tag("node_id", lead_id).field("name", "Lead Pi")
                      .field("site", "Home").field("label", "Lead Pi · Home")
                      .field("entry", f"{LOCAL}|Lead Pi · Home").field("bucket", LOCAL)
@@ -121,6 +131,10 @@ def fixture_lines(now: int) -> dict[str, list[str]]:
                      .field("is_lead", True)
                      .field("data_state", "local").field("data_text", "local bucket")
                      .field("newest_point", now - 120).line(at))
+    if scenario == "lone-lead":
+        return {"fleet": [line for line in fleet if line], LOCAL: _node_points(P, now, True)}
+    for k in range(0, 6):
+        at = now - k * 60
         fleet.append(P("fleet_node").tag("node_id", a_id).field("name", "Cabaña Ñandú")
                      .field("site", "Río").field("label", "Cabaña Ñandú · Río")
                      .field("entry", f"{NODE_A}|Cabaña Ñandú · Río").field("bucket", NODE_A)
@@ -152,24 +166,25 @@ def fixture_lines(now: int) -> dict[str, list[str]]:
                          .tag("target", target).tag("category", "topsites")
                          .field("measured", True).field("step", step).line(now - 600))
 
-    def node_points(with_step: bool) -> list[str]:
-        out = []
-        for k in range(0, 24):
-            at = now - k * 300
-            for measurement, target, value in (("latency", "Google", 0.009),
-                                               ("latency", "Quad9", 0.012),
-                                               ("http_latency", "Google_h2", 0.08),
-                                               ("dns_latency", "Quad9", 0.02)):
-                pt = (P(measurement).tag("target", target).tag("category", "topsites")
-                      .tag("probe_type", "fping").field("median", value)
-                      .field("loss", 0.0).field("pings", 10))
-                if with_step:
-                    pt.field("step", 300)
-                out.append(pt.line(at))
-        return out
+    return {"fleet": [line for line in fleet if line], LOCAL: _node_points(P, now, True),
+            NODE_A: _node_points(P, now, False), NODE_B: []}
 
-    return {"fleet": [line for line in fleet if line], LOCAL: node_points(True),
-            NODE_A: node_points(False), NODE_B: []}
+
+def _node_points(P, now: int, with_step: bool) -> list[str]:
+    out = []
+    for k in range(0, 24):
+        at = now - k * 300
+        for measurement, target, value in (("latency", "Google", 0.009),
+                                           ("latency", "Quad9", 0.012),
+                                           ("http_latency", "Google_h2", 0.08),
+                                           ("dns_latency", "Quad9", 0.02)):
+            pt = (P(measurement).tag("target", target).tag("category", "topsites")
+                  .tag("probe_type", "fping").field("median", value)
+                  .field("loss", 0.0).field("pings", 10))
+            if with_step:
+                pt.field("step", 300)
+            out.append(pt.line(at))
+    return out
 
 
 def _org_id(client: Client) -> str:
@@ -189,7 +204,7 @@ def _bucket_id(client: Client, org_id: str, name: str) -> str | None:
     return None
 
 
-def load_fixture(client: Client) -> list[str]:
+def load_fixture(client: Client, scenario: str = "fleet") -> list[str]:
     """Create and fill the buckets; the ids of those created (to delete)."""
     org_id = _org_id(client)
     if _bucket_id(client, org_id, "fleet"):
@@ -197,7 +212,7 @@ def load_fixture(client: Client) -> list[str]:
                          "for a throwaway InfluxDB; run without it to check read-only.")
     created = []
     now = int(time.time())
-    for bucket, lines in fixture_lines(now).items():
+    for bucket, lines in fixture_lines(now, scenario).items():
         bid = _bucket_id(client, org_id, bucket)
         if bid is None:
             status, text = client.request("POST", "/api/v2/buckets", json.dumps(
@@ -287,9 +302,12 @@ class Report:
         self.ran = 0
         self.failed: list[str] = []
         self.lines: list[str] = []
+        #: Which fixture the queries ran on ("" read-only on a lead).
+        self.prefix = ""
 
     def record(self, where: str, error: str | None, rows: int) -> None:
         self.ran += 1
+        where = f"[{self.prefix}] {where}" if self.prefix else where
         if error:
             self.failed.append(f"FAIL {where}: {error}")
         self.lines.append(f"{'FAIL' if error else 'ok  '} {where}"
@@ -331,8 +349,8 @@ def run_dashboard(client: Client, report: Report, dash: dict, selection: str) ->
         report.record(f"{title} [{selection}] {where}", error, len(rows))
 
 
-def check(client: Client, buckets: list[str]) -> Report:
-    report = Report()
+def check(client: Client, buckets: list[str], report: Report | None = None) -> Report:
+    report = report if report is not None else Report()
     run_lead_queries(client, report, buckets)
     for path in sorted(FLEET_DASHBOARDS.glob("*.json")):
         dash = json.loads(path.read_text())
@@ -359,8 +377,14 @@ def main(argv: list[str] | None = None, client: Client | None = None) -> int:
     created: list[str] = []
     try:
         if args.fixture:
-            created = load_fixture(client)
-            buckets = [LOCAL, NODE_A, NODE_B]
+            report = Report()
+            for scenario in SCENARIOS:
+                created = load_fixture(client, scenario)
+                report.prefix = scenario
+                check(client, [LOCAL, NODE_A, NODE_B] if scenario == "fleet" else [LOCAL],
+                      report)
+                drop_buckets(client, created)
+                created = []
         else:
             error, rows = client.query(
                 'from(bucket: "fleet") |> range(start: -10m) |> filter(fn: (r) => '
@@ -370,7 +394,7 @@ def main(argv: list[str] | None = None, client: Client | None = None) -> int:
                 print(f"cannot read the fleet bucket: {error}", file=sys.stderr)
                 return 2
             buckets = sorted({r["_value"] for r in rows if r.get("_value")})
-        report = check(client, buckets)
+            report = check(client, buckets)
     except urllib.error.URLError as err:
         print(f"InfluxDB did not answer at {args.url} ({type(err).__name__})", file=sys.stderr)
         return 2

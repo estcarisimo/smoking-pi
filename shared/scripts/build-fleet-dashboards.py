@@ -198,6 +198,20 @@ _DIR_FIELDS = ("name", "site", "state", "state_text", "is_lead", "last_seen", "v
                "queue_bytes", "queue_max_bytes", "queue_full", "seed_state",
                "seed_progress", "newest_point", "bucket")
 
+#: Each directory field's Flux literal, of the type fleet/directory.py writes
+#: it with (a different type is a schema collision in group()). The pad row
+#: below carries every one, so every column exists even when no row has it:
+#: a lone lead writes no last_seen, queue or seed field, and join.left()
+#: refuses an ``l.<field>`` that no row has ("table is missing label").
+_DIR_PAD = {"name": '""', "site": '""', "state": '""', "state_text": '""',
+            "is_lead": "false", "last_seen": "0", "version": '""', "data_text": '""',
+            "queue_bytes": "0", "queue_max_bytes": "0", "queue_full": "false",
+            "seed_state": '""', "seed_progress": "0.0", "newest_point": "0", "bucket": '""'}
+assert tuple(_DIR_PAD) == _DIR_FIELDS
+
+#: The node id of the pad rows: no node has it (directory.py tags none empty).
+PAD_ID = ""
+
 NODES_TABLE = (
     'import "array"\n'
     'import "join"\n'
@@ -210,6 +224,10 @@ NODES_TABLE = (
     '  |> last()\n'
     '  |> pivot(rowKey: ["node_id"], columnKey: ["_field"], valueColumn: "_value")\n'
     '  |> group()\n'
+    '// A row no node matches, with every field: the columns exist when no node has\n'
+    '// written them yet (a lone lead), and the join never has an empty left side.\n'
+    'dirAll = union(tables: [dir, array.from(rows: [{node_id: "' + PAD_ID + '", '
+    + ", ".join(f"{k}: {v}" for k, v in _DIR_PAD.items()) + '}])]) |> group()\n'
     f'q = from(bucket: "{DIRECTORY}") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n'
     '  |> filter(fn: (r) => r._measurement == "fleet_quality" and (r._field == "latency" or r._field == "loss"))\n'
     'lat = q |> filter(fn: (r) => r._field == "latency") |> group(columns: ["node_id"]) |> median()\n'
@@ -220,8 +238,8 @@ NODES_TABLE = (
     '// A row no node matches, so the join has a right side before the first summary.\n'
     'qual = union(tables: [both, array.from(rows: [{node_id: "", latency: 0.0, loss: 0.0}])]) |> group()\n'
     'nowS = int(v: now()) / 1000000000\n'
-    'join.left(left: dir, right: qual, on: (l, r) => l.node_id == r.node_id,\n'
-    '  as: (l, r) => ({Name: l.name, Site: l.site,\n'
+    'join.left(left: dirAll, right: qual, on: (l, r) => l.node_id == r.node_id,\n'
+    '  as: (l, r) => ({NodeId: l.node_id, Name: l.name, Site: l.site,\n'
     '    State: if exists l.state_text then l.state_text else l.state,\n'
     '    LastSeen: if exists l.last_seen then nowS - l.last_seen else -1,\n'
     '    Version: if exists l.version then l.version else "",\n'
@@ -230,6 +248,8 @@ NODES_TABLE = (
     '    Newest: if exists l.newest_point then nowS - l.newest_point else -1,\n'
     '    Latency: r.latency, Loss: r.loss,\n'
     '    Views: if l.bucket != "" then "Open" else "", Bucket: l.bucket}))\n'
+    '  |> filter(fn: (r) => r.NodeId != "' + PAD_ID + '")\n'
+    '  |> drop(columns: ["NodeId"])\n'
     '  |> sort(columns: ["Name"])')
 
 
@@ -344,18 +364,27 @@ LABELS = (
     'labels = union(tables: [named, array.from(rows: [{node_id: "", _value: ""}])]) |> group()')
 
 
-def per_node_series(measurement: str, field: str, fn: str, extra: str = "") -> str:
+def per_node_series(measurement: str, field: str, fn: str, extra: str = "",
+                    pad: str = "0.0") -> str:
+    """One line per node, labeled by its newest name. ``pad`` is a Flux
+    literal of the field's type: the pad row keeps the join's left side from
+    being empty (no node has written the field in the range: a lone lead's
+    queue, a fresh lead's first five minutes), and is dropped after it."""
     return (
         'import "array"\n'
         'import "join"\n'
         + LABELS + "\n"
-        + f'from(bucket: "{DIRECTORY}") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n'
+        + f'series = from(bucket: "{DIRECTORY}") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n'
         + f'  |> filter(fn: (r) => r._measurement == "{measurement}" and r._field == "{field}"{extra})\n'
         + f'  |> aggregateWindow(every: v.windowPeriod, fn: {fn}, createEmpty: false)\n'
         + '  |> group()\n'
+        + f'union(tables: [series, array.from(rows: [{{_time: time(v: 0), _value: {pad}, node_id: "{PAD_ID}"}}])])\n'
+        + '  |> group()\n'
         + '  |> join.left(right: labels, on: (l, r) => l.node_id == r.node_id,\n'
-        + '      as: (l, r) => ({_time: l._time, _value: l._value,'
+        + '      as: (l, r) => ({_time: l._time, _value: l._value, node_id: l.node_id,'
         + ' node: if exists r._value then r._value else l.node_id}))\n'
+        + f'  |> filter(fn: (r) => r.node_id != "{PAD_ID}")\n'
+        + '  |> drop(columns: ["node_id"])\n'
         + '  |> group(columns: ["node"])\n'
         + '  |> sort(columns: ["_time"])')
 
@@ -424,6 +453,11 @@ STATE_COUNTS = (
     '  |> drop(columns: ["row"])')
 
 
+#: What the per-node charts say when no summary is in the range: a lead
+#: in its first five minutes, or a range before the fleet began.
+NO_SUMMARY = "no summary in this range yet"
+
+
 def nodes_dashboard() -> dict:
     panels = [
         text("Every node of this fleet as this lead sees it. Names and sites are this "
@@ -453,19 +487,24 @@ def nodes_dashboard() -> dict:
                    "one node is that node's network; on every node, the destinations."
                    " The summaries begin when this lead began writing them: the history a node copies here is in its own views (the Views column), not in these lines.",
                    per_node_series("fleet_quality", "latency", "median"), "s",
-                   {"h": 8, "w": 12, "x": 0, "y": 14}),
+                   {"h": 8, "w": 12, "x": 0, "y": 14},
+                   extra_defaults={"noValue": NO_SUMMARY}),
         timeseries("Loss per node",
                    "Each node's 5-minute summary: the mean of its ICMP targets' latest "
                    "loss (0-100 %). The summaries begin when this lead began writing them: the history a node copies here is in its own views (the Views column), not in these lines.",
                    per_node_series("fleet_quality", "loss", "mean"), "percentunit",
-                   {"h": 8, "w": 12, "x": 12, "y": 14}, extra_defaults={"max": 1}),
+                   {"h": 8, "w": 12, "x": 12, "y": 14},
+                   extra_defaults={"max": 1, "noValue": NO_SUMMARY}),
         timeseries("Queued on each node for this lead",
                    "Bytes each node's InfluxDB holds for this lead (its replication "
                    "queue), as its heartbeats report them. Growing: the node cannot reach "
                    "the lead, or the lead refuses its writes. At its limit (256 MiB unless "
                    "FLEET_STORE_QUEUE_MB) the node drops the newest points for the lead.",
-                   per_node_series("fleet_node", "queue_bytes", "max"), "bytes",
-                   {"h": 7, "w": 24, "x": 0, "y": 22}),
+                   per_node_series("fleet_node", "queue_bytes", "max", pad="0"), "bytes",
+                   {"h": 7, "w": 24, "x": 0, "y": 22},
+                   extra_defaults={"noValue": "no node has reported a queue in this range "
+                                              "(the lead itself has none: none has joined "
+                                              "yet, or every node left)"}),
     ]
     for i, panel in enumerate(panels, start=1):
         panel["id"] = i
@@ -578,16 +617,22 @@ WHO_MEASURES = (
     '  |> pivot(rowKey: ["node_id"], columnKey: ["_field"], valueColumn: "_value")\n'
     '  |> group()\n'
     'names = union(tables: [named, array.from(rows: [{node_id: "", name: "", site: "", state_text: ""}])]) |> group()\n'
-    f'from(bucket: "{DIRECTORY}") |> range(start: -3h)\n'
+    f'measured = from(bucket: "{DIRECTORY}") |> range(start: -3h)\n'
     '  |> filter(fn: (r) => r._measurement == "fleet_target" and (r._field == "measured" or r._field == "step") and r.layer == "${layer}" and r.target == "${target}")\n'
     '  |> last()\n'
     '  |> pivot(rowKey: ["node_id", "category"], columnKey: ["_field"], valueColumn: "_value")\n'
     '  |> group()\n'
+    '// A row no node matches, with every field: a left side when no node measured\n'
+    '// the target (none picked, a lone lead), a step column when no node reports one.\n'
+    f'union(tables: [measured, array.from(rows: [{{node_id: "{PAD_ID}", category: "", measured: true, step: 0}}])])\n'
+    '  |> group()\n'
     '  |> join.left(right: names, on: (l, r) => l.node_id == r.node_id,\n'
-    '      as: (l, r) => ({Node: if exists r.name then r.name else l.node_id,'
+    '      as: (l, r) => ({NodeId: l.node_id, Node: if exists r.name then r.name else l.node_id,'
     ' Site: if exists r.site then r.site else "",'
     ' State: if exists r.state_text then r.state_text else "",'
     ' Step: if exists l.step then l.step else -1, Category: l.category}))\n'
+    f'  |> filter(fn: (r) => r.NodeId != "{PAD_ID}")\n'
+    '  |> drop(columns: ["NodeId"])\n'
     '  |> sort(columns: ["Node"])')
 
 CATEGORY_QUERY = (

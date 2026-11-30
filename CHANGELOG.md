@@ -9,6 +9,31 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A lead that no probe had joined yet showed errors on Fleet – Nodes.**
+  `smoking-pi fleet init` on production, with no probe joined, turned
+  `doctor --live` from 0 to 1 FAIL: the **Nodes** table said "table is
+  missing label last_seen" and **Queued on each node for this lead** said
+  "cannot join on an empty table", in Grafana too. Flux's `join.left()`
+  refuses a side with no row, and a field that no row has even under
+  `exists`: the lead's own row has no heartbeat, queue or seed field, and
+  nothing reports a queue until a probe does. Every new lead showed the
+  errors until its first probe joined, and again once every probe left; a
+  lead's first five minutes broke **Median latency per node** and **Loss
+  per node** the same way, and **Fleet – Compare**'s "Who measures" and
+  category charts failed while no node had measured the target. Staging's
+  acceptance never saw it: it looked at the dashboards with a probe
+  already joined. Every Fleet query that joins now adds a pad row with
+  every column it reads (of the type the lead writes) to each side, and
+  drops it after the join: an empty lead's table lists the lead's own row
+  ("this lead", "—" for the heartbeat and queue), and its charts say
+  "no summary in this range yet" or "no node has reported a queue"
+  instead of an error. A test fails on a join without its pad, and the
+  maintainer's `check-fleet-flux.py --fixture` now also runs every query
+  on a lead no probe has joined (it reproduced all 13 failures before the
+  fix and passes all 388 queries after it).
+
 ## [2.57.0] — 2026-11-29
 
 This release puts the signal behind Jitterbug's congestion verdict next

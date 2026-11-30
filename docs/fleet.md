@@ -542,9 +542,16 @@ organization.
 
 ### What an empty or quiet lead shows
 
-- **A new lead, before its first probe's data:** **Fleet – Nodes** lists
-  only the lead (or nothing, on a lead that does not measure), the charts
-  say *no recent data*, and the pickers offer nothing.
+- **A new lead, before its first probe joins** (or after every probe
+  left): **Fleet – Nodes** lists only the lead's own row, State *this
+  lead*, with **Last heartbeat** and **Queue on the node** at "—" (the lead
+  sends itself no heartbeat and queues nothing for itself), and its
+  latency and loss once its first 5-minute summary is written (*no recent
+  data* until then). **Median latency per node** and **Loss per node** draw
+  the lead's line alone (*no summary in this range yet* in its first
+  minutes), and **Queued on each node for this lead** says that no node has
+  reported a queue. **Fleet – Compare** offers only the lead's own targets,
+  or nothing before the lead's first target list. No panel shows an error.
   `smoking-pi doctor --live` warns once, "Fleet: no node with data on this
   lead yet". None of this is a fault.
 - **A probe that went silent** (off, or cut off from the lead) for more than

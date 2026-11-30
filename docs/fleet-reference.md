@@ -740,8 +740,8 @@ change to the Overview or Target Detail reaches the lead's copies at the
 next release, and a test fails until they are regenerated. For maintainers,
 `shared/scripts/check-fleet-flux.py` runs every query of the four Fleet
 dashboards and every query the lead runs itself against a real InfluxDB 2
-(`--fixture` on a throwaway one; read-only on a lead), since no unit test
-can run Flux.
+(`--fixture` on a throwaway one, twice: a fleet with probes, then a lead
+no probe has joined; read-only on a lead), since no unit test can run Flux.
 
 ### How names and states get there
 

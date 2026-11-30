@@ -635,7 +635,7 @@
             "type": "influxdb",
             "uid": "influxdb"
           },
-          "query": "import \"array\"\nimport \"join\"\n// The node directory (fleet/directory.py): each node's newest row, then its\n// headline quality over the range from the 5-minute summaries. One small bucket,\n// never the node buckets themselves.\ndir = from(bucket: \"fleet\") |> range(start: -5m)\n  |> filter(fn: (r) => r._measurement == \"fleet_node\" and (r._field == \"name\" or r._field == \"site\" or r._field == \"state\" or r._field == \"state_text\" or r._field == \"is_lead\" or r._field == \"last_seen\" or r._field == \"version\" or r._field == \"data_text\" or r._field == \"queue_bytes\" or r._field == \"queue_max_bytes\" or r._field == \"queue_full\" or r._field == \"seed_state\" or r._field == \"seed_progress\" or r._field == \"newest_point\" or r._field == \"bucket\"))\n  |> last()\n  |> pivot(rowKey: [\"node_id\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> group()\nq = from(bucket: \"fleet\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"fleet_quality\" and (r._field == \"latency\" or r._field == \"loss\"))\nlat = q |> filter(fn: (r) => r._field == \"latency\") |> group(columns: [\"node_id\"]) |> median()\nloss = q |> filter(fn: (r) => r._field == \"loss\") |> group(columns: [\"node_id\"]) |> mean()\nboth = union(tables: [lat |> set(key: \"_field\", value: \"latency\"), loss |> set(key: \"_field\", value: \"loss\")])\n  |> group()\n  |> pivot(rowKey: [\"node_id\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n// A row no node matches, so the join has a right side before the first summary.\nqual = union(tables: [both, array.from(rows: [{node_id: \"\", latency: 0.0, loss: 0.0}])]) |> group()\nnowS = int(v: now()) / 1000000000\njoin.left(left: dir, right: qual, on: (l, r) => l.node_id == r.node_id,\n  as: (l, r) => ({Name: l.name, Site: l.site,\n    State: if exists l.state_text then l.state_text else l.state,\n    LastSeen: if exists l.last_seen then nowS - l.last_seen else -1,\n    Version: if exists l.version then l.version else \"\",\n    Data: l.data_text,\n    Queue: if exists l.queue_bytes then l.queue_bytes else -1,\n    Newest: if exists l.newest_point then nowS - l.newest_point else -1,\n    Latency: r.latency, Loss: r.loss,\n    Views: if l.bucket != \"\" then \"Open\" else \"\", Bucket: l.bucket}))\n  |> sort(columns: [\"Name\"])"
+          "query": "import \"array\"\nimport \"join\"\n// The node directory (fleet/directory.py): each node's newest row, then its\n// headline quality over the range from the 5-minute summaries. One small bucket,\n// never the node buckets themselves.\ndir = from(bucket: \"fleet\") |> range(start: -5m)\n  |> filter(fn: (r) => r._measurement == \"fleet_node\" and (r._field == \"name\" or r._field == \"site\" or r._field == \"state\" or r._field == \"state_text\" or r._field == \"is_lead\" or r._field == \"last_seen\" or r._field == \"version\" or r._field == \"data_text\" or r._field == \"queue_bytes\" or r._field == \"queue_max_bytes\" or r._field == \"queue_full\" or r._field == \"seed_state\" or r._field == \"seed_progress\" or r._field == \"newest_point\" or r._field == \"bucket\"))\n  |> last()\n  |> pivot(rowKey: [\"node_id\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> group()\n// A row no node matches, with every field: the columns exist when no node has\n// written them yet (a lone lead), and the join never has an empty left side.\ndirAll = union(tables: [dir, array.from(rows: [{node_id: \"\", name: \"\", site: \"\", state: \"\", state_text: \"\", is_lead: false, last_seen: 0, version: \"\", data_text: \"\", queue_bytes: 0, queue_max_bytes: 0, queue_full: false, seed_state: \"\", seed_progress: 0.0, newest_point: 0, bucket: \"\"}])]) |> group()\nq = from(bucket: \"fleet\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"fleet_quality\" and (r._field == \"latency\" or r._field == \"loss\"))\nlat = q |> filter(fn: (r) => r._field == \"latency\") |> group(columns: [\"node_id\"]) |> median()\nloss = q |> filter(fn: (r) => r._field == \"loss\") |> group(columns: [\"node_id\"]) |> mean()\nboth = union(tables: [lat |> set(key: \"_field\", value: \"latency\"), loss |> set(key: \"_field\", value: \"loss\")])\n  |> group()\n  |> pivot(rowKey: [\"node_id\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n// A row no node matches, so the join has a right side before the first summary.\nqual = union(tables: [both, array.from(rows: [{node_id: \"\", latency: 0.0, loss: 0.0}])]) |> group()\nnowS = int(v: now()) / 1000000000\njoin.left(left: dirAll, right: qual, on: (l, r) => l.node_id == r.node_id,\n  as: (l, r) => ({NodeId: l.node_id, Name: l.name, Site: l.site,\n    State: if exists l.state_text then l.state_text else l.state,\n    LastSeen: if exists l.last_seen then nowS - l.last_seen else -1,\n    Version: if exists l.version then l.version else \"\",\n    Data: l.data_text,\n    Queue: if exists l.queue_bytes then l.queue_bytes else -1,\n    Newest: if exists l.newest_point then nowS - l.newest_point else -1,\n    Latency: r.latency, Loss: r.loss,\n    Views: if l.bucket != \"\" then \"Open\" else \"\", Bucket: l.bucket}))\n  |> filter(fn: (r) => r.NodeId != \"\")\n  |> drop(columns: [\"NodeId\"])\n  |> sort(columns: [\"Name\"])"
         }
       ],
       "id": 4
@@ -676,7 +676,8 @@
             "fillOpacity": 0,
             "spanNulls": 900000,
             "showPoints": "never"
-          }
+          },
+          "noValue": "no summary in this range yet"
         },
         "overrides": []
       },
@@ -687,7 +688,7 @@
             "type": "influxdb",
             "uid": "influxdb"
           },
-          "query": "import \"array\"\nimport \"join\"\nnamed = from(bucket: \"fleet\") |> range(start: -1h)\n  |> filter(fn: (r) => r._measurement == \"fleet_node\" and r._field == \"label\")\n  |> last()\n  |> group()\n  |> keep(columns: [\"node_id\", \"_value\"])\nlabels = union(tables: [named, array.from(rows: [{node_id: \"\", _value: \"\"}])]) |> group()\nfrom(bucket: \"fleet\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"fleet_quality\" and r._field == \"latency\")\n  |> aggregateWindow(every: v.windowPeriod, fn: median, createEmpty: false)\n  |> group()\n  |> join.left(right: labels, on: (l, r) => l.node_id == r.node_id,\n      as: (l, r) => ({_time: l._time, _value: l._value, node: if exists r._value then r._value else l.node_id}))\n  |> group(columns: [\"node\"])\n  |> sort(columns: [\"_time\"])"
+          "query": "import \"array\"\nimport \"join\"\nnamed = from(bucket: \"fleet\") |> range(start: -1h)\n  |> filter(fn: (r) => r._measurement == \"fleet_node\" and r._field == \"label\")\n  |> last()\n  |> group()\n  |> keep(columns: [\"node_id\", \"_value\"])\nlabels = union(tables: [named, array.from(rows: [{node_id: \"\", _value: \"\"}])]) |> group()\nseries = from(bucket: \"fleet\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"fleet_quality\" and r._field == \"latency\")\n  |> aggregateWindow(every: v.windowPeriod, fn: median, createEmpty: false)\n  |> group()\nunion(tables: [series, array.from(rows: [{_time: time(v: 0), _value: 0.0, node_id: \"\"}])])\n  |> group()\n  |> join.left(right: labels, on: (l, r) => l.node_id == r.node_id,\n      as: (l, r) => ({_time: l._time, _value: l._value, node_id: l.node_id, node: if exists r._value then r._value else l.node_id}))\n  |> filter(fn: (r) => r.node_id != \"\")\n  |> drop(columns: [\"node_id\"])\n  |> group(columns: [\"node\"])\n  |> sort(columns: [\"_time\"])"
         }
       ],
       "id": 5
@@ -729,7 +730,8 @@
             "spanNulls": 900000,
             "showPoints": "never"
           },
-          "max": 1
+          "max": 1,
+          "noValue": "no summary in this range yet"
         },
         "overrides": []
       },
@@ -740,7 +742,7 @@
             "type": "influxdb",
             "uid": "influxdb"
           },
-          "query": "import \"array\"\nimport \"join\"\nnamed = from(bucket: \"fleet\") |> range(start: -1h)\n  |> filter(fn: (r) => r._measurement == \"fleet_node\" and r._field == \"label\")\n  |> last()\n  |> group()\n  |> keep(columns: [\"node_id\", \"_value\"])\nlabels = union(tables: [named, array.from(rows: [{node_id: \"\", _value: \"\"}])]) |> group()\nfrom(bucket: \"fleet\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"fleet_quality\" and r._field == \"loss\")\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> group()\n  |> join.left(right: labels, on: (l, r) => l.node_id == r.node_id,\n      as: (l, r) => ({_time: l._time, _value: l._value, node: if exists r._value then r._value else l.node_id}))\n  |> group(columns: [\"node\"])\n  |> sort(columns: [\"_time\"])"
+          "query": "import \"array\"\nimport \"join\"\nnamed = from(bucket: \"fleet\") |> range(start: -1h)\n  |> filter(fn: (r) => r._measurement == \"fleet_node\" and r._field == \"label\")\n  |> last()\n  |> group()\n  |> keep(columns: [\"node_id\", \"_value\"])\nlabels = union(tables: [named, array.from(rows: [{node_id: \"\", _value: \"\"}])]) |> group()\nseries = from(bucket: \"fleet\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"fleet_quality\" and r._field == \"loss\")\n  |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false)\n  |> group()\nunion(tables: [series, array.from(rows: [{_time: time(v: 0), _value: 0.0, node_id: \"\"}])])\n  |> group()\n  |> join.left(right: labels, on: (l, r) => l.node_id == r.node_id,\n      as: (l, r) => ({_time: l._time, _value: l._value, node_id: l.node_id, node: if exists r._value then r._value else l.node_id}))\n  |> filter(fn: (r) => r.node_id != \"\")\n  |> drop(columns: [\"node_id\"])\n  |> group(columns: [\"node\"])\n  |> sort(columns: [\"_time\"])"
         }
       ],
       "id": 6
@@ -781,7 +783,8 @@
             "fillOpacity": 0,
             "spanNulls": 900000,
             "showPoints": "never"
-          }
+          },
+          "noValue": "no node has reported a queue in this range (the lead itself has none: none has joined yet, or every node left)"
         },
         "overrides": []
       },
@@ -792,7 +795,7 @@
             "type": "influxdb",
             "uid": "influxdb"
           },
-          "query": "import \"array\"\nimport \"join\"\nnamed = from(bucket: \"fleet\") |> range(start: -1h)\n  |> filter(fn: (r) => r._measurement == \"fleet_node\" and r._field == \"label\")\n  |> last()\n  |> group()\n  |> keep(columns: [\"node_id\", \"_value\"])\nlabels = union(tables: [named, array.from(rows: [{node_id: \"\", _value: \"\"}])]) |> group()\nfrom(bucket: \"fleet\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"fleet_node\" and r._field == \"queue_bytes\")\n  |> aggregateWindow(every: v.windowPeriod, fn: max, createEmpty: false)\n  |> group()\n  |> join.left(right: labels, on: (l, r) => l.node_id == r.node_id,\n      as: (l, r) => ({_time: l._time, _value: l._value, node: if exists r._value then r._value else l.node_id}))\n  |> group(columns: [\"node\"])\n  |> sort(columns: [\"_time\"])"
+          "query": "import \"array\"\nimport \"join\"\nnamed = from(bucket: \"fleet\") |> range(start: -1h)\n  |> filter(fn: (r) => r._measurement == \"fleet_node\" and r._field == \"label\")\n  |> last()\n  |> group()\n  |> keep(columns: [\"node_id\", \"_value\"])\nlabels = union(tables: [named, array.from(rows: [{node_id: \"\", _value: \"\"}])]) |> group()\nseries = from(bucket: \"fleet\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"fleet_node\" and r._field == \"queue_bytes\")\n  |> aggregateWindow(every: v.windowPeriod, fn: max, createEmpty: false)\n  |> group()\nunion(tables: [series, array.from(rows: [{_time: time(v: 0), _value: 0, node_id: \"\"}])])\n  |> group()\n  |> join.left(right: labels, on: (l, r) => l.node_id == r.node_id,\n      as: (l, r) => ({_time: l._time, _value: l._value, node_id: l.node_id, node: if exists r._value then r._value else l.node_id}))\n  |> filter(fn: (r) => r.node_id != \"\")\n  |> drop(columns: [\"node_id\"])\n  |> group(columns: [\"node\"])\n  |> sort(columns: [\"_time\"])"
         }
       ],
       "id": 7

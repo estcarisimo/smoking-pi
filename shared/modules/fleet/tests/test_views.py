@@ -335,6 +335,86 @@ def test_every_view_reads_the_state_the_lead_writes_and_never_relabels_it():
         "Overview", "Target detail"]
 
 
+# -- a lead no node has joined (production, 2026-11-30) ---------------------------------
+#
+# `smoking-pi fleet init` on a lead with no probe: Fleet – Nodes said "table is
+# missing label last_seen" and "cannot join on an empty table". Flux's join.left()
+# refuses a side with no row, and an l.<field> or r.<field> that no row has, even
+# under `exists`. No test can run Flux (check-fleet-flux.py --fixture does, on a
+# throwaway InfluxDB, with a lone-lead fixture); this pins the shape that avoids it.
+
+
+def _fleet_queries():
+    for name in ("fleet_nodes.json", "fleet_compare.json"):
+        for panel in _dashboards()[name]["panels"]:
+            for target in panel.get("targets") or []:
+                yield f"{name}: {panel['title']}", target["query"]
+
+
+def _pad_rows(query: str) -> list[set[str]]:
+    """The columns of every array.from() row of a query."""
+    return [set(re.findall(r"([A-Za-z_]+):", row))
+            for row in re.findall(r"array\.from\(rows: \[\{([^}]*)\}", query)]
+
+
+def test_every_join_has_a_pad_row_with_every_column_it_reads_and_drops_it():
+    gen = _generator()
+    joins = 0
+    for where, query in _fleet_queries():
+        if "join.left(" not in query:
+            continue
+        joins += 1
+        body = query[query.index("join.left("):]
+        pads = _pad_rows(query)
+        # Both sides padded: the left one by a union before the join, the
+        # right one (names, labels, quality) by its own.
+        assert len(pads) >= 2, where
+        keyed = [row for row in pads if "node_id" in row]
+        read_l = set(re.findall(r"\bl\.([A-Za-z_]+)", body))
+        read_r = set(re.findall(r"\br\.([A-Za-z_]+)", body.split("as:", 1)[1].split("}))", 1)[0]))
+        assert any(read_l <= row for row in keyed), (where, read_l - set.union(*keyed))
+        assert any(read_r <= row for row in keyed), (where, read_r - set.union(*keyed))
+        # The pad row never reaches the panel: filtered right after the join.
+        after = body.split("}))", 1)[1]
+        assert re.search(r'filter\(fn: \(r\) => r\.(NodeId|node_id) != "%s"\)' % gen.PAD_ID,
+                         after), where
+    assert joins == 7   # Nodes table and its 3 charts; Who measures and 2 category charts
+
+
+def test_the_nodes_pad_row_has_every_directory_field_of_the_type_the_lead_writes():
+    gen = _generator()
+    assert set(gen._DIR_PAD) == set(gen._DIR_FIELDS)
+    view = {"node_id": "n", "node_name": "Pi", "site_name": "Home", "state": "active",
+            "is_lead": False, "last_seen": "2026-11-30T00:00:00Z", "version": "2.57.0",
+            "data": {"state": "replicating", "bucket_name": "node-x"},
+            "replication": {"remaining_bytes": 5, "max_queue_bytes": 10,
+                            "queue_full_seen": False, "latest_response_code": 204},
+            "seed": {"state": "done"}}
+    written = directory.node_point(view, 1_800_000_000).fields
+    for field in gen._DIR_FIELDS:
+        value, literal = written[field], gen._DIR_PAD[field]
+        if isinstance(value, bool):
+            assert literal in ("true", "false"), field
+        elif isinstance(value, int):
+            assert re.fullmatch(r"-?\d+", literal), field
+        elif isinstance(value, float):
+            assert re.fullmatch(r"-?\d+\.\d+", literal), field
+        else:
+            assert literal == '""', field
+    # The pad id is no node's: every node is tagged with its id.
+    assert gen.PAD_ID == "" and "node_id" not in directory.Point("x").tag("node_id", "").tags
+
+
+def test_an_empty_lead_says_so_instead_of_no_data():
+    panels = {p["title"]: p for p in _dashboards()["fleet_nodes.json"]["panels"]}
+    for title in ("Median latency per node", "Loss per node",
+                  "Queued on each node for this lead"):
+        assert panels[title]["fieldConfig"]["defaults"]["noValue"], title
+    queue = panels["Queued on each node for this lead"]["targets"][0]["query"]
+    # queue_bytes is an integer field: an int pad, or a schema collision.
+    assert "_value: 0, node_id" in queue
+
+
 # -- the maintainer's Flux check (shared/scripts/check-fleet-flux.py) --------------------
 
 
@@ -386,3 +466,13 @@ def test_the_flux_check_fixture_has_the_awkward_cases():
     assert all("step=" not in l for l in lines[chk.NODE_A])  # points without step
     assert any("step=300i" in l for l in lines[chk.LOCAL])
     assert any("東京" in l for l in lines["fleet"]) and any("Ñandú" in l for l in lines["fleet"])
+
+
+def test_the_flux_check_also_runs_on_a_lead_no_node_has_joined():
+    chk = _checker()
+    assert chk.SCENARIOS == ("fleet", "lone-lead")
+    lines = chk.fixture_lines(1_800_000_000, "lone-lead")
+    assert set(lines) == {"fleet", chk.LOCAL}
+    assert lines["fleet"] and all(l.startswith("fleet_node,") for l in lines["fleet"])
+    assert all("this lead" in l and "last_seen" not in l and "queue_bytes" not in l
+               for l in lines["fleet"])
