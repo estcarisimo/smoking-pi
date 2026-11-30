@@ -198,8 +198,8 @@ On **Target Detail**, the collapsed **Path (experimental)** row:
   ![Target Detail over a week with two congestion humps to a distant
   destination: the table's step turns red at the first router of the transit
   network that carries the long haul and stays red down to the destination,
-  and the status history shows both humps starting at that hop; the house's
-  own hops blurred](img/path-hop-rtt.png)
+  and the status history shows both humps starting at that hop; every hop
+  blurred, so the picture names no network](img/path-hop-rtt.png)
 
   Hops are keyed by address and named by their usual TTL (the average,
   rounded), the address and its AS or exchange, so a route variant is a row
