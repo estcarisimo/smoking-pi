@@ -9,7 +9,7 @@ different measurement: [DNS resolver probes](dns-probes.md).)
 
 It runs as one container with two pieces:
 
-- **[AdGuard Home](https://github.com/AdguardTeam/AdGuardHome)** (v0.107.80,
+- **[AdGuard Home](https://github.com/AdguardTeam/AdGuardHome)** (v1.0.0,
   filtering off) is the DNS server. It answers on port 53, forwards to
   encrypted upstreams (DNS over HTTPS by default), and keeps the query log.
   We reuse it rather than writing a DNS server. It already has what the
@@ -29,6 +29,14 @@ LAN devices ──DNS──▶ router ──forwards──▶ Pi :53 (AdGuard Ho
 
 Pro edition, opt-in (`dns` profile). It is off unless you enable it, and
 until the router points at it, it changes nothing about the house's DNS.
+
+**Upgrading across AdGuard Home 1.0.** The release that moved the observer
+from AdGuard Home v0.107.80 to v1.0.0 moves its config file from schema 34
+to 35, and v0.107.80 will not start on that file. The query log and
+statistics carry over both ways. The supervisor keeps the file as it was
+(`AdGuardHome.yaml.schema-34`, in the `dns-observer-conf` volume); going
+back to an older release means putting that copy back:
+[Upgrades, *AdGuard Home*](upgrades.md#adguard-home).
 
 ## Setup guide
 

@@ -9,6 +9,7 @@ file is new -- someone who turns blocking on in the UI keeps it.
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Any
 
@@ -18,10 +19,29 @@ import yaml
 
 from config import Config
 
-# The config schema AdGuard Home v0.107.79 writes. Without it AdGuard runs
-# every migration from schema 0 over our file and fails to parse the result
-# (tried: "cannot construct !!seq into string"). Bump with the image pin.
-SCHEMA_VERSION = 34
+log = logging.getLogger("dns-observer")
+
+# The AdGuard Home the Dockerfile pins, and the config schema it writes.
+# Without the schema AdGuard runs every migration from schema 0 over our file
+# and fails to parse the result (tried: "cannot construct !!seq into
+# string"). They change together: a test fails when the Dockerfile's FROM
+# names another version, so a bump cannot arrive as a one-line PR.
+#
+# The schema only moves forward. v1.0.0 writes 35 (its release notes say it
+# keeps "the same configuration schema as v0.107.x"; its source says 35, a
+# renumbering for this file), and v0.107.80 refuses to start on that file:
+# "unknown current schema version 35". So a file found at an older schema
+# is kept beside it (write_config) as the way back: docs/upgrades.md.
+ADGUARD_VERSION = "v1.0.0"
+SCHEMA_VERSION = 35
+
+
+def schema_of(doc: dict[str, Any] | None) -> int:
+    """The schema_version a parsed AdGuard file declares (0 when it has none)."""
+    try:
+        return int((doc or {}).get("schema_version", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _password_hash(cfg: Config, current: list[dict]) -> str:
@@ -41,7 +61,7 @@ def render(cfg: Config, existing: dict[str, Any] | None) -> dict[str, Any]:
     """The YAML AdGuard Home should start with."""
     new = not existing
     doc: dict[str, Any] = dict(existing or {})
-    doc["schema_version"] = max(int(doc.get("schema_version", 0) or 0), SCHEMA_VERSION)
+    doc["schema_version"] = max(schema_of(doc), SCHEMA_VERSION)
 
     http = dict(doc.get("http") or {})
     # The admin UI and API listen on loopback only: the supervisor reads the
@@ -110,15 +130,29 @@ def render(cfg: Config, existing: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def write_config(cfg: Config) -> bool:
-    """Merge our keys into AdGuard's file; True when the file was new."""
+    """Merge our keys into AdGuard's file; True when the file was new.
+
+    A file at an older schema is first copied, byte for byte, to
+    ``AdGuardHome.yaml.schema-<N>``: once this merge has moved it to
+    SCHEMA_VERSION the previous AdGuard Home refuses it, and that copy is
+    what lets the previous release start again."""
     existing: dict[str, Any] | None = None
+    raw = b""
     try:
-        with open(cfg.adguard_conf) as fh:
-            existing = yaml.safe_load(fh) or None
+        with open(cfg.adguard_conf, "rb") as fh:
+            raw = fh.read()
+        existing = yaml.safe_load(raw) or None
     except FileNotFoundError:
         pass
     doc = render(cfg, existing)
     os.makedirs(os.path.dirname(cfg.adguard_conf), exist_ok=True)
+    found = schema_of(existing)
+    if existing is not None and found < SCHEMA_VERSION:
+        keep = f"{cfg.adguard_conf}.schema-{found}"
+        with open(os.open(keep, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as fh:
+            fh.write(raw)
+        log.info("AdGuard Home's config moves from schema %s to %s; the file "
+                 "as it was is kept as %s", found, SCHEMA_VERSION, keep)
     tmp = f"{cfg.adguard_conf}.tmp"
     with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
         yaml.safe_dump(doc, fh, sort_keys=False)

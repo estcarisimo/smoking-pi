@@ -98,6 +98,21 @@ updates:
       # CI has no InfluxDB volume, so minors are done by hand as well.
       - dependency-name: "influxdb"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # AdGuard Home (the DNS observer, the house's DNS on the reference Pi)
+      # migrates its config file one way, and not only on majors: its
+      # schema went 29 -> 34 across v0.107.60-75, all PATCH releases, and
+      # 34 -> 35 in v1.0.0, whose release notes say the schema is unchanged.
+      # The previous binary refuses the moved file ("unknown current schema
+      # version 35") and the DNS observer crash-loops: every client in the
+      # house loses DNS. #472 bumped the FROM line alone and CI passed it --
+      # no CI job has an existing conf volume. So every AdGuard bump is done
+      # by hand with adguard.ADGUARD_VERSION/SCHEMA_VERSION (a test fails
+      # if the FROM moves without them): docs/upgrades.md, *AdGuard Home*.
+      - dependency-name: "adguard/adguardhome"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
     commit-message:
       prefix: "chore(docker)"
 

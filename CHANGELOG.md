@@ -11,6 +11,28 @@ version gets a matching GitHub release and git tag.
 
 ### Changed
 
+- **The DNS observer runs AdGuard Home v1.0.0, and a one-way config
+  migration can no longer arrive unnoticed.** Dependabot's #472 changed
+  only the `FROM` line to v1.0.0 and was merged on a green CI (reverted
+  before v2.57.1). v1.0.0's release notes say it keeps v0.107.x's config
+  schema; its source moves the file from schema 34 to 35, and v0.107.80
+  then refuses to start on it ("unknown current schema version 35"). No CI
+  job has an existing conf volume, so nothing caught that the way back was
+  gone: going back to an older release would have left AdGuard
+  crash-looping and, on a Pi the router sends DNS to, the whole house
+  without DNS. Now the pin, `adguard.ADGUARD_VERSION` and
+  `SCHEMA_VERSION` (35) move together, and a test fails when the `FROM`
+  moves alone. When the supervisor finds the file at an older schema it
+  keeps it as it was, `AdGuardHome.yaml.schema-34` next to it, and
+  docs/upgrades.md (*AdGuard Home*) says how to put it back. Dependabot
+  leaves `adguard/adguardhome` alone, patches included: the schema went
+  29 → 34 across v0.107.x patch releases. Tried on Docker volumes written
+  by v0.107.80 first: v1.0.0 starts, the merged file differs only in
+  `schema_version` and stays the same across restarts, the query log
+  written before the upgrade is still served, `/control/querylog` and
+  `/control/stats` keep the fields the observer reads, and the self-test's
+  `ANY` query still gets NOTIMP.
+
 - **The per-hop reply time screenshot no longer names the networks on the
   path.** `docs/img/path-hop-rtt.png` showed a real congestion event with
   the address and AS of every transit hop readable, next to a red "starts

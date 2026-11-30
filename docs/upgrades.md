@@ -11,7 +11,9 @@ token on first start, one-way), and **CI cannot validate it** — the Docker bui
 the postgres image at all, and no CI job has an existing volume to start
 against. A green check on such a PR means nothing was tested. Dependabot is
 configured to leave these alone (`.github/dependabot.yml`); do them by hand,
-deliberately, using the procedures below.
+deliberately, using the procedures below. The DNS observer's AdGuard Home
+is a third, smaller case: its config file migrates one way on any release
+([AdGuard Home](#adguard-home)).
 
 ## With the command
 
@@ -192,6 +194,79 @@ docker run --rm -v pro_grafana-data:/from -v "$PWD":/to alpine \
 Then bump `shared/modules/grafana/Dockerfile`, rebuild, and check
 `docker compose logs grafana` for `migrations completed` before assuming it
 worked.
+
+## AdGuard Home
+
+The DNS observer's AdGuard Home owns a config file
+(`AdGuardHome.yaml`, in the `dns-observer-conf` volume) that it migrates
+**one way**, by a `schema_version` it moves forward. Its query log and
+statistics (the `dns-observer-work` volume) are not migrated: AdGuard
+Home v0.107.80 and v1.0.0 read each other's.
+
+The schema moves on more than majors. It went from 29 to 34 across
+v0.107.60–v0.107.75, all patch releases, and from 34 to 35 in v1.0.0,
+whose release notes say v1.0 "keeps the same configuration schema as
+v0.107.x" (its migration to 35 only renumbers the file, unless AdGuard was
+run with `--no-etc-hosts`, which the observer never does). An older
+AdGuard Home refuses a newer schema:
+
+```
+[error] failed to parse configuration file err="unknown current schema version 35"
+```
+
+and the supervisor restarts it, backing off, for as long as the file
+stays. If the router sends the house's DNS to the Pi, every client is
+without DNS until the file is put back. That is why Dependabot leaves
+`adguard/adguardhome` alone (`.github/dependabot.yml`), and why a test
+fails when the `FROM` in `shared/modules/dns-observer/Dockerfile` names a
+version other than `adguard.ADGUARD_VERSION`.
+
+### The copy the supervisor keeps
+
+When the supervisor finds the file at a schema older than the one its
+AdGuard writes, it copies the file as it was to
+`AdGuardHome.yaml.schema-<N>`, next to it, before merging. The upgrade to
+v1.0.0 leaves `AdGuardHome.yaml.schema-34`, and the log says so:
+
+```
+AdGuard Home's config moves from schema 34 to 35; the file as it was is kept as /opt/adguardhome/conf/AdGuardHome.yaml.schema-34
+```
+
+### Going back to an AdGuard Home before 1.0
+
+A release older than this one runs v0.107.80, which needs a schema-34
+file. Put the copy back before (or right after) it starts:
+
+```bash
+vol=$(docker volume ls -q --filter name=dns-observer-conf)
+docker run --rm -v "$vol":/c alpine:3.20 \
+  cp -p /c/AdGuardHome.yaml.schema-34 /c/AdGuardHome.yaml
+smoking-pi restart dns-observer
+```
+
+Settings changed in AdGuard's own UI since the upgrade are lost that way.
+To keep them, renumber the current file instead; for 35 → 34 the two
+schemas differ by nothing else:
+
+```bash
+docker run --rm -v "$vol":/c alpine:3.20 \
+  sed -i 's/^schema_version: 35$/schema_version: 34/' /c/AdGuardHome.yaml
+smoking-pi restart dns-observer
+```
+
+Either way, `smoking-pi dns status` should say the server answers, and
+the query log still holds what v1.0.0 wrote.
+
+### Bumping it
+
+Find the schema the new version writes (`LastSchemaVersion` in
+`internal/configmigrate/configmigrate.go` at its tag), set
+`ADGUARD_VERSION` and `SCHEMA_VERSION` in
+`shared/modules/dns-observer/adguard.py` with the `FROM`, and start the
+new image on a copy of an existing conf and work volume before it reaches
+a Pi: does AdGuard start, does the merged file stay the same across a
+second restart, do `/control/querylog` and `/control/stats` answer, and
+does the previous image start again after the copy is put back.
 
 ## Pulling past v2.11
 

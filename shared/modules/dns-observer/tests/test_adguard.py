@@ -1,4 +1,7 @@
 import asyncio
+import os
+import pathlib
+import re
 
 import bcrypt
 import httpx
@@ -75,3 +78,50 @@ def test_a_query_log_that_is_not_an_object_is_an_error(env):
                                transport=httpx.MockTransport(lambda r: httpx.Response(200, json=[1])))
     with pytest.raises(ValueError):
         asyncio.run(adguard.AdGuardAPI(cfg, client).querylog(limit=10))
+
+
+def test_the_dockerfile_pins_the_adguard_whose_schema_we_write():
+    """A bump of the FROM line alone (Dependabot's #472) must fail here: the
+    schema the supervisor writes is the pinned AdGuard's, and moving it is
+    one-way (docs/upgrades.md, *AdGuard Home*)."""
+    dockerfile = pathlib.Path(adguard.__file__).with_name("Dockerfile").read_text()
+    pins = re.findall(r"^FROM adguard/adguardhome:(\S+) AS adguard$", dockerfile, re.M)
+    assert pins == [adguard.ADGUARD_VERSION]
+
+
+def test_an_older_schema_is_kept_before_it_moves(env):
+    cfg = Config.from_env(env)
+    os.makedirs(os.path.dirname(cfg.adguard_conf))
+    old = "schema_version: 34\nlanguage: es\n# AdGuard's own comment\n"
+    with open(cfg.adguard_conf, "w") as fh:
+        fh.write(old)
+    assert adguard.write_config(cfg) is False
+    keep = f"{cfg.adguard_conf}.schema-34"
+    with open(keep) as fh:
+        assert fh.read() == old  # byte for byte: the previous AdGuard's file
+    assert os.stat(keep).st_mode & 0o777 == 0o600
+    with open(cfg.adguard_conf) as fh:
+        doc = yaml.safe_load(fh)
+    assert doc["schema_version"] == adguard.SCHEMA_VERSION
+    assert doc["language"] == "es"
+
+
+def test_a_current_or_new_file_leaves_no_copy(env):
+    cfg = Config.from_env(env)
+    assert adguard.write_config(cfg) is True  # new: nothing to keep
+    assert adguard.write_config(cfg) is False  # current: nothing to keep
+    conf_dir = os.path.dirname(cfg.adguard_conf)
+    assert sorted(os.listdir(conf_dir)) == ["AdGuardHome.yaml"]
+
+
+def test_a_newer_schema_is_left_where_it_is(env):
+    """A file a later AdGuard wrote is not moved back: AdGuard would refuse
+    a schema below its own, and the copy is only for the way back."""
+    cfg = Config.from_env(env)
+    os.makedirs(os.path.dirname(cfg.adguard_conf))
+    with open(cfg.adguard_conf, "w") as fh:
+        fh.write(f"schema_version: {adguard.SCHEMA_VERSION + 1}\n")
+    adguard.write_config(cfg)
+    with open(cfg.adguard_conf) as fh:
+        assert yaml.safe_load(fh)["schema_version"] == adguard.SCHEMA_VERSION + 1
+    assert sorted(os.listdir(os.path.dirname(cfg.adguard_conf))) == ["AdGuardHome.yaml"]
