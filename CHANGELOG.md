@@ -9,6 +9,27 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.58.0] — 2026-11-30
+
+This release moves the DNS observer to AdGuard Home v1.0.0 and keeps the
+way back open. v1.0.0's notes say the config schema is unchanged, but it
+migrates the file one way, from schema 34 to 35, and v0.107.80 then
+refuses to start on it. The supervisor now keeps the file as it was
+(`AdGuardHome.yaml.schema-34`) before AdGuard migrates it, and
+`smoking-pi dns config-restore 34` puts it back before going to an
+older release (docs/upgrades.md, *AdGuard Home*). On upgrade the
+observer restarts on the new AdGuard: a few seconds with no answers from
+it, which, if the router forwards the house's DNS to the Pi, are a few
+seconds without DNS for the house. The query log and statistics are
+kept. Nothing else to do. Before the candidate, the upgrade and the way
+back were tried both ways on Docker volumes on the dev machine, and on
+the staging Pi on its real volumes with the PR's image: v1.0.0 migrated
+the file and kept the history, and v0.107.80 started again on the copy
+put back by hand. Not tried on a Pi: the `config-restore` command itself
+(tested with a stubbed Docker), a Pi with filter lists on, and the
+canary through a router. The release notes' Validation section says what
+the candidate showed on the staging Pi.
+
 ### Changed
 
 - **The DNS observer runs AdGuard Home v1.0.0, and a one-way config
