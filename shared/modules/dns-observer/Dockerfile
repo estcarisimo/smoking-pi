@@ -1,7 +1,9 @@
 # AdGuard Home is the DNS server; the supervisor (main.py) is the fallback
 # around it. The binary is AdGuard's own static build, copied from the
-# official image at a pinned version (bump adguard.SCHEMA_VERSION with it).
-FROM adguard/adguardhome:v0.107.80 AS adguard
+# official image at a pinned version. adguard.ADGUARD_VERSION and
+# SCHEMA_VERSION travel with this line (a test fails otherwise), and a schema
+# bump is one-way: read docs/upgrades.md, *AdGuard Home*, before changing it.
+FROM adguard/adguardhome:v1.0.0 AS adguard
 
 FROM python:3.15-slim
 

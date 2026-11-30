@@ -11,6 +11,38 @@ version gets a matching GitHub release and git tag.
 
 ### Changed
 
+- **The DNS observer runs AdGuard Home v1.0.0, and a one-way config
+  migration can no longer arrive unnoticed.** Dependabot's #472 changed
+  only the `FROM` line to v1.0.0 and was merged on a green CI (reverted
+  before v2.57.1). v1.0.0's release notes say it keeps v0.107.x's config
+  schema; its source moves the file from schema 34 to 35, and v0.107.80
+  then refuses to start on it ("unknown current schema version 35"). No CI
+  job has an existing conf volume, so nothing caught that the way back was
+  gone: going back to an older release would have left AdGuard
+  crash-looping and, on a Pi the router sends DNS to, the whole house
+  without DNS. Now the pin, `adguard.ADGUARD_VERSION` and
+  `SCHEMA_VERSION` (35) move together, and a test fails when the `FROM`
+  moves alone. When the supervisor finds the file at an older schema it
+  keeps it as it was, `AdGuardHome.yaml.schema-34` next to it (written
+  whole or not at all; a copy that cannot be written is logged and never
+  keeps AdGuard from starting), and `smoking-pi dns config-restore 34`
+  puts it back before going to an older release, keeping the live file
+  as `.schema-35` so the restore can itself be undone (docs/upgrades.md,
+  *AdGuard Home*). The supervisor also stopped relabeling an existing
+  file to the current schema: a file at schema 29 had AdGuard's
+  migrations 30–34 skipped (the cache, optimistic-cache and DoH-route
+  defaults they add); now AdGuard runs them. Dependabot leaves
+  `adguard/adguardhome` alone, patches included: the schema went 29 → 34
+  across v0.107.x patch releases. Tried on Docker volumes written by
+  v0.107.80 first: v1.0.0 starts and migrates the file itself, the result
+  differs only in `schema_version` and stays byte-identical across
+  restarts, the query log written before the upgrade is still served,
+  `/control/querylog` and `/control/stats` keep the fields the observer
+  reads, and the self-test's `ANY` query still gets NOTIMP. Then, on
+  the staging Pi, v0.107.80 started again on the copy put back by hand
+  (the command itself is tested with a stubbed Docker, and its copy
+  script was run under `sh` on a scratch directory).
+
 - **The per-hop reply time screenshot no longer names the networks on the
   path.** `docs/img/path-hop-rtt.png` showed a real congestion event with
   the address and AS of every transit hop readable, next to a red "starts
