@@ -92,7 +92,23 @@ QUALITY_WINDOW = "30m"
 #: Shown in the DATA column (docs/fleet-reference.md, "Seeing where each node stands").
 DATA_TEXT = {"local": "local bucket", "unknown": "local (unconfirmed)",
              "replicating": "replicating", "token_sent": "token sent", "pending": "pending",
-             "closed": "closed (kept)", "none": "-"}
+             "closed": "closed (kept)", "none": "-",
+             # The probe itself reports its queue does not move.
+             "stalled": "STALLED: its queue does not move",
+             # This lead sees nothing new from a probe that reports in: it
+             # cannot tell why (a stuck data plane, or nothing measured).
+             "no_new_data": "no new data",
+             # `fleet nodes` while the lead's own view is not available.
+             "unchecked": "replicating (not checked)"}
+
+#: A node that reports in (its heartbeats arrive) while its newest point on
+#: this lead is older than this is listed in the directory's facts
+#: (``no_new_data``): `fleet nodes` shows "no new data", `fleet status` and
+#: the doctor say so. The lead cannot tell why (a stuck data plane, or a
+#: probe that measures nothing); only the probe's own report is a stall. Three exporter cycles: a healthy node's
+#: newest point is at most about 15 minutes old (QUALITY_WINDOW's note), so
+#: twice that.
+DATA_SILENT_SECONDS = 1800
 
 _BUCKET_RE = re.compile(r"node-[0-9a-f-]{36}|[A-Za-z0-9_.-]{1,64}", re.ASCII)
 
@@ -279,6 +295,23 @@ def bucket_of(view: dict) -> str | None:
     return str(name)
 
 
+def sends_nothing(view: dict, newest: int | None, now: float) -> bool:
+    """A probe that reports in (active, heartbeats fresh) and is meant to
+    send data here (it was given a store), while its newest point on this
+    lead is older than DATA_SILENT_SECONDS: what a stalled data plane looks
+    like from the lead, whatever the probe's own report says. Not the lead
+    itself, and not a node that joined less than that long ago."""
+    if view.get("is_lead") or view.get("state") != "active" or view.get("stale"):
+        return False
+    if (view.get("data") or {}).get("state") not in ("replicating", "stalled", "no_new_data",
+                                                      "token_sent", "unchecked"):
+        return False
+    enrolled = _rfc_epoch(view.get("enrolled_at"))
+    if newest is None:
+        return enrolled is not None and now - enrolled > DATA_SILENT_SECONDS
+    return now - newest > DATA_SILENT_SECONDS
+
+
 def node_point(view: dict, freshness: int | None) -> Point:
     replication = view.get("replication") or {}
     seed = view.get("seed") or {}
@@ -411,6 +444,9 @@ class Directory:
     #: (round, node id or "-") -> the error id logged when it began failing.
     _failing: dict[tuple[str, str], str] = field(default_factory=dict)
     _written_at: float | None = None
+    #: node id -> its name and newest point, for the nodes that report in
+    #: and send nothing new (DATA_SILENT_SECONDS).
+    _silent: dict = field(default_factory=dict)
 
     def __post_init__(self):
         if self.influx is None and self.store.configured:
@@ -442,6 +478,7 @@ class Directory:
         """What `fleet status` shows about the directory (lead.store.directory)."""
         failing = sorted({r for r, _n in self._failing})
         return {"state": "failing" if failing else ("ok" if self._written_at else "starting"),
+                "no_new_data": [dict(v, node_id=k) for k, v in sorted(self._silent.items())],
                 "failing": failing,
                 "nodes_failing": len({n for _r, n in self._failing if n != "-"}),
                 "error_ids": sorted(set(self._failing.values())),
@@ -501,11 +538,17 @@ class Directory:
                     lines += more
                     done.append((self._targets_due, node_id,
                                  now + (TARGET_SECONDS if more else QUALITY_SECONDS)))
+            silent = {}
             for view in views:
                 fresh = self._freshness.get(str(view["node_id"]), (None, 0.0))[0]
                 line = node_point(view, fresh).line(stamp)
                 if line:
                     lines.append(line)
+                if sends_nothing(view, fresh, now):
+                    silent[str(view["node_id"])] = {
+                        "node_name": view.get("node_name"),
+                        "newest_point": int(fresh) if fresh else None}
+            self._silent = silent
             self.influx.write_lines(org_id, BUCKET, lines)
             for schedule, node_id, due in done:
                 schedule[node_id] = due

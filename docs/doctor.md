@@ -486,6 +486,25 @@ less than 90 days left. A lead of v2.58.0 or older reports no role, and
 the check skips. What to do
 for each result: [The doctor's Fleet warnings](fleet.md#the-doctors-fleet-warnings).
 
+### `fleet-probe-sending`
+
+On a [fleet](fleet.md) probe only (it skips where no `fleet-agent` runs, or
+the probe sends no data): whether its measurements reach the lead. It
+reads the agent's status and **warns** when queued data has not moved for
+ten minutes, with what InfluxDB last answered:
+
+```text
+[warn] fleet-probe-sending            1 problem
+          - nothing has reached the lead since 2026-11-30T21:20:00Z while 712105 bytes wait in the replication queue (InfluxDB's last answer 0: Post "http://fleet-agent:8186/api/v2/write?…": EOF). This node's own data is complete; the lead's copy is behind (docs/fleet.md, "A probe sends nothing")
+```
+
+The line says whether the lead does not answer, or answers while the
+queue does not move. An agent of v2.58.0 or older does not report it, and
+the check skips. On the lead, `fleet-lead-role` warns from the other side,
+for probes of any release: a probe that reports in while nothing new has
+arrived from it for 30 minutes (the lead cannot tell why: its data does
+not move, or it measures nothing).
+
 ### What each live check covers, by edition and backend
 
 | Check | Basic | Standard | Pro, InfluxDB | Pro, ClickHouse |
@@ -502,6 +521,7 @@ for each result: [The doctor's Fleet warnings](fleet.md#the-doctors-fleet-warnin
 | `avahi-host-name` | where Avahi runs | where Avahi runs | where Avahi runs | where Avahi runs |
 | `disk-free` | yes | yes | yes | yes |
 | `fleet-lead-role` | skips (no Fleet) | skips (no Fleet) | on a fleet lead | on a fleet lead |
+| `fleet-probe-sending` | skips (no Fleet) | skips (no Fleet) | on a fleet probe | skips (no data sent) |
 | `dashboard-queries-run` | skips (no Grafana) | skips (no Grafana) | yes | yes, the ClickHouse tree |
 
 The three checks that read the TSDB read InfluxDB only: on ClickHouse they

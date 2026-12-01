@@ -753,6 +753,9 @@ class ReplicationState:
     queue_full_last_at: str | None = spec("time", "When the last one was seen.",
                                           required=False)
     max_queue_bytes: int = spec("int", "The queue's size limit.", min=0, max=2**53)
+    stalled_since: str | None = spec(
+        "time", "Since when queued data has not moved (nothing reached the store); "
+        "absent while the queue moves or is empty.", required=False)
 
 
 @dataclass(frozen=True, kw_only=True)

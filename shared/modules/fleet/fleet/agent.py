@@ -899,12 +899,17 @@ class Agent:
                 "queue_full": dataplane.queue_full(rep.remaining_bytes, rep.max_queue_bytes),
                 "queue_full_last_at": (iso(self.plane.full_last_at)
                                        if self.plane.full_last_at else None),
+                # Queued data that has not moved for STALL_SECONDS: nothing
+                # reaches the lead (dataplane.DataPlane.stalled_since).
+                "stalled_since": (iso(self.plane.stalled_since())
+                                  if self.plane.stalled_since() else None),
                 # InfluxDB is asked once a turn (at most a minute): this is
                 # when, so `fleet status` never passes an old look for now.
                 "as_of": iso(self.replication_at) if self.replication_at else None}
         out["forwarder"] = self.forwarder.stats.as_dict()
         for k in ("last_at", "last_refused_at", "upstream_refused_at", "rejected_last_at",
-                  "last_local_at", "last_cut_at", "last_unreachable_at", "last_answer_at"):
+                  "last_local_at", "last_cut_at", "last_unreachable_at", "last_answer_at",
+                  "last_saturated_at"):
             if out["forwarder"][k] is not None:
                 out["forwarder"][k] = iso(out["forwarder"][k])
         out["seed"] = self.seeder.facts() if self.seeder is not None else None
