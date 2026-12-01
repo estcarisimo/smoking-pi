@@ -145,6 +145,9 @@ def test_the_system_store_is_not_consulted(tmp_path, root_file, monkeypatch):
 @pytest.mark.parametrize("err,kind", [
     (ConnectionRefusedError(), "refused"), (TimeoutError(), "timeout"),
     (ssl.SSLError(), "tls"), (OSError(), "network"),
+    # Accepted, then cut: something is there (fleet lead promote --old-lead-gone
+    # counts it as an answer, transport.NO_ANSWER_KINDS).
+    (ConnectionResetError(), "reset"), (BrokenPipeError(), "reset"),
 ])
 def test_failure_kinds_are_literal(err, kind):
     assert transport.failure_kind(err) == kind
