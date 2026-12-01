@@ -1,0 +1,302 @@
+"""Moving the lead role (fleet lead promote), end to end in-process: two real
+leads and a probe, their HTTP through the WSGI application in memory.
+The handover, what each lead and the probe see after it, running it twice,
+an interruption at each step, the move back, the refusals, the history
+copy asked of each probe, and the stall signals across a move."""
+
+import io
+import json
+
+import pytest
+from leadkit import (LEAD_URL, NODE, Clock, attach_store, call, cfg, enroll,
+                     heartbeat_body, rebuild)
+from test_standby import STANDBY_URL, Wsgi, fleet_json, run_join, standby_cfg, token
+
+from fleet import admin, directory, lead, pki, promote, protocol, registry, statefile
+from fleet.standby import StandbyFailed
+
+
+@pytest.fixture
+def fleet2(tmp_path):
+    """An active lead with a probe (NODE), and a standby joined to it."""
+    from leadkit import make_lead
+    clock = Clock()
+    apaths, active = make_lead(tmp_path / "active", clock=clock)
+    active.paths = apaths
+    _key, resp = enroll(active, apaths)
+    spaths, result, *_ = run_join(tmp_path, apaths, active, token(apaths))
+    return apaths, active, spaths, result, resp, clock
+
+
+def _promote(spaths, *leads, name="Staging"):
+    said = []
+    out = promote.promote(standby_cfg(), spaths, Wsgi(**dict(leads)), said.append)
+    return out, said
+
+
+def _beat(service, resp, epoch, cert=None):
+    return call(service, "POST", "/fleet/heartbeat", heartbeat_body(epoch=epoch),
+                cert_pem=cert or resp.cert_chain[0])
+
+
+def _serving(paths, clock, urls=(STANDBY_URL,)):
+    service, *_ = lead.build(standby_cfg(urls), paths)
+    service.paths, service.clock, service.registry.clock = paths, clock, clock
+    return service
+
+
+# -- the move ------------------------------------------------------------------------
+
+
+def test_the_planned_move_hands_over_in_one_step_and_probes_follow(fleet2):
+    apaths, active, spaths, result, resp, clock = fleet2
+    epoch = active.endpoints.epoch
+    out, said = _promote(spaths, (LEAD_URL, active))
+    assert out["promoted"] and out["epoch"] == epoch + 1 and out["nodes"] == 1
+    assert out["urls"] == [STANDBY_URL] and out["old_lead"]["urls"] == [LEAD_URL]
+    assert any("handed over" in s for s in said)
+    # The old lead: retired, keeps its keys, serves no probe, points at the new one.
+    af = fleet_json(apaths)
+    roles = {e["lead_id"]: e["role"] for e in af["leads"]}
+    assert roles[active.lead.lead_id] == "retired" and roles[result["lead_id"]] == "active"
+    assert af["lead_list"]["current"] == STANDBY_URL and af["retired_at"]
+    assert apaths.intermediate_key.exists() and apaths.root_key.exists()
+    assert not active.lead.serving
+    status, body = _beat(active, resp, epoch)
+    assert status == 421 and body["lead_endpoints"]["epoch"] == epoch + 1
+    assert body["lead_endpoints"]["current"] == STANDBY_URL
+    # The retired lead's intermediate is no longer pinned; the new lead's is.
+    pins = body["lead_endpoints"]["lead_intermediates"]
+    assert pki.fingerprint(active.ca.intermediate) not in pins
+    assert result["intermediate_sha256"] in pins
+    # The new lead: active, the registry imported, a new store, and the probe
+    # served with its old certificate, asked to renew from the new intermediate.
+    sf = fleet_json(spaths)
+    assert sf["lead_list"]["epoch"] == epoch + 1 and sf["promoted_at"]
+    new = _serving(spaths, clock)
+    assert new.lead.serving and new.lead.role == "active"
+    reg = registry.Registry(spaths.registry)
+    assert reg.node(NODE)["state"] == "active"
+    assert reg.seed_hint(NODE) == reg.node(NODE)["enrolled_at"] - 30 * 86400
+    status, body = _beat(new, resp, epoch)
+    assert status == 200
+    kinds = [type(d).__name__ for d in protocol.HeartbeatResponse.from_wire(body).directives]
+    assert "SetLeadEndpoints" in kinds and "RenewNow" in kinds
+
+
+def test_promote_run_twice_is_a_no_op_the_second_time(fleet2):
+    apaths, active, spaths, result, resp, clock = fleet2
+    _promote(spaths, (LEAD_URL, active))
+    again, _said = _promote(spaths, (LEAD_URL, active))
+    assert again["promoted"] and again["already"]
+
+
+def test_a_lost_answer_is_answered_again(fleet2):
+    """The handover route, asked twice by the same lead: the second time the
+    old lead has retired, and answers the same way (no new epoch)."""
+    apaths, active, spaths, result, resp, clock = fleet2
+    from fleet import standby
+    sb = standby.CopyState()  # noqa: F841 - the module is what matters here
+    transport = Wsgi(**{LEAD_URL: active})
+    req = protocol.LeadHandoverRequest(protocol=1, protocol_min=1, lead_id=result["lead_id"],
+                                       held_epoch=2)
+    tls = promote.Tls(root=spaths.root_cert, chain=spaths.lead_client, key=spaths.lead_client)
+    first = transport.request("POST", LEAD_URL + protocol.LEAD_HANDOVER_PATH,
+                              protocol.encode_json(req).encode(), tls)
+    second = transport.request("POST", LEAD_URL + protocol.LEAD_HANDOVER_PATH,
+                               protocol.encode_json(req).encode(), tls)
+    a, b = json.loads(first[1]), json.loads(second[1])
+    assert first[0] == second[0] == 200
+    assert a["lead_list"] == b["lead_list"] and a["handover"]["epoch"] == 3
+
+
+@pytest.mark.parametrize("step", ["import", "commit"])
+def test_an_interrupted_promote_is_finished_by_running_it_again(fleet2, monkeypatch, step):
+    apaths, active, spaths, result, resp, clock = fleet2
+    real_import = registry.Registry.import_snapshot
+    real_write = statefile.write_bytes
+
+    def boom_import(*a, **k):
+        raise OSError("power cut")
+
+    def boom_write(path, *a, **k):
+        if path == spaths.fleet:
+            raise OSError("power cut")
+        return real_write(path, *a, **k)
+
+    if step == "import":
+        monkeypatch.setattr(registry.Registry, "import_snapshot", boom_import)
+    else:
+        monkeypatch.setattr(promote.statefile, "write_bytes", boom_write)
+    with pytest.raises(OSError):
+        _promote(spaths, (LEAD_URL, active))
+    # The old lead has retired; this Pi is still a standby: no lead serves.
+    assert not active.lead.serving
+    assert {e["lead_id"]: e["role"] for e in fleet_json(spaths)["leads"]}[
+        result["lead_id"]] == "standby"
+    monkeypatch.setattr(registry.Registry, "import_snapshot", real_import)
+    monkeypatch.setattr(promote.statefile, "write_bytes", real_write)
+    out, _ = _promote(spaths, (LEAD_URL, active))
+    assert out["promoted"] and not out["already"] and out["epoch"] == 3
+    assert _serving(spaths, clock).lead.serving
+
+
+def test_the_entry_point_says_what_to_do_when_it_fails_after_the_handover(fleet2, monkeypatch):
+    apaths, active, spaths, result, resp, clock = fleet2
+
+    def boom(*a, **k):
+        raise RuntimeError("disk")
+    monkeypatch.setattr(registry.Registry, "import_snapshot", boom)
+    out, err = io.StringIO(), io.StringIO()
+    monkeypatch.setenv("FLEET_LEAD_URLS", STANDBY_URL)
+    code = promote.main([], stdout=out, stderr=err, paths=spaths,
+                        transport=Wsgi(**{LEAD_URL: active}))
+    assert code == 1 and json.loads(out.getvalue())["promoted"] is False
+    assert "promote' again" in err.getvalue()
+
+
+def test_nothing_changes_when_the_active_lead_cannot_be_reached(fleet2):
+    apaths, active, spaths, result, resp, clock = fleet2
+    with pytest.raises(StandbyFailed) as err:
+        _promote(spaths)  # no lead answers
+    assert err.value.code == "unreachable"
+    assert active.lead.serving
+    assert fleet_json(spaths)["lead_list"]["epoch"] == 2
+
+
+def test_a_removed_standby_cannot_take_the_role(fleet2):
+    apaths, active, spaths, result, resp, clock = fleet2
+    admin.lead_remove(apaths, "Staging", result["lead_id"])
+    again = rebuild(apaths, clock=clock)
+    again.paths = apaths
+    with pytest.raises(StandbyFailed) as err:
+        _promote(spaths, (LEAD_URL, again))
+    assert err.value.code == "refused" and again.lead.serving
+
+
+def test_the_move_back_needs_no_root_key(fleet2):
+    apaths, active, spaths, result, resp, clock = fleet2
+    _promote(spaths, (LEAD_URL, active))
+    new = _serving(spaths, clock)
+    apaths.root_key.unlink()  # the root key offline: not needed to move back
+    old_cfg = standby_cfg((LEAD_URL,))
+    out = promote.promote(old_cfg, apaths, Wsgi(**{STANDBY_URL: new}), lambda s: None)
+    assert out["promoted"] and out["epoch"] == 4 and out["urls"] == [LEAD_URL]
+    back = _serving(apaths, clock, urls=(LEAD_URL,))
+    assert back.lead.serving and back.endpoints.current == LEAD_URL
+    assert not new.lead.serving and new.lead.role == "retired"
+    # The probe, which had moved, follows again, and its certificate from the
+    # standby's intermediate is renewed by the first lead's.
+    status, body = _beat(back, resp, 3)
+    assert status == 200
+
+
+# -- what the stores do ---------------------------------------------------------------
+
+
+def test_the_new_lead_asks_each_probe_for_the_range_the_old_lead_held(fleet2):
+    from fakeinflux import FakeInflux
+    apaths, active, spaths, result, resp, clock = fleet2
+    _promote(spaths, (LEAD_URL, active))
+    new = _serving(spaths, clock)
+    store = attach_store(new, FakeInflux())
+    enrolled = registry.Registry(spaths.registry).node(NODE)["enrolled_at"]
+    row = store.ensure_bucket(NODE)
+    assert row["seed_since"] == enrolled - 30 * 86400 and row["seed_wanted"] == 1
+    assert registry.Registry(spaths.registry).seed_hint(NODE) is None  # used once
+
+
+def test_retiring_closes_the_old_leads_stores_and_keeps_their_data(fleet2):
+    from fakeinflux import FakeInflux
+    apaths, active, spaths, result, resp, clock = fleet2
+    store = attach_store(active, FakeInflux())
+    store.ensure_bucket(NODE)
+    store.issue(NODE, "enroll")
+    _promote(spaths, (LEAD_URL, active))
+    row = registry.Registry(apaths.registry).node_store(NODE)
+    assert row["closed_at"] is not None and row["auth_id"] is None
+    assert registry.Registry(apaths.registry).token_deletions()  # queued, not the bucket
+
+
+def test_a_retired_lead_names_its_own_urls_whatever_its_env_says(fleet2):
+    apaths, active, spaths, result, resp, clock = fleet2
+    _promote(spaths, (LEAD_URL, active))
+    # On the old lead, `fleet join` (as a probe of the new one) set
+    # FLEET_LEAD_URLS to the new lead's address.
+    service, *_ = lead.build(cfg(urls=(STANDBY_URL,)), apaths)
+    assert service.lead.role == "retired"
+    chain = apaths.server_cert.read_text()
+    leaf = pki.load_cert(chain[:chain.index("-----END CERTIFICATE-----") + 25])
+    assert pki.server_hosts(leaf) == ["lead.example"]
+
+
+def test_fleet_nodes_on_a_retired_lead_says_so(fleet2, monkeypatch, capsys):
+    apaths, active, spaths, result, resp, clock = fleet2
+    _promote(spaths, (LEAD_URL, active))
+    monkeypatch.setenv("FLEET_STATE_DIR", str(apaths.root))
+    monkeypatch.setenv("FLEET_LEAD_URLS", LEAD_URL)
+    assert admin.main(["nodes"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("This lead was retired at") and STANDBY_URL in out
+
+
+# -- the stall signals across a move ----------------------------------------------------
+
+
+def test_a_just_promoted_lead_does_not_call_every_probe_silent(fleet2):
+    """Right after a move no probe has a point on the new lead yet, and the
+    probes joined long ago: silence counts from the move, not from then. A
+    probe still silent 30 minutes after the move is named."""
+    apaths, active, spaths, result, resp, clock = fleet2
+    _promote(spaths, (LEAD_URL, active))
+    new = _serving(spaths, clock)
+    assert new.store.active_since is not None
+    views = admin.node_views(new.registry, standby_cfg(), new.store)
+    probe = next(v for v in views if v["node_id"] == NODE)
+    probe = dict(probe, data={"state": "token_sent"})
+    now = new.store.active_since + 600
+    assert not directory.sends_nothing(probe, None, now)
+    assert directory.sends_nothing(probe, None, new.store.active_since + 1900)
+    # Its history copy brings old points: still counted from the move.
+    assert not directory.sends_nothing(probe, int(now) - 40 * 86400, now)
+
+
+# -- the agents after a move (the #496 review's open note) ------------------------------
+
+
+def test_an_agent_on_a_retired_lead_puts_the_new_lead_first(tmp_path):
+    """A Pi that was the lead and is now retired and a probe of the new
+    lead: FLEET_LEAD_URLS may still hold its own (retired) address. The
+    agent's order is the held list (the new lead current, the retired one
+    not in it), the env value last; a retired lead answers 421 with the
+    list."""
+    import random
+
+    from fakelead import LEAD2, NODE as FNODE, enrolled
+
+    from fleet import agent, layout, settings
+    paths = layout.node_paths(tmp_path / "agent")
+    lead_ = enrolled(paths, None, LEAD2)
+    a = agent.Agent(settings.load({"FLEET_NODE_ID": FNODE, "FLEET_LEAD_URLS": LEAD_URL}),
+                    paths, lead_, rng=random.Random(1))
+    a.step()
+    assert a.lead_order(a.local.endpoints) == [LEAD2, LEAD_URL]
+
+
+def test_an_enrollment_without_a_lead_list_never_falls_back_to_the_env(tmp_path):
+    """S6 of the #496 review: no lead list in the enrollment is a corrupt
+    enrollment (the agent sends nothing and says so), never a fall back to
+    FLEET_LEAD_URLS, which on a standby or lead is its own address."""
+    from fakelead import LEAD2, NODE as FNODE, enrolled
+
+    from fleet import agent, layout, settings
+    paths = layout.node_paths(tmp_path / "agent")
+    lead_ = enrolled(paths, None, LEAD2)
+    e = json.loads(paths.enrollment.read_text())
+    e.pop("lead_endpoints")
+    paths.enrollment.write_text(json.dumps(e))
+    a = agent.Agent(settings.load({"FLEET_NODE_ID": FNODE, "FLEET_LEAD_URLS": STANDBY_URL}),
+                    paths, lead_)
+    lead_.calls.clear()
+    a.step()
+    assert a.report()["state"] == "state_corrupt" and lead_.calls == []

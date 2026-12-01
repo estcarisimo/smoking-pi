@@ -722,10 +722,10 @@ minutes it also takes a copy of the active lead's records of the probes
 
 What a standby does **not** do, today:
 
-- **It does not take over.** If the active lead is lost, the standby does not
-  replace it, by itself or by command: the command that moves the lead role
-  to it is not built yet ([Planned, not built](#planned-not-built)).
-  Adding one now prepares that, and lets you try the steps on your fleet.
+- **It does not take over by itself.** The lead role moves to it by command,
+  while the active lead is up ([Moving the lead](#moving-the-lead)). If the
+  active lead is lost, nothing replaces it yet
+  ([Planned, not built](#planned-not-built)).
 - **It does not serve probes.** A probe that reaches it (when the active
   lead does not answer) is told where the active lead is, and tries again
   later; its data stays queued on the probe, as when the lead is away.
@@ -908,6 +908,134 @@ takes it out; join again with a new lead join string.
 `smoking-pi disable fleet-lead` on the standby only stops its service and
 keeps its state, like on any lead: it is still in the fleet's list, so do
 `fleet lead remove` too, or turn it back on later.
+
+## Moving the lead
+
+With a standby in the fleet ([A second lead](#a-second-lead)), the lead
+role moves to it with one command, run **on the standby**, while the
+active lead is up. The old lead retires: it keeps everything it has (its
+probes' data up to the move, its signing key, its Fleet views as they
+were), serves no probe, and tells late probes where the lead is now.
+Nothing is run on the probes.
+
+Before you start:
+
+- the standby's `fleet status` shows `copy: … taken …` a few minutes ago, and
+  the active lead's `fleet lead list` shows every probe on the current lead
+  list;
+- the standby's disk has room for its probes' history (about 1.7 GiB per
+  probe per year of history, [Retention](#retention-what-the-lead-keeps)).
+
+### The move
+
+On the standby:
+
+```bash
+sudo smoking-pi fleet lead promote
+```
+
+```text
+This makes this Pi (Staging) the fleet's lead. The active lead is asked to hand over: it retires (it keeps its data, its keys and its Fleet views as they are), and every probe is handed a lead list naming this Pi, at its next report.
+For a few seconds no lead serves: probes keep their data queued. If this stops half-way, run it again.
+Type the word (promote) to go ahead: promote
+The lead at https://192.168.1.10:8443 handed over: it is retired now, and serves no probe until this Pi finishes. If anything below fails, run 'smoking-pi fleet lead promote' again.
+This Pi is the fleet's lead (lead list epoch 9). Each probe takes the new list at its next report, renews its certificate from this lead, sends its new data here, and copies its history here at most 64 KiB/s ('smoking-pi fleet nodes', 'seeding NN %').
+The old lead (Home), https://192.168.1.10:8443 is retired: keep its Fleet service running until 'smoking-pi fleet lead list' here shows every probe on the new list (it tells late probes where to go). Its data and keys stay there.
+If the old lead measures and its own agent is not in the fleet: here 'smoking-pi fleet token --name NAME', there 'smoking-pi fleet join'. To move back: 'smoking-pi fleet lead promote' on the old lead.
+```
+
+What happens, on each Pi:
+
+| When | The new lead (was the standby) | The old lead | Each probe |
+| --- | --- | --- | --- |
+| The handover (seconds) | asks the old lead, imports its records of the probes | retires in one step: serves no probe from then on | its next report gets "not the current lead" and the new list; its data waits in its queue |
+| The next minutes | serves; `fleet nodes` lists every probe, DATA `-` until its first report here, then `token sent`, then `replicating` | `fleet nodes` starts with "This lead was retired at …"; DATA `closed (kept)` | reports to the new lead, renews its certificate from it, sends its queued and new data there |
+| The next hours | each probe's history fills in, newest data first, then the history copy (`seeding 42 %`) | its Fleet views stay as they were at the move | measures as before; its own data never changes |
+
+The Fleet folder is already in the new lead's Grafana (it came with
+`fleet lead join`): its views fill as data arrives, with no Grafana
+restart. On the old lead the Fleet folder stays, frozen at the move.
+
+**How long the history copy takes.** Each probe copies the range the old
+lead held: from when it joined, minus `FLEET_STORE_SEED_DAYS` (30), up to
+now, at most 64 KiB/s (`FLEET_SEED_KIBPS` on the probe can lower it). A
+Pi's month of measurements is about 0.15–0.2 GiB, so each month of history
+takes 0.15–0.2 GiB × 1,048,576 KiB/GiB ÷ 64 KiB/s ≈ 2,460–3,280 s: **about 40
+to 55 minutes**. A probe that joined three months ago has four months to
+copy: about 2.7 to 3.6 hours. Probes copy at the same time, each at its own pace (the
+lead takes four writes at once; the others wait seconds). New measurements
+do not wait for the copy: they reach the new lead within minutes.
+
+**While it fills.** A just-promoted lead counts a probe's silence from the
+move, not from when it joined: no probe is shown `no new data` in its
+first 30 minutes. One still silent after that is named, as it would be any
+day ([A probe sends nothing](#a-probe-sends-nothing)). A probe whose own
+queue does not move says so itself (`STALLED`), on any lead.
+
+### If it stops half-way
+
+`fleet lead promote` is safe to stop and to run again, at every step:
+
+| It stopped | What is true | What to do |
+| --- | --- | --- |
+| before the old lead answered (the old lead unreachable, a refusal) | nothing changed | fix what it says; run it again |
+| after the old lead handed over, before this Pi finished | the old lead is retired, this Pi is not yet the lead: **no lead serves**, probes queue their data | run `sudo smoking-pi fleet lead promote` again on this Pi: the old lead answers the same handover again, and this Pi finishes |
+| after this Pi became the lead, before its service started | this Pi's records say it leads; its service is stopped | run it again: it only starts the service and finishes its own steps |
+
+Running it again on a Pi that already leads says so and changes nothing.
+
+### The old lead's own probe
+
+If the old lead measures (lead mode `node`, as most do), its own
+measurements were its local bucket. After the move:
+
+- **its agent was in the fleet** (`fleet status` there says `enrolled: yes`):
+  nothing to do: it follows the new list like any probe and copies its
+  history to the new lead;
+- **its agent was not** (`enrolled: not needed (this host is the lead)`): its
+  measurements reach the new lead only once it joins:
+
+```bash
+sudo smoking-pi fleet token --name "Home"      # on the new lead
+```
+
+```bash
+sudo smoking-pi fleet join                     # on the old lead; paste it
+```
+
+The new lead's own agent, if it was a probe of the fleet, stops sending to
+the old lead by itself (`fleet lead promote` drops that replication: this
+Pi's data is the lead's own bucket now).
+
+### Moving back
+
+The same command, on the old lead (retired):
+
+```bash
+sudo smoking-pi fleet lead promote
+```
+
+No root key is needed: a retired lead keeps its signing key. Its probes'
+buckets are still there; each probe copies the gap since the move (from
+when the old lead retired, minus an hour; at most the last
+`FLEET_STORE_SEED_DAYS` days). The Pi that led meanwhile
+retires in its turn and keeps what it received.
+
+### What stays on a retired lead
+
+Everything: its signing key and certificates, its records of the probes,
+and every probe's data up to the move. Its Fleet service keeps running,
+serves no probe, and tells late probes where the lead is now; keep it
+running until every probe holds the new list. `smoking-pi disable
+fleet-lead` there stops it (it then tells nobody anything) and removes its
+Fleet folder from Grafana when empty; its state stays in its volume, and
+`smoking-pi enable fleet-lead` brings the retired lead back as it was.
+`fleet lead leave` refuses on a retired lead: its data is not deleted by
+any Fleet command.
+
+**Do not take a retired lead back to a release before this one** with its
+Fleet service on: an older release does not know it retired. Stop its
+Fleet service first (`smoking-pi disable fleet-lead`).
 
 ## Leaving, revoking and deleting
 
@@ -1434,8 +1562,10 @@ Fleet's two services are Compose profiles, handled by the fleet commands:
 ## Known limits
 
 - **One lead serves at a time.** A standby holds a copy of the registry and
-  is in every probe's list, but serves no probe and receives no data, and
-  nothing makes it the lead yet ([A second lead](#a-second-lead)).
+  is in every probe's list, but serves no probe and receives no data until
+  the role is moved to it ([Moving the lead](#moving-the-lead)), which needs
+  the active lead up. A retired lead keeps its probes' data up to the move;
+  the new lead copies the history again from the probes.
 
 - **InfluxDB only.** A lead on ClickHouse has no Fleet folder and collects
   no data; a probe on ClickHouse sends none.
@@ -1489,7 +1619,9 @@ with real data from both.
 - taking the root key offline and restoring it;
 - a standby lead on a real Pi (tested in-process with two real leads, and
   the commands with a stubbed Docker), and approving one with the root key
-  offline.
+  offline;
+- moving the lead role between two real Pis, and back (tested in-process
+  with two real leads and a probe, and the command with a stubbed Docker).
 
 ## Planned, not built
 
@@ -1502,13 +1634,12 @@ Stated plainly, so nothing here is mistaken for a feature:
 - **Decoupled planes.** Grafana and the stored data on a separate machine
   (a rented server, say), with every Pi only measuring and sending. Today
   the lead is a Smoking Pi, and the views live on it.
-- **Moving the lead role** to a standby, planned (both leads up) or after
-  the active lead is lost, and **an elected lead** chosen among several
-  candidate probes. A second lead can be added as a standby
-  ([A second lead](#a-second-lead)), with its own signing certificate, in
-  every probe's list, keeping a copy of the registry; nothing makes it the
-  lead yet, and if the active lead is lost the fleet waits for it. Losing
-  the active lead today: restore its backup on the same address
+- **Taking the lead role over from a lead that is lost**, and **an elected
+  lead** chosen among several candidate probes. A standby can be added
+  ([A second lead](#a-second-lead)) and the role moved to it while the
+  active lead is up ([Moving the lead](#moving-the-lead)); if the active lead
+  is lost, nothing replaces it yet, and the fleet waits for it. Losing the
+  active lead today: restore its backup on the same address
   ([A lead restored from an older backup](#a-lead-restored-from-an-older-backup)).
 - **Fleet views for ClickHouse**, and sending data from a ClickHouse probe.
 - **A lead that does not measure at all**, and **remote access to the lead

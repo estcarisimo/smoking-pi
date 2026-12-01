@@ -165,6 +165,7 @@ LEAD_JOIN_PREFIX = "spfleetlead1_"
 #: The routes between leads (docs/fleet-reference.md, "A standby lead").
 LEAD_ENROLL_PATH = "/fleet/lead/enroll"
 LEAD_SNAPSHOT_PATH = "/fleet/lead/snapshot"
+LEAD_HANDOVER_PATH = "/fleet/lead/handover"
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.ASCII)
 _TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", re.ASCII)
@@ -1172,6 +1173,23 @@ class LeadEnrollResponse:
         "object", "approved: the lead list now published.", of=LeadEndpoints, required=False)
 
 
+@dataclass(frozen=True, kw_only=True)
+class LeadHandoverRequest:
+    """``POST /fleet/lead/handover``, over mTLS with the caller's lead
+    client certificate: a standby (or a retired lead moving back) asks the
+    active lead for the role. The answer is the final registry copy (the
+    snapshot's JSON, with the new lead list): the active lead has retired
+    by then. Sent again, the same request gets the same answer."""
+
+    protocol: int = _protocol_field()
+    protocol_min: int = _protocol_min_field()
+    lead_id: str = spec("uuid", "The caller's lead id (its certificate names it too).")
+    held_epoch: int = spec("int", "The epoch of the lead list the caller holds.",
+                           min=0, max=2**53)
+
+    _validate = _check_range
+
+
 #: Error code -> HTTP status.
 ERROR_STATUS: dict[str, int] = {
     "bad_request": 400,
@@ -1278,7 +1296,8 @@ REFERENCE: tuple[type, ...] = (
     SeedProgress, DirectiveResult, HeartbeatResponse,
     Revoked, RepointStore, SetLeadEndpoints, RenewNow, StartSeed,
     RenewRequest, RenewResponse, LeaveRequest, LeaveResponse,
-    LeadJoinString, LeadEnrollRequest, LeadEnrollResponse, RosterEntry, ErrorResponse,
+    LeadJoinString, LeadEnrollRequest, LeadEnrollResponse, RosterEntry,
+    LeadHandoverRequest, ErrorResponse,
 )
 
 _KIND_TEXT = {

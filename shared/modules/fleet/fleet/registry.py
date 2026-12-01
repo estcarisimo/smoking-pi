@@ -150,6 +150,16 @@ CREATE TABLE IF NOT EXISTS lead_requests (
     snapshot_at INTEGER
 )
 """
+#: Where a lead that just took the role over asks each probe to copy its
+#: history from (``fleet lead promote``): consumed when the probe's bucket
+#: is made (store.ensure_bucket). Added like lead_requests, without changing
+#: the schema number.
+_SEED_HINTS = """
+CREATE TABLE IF NOT EXISTS seed_hints (
+    node_id TEXT PRIMARY KEY,
+    since INTEGER NOT NULL
+)
+"""
 #: How long an approved request waits for its standby to fetch the
 #: intermediate (the join polls; a person may also run it again).
 LEAD_PICKUP_SECONDS = 24 * 3600
@@ -274,6 +284,7 @@ class Registry:
             if row is None or row["value"] not in KNOWN_SCHEMAS:
                 raise RegistryUnreadable()
             conn.execute(_LEAD_REQUESTS)
+            conn.execute(_SEED_HINTS)
             if row["value"] == str(SCHEMA_VERSION):
                 return False
             for statement in _SCHEMA_2.split(";"):
@@ -867,6 +878,95 @@ class Registry:
             instances = [dict(r) for r in conn.execute(
                 "SELECT node_id, instance_id, replaced_at FROM instances")]
         return {"sites": sites, "nodes": nodes, "certs": certs, "instances": instances}
+
+    # -- taking the lead role over (fleet lead promote) ----------------------------
+
+    def import_snapshot(self, reg: dict, seed_days: int, now: int | None = None,
+                        skip: str | None = None) -> int:
+        """A registry copy from the lead handing over (Registry.snapshot):
+        sites, nodes, certificates and instances, in one transaction,
+        upserted (a row this registry has is updated in place: a node's
+        store row may point at it). The store's id is dropped, so every
+        probe is told to repoint here; what each probe last reported here
+        is cleared. A seed hint is left for every node without a store row
+        here: copy from when it joined, minus ``seed_days`` (the range the
+        handing-over lead held). Idempotent. Returns the nodes imported."""
+        now = self.now() if now is None else now
+        with self._db(write=True) as conn:
+            for site in reg.get("sites") or []:
+                conn.execute(
+                    "INSERT INTO sites (site_id, name, created_at) VALUES (?, ?, ?)"
+                    " ON CONFLICT(site_id) DO UPDATE SET name = excluded.name",
+                    (site["site_id"], site["name"], site["created_at"]))
+            for n in reg.get("nodes") or []:
+                conn.execute(
+                    "INSERT INTO nodes (node_id, node_name, name_by_operator, site_id,"
+                    " site_by_operator, state, state_reason, state_at, enrolled_at, last_seen,"
+                    " instance_id, version, edition, lead_epoch) VALUES (?, ?, ?, ?, ?, ?, ?,"
+                    " ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(node_id) DO UPDATE SET"
+                    " node_name = excluded.node_name,"
+                    " name_by_operator = excluded.name_by_operator,"
+                    " site_id = excluded.site_id, site_by_operator = excluded.site_by_operator,"
+                    " state = excluded.state, state_reason = excluded.state_reason,"
+                    " state_at = excluded.state_at, enrolled_at = excluded.enrolled_at,"
+                    " last_seen = excluded.last_seen, instance_id = excluded.instance_id,"
+                    " version = excluded.version, edition = excluded.edition,"
+                    " lead_epoch = excluded.lead_epoch, reported_store_id = NULL,"
+                    " replication = NULL, replication_at = NULL",
+                    (n["node_id"], n["node_name"], n["name_by_operator"], n["site_id"],
+                     n["site_by_operator"], n["state"], n.get("state_reason"), n["state_at"],
+                     n["enrolled_at"], n.get("last_seen"), n["instance_id"], n.get("version"),
+                     n.get("edition"), n.get("lead_epoch")))
+                has_store = conn.execute("SELECT 1 FROM node_stores WHERE node_id = ?",
+                                         (n["node_id"],)).fetchone()
+                # No hint for this lead's own installation (``skip``): its
+                # data is its own bucket, never a copy.
+                if n["state"] == "active" and has_store is None and n["node_id"] != skip:
+                    conn.execute(
+                        "INSERT INTO seed_hints (node_id, since) VALUES (?, ?)"
+                        " ON CONFLICT(node_id) DO UPDATE SET since = excluded.since",
+                        (n["node_id"], int(n["enrolled_at"]) - seed_days * 86400))
+            for c in reg.get("certs") or []:
+                conn.execute(
+                    "INSERT INTO certs (fingerprint, node_id, serial, issuer, issued_at,"
+                    " not_after, revoked) VALUES (?, ?, ?, ?, ?, ?, ?)"
+                    " ON CONFLICT(fingerprint) DO UPDATE SET revoked = MAX(revoked,"
+                    " excluded.revoked)",
+                    (c["fingerprint"], c["node_id"], c["serial"], c["issuer"], c["issued_at"],
+                     c["not_after"], c["revoked"]))
+            for i in reg.get("instances") or []:
+                conn.execute("INSERT OR IGNORE INTO instances (node_id, instance_id,"
+                             " replaced_at) VALUES (?, ?, ?)",
+                             (i["node_id"], i["instance_id"], i["replaced_at"]))
+            # A new store id: every probe reports another, and is repointed here.
+            conn.execute("DELETE FROM meta WHERE key = 'store_id'")
+        return len(reg.get("nodes") or [])
+
+    def seed_hint(self, node_id: str) -> int | None:
+        with self._db() as conn:
+            row = conn.execute("SELECT since FROM seed_hints WHERE node_id = ?",
+                               (node_id,)).fetchone()
+        return int(row["since"]) if row else None
+
+    def drop_seed_hint(self, node_id: str) -> None:
+        with self._db(write=True) as conn:
+            conn.execute("DELETE FROM seed_hints WHERE node_id = ?", (node_id,))
+
+    def close_all_stores(self) -> int:
+        """Every open store row closed (a lead retiring: fleet lead promote
+        on another): the write tokens are queued for deletion, the buckets
+        and their data stay. A move back seeds each probe's gap from then."""
+        now = self.now()
+        with self._db(write=True) as conn:
+            rows = conn.execute("SELECT node_id, auth_id FROM node_stores WHERE closed_at IS"
+                                " NULL").fetchall()
+            for r in rows:
+                if r["auth_id"]:
+                    conn.execute("INSERT OR IGNORE INTO token_deletions VALUES (?, ?, ?)",
+                                 (r["auth_id"], r["node_id"], now))
+            conn.execute("UPDATE node_stores SET closed_at = ?, auth_id = NULL WHERE"
+                         " closed_at IS NULL", (now,))
+        return len(rows)
 
     def find(self, ref: str) -> list[dict]:
         """Nodes matching a reference: the whole id, a prefix of at least 8

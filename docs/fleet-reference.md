@@ -483,6 +483,97 @@ store route answers `unavailable`). Probes of PR 1's release and later pin
 both intermediates. A lead of v2.58.0 or older has no standby routes: a
 `fleet lead join` against it fails at the enrollment and keeps nothing.
 
+## Moving the lead role
+
+The guide's [Moving the lead](fleet.md#moving-the-lead) has the command.
+The move is planned: the active lead is up and answers. (Taking the role
+over from a lead that is gone is not built.)
+
+**The handover** (`POST /fleet/lead/handover`, `LeadHandoverRequest`), on
+the active lead:
+- **Who may ask:** a lead of its roster in role `standby` (or `retired`,
+  moving back), over mTLS with its lead client certificate, issued by its
+  own intermediate.
+- **What it does, in one write of `fleet.json`** (`roster.handover`, under
+  the roster's lock): the active lead becomes `retired` (its own
+  intermediate certificate is added to its roster entry, so the new lead
+  can check it later), the caller becomes `active`, and the lead list goes
+  to the next epoch with the caller's URLs first (`current`), any standbys
+  after, and the retired lead neither listed nor pinned.
+- **Its stores close:** each probe's write token is queued for deletion, a
+  retired lead still deletes them, and its buckets and data stay.
+- **The answer** is the final registry copy (the snapshot's JSON, [A
+  standby lead](#a-standby-lead)) with the new list and `handover: {epoch,
+  from_lead_id, retired_at}`.
+- **Asked again by the same lead** after it handed over (an answer lost on
+  the way), it answers the same way, with no new epoch. That is what makes
+  `fleet lead promote` safe to run again. Anything else on a retired lead
+  is `not_current_lead`, like every probe route.
+
+**The new lead** (`fleet/promote.py`, with its own service stopped):
+1. Checks the answer: this fleet, itself `active` in the roster, the list's
+   `lead_id` itself, a higher epoch.
+2. Imports the copy into its registry (`Registry.import_snapshot`, one
+   transaction, upserts: nodes, sites, certificates with their revocations,
+   instances).
+   - The store's id is dropped, so every probe is repointed here.
+   - What each probe last reported is cleared.
+   - A **seed hint** is left per active probe without a store row here:
+     `enrolled_at − FLEET_STORE_SEED_DAYS`, the range the old lead asked
+     for. It is used once, when the probe's bucket is made
+     (`Store.ensure_bucket`), and not for the lead's own installation.
+3. Writes `fleet.json` last, in one atomic write (the roster, the list,
+   `promoted_at`, `handover_from`). **That write is the commit point:**
+   before it the Pi is still a standby, and running the command again
+   finishes the job; after it the Pi is the active lead.
+
+**The probes** need nothing:
+- At its next report a probe gets `not_current_lead` and the new list from
+  the retired lead (or the new list from the new lead), takes it (higher
+  epoch), and reports to the new lead.
+- The new lead finds its certificate in the imported registry and asks it
+  to renew from its own intermediate (`renew_now`), gives it a store
+  (`repoint_store`, in place: the queue built during the handover drains
+  here), and asks for its history (`start_seed`, from the hint).
+- A probe offline during the move does the same when it is back: the
+  retired lead's 421 carries the list.
+
+**The two leads' own agents:**
+- On the new lead, `fleet lead promote` stops its agent and drops its
+  replication to the old lead (`fleet.dropstore --force`: its data is the
+  lead's own bucket now; what was queued for the old lead stays in its own
+  data).
+- It sets `FLEET_LEAD_URLS` to the new lead's own roster URLs, the agent's
+  last-resort lead address, and starts both.
+- On the old lead, its agent, if enrolled, follows the list like any
+  probe, and its `FLEET_LEAD_URLS` (its own retired URLs) only ever comes
+  after the held list (tested).
+- A lead that does not serve (standby, retired) names its **own roster
+  URLs** in its TLS certificate, never `FLEET_LEAD_URLS`, which `fleet join`
+  may have set to the new lead's.
+- An enrollment without a lead list is `state_corrupt`: the agent sends
+  nothing, and never falls back to `FLEET_LEAD_URLS` (tested).
+
+**The views across a move:**
+- The new lead's node directory counts a probe's silence from the later of
+  its newest point there, when it joined, and when this lead took the role
+  (`Store.active_since`, from `promoted_at`). So no probe reads `no new data`
+  in the 30 minutes after a move, and one still silent after that does.
+- A probe's own `stalled_since` is truthful throughout: its queue does not
+  move while no lead serves, and moves once it reaches the new one.
+- The retired lead's directory stops writing; its Fleet views stay as they
+  were. Its `fleet nodes` opens with "This lead was retired at …", and its
+  stores read `closed (kept)`.
+
+**Moving back** is the same handover in the other direction: the retired
+lead (its intermediate kept, now in the roster) asks the active one, and
+needs no root key. Its own store rows were closed at the retirement, so
+each probe's bucket is reopened and the gap since then is copied
+(`closed_at` − 1 h, at most `FLEET_STORE_SEED_DAYS`).
+
+The registry gains a `seed_hints` table, added like `lead_requests`
+without changing the schema number.
+
 ## Heartbeats and directives
 
 ### What a node reports
@@ -1148,6 +1239,7 @@ HTTPS with JSON bodies. The routes:
 | `POST /fleet/leave` | mTLS | `LeaveRequest` → `LeaveResponse` |
 | `POST /fleet/store/api/v2/write` | mTLS, then the node's write token (checked by InfluxDB) | InfluxDB's write call → InfluxDB's answer ([The store route](#the-store-route)) |
 | `POST /fleet/lead/enroll` | TLS against the pinned root, plus the lead join token | `LeadEnrollRequest` → `LeadEnrollResponse` ([A standby lead](#a-standby-lead)) |
+| `POST /fleet/lead/handover` | mTLS with a standby's (or retired lead's) lead client certificate | `LeadHandoverRequest` → the final registry copy ([Moving the lead role](#moving-the-lead-role)) |
 | `GET /fleet/lead/snapshot` | mTLS with a standby's lead client certificate | → the registry copy (JSON, [A standby lead](#a-standby-lead)) |
 
 Any other answer is an `ErrorResponse`.
@@ -1620,6 +1712,17 @@ One lead of the fleet's roster, as a standby receives it (enrollment, registry c
 | `intermediate_pem` | PEM certificate | no | Its intermediate certificate. |
 | `name` | name | no | The name it was added under. |
 
+#### LeadHandoverRequest
+
+``POST /fleet/lead/handover``, over mTLS with the caller's lead client certificate: a standby (or a retired lead moving back) asks the active lead for the role. The answer is the final registry copy (the snapshot's JSON, with the new lead list): the active lead has retired by then. Sent again, the same request gets the same answer.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `protocol` | integer | yes | Highest protocol version the sender speaks. (1..65535) |
+| `protocol_min` | integer | yes | Lowest protocol version the sender speaks. (1..65535) |
+| `lead_id` | UUID | yes | The caller's lead id (its certificate names it too). |
+| `held_epoch` | integer | yes | The epoch of the lead list the caller holds. (0..9007199254740992) |
+
 #### ErrorResponse
 
 Every non-2xx body. ``message`` is a fixed sentence chosen by ``code``, never derived from an exception; ``error_id`` finds the detail in the sender's log. The optional fields belong to specific codes.
@@ -1662,13 +1765,11 @@ The guide's [Planned, not built](fleet.md#planned-not-built) is the short list. 
 
 - **On the node**: reporting the doctor's counts, measurement freshness
   and the uplink interface in heartbeats.
-- **Moving the lead role**: promoting a standby to active (planned, and
-  after the active lead is lost), importing its registry copy, and the
-  re-seed of every probe's history on the new lead. A standby can be added
-  ([A standby lead](#a-standby-lead)); the fleet-wide epoch, the roster,
-  the refusals of a lead that does not serve, superseded detection,
-  pinning on the nodes and dropping a node's store are built
-  ([The lead roster and the epoch](#the-lead-roster-and-the-epoch)).
+- **Taking the role over from a lead that is lost** (no handover is
+  possible): promoting a standby from its last registry copy, with the
+  certificates renewed since that copy, and a retired lead that comes back
+  online after it. The planned move is built ([Moving the lead
+  role](#moving-the-lead-role)).
 - **Renewing the intermediate**: it lasts five years, and there is no
   command to renew it, nor to replace one that expired; with the root key
   offline that will mean restoring the root key first.

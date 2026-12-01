@@ -311,6 +311,22 @@ def _silent_from_status(paths: LeadPaths) -> dict | None:
             if isinstance(e, dict)}
 
 
+def _retired_note(paths: LeadPaths) -> str | None:
+    """On a lead that handed the role over: say so before its (frozen) list."""
+    me = lead_self(paths)
+    if me.get("role") != "retired":
+        return None
+    fleet = read_fleet(paths)
+    try:
+        held = roster._held_list(fleet) if isinstance(fleet, dict) else None
+    except roster.RosterError:
+        held = None
+    where = f" The fleet's lead is at {held.current}." if held is not None else ""
+    return (f"This lead was retired at {me.get('retired_at') or '?'} (fleet lead promote on "
+            f"another Pi).{where} What follows is its record as of then; its probes' data up "
+            "to then stays here.")
+
+
 def nodes(paths: LeadPaths, cfg: settings.Settings,
           store: store_mod.Store | None = None) -> list[dict]:
     _fleet, ca, registry = _loaded(paths)
@@ -336,6 +352,12 @@ def node_views(registry: Registry, cfg: settings.Settings,
                   if isinstance(e, dict)}
     views = [node_view(n, now, rows.get(n["node_id"]), store_id, silent, checked)
              for n in registry.nodes()]
+    since = getattr(store, "active_since", None)
+    if since:
+        # This lead took the role over then (fleet lead promote): a probe's
+        # silence here counts from that moment, not from when it joined.
+        for view in views:
+            view["data_since"] = _rfc(since)
     if store.lead_node_id:
         mine = [v for v in views if v["node_id"] == store.lead_node_id]
         others = [v for v in views if v["node_id"] != store.lead_node_id]
@@ -761,7 +783,9 @@ def lead_self(paths: LeadPaths) -> dict:
     role = "active" if leads is None else (me["role"] if me else "unlisted")
     return {"state": "lead", "fleet_id": read["fleet_id"], "role": role,
             "joined_as": read.get("joined_as"), "name": (me or {}).get("name"),
-            "superseded": bool(read.get("superseded"))}
+            "superseded": bool(read.get("superseded")),
+            "urls": list((me or {}).get("urls") or []),
+            "retired_at": read.get("retired_at"), "promoted_at": read.get("promoted_at")}
 
 
 def lead_list(paths: LeadPaths) -> dict:
@@ -875,7 +899,11 @@ def main(argv: list[str] | None = None) -> int:
             print(join)
         elif args.command == "nodes":
             views = nodes(paths, cfg)
-            print(json.dumps(views, indent=1) if args.json else nodes_text(views, time.time()))
+            if args.json:
+                print(json.dumps(views, indent=1))
+            else:
+                note = _retired_note(paths)
+                print((note + "\n" if note else "") + nodes_text(views, time.time()))
         elif args.command == "revoke":
             print(revoke(paths, args.node, cfg))
         elif args.command == "label":

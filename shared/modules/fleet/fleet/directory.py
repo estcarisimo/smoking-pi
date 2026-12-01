@@ -306,10 +306,14 @@ def sends_nothing(view: dict, newest: int | None, now: float) -> bool:
     if (view.get("data") or {}).get("state") not in ("replicating", "stalled", "no_new_data",
                                                       "token_sent", "unchecked"):
         return False
-    enrolled = _rfc_epoch(view.get("enrolled_at"))
-    if newest is None:
-        return enrolled is not None and now - enrolled > DATA_SILENT_SECONDS
-    return now - newest > DATA_SILENT_SECONDS
+    # Silence is counted from the latest of: its newest point here, when it
+    # joined, and when this lead took the role (``data_since``: a lead that
+    # was just promoted has every probe's data still on its way).
+    since = max(_rfc_epoch(view.get("enrolled_at")) or 0,
+                _rfc_epoch(view.get("data_since")) or 0, newest or 0)
+    if not since:
+        return False
+    return now - since > DATA_SILENT_SECONDS
 
 
 def node_point(view: dict, freshness: int | None) -> Point:

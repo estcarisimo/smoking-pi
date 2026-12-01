@@ -108,6 +108,10 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
   fleet lead leave [--yes]
                      On a standby: turn its lead service off and delete its
                      lead state; its measurements and agent are untouched.
+  fleet lead promote [--yes]
+                     On a standby (or a retired lead moving back): take the
+                     fleet's lead role; the active lead retires, keeping its
+                     data and keys. Safe to run again if it stops half-way.
   fleet lead catch-up [--yes]
                      On a lead restored from an older backup whose probes hold a
                      newer lead list: publish one above it (asks first; the

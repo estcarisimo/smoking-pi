@@ -174,6 +174,9 @@ class Store:
         self.root_pem = root_pem
         self.url = url
         self.lead_node_id = lead_node_id or None
+        #: When this lead took the role over (fleet.json ``promoted_at``):
+        #: the node directory counts a probe's silence from then at most.
+        self.active_since: float | None = None
         self.clock = clock
         self._org_id: str | None = None
         self._store_id: str | None = None
@@ -280,6 +283,11 @@ class Store:
         except InfluxError as err:
             self._failed(err)
             raise
+        hint = self.registry.seed_hint(node_id)
+        if hint is not None and (row is None or created):
+            # A lead that took the role over: copy what the lead handing over
+            # held (fleet lead promote; Registry.import_snapshot).
+            horizon = min(horizon, hint)
         if row is None or created or row["bucket_id"] != bucket.id:
             if created:
                 log.info("created bucket %s for node %s (retention %s)", bucket.name,
@@ -298,6 +306,8 @@ class Store:
                 node_id, closed_at=None, seed_wanted=int(self.cfg.seed_days > 0),
                 seed_since=max(horizon, int(row["closed_at"]) - SEED_OVERLAP_SECONDS),
                 seed_until=None, seed_directive=None, seed_sent_at=None, seed_result=None)
+        if hint is not None:
+            self.registry.drop_seed_hint(node_id)
         return self.registry.node_store(node_id)
 
     def issue(self, node_id: str, via: str,
