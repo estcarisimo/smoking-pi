@@ -9,6 +9,38 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Added
+
+- **The lead role moves to a standby by one command, and back.** Until now
+  a fleet could add a standby lead but never make it the lead: replacing
+  the lead meant re-joining every probe. `smoking-pi fleet lead promote` on
+  the standby asks the active lead to hand over: in one step it retires
+  (keeping its signing key, its probes' data up to then and its Fleet
+  views as they were), and every probe is handed a lead list naming the
+  standby at its next report. The new lead imports the old lead's records
+  of the probes, renews their certificates, takes their new data within
+  minutes, and copies each probe's history again from the probe, the same
+  range the old lead held (about 40 to 55 minutes per month of history at
+  64 KiB/s). The command is safe to stop and to run again at every step,
+  and running it on the old lead moves the role back, with no root key.
+  The new lead's own agent stops sending to the old lead by itself; the
+  old lead's own agent follows like any probe (or joins, with the printed
+  lines). A just-promoted lead counts a probe's silence from the move, so
+  no probe is shown `no new data` while its data is on its way
+  (docs/fleet.md, "Moving the lead"). An old lead too busy to hand over
+  says so and changes nothing on the new one (run the command again); the
+  lead commands on a lead an older release made ask to start it once
+  first; and the root key stays where it was, with `fleet ca restore-root`
+  refused on a standby (docs/fleet.md, "The root key"). Moving the role
+  back to a lead that led before reopens each probe's store there at the
+  probe's first heartbeat (a candidate of this change left it closed: the
+  15-minute limit on new tokens counted from the old term's token, so the
+  probe's data stayed queued); an active probe with no open store on the
+  active lead now reads `NO STORE here yet` and, after 30 minutes, counts
+  as a probe that sends nothing, but only where the lead could give it a
+  store: while the lead's InfluxDB is away it reads so, and a probe that
+  cannot replicate reads that it sends no data by design.
+
 ## [2.59.0] — 2026-11-30
 
 This release fixes a fault that could silently stop a fleet probe's

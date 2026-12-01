@@ -110,6 +110,11 @@ case "$*" in
     # $DOCKER_LOG.lead-stdin, the result STUB_LEAD_JOIN, the exit status
     # STUB_LEAD_JOIN_RC (unset = 0). The lead's volume: there when
     # STUB_LEAD_VOLUME is set.
+    # `fleet lead promote` in a one-off lead container: STUB_PROMOTE, exit
+    # STUB_PROMOTE_RC (unset = 0).
+    *"fleet-lead python -m fleet.promote"*)
+        printf '%s\n' "${STUB_PROMOTE:-}"
+        exit "${STUB_PROMOTE_RC:-0}" ;;
     *"fleet-lead python -m fleet.standby join"*)
         cat >> "$DOCKER_LOG.lead-stdin"
         printf '%s\n' "${STUB_LEAD_JOIN:-}"
@@ -5779,6 +5784,70 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     run "$CLI" fleet status
     [[ "$output" == *"copy:       REFUSED: not a standby"* ]]
     [[ "$output" == *"fleet lead leave"* ]]
+}
+
+@test "fleet lead promote: refused unless this Pi is a standby or a retired lead" {
+    for out in '' '{"state": "none"}\n' '{"state": "lead", "role": "unlisted"}\n'; do
+        export STUB_FLEET_ADMIN_OUT="$out"
+        : > "$DOCKER_LOG"
+        run "$CLI" fleet lead promote --yes
+        [ "$status" -eq 1 ]
+        if grep -q 'fleet.promote\|stop fleet-lead' "$DOCKER_LOG"; then false; fi
+    done
+}
+
+@test "fleet lead promote: stop, promote, own URLs, the agent's old store dropped, start" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.20:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_VOLUME=1 STUB_FLEET_LEAD_ID=abc123
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "joined_as": "standby", "name": "Staging", "urls": ["https://192.0.2.20:8443"]}\n'
+    export STUB_PROMOTE='{"promoted": true, "already": false, "epoch": 7, "urls": ["https://192.0.2.20:8443"], "old_lead": {"lead_id": "x", "name": "Home", "urls": ["https://192.0.2.10:8443"]}}'
+    run bash -c "'$CLI' fleet lead promote < /dev/null"
+    [ "$status" -eq 1 ]
+    if grep -q 'fleet.promote' "$DOCKER_LOG"; then false; fi
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead promote --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"This Pi is the fleet's lead (lead list epoch 7)"* ]]
+    [[ "$output" == *"The old lead (Home), https://192.0.2.10:8443 is retired"* ]]
+    compose_calls | grep -n 'stop fleet-lead\|fleet.promote\|stop fleet-agent\|fleet.dropstore --force\|up -d --no-deps --force-recreate fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
+    head -1 "$BATS_TEST_TMPDIR/order" | grep -q 'stop fleet-lead'
+    sed -n 2p "$BATS_TEST_TMPDIR/order" | grep -q 'fleet.promote'
+    tail -1 "$BATS_TEST_TMPDIR/order" | grep -q 'force-recreate fleet-lead'
+    grep -q 'fleet.dropstore --force' "$BATS_TEST_TMPDIR/order"
+    grep -qx 'FLEET_LEAD_URLS=https://192.0.2.20:8443' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "fleet lead promote: a failed drop of the agent's old store is said, with the command to finish" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.20:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_VOLUME=1 STUB_FLEET_RC=1 STUB_FLEET_RESULT='{"dropped": false}'
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "active", "urls": ["https://192.0.2.20:8443"]}\n'
+    run "$CLI" fleet lead promote
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"still sends its data to the old lead"* ]]
+    [[ "$output" == *"fleet lead promote' again here"* ]]
+    [[ "$output" == *"STALLED after 10 minutes"* ]]
+    compose_calls | grep -q 'force-recreate fleet-lead'
+}
+
+@test "fleet lead promote: a failure puts the lead service back and says to run it again" {
+    export STUB_FLEET_LEAD_ID=abc123
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "joined_as": "standby", "urls": ["https://192.0.2.20:8443"]}\n'
+    export STUB_PROMOTE='{"promoted": false, "code": "unreachable"}' STUB_PROMOTE_RC=1
+    run "$CLI" fleet lead promote --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Not promoted"* ]]
+    compose_calls | grep -q 'up -d --no-deps fleet-lead'
+    if compose_calls | grep -q 'fleet.dropstore'; then false; fi
+}
+
+@test "fleet lead promote on a Pi that is already the lead only finishes its own steps" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.99:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "active", "urls": ["https://192.0.2.20:8443"]}\n'
+    run "$CLI" fleet lead promote
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"already the fleet's lead"* ]]
+    if compose_calls | grep -q 'fleet.promote'; then false; fi
+    grep -qx 'FLEET_LEAD_URLS=https://192.0.2.20:8443' "$SMOKING_PI_ENV_FILE"
 }
 
 @test "fleet lead catch-up shows the probes, asks, and restarts the lead around the change" {

@@ -214,7 +214,13 @@ def housekeeping(report: dict, paths: LeadPaths, ca: pki.CA, lead_id: str,
         try:
             # The store's chores are a serving lead's: a standby keeps no
             # node data (docs/fleet.md, "A second lead").
-            if (store is not None and store.configured
+            if (store is not None and store.configured and lead_state is not None
+                    and not lead_state.serving and lead_state.role == "retired"):
+                # A retired lead still deletes the write tokens it closed
+                # when it handed over (its buckets and data stay).
+                if store.ready():
+                    store.flush_deletions()
+            elif (store is not None and store.configured
                     and (lead_state is None or lead_state.serving)):
                 if store.ready():
                     if not retention_applied:
@@ -245,13 +251,16 @@ DIRECTORY_TICK_SECONDS = 5
 
 
 def directory_loop(directory: Directory, store: store_mod.Store, stop: threading.Event,
-                   tick: float = DIRECTORY_TICK_SECONDS) -> None:
+                   tick: float = DIRECTORY_TICK_SECONDS,
+                   serving=lambda: True) -> None:
     """The node directory the lead's Grafana reads (fleet/directory.py),
     on its own thread: its first round runs as the lead starts (creating
-    the ``fleet`` bucket), then whatever is due. Never raises."""
+    the ``fleet`` bucket), then whatever is due. It stops writing once this
+    lead no longer serves (it handed the role over: its views stay as they
+    were at the move). Never raises."""
     while True:
         try:
-            if store.configured and store.check() == "ready":
+            if serving() and store.configured and store.check() == "ready":
                 directory.tick()
         except Exception as err:  # the directory must never stop the lead
             log.warning("node directory failed (%s)", type(err).__name__)
@@ -270,17 +279,36 @@ def build(cfg: settings.Settings, paths: LeadPaths):
         raise RuntimeError("build() is only called for a serving lead")
     fleet = Fleet(fleet_id=fleet_file["fleet_id"], lead_id=str(fleet_file.get("lead_id", "")),
                   name=str(fleet_file.get("name") or ""))
-    hosts = pki.url_hosts(cfg.lead_urls)
-    if pki.ensure_server_cert(paths, ca, fleet.lead_id, hosts):
-        log.info("issued this lead's server certificate for %s", ", ".join(hosts))
     lead_state = roster.ensure(paths, fleet_file, registry, fleet.lead_id,
                                tuple(cfg.lead_urls), cfg.lead_mode,
                                pki.fingerprint(ca.intermediate))
+    # A lead that does not serve names its own roster URLs: on a Pi that is
+    # also a probe, FLEET_LEAD_URLS may hold the active lead's (fleet join).
+    now_file = read_fleet(paths)
+    now_file = now_file if isinstance(now_file, dict) else fleet_file
+    mine = (None if lead_state.role == "active"
+            else roster.own_urls(now_file, fleet.lead_id))
+    hosts = pki.url_hosts(mine or cfg.lead_urls)
+    if pki.ensure_server_cert(paths, ca, fleet.lead_id, hosts):
+        log.info("issued this lead's server certificate for %s", ", ".join(hosts))
+    if lead_state.role == "retired":
+        # Idempotent: a lead stopped between its retirement and closing its
+        # stores (or marking its registry) finishes both here.
+        closed = registry.close_all_stores()
+        registry.retire_and_snapshot()
+        if closed:
+            log.warning("retired: %d probe store(s) closed at start", closed)
     if not lead_state.serving:
         log.warning("this lead does not serve probes (%s): it answers where the lead is, "
                     "and nothing else", "superseded" if lead_state.superseded
                     else f"its role in the roster is {lead_state.role}")
     store = make_store(cfg, ca, registry)
+    promoted = now_file.get("promoted_at") if lead_state.serving else None
+    if isinstance(promoted, str):
+        try:
+            store.active_since = protocol.parse_time(promoted).timestamp()
+        except ValueError:
+            pass
     for problem in store.cfg.problems:
         log.warning("store setting ignored: %s", problem)
     log.info("store: %s (%s)", store.state, store.detail)
@@ -314,7 +342,7 @@ def main() -> int:
 
         store = service.store
         copy = None
-        if not service.lead.serving and service.lead.superseded is None:
+        if service.lead.role == "standby" and service.lead.superseded is None:
             # A standby: it keeps a copy of the active lead's registry.
             copy = standby.CopyState()
             threading.Thread(target=standby.copy_loop, name="fleet-standby-copy",
@@ -328,9 +356,11 @@ def main() -> int:
                                  "copy": copy}).start()
         if service.lead.serving:
             # The node directory the Fleet views read: a serving lead's only.
-            directory = Directory(store, views=lambda: node_views(registry, cfg, store))
+            directory = Directory(store, views=lambda: node_views(
+                registry, cfg, store, serving=service.lead.serving))
             threading.Thread(target=directory_loop, name="fleet-directory", daemon=True,
-                             args=(directory, store, threading.Event())).start()
+                             args=(directory, store, threading.Event()),
+                             kwargs={"serving": lambda: service.lead.serving}).start()
 
     server.serve(service, paths, worker_started)
     return 0

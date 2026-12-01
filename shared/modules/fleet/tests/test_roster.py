@@ -284,8 +284,12 @@ def test_a_standby_or_retired_lead_answers_where_the_lead_is(tmp_path, role):
 
 
 def enroll_body_for(paths):
-    from leadkit import enroll_body, new_join
-    return enroll_body(new_join(paths))
+    """An enrollment request (the token is never looked at: a lead that does
+    not serve refuses before; and it makes no token itself)."""
+    from leadkit import enroll_body
+    js = protocol.JoinString(fleet_id=fleet_file(paths)["fleet_id"], lead_urls=(LEAD_URL,),
+                             token=protocol.Secret("X" * 43), root_sha256="ab" * 32)
+    return enroll_body(js)
 
 
 def test_a_lead_missing_from_its_own_roster_does_not_serve(tmp_path):

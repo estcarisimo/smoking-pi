@@ -27,6 +27,7 @@ import logging
 import re
 import secrets
 import socket
+import sqlite3
 import threading
 import time
 import zlib
@@ -209,6 +210,7 @@ class LeadService:
             ("POST", "/fleet/leave"): self.leave,
             ("POST", protocol.LEAD_ENROLL_PATH): self.lead_enroll,
             ("GET", protocol.LEAD_SNAPSHOT_PATH): self.lead_snapshot,
+            ("POST", protocol.LEAD_HANDOVER_PATH): self.lead_handover,
         }
 
     # -- WSGI ---------------------------------------------------------------
@@ -220,7 +222,8 @@ class LeadService:
             return self.store_write(environ, start_response)
         handler = self.routes.get((method, path))
         route = path if handler else "?"
-        if handler is not None and path != "/fleet/root" and not self.lead.serving:
+        if (handler is not None and path not in ("/fleet/root", protocol.LEAD_HANDOVER_PATH)
+                and not self.lead.serving):
             handler = self.not_current
         version = protocol.PROTOCOL_MAX
         try:
@@ -230,6 +233,12 @@ class LeadService:
         except Refused as r:
             version = r.extra.pop("_version", version)
             status, body = self._refuse(route, r, version)
+        except registry_mod.RegistryRetired:
+            # A request already past the dispatch when this lead handed its
+            # role over: refused like every other now.
+            status, body = self._refuse(route, Refused(
+                "not_current_lead", "this lead handed its role over during the request",
+                lead_endpoints=self.endpoints), version)
         except Exception:
             error_id = protocol.new_error_id()
             # The traceback goes to the lead's log only; the answer is the
@@ -487,25 +496,23 @@ class LeadService:
             leads=tuple(roster_entry(e) for e in self.lead.roster),
             lead_endpoints=self.endpoints)
 
-    def lead_snapshot(self, environ: dict):
-        """A standby's copy of the registry, over mTLS with its lead client
-        certificate: only a lead of the roster in role ``standby``, only a
-        certificate its own intermediate issued, unexpired. What is in it:
-        Registry.snapshot (no token, no store facts), the roster and the
-        lead list. Never a key."""
+    def _lead_client(self, environ: dict, roles: tuple[str, ...]) -> tuple[str, dict]:
+        """(lead id, roster entry) of a lead client certificate the handshake
+        verified, naming a lead of this roster in one of ``roles``, issued by
+        that entry's intermediate, unexpired; Refused otherwise."""
         der = peer_cert_der(environ)
         if der is None:
-            raise Refused("unauthenticated", "registry copy without a client certificate")
+            raise Refused("unauthenticated", "lead route without a client certificate")
         try:
             cert = x509.load_der_x509_certificate(der)
         except ValueError:
             raise Refused("unauthenticated", "client certificate unreadable") from None
         lead_id = pki.lead_id_of(cert)
         entry = next((e for e in self.lead.roster if lead_id and e["lead_id"] == lead_id
-                      and e["role"] == "standby" and e.get("intermediate_pem")), None)
+                      and e["role"] in roles and e.get("intermediate_pem")), None)
         if entry is None:
-            raise Refused("unauthenticated", "registry copy for a lead that is not a standby "
-                          "of this roster")
+            raise Refused("unauthenticated", f"lead route for a lead that is not one of "
+                          f"{'/'.join(roles)} in this roster")
         try:
             inter = pki.load_cert(entry["intermediate_pem"])
         except ValueError:
@@ -514,20 +521,77 @@ class LeadService:
                 or pki.not_after(cert).timestamp() <= self.clock()):
             raise Refused("unauthenticated", f"lead {lead_id}: certificate not issued by its "
                           "intermediate, or expired")
-        self.registry.lead_snapshot_taken(lead_id)
+        return str(lead_id), entry
+
+    def _snapshot_body(self, extra: dict | None = None, reg: dict | None = None) -> dict:
         body = {
             "snapshot": SNAPSHOT_VERSION, "fleet_id": self.fleet.fleet_id,
             "fleet_name": self.fleet.name, "taken_at": self._server_time(),
             "lead_list": protocol.encode(self.endpoints),
             "leads": [dict(e) for e in self.lead.roster],
-            "registry": self.registry.snapshot(),
+            "registry": reg if reg is not None else self.registry.snapshot(),
         }
+        body.update(extra or {})
         size = len(json.dumps(body, separators=(",", ":")))
         if size > SNAPSHOT_MAX_BYTES:
             # Never sent cut: the standby says why it has no copy.
             raise Refused("too_large", f"registry copy of {size} bytes, over the "
                           f"{SNAPSHOT_MAX_BYTES} a standby takes")
-        return 200, body
+        return body
+
+    def lead_snapshot(self, environ: dict):
+        """A standby's copy of the registry, over mTLS with its lead client
+        certificate: only a lead of the roster in role ``standby``, only a
+        certificate its own intermediate issued, unexpired. What is in it:
+        Registry.snapshot (no token, no store facts), the roster and the
+        lead list. Never a key."""
+        lead_id, _entry = self._lead_client(environ, ("standby",))
+        self.registry.lead_snapshot_taken(lead_id)
+        return 200, self._snapshot_body()
+
+    def lead_handover(self, environ: dict):
+        """A standby (or a retired lead moving back) takes the lead role
+        (`smoking-pi fleet lead promote` on it). This lead retires in one
+        write (roster.handover), closes its stores (the write tokens go, the
+        buckets and data stay), and answers the final registry copy with
+        the new lead list. The same request again, after it handed over to
+        that lead, gets the same kind of answer (a lost answer is fetched
+        again); anything else, once retired, is refused like every probe
+        route of a lead that does not serve."""
+        req, version = self._request(environ, protocol.LeadHandoverRequest)
+        lead_id, _entry = self._lead_client(environ, ("standby", "retired", "active"))
+        if lead_id != req.lead_id:
+            raise Refused("unauthenticated", "handover: the certificate names another lead",
+                          _version=version)
+        endpoints = roster.handover(self.paths, self.lead, self.registry, lead_id,
+                                    pki.cert_pem(self.ca.intermediate), self._server_time())
+        if endpoints is None:
+            if not self.lead.serving:
+                raise Refused("not_current_lead", "handover asked of a lead that does not "
+                              "serve", lead_endpoints=self.endpoints, _version=version)
+            raise Refused("lead_exists", f"handover to lead {lead_id}: not a standby or "
+                          "retired lead of this roster, or fleet.json could not be written",
+                          _version=version)
+        # The final copy first, in the same transaction that marks the
+        # registry retired: what an enrollment, renewal or revocation in
+        # flight committed is in it; anything later is refused
+        # (RegistryRetired). Then, on every answer (the first or a repeated
+        # one), the stores close: idempotent, and after the mark, so a store
+        # an enrollment opened just before is closed too.
+        try:
+            final = self.registry.retire_and_snapshot()
+            closed = self.registry.close_all_stores()
+        except sqlite3.OperationalError:
+            # A slow writer holds the registry (SQLite's own wait ran out):
+            # this lead has retired already; the same request again finishes.
+            raise Refused("unavailable", "handover: the registry was busy; ask again",
+                          retry_after=10, _version=version) from None
+        if closed:
+            log.warning("retired: %d probe store(s) closed here (their data stays; the write "
+                        "tokens are deleted)", closed)
+        return 200, self._snapshot_body({"handover": {
+            "epoch": endpoints.epoch, "from_lead_id": self.lead.lead_id,
+            "retired_at": self._server_time()}}, final)
 
     def _invalid_token(self, source: str, version: int, detail: str):
         """Refuse an invalid token: token_invalid, or rate_limited once this

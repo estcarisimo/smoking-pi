@@ -37,7 +37,7 @@ from .influx import InfluxError
 from .layout import LeadPaths, lead_paths
 from .lead import make_store, open_state, read_fleet
 from .registry import (LEAD_PICKUP_SECONDS, LEAD_TOKEN_TTL_DEFAULT, TOKEN_TTL_DEFAULT,
-                       TOKEN_TTL_MAX, Registry)
+                       TOKEN_TTL_MAX, Registry, RegistryRetired)
 from .statefile import ABSENT, CORRUPT
 
 
@@ -178,6 +178,7 @@ def token(paths: LeadPaths, cfg: settings.Settings, ttl: int, name: str | None,
         if value is not None and not protocol.valid_name(value):
             raise Refusal(f"{label}: 1 to 64 letters, digits, spaces and . _ - ' ( )")
     fleet, ca, registry = _loaded(paths)
+    _serving_roster(fleet)  # a node joins the active lead only
     if not cfg.lead_urls:
         raise Refusal("FLEET_LEAD_URLS is empty: a join string must say where the lead is.")
     secret, record = registry.add_token(ttl, name, site)
@@ -202,9 +203,31 @@ def _report(text) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def data_state(node: dict, row: dict | None, store_id: str | None) -> str:
+def _replicates(node: dict) -> bool:
+    """Whether the node's last heartbeat here said it can replicate (True
+    when this lead has none from it yet: it is given the benefit)."""
+    last = _report(node.get("last_heartbeat"))
+    caps = ((last or {}).get("inventory") or {}).get("capabilities")
+    return not isinstance(caps, list) or "replication" in caps
+
+
+def data_state(node: dict, row: dict | None, store_id: str | None,
+               serving: bool = False, store_ready: bool = True) -> str:
     """Where the node's data stands on this lead, one word (docs/fleet-reference.md,
-    "Data: what the lead stores")."""
+    "Data: what the lead stores"). ``serving``: this lead is the fleet's
+    active one with a store. There, an active node without an open store
+    (none, closed, or no token) is said for what it is: ``no_replication``
+    (it sends no data by design:
+    an older agent, a ClickHouse probe), ``store_unavailable`` (this lead's
+    InfluxDB is not available now: no store can be given), or ``no_store``
+    (one could be given and is not yet: its next heartbeat does it; a fault
+    if it lasts)."""
+    if serving and node["state"] == "active":
+        no_token = row is None or row.get("closed_at") is not None or not row.get("auth_id")
+        if no_token and not _replicates(node):
+            return "no_replication"
+        if no_token:
+            return "no_store" if store_ready else "store_unavailable"
     if row is None:
         return "none"
     if row.get("closed_at") is not None or node["state"] in ("revoked", "left"):
@@ -218,14 +241,15 @@ def data_state(node: dict, row: dict | None, store_id: str | None) -> str:
 
 def node_view(node: dict, now: float, row: dict | None = None,
               store_id: str | None = None, silent: dict | None = None,
-              checked: bool = True) -> dict:
+              checked: bool = True, serving: bool = False,
+              store_ready: bool = True) -> dict:
     last = _report(node.get("last_heartbeat"))
     state = node["state"]
     stale = (state == "active" and node.get("last_seen") is not None
              and now - node["last_seen"] > 5 * protocol.HEARTBEAT_DEFAULT)
     replication = _report(node.get("replication"))
     seed = _report(node.get("seed_report"))
-    data = data_state(node, row, store_id)
+    data = data_state(node, row, store_id, serving, store_ready)
     stalled_since = (replication or {}).get("stalled_since")
     nothing = (silent or {}).get(node["node_id"])
     if data in ("replicating", "token_sent"):
@@ -311,22 +335,55 @@ def _silent_from_status(paths: LeadPaths) -> dict | None:
             if isinstance(e, dict)}
 
 
+def _store_state_from_status(paths: LeadPaths) -> str | None:
+    """The serving lead's store state (``ready``, ``unreachable``...) from
+    its status file, None when the lead is not running."""
+    read = statefile.read_object(paths.status)
+    if not isinstance(read, dict) or time.time() - float(read.get("at") or 0) > 300:
+        return None
+    state = ((read.get("lead") or {}).get("store") or {}).get("state")
+    return state if isinstance(state, str) else None
+
+
+def _retired_note(paths: LeadPaths) -> str | None:
+    """On a lead that handed the role over: say so before its (frozen) list."""
+    me = lead_self(paths)
+    if me.get("role") != "retired":
+        return None
+    fleet = read_fleet(paths)
+    try:
+        held = roster._held_list(fleet) if isinstance(fleet, dict) else None
+    except roster.RosterError:
+        held = None
+    where = f" The fleet's lead is at {held.current}." if held is not None else ""
+    return (f"This lead was retired at {me.get('retired_at') or '?'} (fleet lead promote on "
+            f"another Pi).{where} What follows is its record as of then; its probes' data up "
+            "to then stays here.")
+
+
 def nodes(paths: LeadPaths, cfg: settings.Settings,
           store: store_mod.Store | None = None) -> list[dict]:
     _fleet, ca, registry = _loaded(paths)
     store = store or make_store(cfg, ca, registry)
     silent = _silent_from_status(paths)
+    me = lead_self(paths)
     return node_views(registry, cfg, store, silent if silent is not None else {},
-                      checked=silent is not None)
+                      checked=silent is not None,
+                      serving=me.get("role") == "active" and not me.get("superseded"),
+                      store_ready=_store_state_from_status(paths) == "ready")
 
 
 def node_views(registry: Registry, cfg: settings.Settings,
                store: store_mod.Store, silent: dict | None = None,
-               checked: bool = True) -> list[dict]:
+               checked: bool = True, serving: bool = False,
+               store_ready: bool | None = None) -> list[dict]:
     """Every node as `fleet nodes --json` shows it, this lead first when it
     measures (also what the lead's node directory writes: fleet/directory.py).
     ``silent``: the nodes that report in and send nothing (the directory's
-    facts; in the serving lead, read from its store)."""
+    facts; in the serving lead, read from its store). ``serving``: this is
+    the fleet's active lead (an active node with no open store here is then
+    said for what it is: data_state). ``store_ready``: whether its store can
+    give one now (by default, this process's store state)."""
     now = time.time()
     rows = registry.node_stores()
     store_id = registry.store_id()
@@ -334,8 +391,18 @@ def node_views(registry: Registry, cfg: settings.Settings,
         facts = getattr(store, "directory_facts", None) or {}
         silent = {str(e.get("node_id")): e for e in facts.get("no_new_data") or []
                   if isinstance(e, dict)}
-    views = [node_view(n, now, rows.get(n["node_id"]), store_id, silent, checked)
+    serving = serving and store.configured
+    if store_ready is None:
+        store_ready = store.state == "ready"
+    views = [node_view(n, now, rows.get(n["node_id"]), store_id, silent, checked,
+                       serving and n["node_id"] != store.lead_node_id, store_ready)
              for n in registry.nodes()]
+    since = getattr(store, "active_since", None)
+    if since:
+        # This lead took the role over then (fleet lead promote): a probe's
+        # silence here counts from that moment, not from when it joined.
+        for view in views:
+            view["data_since"] = _rfc(since)
     if store.lead_node_id:
         mine = [v for v in views if v["node_id"] == store.lead_node_id]
         others = [v for v in views if v["node_id"] != store.lead_node_id]
@@ -382,7 +449,8 @@ def _one(registry, ref: str) -> dict:
 
 
 def revoke(paths: LeadPaths, ref: str, cfg: settings.Settings | None = None) -> str:
-    _fleet, ca, registry = _loaded(paths)
+    fleet, ca, registry = _loaded(paths)
+    _serving_roster(fleet)  # only the active lead revokes: the others' records go nowhere
     node = _one(registry, ref)
     store = make_store(cfg or settings.load(), ca, registry)
     if node["state"] == "revoked":
@@ -416,7 +484,8 @@ def label(paths: LeadPaths, ref: str, name: str | None, site: str | None,
             raise Refusal(f"{flag}: 1 to 64 letters, digits, spaces and . _ - ' ( )")
     if name is None and site is None and not reset:
         raise Refusal("Say what to set: --name NAME, --site SITE, or --reset.")
-    _fleet, _ca, registry = _loaded(paths)
+    fleet, _ca, registry = _loaded(paths)
+    _serving_roster(fleet)
     cfg = cfg or settings.load()
     if not registry.find(ref) and _is_own_installation(ref, cfg):
         # The lead's own row, when its agent never joined, is in no registry:
@@ -498,10 +567,18 @@ def catch_up(paths: LeadPaths, cfg: settings.Settings, confirm: str | None = Non
 def delete_data(paths: LeadPaths, cfg: settings.Settings, ref: str,
                 confirm: str | None) -> dict:
     """Without ``confirm``: what would be deleted (nothing is). With
-    ``confirm`` equal to the node's id: its bucket is deleted."""
-    _fleet, ca, registry = _loaded(paths)
+    ``confirm`` equal to the node's id: its bucket is deleted.
+
+    On the active lead: only a node that is not active. On a retired lead
+    (the role moved): its buckets are the copy frozen at the move, kept
+    until a person deletes them; any node whose store here is closed, with
+    the same confirmation. Refused on a standby (it holds no node data)."""
+    fleet, ca, registry = _loaded(paths)
+    frozen = lead_self(paths).get("role") == "retired"
+    if not frozen:
+        _serving_roster(fleet)
     node = _one(registry, ref)
-    if node["state"] == "active":
+    if not frozen and node["state"] == "active":
         raise Refusal(f"Node {node['node_id']} ({node['node_name']}) is active: its data "
                       "keeps arriving. Revoke it first (smoking-pi fleet revoke), or keep "
                       "its data.")
@@ -511,7 +588,7 @@ def delete_data(paths: LeadPaths, cfg: settings.Settings, ref: str,
                       "lead's store.")
     about = {"node_id": node["node_id"], "node_name": node["node_name"],
              "bucket_name": row["bucket_name"], "bucket_id": row["bucket_id"],
-             "deleted": False}
+             "deleted": False, "frozen": frozen}
     if confirm is None:
         return about
     if confirm != node["node_id"]:
@@ -521,7 +598,7 @@ def delete_data(paths: LeadPaths, cfg: settings.Settings, ref: str,
         raise Refusal("This lead's InfluxDB does not answer (" + store.detail
                       + "); nothing was deleted.")
     try:
-        outcome = store.delete_data(node["node_id"])
+        outcome = store.delete_data(node["node_id"], frozen)
     except InfluxError:
         raise Refusal("InfluxDB refused to delete the bucket; nothing was forgotten, try "
                       "again.") from None
@@ -582,6 +659,16 @@ def remove_root_key(paths: LeadPaths, offered: bytes) -> str:
 
 
 def restore_root_key(paths: LeadPaths, offered: bytes) -> str:
+    """Put the root key back on THIS host's volume. Refused on a standby (or
+    a lead out of the roster): it signs nothing, so the key there would only
+    be one more copy to lose. An active or retired lead may hold it: after a
+    move the root stays where the operator left it (docs/fleet.md, "Moving
+    the lead")."""
+    role = lead_self(paths).get("role")
+    if role in ("standby", "unlisted"):
+        raise Refusal(f"This lead is a {role}: it never holds the root key, which signs "
+                      "only on the active lead ('smoking-pi fleet lead approve --root-key "
+                      "FILE' there). Nothing was written.")
     _fleet, ca, _registry = _loaded(paths)
     if not pki.root_key_matches(ca, offered):
         raise Refusal("The key offered is not this fleet's root key; nothing was written.")
@@ -594,17 +681,36 @@ def restore_root_key(paths: LeadPaths, offered: bytes) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _serving_roster(fleet: dict) -> list[dict]:
-    """The roster of a lead that publishes; Refusal on any other."""
+def _serving_roster(fleet: dict, need_roster: bool = False) -> list[dict]:
+    """The roster of a lead that publishes; Refusal on any other.
+
+    A fleet.json from before the roster (v2.59.0) is an active lead, and its
+    first start on this release writes the roster (roster.ensure). Until
+    then the node commands go on as before (an empty roster), and the lead
+    commands (``need_roster``) refuse: they change the roster."""
     try:
-        leads = roster.roster_of(fleet) or []
+        leads = roster.roster_of(fleet)
     except roster.RosterError:
         raise Refusal("This lead's fleet.json has an unusable lead roster; nothing is "
                       "changed (docs/fleet.md).") from None
+    if leads is None and not fleet.get("superseded"):
+        if need_roster:
+            raise Refusal("This lead has no lead roster yet: it was made by an older "
+                          "release and has not started on this one. Start it once "
+                          "('smoking-pi up'), then run this again. Nothing was changed.")
+        return []  # before the roster (an older release made it): an active lead
+    leads = leads or []
     me = next((e for e in leads if e["lead_id"] == fleet.get("lead_id")), None)
     if me is None or me["role"] != "active" or fleet.get("superseded"):
-        raise Refusal("This is not the fleet's active lead: run this on the active lead "
-                      "(smoking-pi fleet lead list says which it is).")
+        try:
+            held = roster._held_list(fleet)
+        except roster.RosterError:
+            held = None
+        where = (f" (the lead this one knows of is at {held.current})"
+                 if held is not None and me is not None and me["role"] != "active" else "")
+        raise Refusal("This is not the fleet's active lead: run this on the active lead"
+                      f"{where}; 'smoking-pi fleet lead list' says which it is. Nothing was "
+                      "changed.")
     return leads
 
 
@@ -614,7 +720,7 @@ def lead_token(paths: LeadPaths, cfg: settings.Settings, ttl: int,
     if name is not None and not protocol.valid_name(name):
         raise Refusal("--name: 1 to 64 letters, digits, spaces and . _ - ' ( )")
     fleet, ca, registry = _loaded(paths)
-    _serving_roster(fleet)
+    _serving_roster(fleet, need_roster=True)
     if not cfg.lead_urls:
         raise Refusal("FLEET_LEAD_URLS is empty: a lead join string must say where this "
                       "lead is.")
@@ -657,7 +763,7 @@ def lead_approve(paths: LeadPaths, ref: str, confirm: str | None,
     never written, never logged). The running lead adds the new lead to the
     roster when it fetches the intermediate."""
     fleet, ca, registry = _loaded(paths)
-    _serving_roster(fleet)
+    _serving_roster(fleet, need_roster=True)
     lead_id_given, _, key_given = (confirm or "").partition(":")
     row = _pending(registry, lead_id_given if confirm else ref, exact_id=confirm is not None)
     try:
@@ -722,7 +828,7 @@ def lead_remove(paths: LeadPaths, ref: str, confirm: str | None) -> dict:
     with this lead's service stopped by the command: written to fleet.json;
     the lead publishes the list without it, at a new epoch, when it starts."""
     fleet, _ca, _registry = _loaded(paths)
-    entry = _roster_match(_serving_roster(fleet), ref)
+    entry = _roster_match(_serving_roster(fleet, need_roster=True), ref)
     if entry["role"] == "active":
         raise Refusal("That is the active lead (this one); it cannot be removed.")
     about = {"lead_id": entry["lead_id"], "name": entry.get("name"),
@@ -761,7 +867,9 @@ def lead_self(paths: LeadPaths) -> dict:
     role = "active" if leads is None else (me["role"] if me else "unlisted")
     return {"state": "lead", "fleet_id": read["fleet_id"], "role": role,
             "joined_as": read.get("joined_as"), "name": (me or {}).get("name"),
-            "superseded": bool(read.get("superseded"))}
+            "superseded": bool(read.get("superseded")),
+            "urls": list((me or {}).get("urls") or []),
+            "retired_at": read.get("retired_at"), "promoted_at": read.get("promoted_at")}
 
 
 def lead_list(paths: LeadPaths) -> dict:
@@ -875,7 +983,11 @@ def main(argv: list[str] | None = None) -> int:
             print(join)
         elif args.command == "nodes":
             views = nodes(paths, cfg)
-            print(json.dumps(views, indent=1) if args.json else nodes_text(views, time.time()))
+            if args.json:
+                print(json.dumps(views, indent=1))
+            else:
+                note = _retired_note(paths)
+                print((note + "\n" if note else "") + nodes_text(views, time.time()))
         elif args.command == "revoke":
             print(revoke(paths, args.node, cfg))
         elif args.command == "label":
@@ -910,6 +1022,10 @@ def main(argv: list[str] | None = None) -> int:
             print(restore_root_key(paths, _read_key_from_stdin()))
     except Refusal as refusal:
         _err(str(refusal))
+        return 1
+    except RegistryRetired:
+        _err("This lead handed its role over to another: its records take no change any "
+             "more. Run this on the active lead ('smoking-pi fleet lead list' says which).")
         return 1
     return 0
 

@@ -370,7 +370,11 @@ elif "lead" not in role and agent_state in ("off", "not_running", "not_enrolled"
 lead = out["lead"]
 if lead is not None:
     state = lead["state"]
-    if state == "serving" and lead["role"] == "standby":
+    if state == "serving" and lead["role"] == "retired":
+        text = (f"retired from fleet {lead['fleet_id']} ({lead['fleet_name'] or 'unnamed'}): "
+                "the role moved to another Pi; this lead tells probes where it is, and keeps "
+                "its data and keys")
+    elif state == "serving" and lead["role"] == "standby":
         text = (f"standby of fleet {lead['fleet_id']} ({lead['fleet_name'] or 'unnamed'}) "
                 f"on port {lead['port']}: it tells probes where the active lead is")
     elif state == "serving":
@@ -1223,9 +1227,10 @@ fleet_lead() {
         remove) fleet_lead_remove "$@" ;;
         list) fleet_lead_list "$@" ;;
         leave) fleet_lead_leave "$@" ;;
+        promote) fleet_lead_promote "$@" ;;
         catch-up) fleet_lead_catch_up "$@" ;;
         ""|-h|--help) command_help fleet ;;
-        *) echo "unknown fleet lead command: $action (one of: token, join, approve, remove, list, leave, catch-up)" >&2; return 2 ;;
+        *) echo "unknown fleet lead command: $action (one of: token, join, approve, remove, list, leave, promote, catch-up)" >&2; return 2 ;;
     esac
 }
 
@@ -1287,6 +1292,96 @@ if not isinstance(d, dict) or d.get("state") not in ("none", "partial", "corrupt
 else:
     print(d["state"], d.get("role") or "-", d.get("joined_as") or "-")
 ' 2>/dev/null || echo "unknown - -"
+}
+
+# On a standby (or a retired lead moving back): take the fleet's lead role
+# from the active lead (docs/fleet.md, "Moving the lead"). Safe to stop and
+# to run again at every step; the steps, and what is true after each:
+#   1. read this Pi's lead state (fleet.admin lead-self): active -> only
+#      step 5 again; standby/retired -> on; anything else -> refused.
+#   2. stop this Pi's lead service (it serves no probe as a standby).
+#   3. fleet.promote: the handover (the old lead retires), the registry
+#      import, fleet.json last. Failing before the handover: nothing changed;
+#      after it: the old lead is retired and this Pi not yet active -- no
+#      lead serves, probes queue their data, and running this again finishes
+#      it (the old lead answers the same handover again).
+#   4. on failure: this Pi's lead service back as it was; say what to do.
+#   5. FLEET_LEAD_URLS = this Pi's own lead URLs; this Pi's agent drops its
+#      store at the old lead (fleet.dropstore: its data is this lead's own
+#      bucket now); the lead service (and the agent) started.
+fleet_lead_promote() {
+    local yes=0 self state role name out rc=0 was_on=0 urls epoch old_urls old_name
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --yes) yes=1; shift ;;
+            -h|--help) command_help fleet; return 0 ;;
+            *) echo "unknown option $1" >&2; return 2 ;;
+        esac
+    done
+    self="$(fleet_admin lead-self </dev/null 2>/dev/null)" || self=""
+    state="$(fleet_json_get "$self" state)"
+    role="$(fleet_json_get "$self" role)"
+    name="$(fleet_json_get "$self" name)"
+    if [ "$state" != lead ]; then
+        echo "This Pi is not a lead of a fleet (its lead state reads: ${state:-unreadable}). A Pi becomes a standby first: '$(cli_name) fleet lead join'." >&2
+        return 1
+    fi
+    case "$role" in
+        active)
+            echo "This Pi is already the fleet's lead; finishing its own steps."
+            urls="$(fleet_json_get "$self" urls)" ;;
+        standby|retired)
+            echo "This makes this Pi${name:+ ($name)} the fleet's lead. The active lead is asked to hand over: it retires (it keeps its data, its keys and its Fleet views as they are), and every probe is handed a lead list naming this Pi, at its next report."
+            echo "For a few seconds no lead serves: probes keep their data queued. If this stops half-way, run it again."
+            if [ "$yes" -ne 1 ]; then fleet_confirm_typed "promote" "the word" || return 1; fi
+            if [ -n "$(compose ps -q --status running fleet-lead 2>/dev/null)" ]; then
+                was_on=1
+                compose stop fleet-lead >/dev/null 2>&1 || true
+            fi
+            out="$(compose run --rm --no-deps -T fleet-lead python -m fleet.promote </dev/null)" || rc=$?
+            if [ "$rc" -ne 0 ] || [ "$(fleet_json_get "$out" promoted)" != True ]; then
+                [ "$was_on" = 0 ] || compose up -d --no-deps fleet-lead >/dev/null 2>&1 || true
+                echo "Not promoted (see above). This Pi's lead service is as it was." >&2
+                return 1
+            fi
+            urls="$(fleet_json_get "$out" urls)"
+            epoch="$(fleet_json_get "$out" epoch)"
+            old_urls="$(fleet_json_get "$out" old_lead urls)"
+            old_name="$(fleet_json_get "$out" old_lead name)" ;;
+        *)
+            echo "This Pi's lead role is ${role:-unknown}: only a standby, or a retired lead moving back, takes the role. Nothing changed." >&2
+            return 1 ;;
+    esac
+    # This Pi's own lead URLs: what the lead serves under, and its agent's
+    # last-resort lead address (it is the lead now).
+    if [ -n "$urls" ] && [ "$(env_get FLEET_LEAD_URLS)" != "$urls" ]; then
+        env_set FLEET_LEAD_URLS "$urls" || echo "Note: FLEET_LEAD_URLS could not be set to $urls: $(cli_name) config set FLEET_LEAD_URLS $urls" >&2
+    fi
+    # This Pi's agent, if it is a probe of this fleet: its data is the lead's
+    # own bucket now, so its replication to the old lead goes (what was still
+    # queued for the old lead stays in this Pi's own data).
+    local dropfail="" droperr
+    if profile_on fleet && [ -n "$(fleet_agent_volume)" ]; then
+        compose stop fleet-agent >/dev/null 2>&1 || true
+        if ! droperr="$(compose run --rm --no-deps -T fleet-agent python -m fleet.dropstore --force </dev/null 2>&1 >/dev/null)"; then
+            # Not enrolled: nothing to drop. Anything else: say it, below.
+            case "$droperr" in *"not enrolled"*) ;; *) dropfail="${droperr:-no reason given}" ;; esac
+        fi
+    fi
+    if ! compose up -d --no-deps --force-recreate fleet-lead >/dev/null 2>&1; then
+        echo "Promoted, but the lead's service did not start: $(cli_name) up" >&2
+        return 3
+    fi
+    if profile_on fleet; then compose up -d --no-deps fleet-agent >/dev/null 2>&1 || true; fi
+    if [ -n "$dropfail" ]; then
+        echo "This Pi leads, but its own fleet agent still sends its data to the old lead: its replication there could not be removed ($dropfail)." >&2
+        echo "Run '$(cli_name) fleet lead promote' again here: on a Pi that leads it only finishes this step. Meanwhile its queue for the old lead grows ('$(cli_name) fleet status' here shows it STALLED after 10 minutes); this Pi's own measurements are complete." >&2
+        return 3
+    fi
+    [ "$role" = active ] && { echo "Done."; return 0; }
+    echo "This Pi is the fleet's lead (lead list epoch $epoch). Each probe takes the new list at its next report, renews its certificate from this lead, sends its new data here, and copies its history here at most 64 KiB/s ('$(cli_name) fleet nodes', 'seeding NN %')."
+    echo "The old lead${old_name:+ ($old_name)}${old_urls:+, $old_urls} is retired: keep its Fleet service running until '$(cli_name) fleet lead list' here shows every probe on the new list (it tells late probes where to go). Its data and keys stay there."
+    echo "If the old lead measures and its own agent is not in the fleet: here '$(cli_name) fleet token --name NAME', there '$(cli_name) fleet join'. To move back: '$(cli_name) fleet lead promote' on the old lead."
 }
 
 # On the active lead: a lead join string for the host that becomes a standby.
@@ -1702,6 +1797,9 @@ print("\t".join(str(a[k]).replace("\t", " ") for k in ("node_id", "node_name", "
 ') || true
     fleet_valid_id "$id" || { echo "The lead did not say which node this is; nothing deleted." >&2; return 1; }
     echo "This deletes everything node $id ($name) sent to this lead: bucket $bucket."
+    if [ "$(fleet_json_get "$about" frozen)" = True ]; then
+        echo "This lead is retired: that bucket is the copy it kept when the lead role moved. The node's data on the current lead is not touched."
+    fi
     echo "The node's own measurements, on the node, are not touched. It cannot be undone."
     if [ "$yes" -ne 1 ]; then
         if [ ! -t 0 ]; then

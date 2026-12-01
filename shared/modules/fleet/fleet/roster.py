@@ -276,6 +276,72 @@ def add_standby(paths, state: LeadState, registry, entry: dict, urls: tuple[str,
         return endpoints
 
 
+def handover(paths, state: LeadState, registry, new_lead_id: str,
+             own_intermediate_pem: str, at: str) -> protocol.LeadEndpoints | None:
+    """The active lead hands the role to ``new_lead_id`` (a standby, or a
+    retired lead moving back): in one write of fleet.json it becomes
+    ``retired`` (keeping its intermediate, now in its roster entry so the
+    new lead can check it later), the caller ``active``, and the list goes
+    to the next epoch with the caller's URLs as ``current``. A retired lead
+    is no longer pinned. From then on this lead serves no probe.
+
+    Idempotent: called again after it already handed over to that same
+    lead (an answer lost on the way), it returns the list it published.
+    None when this lead neither serves nor handed over to that lead, the
+    caller is not a standby or retired lead of the roster, or fleet.json
+    cannot be written (nothing changed)."""
+    with state._lock:
+        read = statefile.read_object(paths.fleet)
+        if not isinstance(read, dict):
+            return None
+        try:
+            current = roster_of(read) or []
+        except RosterError:
+            return None
+        caller = next((e for e in current if e["lead_id"] == new_lead_id), None)
+        if caller is None:
+            return None
+        if state.role == "retired" and caller["role"] == "active":
+            return state.endpoints
+        if not state.serving or caller["role"] not in ("standby", "retired"):
+            return None
+        new_roster = []
+        for e in current:
+            if e["lead_id"] == state.lead_id:
+                e = dict(e, role="retired", intermediate_pem=own_intermediate_pem)
+            elif e["lead_id"] == new_lead_id:
+                e = dict(e, role="active")
+            new_roster.append(e)
+        epoch = max(state.endpoints.epoch, registry.legacy_epoch()) + 1
+        endpoints = list_for(new_roster, state.endpoints.lead_mode, epoch)
+        if endpoints is None or epoch > EPOCH_LIMIT:
+            return None
+        try:
+            _write(paths, dict(read, leads=new_roster, lead_list=protocol.encode(endpoints),
+                               retired_at=at))
+        except OSError as err:
+            log.error("could not write fleet.json to hand the lead role over (%s); this "
+                      "lead goes on serving", type(err).__name__)
+            return None
+        state.role, state.endpoints, state.roster = "retired", endpoints, new_roster
+        state.roster_ids = frozenset(e["lead_id"] for e in new_roster)
+        log.warning("handed the lead role to lead %s (%s): lead list epoch %d names it; this "
+                    "lead is retired, serves no probe, and keeps its data and keys",
+                    new_lead_id, ", ".join(caller["urls"]), epoch)
+        return endpoints
+
+
+def own_urls(fleet: dict, lead_id: str) -> list[str] | None:
+    """This lead's URLs as its roster has them (None without a roster or an
+    entry): what a lead that does not serve names in its certificate."""
+    try:
+        leads = roster_of(fleet) or []
+    except RosterError:
+        return None
+    me = next((e for e in leads if e["lead_id"] == lead_id), None)
+    return list(me["urls"]) if me and me["urls"] else None
+
+
 def remove_lead(paths, lead_id: str) -> dict:
     """`smoking-pi fleet lead remove`, with the active lead stopped: take a
     standby or retired lead out of the roster. The active lead publishes

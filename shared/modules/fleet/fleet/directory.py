@@ -93,6 +93,14 @@ QUALITY_WINDOW = "30m"
 DATA_TEXT = {"local": "local bucket", "unknown": "local (unconfirmed)",
              "replicating": "replicating", "token_sent": "token sent", "pending": "pending",
              "closed": "closed (kept)", "none": "-",
+             # On the active lead, an active node with no open store here:
+             # one can be given and is not yet (its next heartbeat does it;
+             # a fault once it lasts: sends_nothing).
+             "no_store": "NO STORE here yet",
+             # ...and none can be given now: this lead's InfluxDB is away.
+             "store_unavailable": "no store: the lead's InfluxDB is not available",
+             # ...and it sends no data by design (no replication capability).
+             "no_replication": "- (sends no data: no replication)",
              # The probe itself reports its queue does not move.
              "stalled": "STALLED: its queue does not move",
              # This lead sees nothing new from a probe that reports in: it
@@ -304,12 +312,16 @@ def sends_nothing(view: dict, newest: int | None, now: float) -> bool:
     if view.get("is_lead") or view.get("state") != "active" or view.get("stale"):
         return False
     if (view.get("data") or {}).get("state") not in ("replicating", "stalled", "no_new_data",
-                                                      "token_sent", "unchecked"):
+                                                      "token_sent", "unchecked", "no_store"):
         return False
-    enrolled = _rfc_epoch(view.get("enrolled_at"))
-    if newest is None:
-        return enrolled is not None and now - enrolled > DATA_SILENT_SECONDS
-    return now - newest > DATA_SILENT_SECONDS
+    # Silence is counted from the latest of: its newest point here, when it
+    # joined, and when this lead took the role (``data_since``: a lead that
+    # was just promoted has every probe's data still on its way).
+    since = max(_rfc_epoch(view.get("enrolled_at")) or 0,
+                _rfc_epoch(view.get("data_since")) or 0, newest or 0)
+    if not since:
+        return False
+    return now - since > DATA_SILENT_SECONDS
 
 
 def node_point(view: dict, freshness: int | None) -> Point:
