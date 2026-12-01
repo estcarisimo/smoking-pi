@@ -9,6 +9,32 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.59.0] — 2026-11-30
+
+This release fixes a fault that could silently stop a fleet probe's
+measurements from reaching its lead, and adds a second lead, as a
+standby. The fault is in every released Fleet (v2.56.0 to v2.58.0): once
+more than 16 writes were queued on a probe, as after an upgrade that
+restarts both Pis, its InfluxDB re-sent the same 16 forever while the
+lead still listed the probe as replicating. It was found on the real
+fleet the day after it was set up; nothing was lost, the probe keeps its
+queue. A queue that does not move is now said on the probe, on the lead
+and by the doctor. The standby lead is groundwork for moving the lead
+role by command, which is **not built yet**: a fleet gets one version of
+its lead list and a roster of its leads, probes check which lead they
+talk to, and a second Pi can be added and removed as a standby that
+keeps a copy of the lead's record of the probes. A fleet that adds no
+standby behaves as before, apart from one new lead list after the
+upgrade, and a standalone install is untouched. What was tried before
+the candidate: the fix on the live stuck probe, twice (its queue
+drained in minutes and the gap on the lead filled); the upgrade in all
+four orders, and the standby with the root key on the lead and offline,
+on throwaway fleets on the staging Pi. Not tried on a Pi: the
+`smoking-pi fleet lead` commands themselves (their tests use a stubbed
+Docker), a Pi that is both a probe and a standby, and the lead-side
+"no new data" signal. The release notes' Validation section says what
+the candidate showed. Nothing to do on upgrade.
+
 ### Fixed
 
 - **A fleet probe could stop sending its measurements to the lead for
@@ -65,8 +91,6 @@ version gets a matching GitHub release and git tag.
   is over an hour old or a lead's signing certificate has under 90 days.
   Moving the lead role to a standby is not built yet (docs/fleet.md, "A
   second lead").
-
-### Added
 
 - **A fleet has one version of its lead list, a roster of its leads, and
   probes that insist on the leads' signing certificates: the groundwork
