@@ -140,6 +140,38 @@ class _Inflation:
             self.valid = False
 
 
+#: The revocations a returning old lead reports that are listed (fleet.json
+#: ``unplanned.revocations_pending``); the count of any beyond is kept.
+PENDING_MAX = 256
+#: How long after a takeover a certificate the old lead issued may be adopted:
+#: the longest life of a node certificate (CERT_LIFETIME_DAYS). One issued
+#: before the takeover has expired by then, and every probe that reported
+#: meanwhile renewed here; a certificate offered later can only be new.
+ADOPT_WINDOW = protocol.CERT_LIFETIME_DAYS * 86400
+#: The longest span (not_before to not_after) of a certificate adopted: the
+#: node lifetime, and a day for clocks.
+CERT_SPAN_MAX = (protocol.CERT_LIFETIME_DAYS + 1) * 86400
+
+
+def adoption_facts(lead_state, registry, intermediate_sha256: str, now: float) -> dict | None:
+    """Whether adoption is still open on this lead, until when, and why it
+    closed (`fleet status`, `fleet nodes`, the doctor). None when this lead
+    never took the role over."""
+    taken = lead_state.promoted_at
+    if taken is None or lead_state.role != "active":
+        return None
+    until = taken + ADOPT_WINDOW
+    waiting = registry.active_without_cert_from(intermediate_sha256, taken)
+    if now >= until:
+        state, why = "closed", "its window ended"
+    elif not waiting:
+        state, why = "closed", "every active probe renewed here"
+    else:
+        state, why = "open", f"{len(waiting)} active probe(s) not yet renewed here"
+    return {"state": state, "until": pki.rfc3339(dt.datetime.fromtimestamp(
+        int(until), dt.timezone.utc)), "why": why}
+
+
 def directive_id() -> str:
     return "d-" + secrets.token_hex(6)
 
@@ -211,6 +243,7 @@ class LeadService:
             ("POST", protocol.LEAD_ENROLL_PATH): self.lead_enroll,
             ("GET", protocol.LEAD_SNAPSHOT_PATH): self.lead_snapshot,
             ("POST", protocol.LEAD_HANDOVER_PATH): self.lead_handover,
+            ("POST", protocol.LEAD_STATE_PATH): self.lead_state_route,
         }
 
     # -- WSGI ---------------------------------------------------------------
@@ -222,7 +255,8 @@ class LeadService:
             return self.store_write(environ, start_response)
         handler = self.routes.get((method, path))
         route = path if handler else "?"
-        if (handler is not None and path not in ("/fleet/root", protocol.LEAD_HANDOVER_PATH)
+        if (handler is not None and path not in ("/fleet/root", protocol.LEAD_HANDOVER_PATH,
+                                                 protocol.LEAD_STATE_PATH)
                 and not self.lead.serving):
             handler = self.not_current
         version = protocol.PROTOCOL_MAX
@@ -316,20 +350,101 @@ class LeadService:
         if der is None:
             raise Refused("unauthenticated", "no client certificate", _version=version)
         record = self.registry.cert(pki.der_fingerprint(der))
-        if record is None:
-            raise Refused("unauthenticated", "client certificate not issued here",
-                          _version=version)
         try:
             cert = x509.load_der_x509_certificate(der)
         except ValueError:
             raise Refused("unauthenticated", "client certificate unreadable",
                           _version=version) from None
+        if record is None:
+            record = self._adopt(cert, node_id)
+        if record is None:
+            raise Refused("unauthenticated", "client certificate not issued here",
+                          _version=version)
         if record.node_id != node_id or pki.node_id_of(cert) != node_id:
             raise Refused("unauthenticated", "client certificate is another node's",
                           _version=version)
         if record.not_after <= self.clock():
             raise Refused("unauthenticated", "client certificate expired", _version=version)
         return record, cert
+
+    def _adopt(self, cert: x509.Certificate, node_id: str):
+        """A certificate this lead has no record of, issued by a retired lead
+        of the roster after the registry copy this lead took the role from
+        (`fleet lead promote --old-lead-gone`; or, after a planned move, a
+        renewal the old lead signed in its last seconds). Taken in, and its
+        node marked adopted, only when: its node id is the one asked for,
+        known here and active (not revoked or left, as of the copy); it was
+        issued by the intermediate the roster holds for a retired lead,
+        itself issued by this fleet's root; and it has not expired. The
+        heartbeat then asks the probe to renew from this lead. Anything
+        else: None (refused; an unknown probe joins again)."""
+        if self.lead.role != "active" or pki.node_id_of(cert) != node_id:
+            return None
+        now = self.clock()
+        if pki.not_after(cert).timestamp() <= now:
+            return None
+        # Bounded (whoever holds a retired lead's key chooses a certificate's
+        # dates): only a renewal the old lead could have made before this
+        # lead took the role, of an ordinary lifetime, while such a
+        # certificate can still be in use (ADOPT_WINDOW after the takeover),
+        # and once per node: never once it renewed here or was adopted.
+        taken = self.lead.promoted_at
+        if taken is None or now >= taken + ADOPT_WINDOW:
+            return None
+        # Its issuing time: not_before, plus the backdate pki gives every
+        # certificate for clocks.
+        if (cert.not_valid_before_utc + pki.BACKDATE).timestamp() > taken:
+            return None
+        if (pki.not_after(cert) - cert.not_valid_before_utc).total_seconds() > CERT_SPAN_MAX:
+            return None
+        if (node_id in self.registry.adopted()
+                or self.registry.has_cert_from(node_id, self.intermediate_sha256, taken)):
+            return None
+        node = self.registry.node(node_id)
+        if node is None or node["state"] != "active":
+            return None
+        for e in self.lead.roster:
+            if e["role"] != "retired" or not e.get("intermediate_pem"):
+                continue
+            try:
+                inter = pki.load_cert(e["intermediate_pem"])
+            except ValueError:
+                continue
+            if not (pki.verify_issued_by(inter, self.ca.root)
+                    and pki.verify_issued_by(cert, inter)):
+                continue
+            fp = pki.fingerprint(cert)
+            if not self.registry.adopt_cert(
+                    node_id, fp, format(cert.serial_number, "x"), pki.fingerprint(inter),
+                    int(cert.not_valid_before_utc.timestamp()),
+                    int(pki.not_after(cert).timestamp())):
+                return None
+            log.warning("adopted node %s: its certificate was issued by lead %s after the "
+                        "registry copy this lead took the role from; asking it to renew "
+                        "here", node_id, e["lead_id"])
+            return self.registry.cert(fp)
+        return None
+
+    def _renewed_by_newer_lead(self, environ: dict, req: protocol.HeartbeatRequest) -> bool:
+        """A certificate this lead has no record of, issued by the
+        intermediate of the roster lead whose list (newer than this lead's)
+        the probe holds: that lead took the role and renewed it. Only then
+        does an unknown certificate's claim count (it supersedes)."""
+        if (req.lead_id is None or req.lead_id == self.lead.lead_id
+                or req.lead_epoch <= self.endpoints.epoch):
+            return False
+        entry = next((e for e in self.lead.roster if e["lead_id"] == req.lead_id
+                      and e.get("intermediate_pem")), None)
+        der = peer_cert_der(environ)
+        if entry is None or der is None:
+            return False
+        try:
+            cert = x509.load_der_x509_certificate(der)
+            inter = pki.load_cert(entry["intermediate_pem"])
+        except ValueError:
+            return False
+        return (pki.node_id_of(cert) == req.node_id and pki.verify_issued_by(inter, self.ca.root)
+                and pki.verify_issued_by(cert, inter))
 
     def _now(self) -> dt.datetime:
         return dt.datetime.fromtimestamp(int(self.clock()), dt.timezone.utc)
@@ -367,6 +482,15 @@ class LeadService:
                 roster.catch_up(self.paths, self.lead, self.registry, req.lead_epoch,
                                 self.lead_urls, req.node_id, self.clock())
                 return
+        elif (req.lead_id is not None and self.paths is not None
+              and any(e["lead_id"] == req.lead_id and e["role"] == "retired"
+                      for e in self.lead.roster)):
+            # A list a lead published before it was retired here (it lost
+            # the role without knowing: fleet lead promote --old-lead-gone),
+            # newer than this lead's: this lead publishes its own above it.
+            roster.catch_up(self.paths, self.lead, self.registry, req.lead_epoch,
+                            self.lead_urls, req.node_id, self.clock())
+            return
         elif (req.lead_id is not None and req.lead_id in self.lead.roster_ids
               and self.paths is not None):
             roster.supersede(self.paths, self.lead, req.lead_epoch, req.lead_id,
@@ -508,6 +632,11 @@ class LeadService:
         except ValueError:
             raise Refused("unauthenticated", "client certificate unreadable") from None
         lead_id = pki.lead_id_of(cert)
+        if lead_id and lead_id in self.lead.removed_ids and not any(
+                e["lead_id"] == lead_id for e in self.lead.roster):
+            # Taken out by `fleet lead remove`: said so, so that it marks
+            # itself removed (roster.mark_removed) and takes no role.
+            raise Refused("lead_removed", f"lead {lead_id} was removed from this roster")
         entry = next((e for e in self.lead.roster if lead_id and e["lead_id"] == lead_id
                       and e["role"] in roles and e.get("intermediate_pem")), None)
         if entry is None:
@@ -528,7 +657,7 @@ class LeadService:
             "snapshot": SNAPSHOT_VERSION, "fleet_id": self.fleet.fleet_id,
             "fleet_name": self.fleet.name, "taken_at": self._server_time(),
             "lead_list": protocol.encode(self.endpoints),
-            "leads": [dict(e) for e in self.lead.roster],
+            "leads": self._roster_out(),
             "registry": reg if reg is not None else self.registry.snapshot(),
         }
         body.update(extra or {})
@@ -538,6 +667,13 @@ class LeadService:
             raise Refused("too_large", f"registry copy of {size} bytes, over the "
                           f"{SNAPSHOT_MAX_BYTES} a standby takes")
         return body
+
+    def _roster_out(self) -> list[dict]:
+        """The roster as other leads receive it. This lead's own entry
+        carries its intermediate: a lead that takes the role without it can
+        then check the certificates it signed (LeadService._adopt)."""
+        return [dict(e, intermediate_pem=pki.cert_pem(self.ca.intermediate))
+                if e["lead_id"] == self.lead.lead_id else dict(e) for e in self.lead.roster]
 
     def lead_snapshot(self, environ: dict):
         """A standby's copy of the registry, over mTLS with its lead client
@@ -593,6 +729,61 @@ class LeadService:
             "epoch": endpoints.epoch, "from_lead_id": self.lead.lead_id,
             "retired_at": self._server_time()}}, final)
 
+    def lead_state_route(self, environ: dict):
+        """``POST /fleet/lead/state``: who leads, as this lead knows it, to a
+        lead of its roster (any role) over mTLS with that lead's client
+        certificate. A lead that took the role without the caller learns
+        here, when the caller says so, that it stepped down."""
+        req, version = self._request(environ, protocol.LeadStateRequest)
+        lead_id, _entry = self._lead_client(environ, ("active", "standby", "retired"))
+        if lead_id != req.lead_id:
+            raise Refused("unauthenticated", "state: the certificate names another lead",
+                          _version=version)
+        if req.stepped_down and self.paths is not None and roster.awaits(self.lead, lead_id):
+            pending = self._old_revocations(lead_id, req.revoked or ())
+            roster.confirm_stepped_down(self.paths, self.lead, lead_id, pending)
+        return 200, protocol.LeadStateResponse(
+            protocol=version, lead_id=self.lead.lead_id, role=self.lead.role,
+            serving=self.lead.serving, lead_endpoints=self.endpoints,
+            leads=tuple(roster_entry(e) for e in self._roster_out()))
+
+    def _old_revocations(self, lead_id: str, revoked) -> list[dict]:
+        """The old lead (replaced without it, now stepped down) sends the
+        nodes an operator revoked on it. Those revoked after the records this
+        lead took the role from, and still active here, are recorded as
+        PENDING: never applied by themselves (whoever holds the old lead's
+        key could claim every probe revoked, and a revocation cannot be
+        undone but by a new join). The operator applies them with `fleet
+        revoke`; `fleet nodes`, `fleet status` and the doctor list the exact
+        lines. Returns them (node id, name, when it was revoked there)."""
+        as_of = (self.lead.unplanned or {}).get("as_of")
+        try:
+            since = protocol.parse_time(as_of).timestamp() if as_of else None
+        except ValueError:
+            since = None
+        applied = []
+        for r in revoked:
+            try:
+                when = protocol.parse_time(r.revoked_at).timestamp()
+            except ValueError:
+                continue
+            if since is not None and when <= since:
+                continue
+            node = self.registry.node(r.node_id)
+            if node is None or node["state"] != "active":
+                continue
+            applied.append({"node_id": r.node_id, "node_name": node["node_name"],
+                            "revoked_at": r.revoked_at})
+            log.warning("lead %s reports node %s (%s) revoked there at %s, after the records "
+                        "this lead took the role from; it is still active here: smoking-pi "
+                        "fleet revoke %s applies it", lead_id, r.node_id, node["node_name"],
+                        r.revoked_at, r.node_id)
+        if len(applied) > PENDING_MAX:
+            log.warning("lead %s reports %d revocation(s) made after the copy; the first %d "
+                        "are listed, %d more are not", lead_id, len(applied), PENDING_MAX,
+                        len(applied) - PENDING_MAX)
+        return applied
+
     def _invalid_token(self, source: str, version: int, detail: str):
         """Refuse an invalid token: token_invalid, or rate_limited once this
         source sent LOCKOUT_PER_SOURCE of them in the window. Only invalid
@@ -611,7 +802,14 @@ class LeadService:
 
     def heartbeat(self, environ: dict):
         req, version = self._request(environ, protocol.HeartbeatRequest)
-        record, cert = self._client(environ, req.node_id, version)
+        try:
+            record, cert = self._client(environ, req.node_id, version)
+        except Refused as r:
+            if r.code == "unauthenticated" and self._renewed_by_newer_lead(environ, req):
+                # A probe the lead that replaced this one renewed: it holds
+                # that lead's newer list. This lead stops serving (421).
+                self._ahead(req)
+            raise
         node = self.registry.node(req.node_id)
         if node is None:  # pragma: no cover - a cert row always has its node
             raise Refused("unauthenticated", "certificate for an unknown node", _version=version)

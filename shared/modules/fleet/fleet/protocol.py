@@ -166,6 +166,7 @@ LEAD_JOIN_PREFIX = "spfleetlead1_"
 LEAD_ENROLL_PATH = "/fleet/lead/enroll"
 LEAD_SNAPSHOT_PATH = "/fleet/lead/snapshot"
 LEAD_HANDOVER_PATH = "/fleet/lead/handover"
+LEAD_STATE_PATH = "/fleet/lead/state"
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.ASCII)
 _TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", re.ASCII)
@@ -1190,6 +1191,54 @@ class LeadHandoverRequest:
     _validate = _check_range
 
 
+@dataclass(frozen=True, kw_only=True)
+class RevokedNode:
+    """A node an operator revoked on the lead that sends it."""
+
+    node_id: str = spec("uuid", "The node.")
+    revoked_at: str = spec("time", "When it was revoked there.")
+
+
+@dataclass(frozen=True, kw_only=True)
+class LeadStateRequest:
+    """``POST /fleet/lead/state``, over mTLS with the caller's lead client
+    certificate, to any lead of the roster: who leads, as that lead knows
+    it. A lead that serves asks the others at start and every minute, so
+    one that comes back after another took the role without it (`fleet
+    lead promote --old-lead-gone`) steps down by itself; it then asks once
+    more with ``stepped_down`` so the new lead stops warning about it."""
+
+    protocol: int = _protocol_field()
+    protocol_min: int = _protocol_min_field()
+    lead_id: str = spec("uuid", "The caller's lead id (its certificate names it too).")
+    held_epoch: int = spec("int", "The epoch of the lead list the caller holds.",
+                           min=0, max=2**53)
+    stepped_down: bool = spec("bool", "The caller has just stepped down (it was replaced "
+                              "while away).")
+    revoked: tuple = spec("list", "With stepped_down: the nodes an operator revoked on the "
+                          "caller (the new lead applies those made after its copy; a "
+                          "revocation only ever adds a restriction).",
+                          of=Spec("object", "", of=RevokedNode), required=False, max=4096)
+
+    _validate = _check_range
+
+
+@dataclass(frozen=True, kw_only=True)
+class LeadStateResponse:
+    """What the answering lead knows: its role, whether it serves, the
+    lead list it holds and its roster (intermediates included: no key)."""
+
+    protocol: int = spec("int", "Version of this answer.", min=1, max=65535)
+    lead_id: str = spec("uuid", "The answering lead.")
+    role: str = spec("token", "Its role (open).", values=("active", "standby", "retired",
+                                                         "unlisted"))
+    serving: bool = spec("bool", "It serves probes now.")
+    lead_endpoints: LeadEndpoints = spec("object", "The lead list it holds.",
+                                         of=LeadEndpoints)
+    leads: tuple = spec("list", "Its roster.", of=Spec("object", "", of=RosterEntry),
+                        max=16)
+
+
 #: Error code -> HTTP status.
 ERROR_STATUS: dict[str, int] = {
     "bad_request": 400,
@@ -1200,6 +1249,7 @@ ERROR_STATUS: dict[str, int] = {
     "node_exists": 409,
     "duplicate_node": 409,
     "lead_exists": 409,
+    "lead_removed": 403,
     "not_current_lead": 421,
     "too_large": 413,
     "rate_limited": 429,
@@ -1217,6 +1267,7 @@ ERROR_MESSAGE: dict[str, str] = {
     "node_exists": "A node with this id is already enrolled.",
     "duplicate_node": "Two installations are using this node id.",
     "lead_exists": "That lead id or address is already one of this fleet's leads.",
+    "lead_removed": "This lead was removed from the fleet's leads.",
     "not_current_lead": "This lead is not the current one.",
     "too_large": "The request body is too large.",
     "rate_limited": "Too many requests.",
@@ -1238,6 +1289,7 @@ ERROR_ACTION: dict[str, str] = {
     "node_exists": "stop",
     "duplicate_node": "stop",
     "lead_exists": "stop",
+    "lead_removed": "stop",
     "not_current_lead": "next_lead",
     "too_large": "fix_request",
     "rate_limited": "backoff",
@@ -1297,7 +1349,7 @@ REFERENCE: tuple[type, ...] = (
     Revoked, RepointStore, SetLeadEndpoints, RenewNow, StartSeed,
     RenewRequest, RenewResponse, LeaveRequest, LeaveResponse,
     LeadJoinString, LeadEnrollRequest, LeadEnrollResponse, RosterEntry,
-    LeadHandoverRequest, ErrorResponse,
+    LeadHandoverRequest, LeadStateRequest, RevokedNode, LeadStateResponse, ErrorResponse,
 )
 
 _KIND_TEXT = {

@@ -160,6 +160,17 @@ CREATE TABLE IF NOT EXISTS seed_hints (
     since INTEGER NOT NULL
 )
 """
+#: Probes a lead took in after an unplanned promotion (`fleet lead promote
+#: --old-lead-gone`): their certificate was renewed by the old lead after the
+#: copy this lead imported, so this lead had no record of it
+#: (LeadService._adopt). `fleet nodes` marks them. Added like seed_hints.
+_ADOPTED = """
+CREATE TABLE IF NOT EXISTS adopted (
+    node_id TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    adopted_at INTEGER NOT NULL
+)
+"""
 #: How long an approved request waits for its standby to fetch the
 #: intermediate (the join polls; a person may also run it again).
 LEAD_PICKUP_SECONDS = 24 * 3600
@@ -305,6 +316,7 @@ class Registry:
                 raise RegistryUnreadable()
             conn.execute(_LEAD_REQUESTS)
             conn.execute(_SEED_HINTS)
+            conn.execute(_ADOPTED)
             if row["value"] == str(SCHEMA_VERSION):
                 return False
             for statement in _SCHEMA_2.split(";"):
@@ -497,6 +509,47 @@ class Registry:
                 return False
             self._add_cert(conn, node_id, fp, serial, issuer, cert_not_after)
         return True
+
+    def adopt_cert(self, node_id: str, fp: str, serial: str, issuer: str,
+                   issued_at: int, cert_not_after: int) -> bool:
+        """Record a certificate another lead of the roster issued after the
+        copy this lead holds (LeadService._adopt), in one transaction with
+        the check that the node is known and active here. False: nothing
+        recorded (an unknown or revoked node). Idempotent."""
+        with self._db(write=True) as conn:
+            node = conn.execute("SELECT state FROM nodes WHERE node_id = ?",
+                                (node_id,)).fetchone()
+            if node is None or node["state"] != "active":
+                return False
+            conn.execute("INSERT OR IGNORE INTO certs (fingerprint, node_id, serial, issuer,"
+                         " issued_at, not_after) VALUES (?, ?, ?, ?, ?, ?)",
+                         (fp, node_id, serial, issuer, issued_at, cert_not_after))
+            conn.execute("INSERT OR REPLACE INTO adopted VALUES (?, ?, ?)",
+                         (node_id, fp, self.now()))
+        return True
+
+    def has_cert_from(self, node_id: str, issuer: str, since: float) -> bool:
+        """Whether this node got a certificate from ``issuer`` (an
+        intermediate's SHA-256) at or after ``since``: renewed by that lead
+        since it took the role."""
+        with self._db() as conn:
+            return conn.execute("SELECT 1 FROM certs WHERE node_id = ? AND issuer = ?"
+                                " AND issued_at >= ?", (node_id, issuer, int(since))
+                                ).fetchone() is not None
+
+    def active_without_cert_from(self, issuer: str, since: float) -> list[str]:
+        """The active nodes that got no certificate from ``issuer`` since."""
+        with self._db() as conn:
+            return [r["node_id"] for r in conn.execute(
+                "SELECT node_id FROM nodes WHERE state = 'active' AND node_id NOT IN"
+                " (SELECT node_id FROM certs WHERE issuer = ? AND issued_at >= ?)",
+                (issuer, int(since)))]
+
+    def adopted(self) -> dict[str, int]:
+        """node id -> when it was adopted (adopt_cert)."""
+        with self._db() as conn:
+            return {r["node_id"]: int(r["adopted_at"])
+                    for r in conn.execute("SELECT node_id, adopted_at FROM adopted")}
 
     # -- lookups ------------------------------------------------------------
 
@@ -912,6 +965,14 @@ class Registry:
         with self._db(write=True, retired_ok=True) as conn:
             conn.execute("INSERT OR REPLACE INTO meta VALUES ('retired', '1')")
             return self._snapshot(conn)
+
+    def unretire(self) -> None:
+        """A retired lead takes the role back without the lead it handed
+        over to (`fleet lead promote --old-lead-gone`): its registry, frozen
+        at its retirement, is written to again, under a new store id (every
+        probe is repointed here)."""
+        with self._db(write=True, retired_ok=True) as conn:
+            conn.execute("DELETE FROM meta WHERE key IN ('retired', 'store_id')")
 
     def retired(self) -> bool:
         with self._db() as conn:

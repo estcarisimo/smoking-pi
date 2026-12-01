@@ -178,6 +178,10 @@ _ENROLL_TLS = {
                     "not lead to that root. The address may reach something other than the "
                     "lead (a proxy, another service on the port), or the lead's certificate "
                     "is not from this fleet."),
+    "foreign": ("{url} served the fleet root, but the TLS certificate it presents does not "
+                "lead to that root. The address may reach something other than the lead (a "
+                "proxy, another service on the port), or the lead's certificate is not from "
+                "this fleet."),
     "tls": ("{url} served the fleet root, but the TLS handshake for the enrollment failed "
             "(protocol or cipher mismatch). Check the lead's version."),
 }

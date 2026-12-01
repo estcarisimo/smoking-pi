@@ -11,6 +11,56 @@ version gets a matching GitHub release and git tag.
 
 ### Added
 
+- **A standby takes the lead role when the lead is gone for good.** Until
+  now a fleet whose lead died (a dead SD card, a stolen Pi) waited for it:
+  the standby held a copy of its records but no command used it, and the
+  only way back was the lead's backup. `smoking-pi fleet lead promote
+  --old-lead-gone` on the standby takes the role from its last copy (at
+  most 10 minutes old while copies worked). It is refused while the old
+  lead answers at any of its addresses, and when another lead already took
+  the role. It says what is lost, asks for the fleet's name, and deletes
+  nothing. After it:
+  - Probes find the new lead by themselves.
+  - A probe the old lead renewed after the copy is adopted (`fleet nodes`:
+    `adopted`).
+  - A probe that joined after the copy must join again; a revocation made
+    after it must be made again.
+  - If the old lead is ever started again, it steps down by itself (also when
+    restored from an older backup), keeps what it received meanwhile (the new
+    lead copies that from the probes), and reports the revocations made on it
+    after the copy. The new lead lists them, with the `fleet revoke` lines to
+    run, and never applies them by itself. `fleet lead standby NAME` then
+    makes it a standby again.
+  - Adoption is bounded: only certificates issued before the takeover, of an
+    ordinary lifetime, once per probe, within 90 days. `fleet lead remove`
+    the old lead if it is not coming back.
+  - "Gone" means nothing accepts a connection at any of the old lead's
+    addresses (a connection attempt that times out is said, since a
+    firewall dropping this Pi's packets looks the same; one accepted that
+    then hangs, like a paused lead, is never gone), and a lead of this
+    fleet answering refuses: decided from the certificates the
+    peer actually presents, so a live lead with a TLS problem (an expired
+    certificate, a missing intermediate, a version mismatch) still refuses.
+    Something that is not this fleet's lead at the address, nothing
+    readable, an unresolvable name, or records over an hour old are risks
+    the person accepts by typing it. The prompt shows the copy's
+    real age and how the copies were going, and warns that "no answer from
+    here" can be a broken path.
+  - A standby removed from the roster is told so when it next reaches the
+    active lead, and refuses every promotion from then on.
+  - `fleet lead leave` never deletes a standby that led for a while (it
+    keeps the signing key it led with, as a retired lead does) until the
+    active lead removed it. `fleet lead standby`, `remove`, `promote` and
+    `catch-up` stop if the lead service did not stop, instead of
+    rewriting its state under it.
+  - The same command on a retired lead takes the role back when the lead it
+    handed over to is lost.
+  - The doctor names the command on a standby only after an hour without the
+    lead and six failed copies in a row, and warns on the new lead until the
+    old one has stepped down.
+  - Retired leads are now listed and pinned last in the probes' lead list,
+    so a probe can still reach them (docs/fleet.md, "When the lead is lost").
+
 - **The lead role moves to a standby by one command, and back.** Until now
   a fleet could add a standby lead but never make it the lead: replacing
   the lead meant re-joining every probe. `smoking-pi fleet lead promote` on

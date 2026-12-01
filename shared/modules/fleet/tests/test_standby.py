@@ -316,7 +316,9 @@ def test_a_removed_standby_is_refused_the_copy_and_drops_from_the_list(tmp_path,
     copy = standby.CopyState()
     standby.copy_once(spaths, sb.lead, sb.fleet.fleet_id, pki.load(spaths),
                       Wsgi(**{LEAD_URL: again}), copy, (STANDBY_URL,))
-    assert copy.state == "refused"
+    # Told so, positively: it records it and copies no more.
+    assert copy.state == "removed" and sb.lead.removed is not None
+    assert admin.lead_self(spaths)["role"] == "removed"
     with pytest.raises(admin.Refusal):  # the active lead itself is never removed
         admin.lead_remove(apaths, again.lead.lead_id, None)
 

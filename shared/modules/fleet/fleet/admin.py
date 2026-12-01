@@ -345,6 +345,85 @@ def _store_state_from_status(paths: LeadPaths) -> str | None:
     return state if isinstance(state, str) else None
 
 
+def _unplanned_note(paths: LeadPaths) -> str | None:
+    """On a lead that took the role without the old one: until every old
+    lead confirmed it stepped down (or was removed), what that means for
+    this list. And what was applied from the old lead when it did."""
+    me = lead_self(paths)
+    rec = me.get("unplanned")
+    if me.get("role") != "active" or not isinstance(rec, dict):
+        return None
+    lines = []
+    try:
+        from types import SimpleNamespace
+
+        from .service import adoption_facts
+        _fleet, ca, registry = _loaded(paths)
+        promoted = (protocol.parse_time(me["promoted_at"]).timestamp()
+                    if me.get("promoted_at") else None)
+        adoption = adoption_facts(SimpleNamespace(promoted_at=promoted, role="active"),
+                                  registry, pki.fingerprint(ca.intermediate), time.time())
+    except (Refusal, ValueError):
+        adoption = None
+    if adoption is not None:
+        lines.append(f"Adoption of certificates the old lead issued: {adoption['state']} "
+                     f"({adoption['why']}; it ends at {adoption['until']} at the latest).")
+    if rec.get("unconfirmed"):
+        lines.append(
+            f"This lead took the role without the old lead at {rec.get('at')}, from records "
+            f"as of {rec.get('as_of')}. A probe revoked on the old lead after that is active "
+            "here: revoke it again. 'adopted' marks probes the old lead renewed after it. "
+            "(Until the old lead says it stepped down, or 'smoking-pi fleet lead remove' "
+            "takes it out.)")
+    pending = pending_revocations(paths, rec)
+    if pending:
+        lines.append(f"The old lead reports {len(pending)} probe(s) revoked on it after the "
+                     "records this lead took the role from, still active here. Not applied "
+                     "by themselves (only you can tell whether the old lead's word is good); "
+                     "to apply them:")
+        lines += [f"  smoking-pi fleet revoke {a['node_id']}    # {a.get('node_name')}, "
+                  f"revoked there at {a.get('revoked_at')}" for a in pending]
+        more = int(rec.get("revocations_not_listed") or 0)
+        if more:
+            lines.append(f"  ({more} more reported, not shown: the list keeps "
+                         "the first 256)")
+        lines.append("  (An entry goes once its probe is revoked here; 'smoking-pi fleet "
+                     "lead remove' of the old lead dismisses the whole list.)")
+    return "\n".join(lines) or None
+
+
+def pending_revocations(paths: LeadPaths, rec: dict | None = None) -> list[dict]:
+    """The revocations a returning old lead reported (unplanned
+    ``revocations_pending``) whose node is still active here. An entry goes
+    once its node is revoked here (or left); the whole list goes when the
+    old lead is taken out of the roster (`fleet lead remove`): that is how
+    to dismiss it."""
+    me = lead_self(paths) if rec is None else None
+    if rec is None:
+        rec = (me or {}).get("unplanned")
+    listed = (rec or {}).get("revocations_pending") or []
+    if not listed or not _old_lead_listed(paths, rec):
+        return []
+    try:
+        _fleet, _ca, registry = _loaded(paths)
+    except Refusal:
+        return []
+    return [a for a in listed if isinstance(a, dict)
+            and (registry.node(str(a.get("node_id"))) or {}).get("state") == "active"]
+
+
+def _old_lead_listed(paths: LeadPaths, rec: dict | None) -> bool:
+    """Whether the lead this one took the role from is still in the roster."""
+    fleet = read_fleet(paths)
+    if not isinstance(fleet, dict):
+        return False
+    try:
+        leads = roster.roster_of(fleet) or []
+    except roster.RosterError:
+        return False
+    return any(e["lead_id"] == (rec or {}).get("from_lead_id") for e in leads)
+
+
 def _retired_note(paths: LeadPaths) -> str | None:
     """On a lead that handed the role over: say so before its (frozen) list."""
     me = lead_self(paths)
@@ -397,6 +476,12 @@ def node_views(registry: Registry, cfg: settings.Settings,
     views = [node_view(n, now, rows.get(n["node_id"]), store_id, silent, checked,
                        serving and n["node_id"] != store.lead_node_id, store_ready)
              for n in registry.nodes()]
+    # Taken in after an unplanned promotion: their certificate came from the
+    # old lead after the copy (LeadService._adopt).
+    adopted = registry.adopted()
+    for view in views:
+        view["adopted_at"] = _rfc(adopted[view["node_id"]]) if view["node_id"] in adopted \
+            else None
     since = getattr(store, "active_since", None)
     if since:
         # This lead took the role over then (fleet lead promote): a probe's
@@ -419,7 +504,8 @@ def nodes_text(views: list[dict], now: float) -> str:
              "CERTIFICATE UNTIL")]
     labeled = False
     for v in views:
-        state = (v["state"] or "not joined") + (" (silent)" if v["stale"] else "")
+        state = ((v["state"] or "not joined") + (" (silent)" if v["stale"] else "")
+                 + (", adopted" if v.get("adopted_at") else ""))
         if v.get("is_lead"):
             # As the Fleet views say it (fleet/directory.py state_text).
             state = "this lead" if v["state"] is None else f"{state} (this lead)"
@@ -844,14 +930,64 @@ def lead_remove(paths: LeadPaths, ref: str, confirm: str | None) -> dict:
     return dict(about, removed=True)
 
 
+def lead_standby(paths: LeadPaths, ref: str, confirm: str | None) -> dict:
+    """Make a retired lead a standby again (after a planned move, or after
+    it stepped down: docs/fleet.md, "When the lead is lost"). Without
+    ``confirm``: what would change. With it (the lead id), with this lead's
+    service stopped by the command: written to fleet.json; the lead
+    publishes the list with it at its next start, and the retired lead takes
+    the new roster at its next registry copy (within 10 minutes)."""
+    fleet, _ca, _registry = _loaded(paths)
+    entry = _roster_match(_serving_roster(fleet, need_roster=True), ref)
+    if entry["role"] != "retired":
+        raise Refusal(f"That lead is {entry['role']}: only a retired lead becomes a standby "
+                      "again.")
+    if not entry.get("intermediate_pem"):
+        raise Refusal("This lead does not hold that lead's signing certificate, so it could "
+                      "not check its copies. Let it step down first (start it: it asks this "
+                      "lead, and says so), or remove it and join it again: 'smoking-pi fleet "
+                      "lead remove', then 'smoking-pi fleet lead join' there.")
+    about = {"lead_id": entry["lead_id"], "name": entry.get("name"),
+             "urls": entry["urls"], "standby": False}
+    if confirm is None:
+        return about
+    if confirm != entry["lead_id"]:
+        raise Refusal("That is not the lead's id; nothing was changed.")
+    try:
+        roster.make_standby(paths, entry["lead_id"])
+    except roster.RosterError as err:
+        if err.args == (roster.NO_NEW_EPOCH,):
+            raise Refusal("This lead cannot publish a new lead list (it holds none, or its "
+                          "epoch is at its limit), so the probes could not learn of the "
+                          "change: nothing was changed.") from None
+        raise Refusal("The roster changed; nothing was changed. Run it again.") from None
+    return dict(about, standby=True)
+
+
+#: fleet.json keys only a lead that held the lead role ever has: ``led_at``
+#: (written at its first promotion, never removed) and the records a
+#: tenure leaves, which a lead from before ``led_at`` has instead.
+LED_KEYS = ("led_at", "promoted_at", "retired_at", "stepped_down", "unplanned",
+            "handover_from", "superseded")
+
+
+def has_led(fleet: dict) -> bool:
+    """Whether this lead ever held the lead role (a standby promoted, then
+    moved back or stepped down, and made a standby again): its volume then
+    holds the signing key it issued probe certificates under and its
+    records from then, which a retired lead keeps."""
+    return any(fleet.get(k) for k in LED_KEYS)
+
+
 def lead_self(paths: LeadPaths) -> dict:
     """What lead state this host's volume holds, read from fleet.json alone
     (no registry, no CA, no running service), for the commands that delete
     it. ``state``: ``none`` (no lead directory at all), ``partial`` (a lead
     directory without fleet.json), ``corrupt`` (fleet.json or its roster
     unreadable), or ``lead`` with ``role`` (this lead's roster role; a
-    fleet.json from before the roster is an active lead) and ``joined_as``
-    (``standby`` only when `fleet lead join` made it)."""
+    fleet.json from before the roster is an active lead), ``joined_as``
+    (``standby`` only when `fleet lead join` made it) and ``has_led``
+    (it held the lead role at some point: :func:`has_led`)."""
     if not paths.fleet.parent.exists():
         return {"state": "none"}
     read = read_fleet(paths)
@@ -865,11 +1001,18 @@ def lead_self(paths: LeadPaths) -> dict:
         return {"state": "corrupt"}
     me = next((e for e in leads or [] if e["lead_id"] == read.get("lead_id")), None)
     role = "active" if leads is None else (me["role"] if me else "unlisted")
+    if isinstance(read.get("removed"), dict):
+        role = "removed"
     return {"state": "lead", "fleet_id": read["fleet_id"], "role": role,
-            "joined_as": read.get("joined_as"), "name": (me or {}).get("name"),
+            "joined_as": read.get("joined_as"), "has_led": has_led(read),
+            "name": (me or {}).get("name"),
             "superseded": bool(read.get("superseded")),
             "urls": list((me or {}).get("urls") or []),
-            "retired_at": read.get("retired_at"), "promoted_at": read.get("promoted_at")}
+            "retired_at": read.get("retired_at"), "promoted_at": read.get("promoted_at"),
+            "unplanned": read.get("unplanned") if isinstance(read.get("unplanned"), dict)
+            else None,
+            "stepped_down": read.get("stepped_down")
+            if isinstance(read.get("stepped_down"), dict) else None}
 
 
 def lead_list(paths: LeadPaths) -> dict:
@@ -954,6 +1097,9 @@ def _parser() -> argparse.ArgumentParser:
     lr = sub.add_parser("lead-remove")
     lr.add_argument("ref")
     lr.add_argument("--confirm")
+    ls = sub.add_parser("lead-standby")
+    ls.add_argument("ref")
+    ls.add_argument("--confirm")
     sub.add_parser("lead-list")
     sub.add_parser("lead-self")
     cu = sub.add_parser("catch-up")
@@ -986,7 +1132,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.json:
                 print(json.dumps(views, indent=1))
             else:
-                note = _retired_note(paths)
+                note = _retired_note(paths) or _unplanned_note(paths)
                 print((note + "\n" if note else "") + nodes_text(views, time.time()))
         elif args.command == "revoke":
             print(revoke(paths, args.node, cfg))
@@ -1004,6 +1150,8 @@ def main(argv: list[str] | None = None) -> int:
                 offered = None
         elif args.command == "lead-remove":
             print(json.dumps(lead_remove(paths, args.ref, args.confirm)))
+        elif args.command == "lead-standby":
+            print(json.dumps(lead_standby(paths, args.ref, args.confirm)))
         elif args.command == "lead-self":
             print(json.dumps(lead_self(paths)))
         elif args.command == "lead-list":

@@ -288,6 +288,14 @@ def _valid_snapshot(data: Any, fleet_id: str) -> bool:
             and isinstance(data.get("leads"), list) and isinstance(data.get("lead_list"), dict))
 
 
+def _code(body: bytes) -> str | None:
+    try:
+        code = json.loads(body).get("code")
+    except (ValueError, AttributeError):
+        return None
+    return code if isinstance(code, str) else None
+
+
 def copy_once(paths: LeadPaths, state: roster.LeadState, fleet_id: str, ca: pki.CA,
               transport: Transport, copy: CopyState, own_urls: tuple[str, ...]) -> None:
     """Fetch the registry copy from the leads in the list (the active one
@@ -313,6 +321,13 @@ def copy_once(paths: LeadPaths, state: roster.LeadState, fleet_id: str, ca: pki.
         except TransportError as err:
             errors.append(f"{url}: {err.reason}")
             continue
+        if status == 403 and _code(body) == "lead_removed":
+            roster.mark_removed(paths, state, state.endpoints.lead_id, protocol.now_rfc3339())
+            copy.state, copy.from_url = "removed", url
+            copy.last_error = (f"{url} says this lead was removed from the fleet: it takes no "
+                               "role any more")
+            copy.failures += 1
+            return
         if status == 401:
             copy.state, copy.from_url = "refused", url
             copy.last_error = (f"{url} refused this lead's certificate: it is not a standby "
@@ -356,7 +371,10 @@ def copy_loop(paths: LeadPaths, state: roster.LeadState, fleet_id: str, ca: pki.
     said = None
     while True:
         try:
-            if state.role == "standby" and state.superseded is None:
+            # A retired lead asks too (refused until `fleet lead standby`
+            # makes it a standby again on the active lead).
+            if (state.role in ("standby", "retired") and state.superseded is None
+                    and state.removed is None):
                 copy_once(paths, state, fleet_id, ca, transport, copy, own_urls)
                 if copy.state != said:
                     said = copy.state

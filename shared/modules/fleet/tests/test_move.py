@@ -65,10 +65,12 @@ def test_the_planned_move_hands_over_in_one_step_and_probes_follow(fleet2):
     status, body = _beat(active, resp, epoch)
     assert status == 421 and body["lead_endpoints"]["epoch"] == epoch + 1
     assert body["lead_endpoints"]["current"] == STANDBY_URL
-    # The retired lead's intermediate is no longer pinned; the new lead's is.
+    # The new lead first; the retired lead last, still pinned, so a probe
+    # can reach it when every other lead is gone (fleet lead promote
+    # --old-lead-gone on it).
     pins = body["lead_endpoints"]["lead_intermediates"]
-    assert pki.fingerprint(active.ca.intermediate) not in pins
-    assert result["intermediate_sha256"] in pins
+    assert pins == [result["intermediate_sha256"], pki.fingerprint(active.ca.intermediate)]
+    assert body["lead_endpoints"]["urls"] == [STANDBY_URL, LEAD_URL]
     # The new lead: active, the registry imported, a new store, and the probe
     # served with its old certificate, asked to renew from the new intermediate.
     sf = fleet_json(spaths)
@@ -171,7 +173,16 @@ def test_a_removed_standby_cannot_take_the_role(fleet2):
     again.paths = apaths
     with pytest.raises(StandbyFailed) as err:
         _promote(spaths, (LEAD_URL, again))
-    assert err.value.code == "refused" and again.lead.serving
+    assert err.value.code == "removed" and again.lead.serving
+    # It recorded what the active lead said: refused from then on, without
+    # asking anyone, the unplanned way too.
+    assert admin.lead_self(spaths)["role"] == "removed"
+    for attempt in (lambda: _promote(spaths, (LEAD_URL, again)),
+                    lambda: promote.promote_unplanned(standby_cfg(), spaths, Wsgi(),
+                                                      lambda s: None, None)):
+        with pytest.raises(StandbyFailed) as err:
+            attempt()
+        assert err.value.code == "removed"
 
 
 def test_the_move_back_needs_no_root_key(fleet2):

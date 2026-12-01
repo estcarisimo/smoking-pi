@@ -106,6 +106,8 @@ case "$*" in
     # exit STUB_FLEET_ADMIN_RC; the root-key commands' stdin is kept.
     *"exec -T fleet-lead python -m fleet.status"*) [ -n "${STUB_FLEET_LEAD:-}" ] || exit 1; printf '%b' "$STUB_FLEET_LEAD" ;;
     *"ps -q --status running fleet-lead"*) printf '%b' "${STUB_FLEET_LEAD_ID:-}" ;;
+    # Stopping it: exit STUB_LEAD_STOP_RC (unset = 0).
+    *"stop fleet-lead"*) exit "${STUB_LEAD_STOP_RC:-0}" ;;
     # `fleet lead join` in a one-off lead container: stdin kept in
     # $DOCKER_LOG.lead-stdin, the result STUB_LEAD_JOIN, the exit status
     # STUB_LEAD_JOIN_RC (unset = 0). The lead's volume: there when
@@ -5705,6 +5707,7 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     run "$CLI" fleet lead remove Staging --yes
     [ "$status" -eq 0 ]
     [[ "$output" == *"fleet lead leave"* ]]
+    [[ "$output" == *"it can still claim the fleet from probes that have not taken the new lead list"* ]]
     compose_calls | grep -n 'stop fleet-lead\|fleet.admin lead-remove 1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a --confirm\|up -d --no-deps fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
     grep -c . "$BATS_TEST_TMPDIR/order" | grep -qx 3
     head -1 "$BATS_TEST_TMPDIR/order" | grep -q 'stop fleet-lead'
@@ -5728,7 +5731,7 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.20:8443\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
     # Anything but a positive "standby that fleet lead join made": refused,
     # nothing stopped, nothing deleted.
-    for case in fail empty nostate active retired unlisted standby-not-joined partial corrupt; do
+    for case in fail empty nostate active retired unlisted standby-not-joined removed-first standby-led partial corrupt; do
         export STUB_FLEET_ADMIN_RC=0 STUB_FLEET_ADMIN_ERR=''
         case "$case" in
             fail) export STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_OUT='' STUB_FLEET_ADMIN_ERR='database is locked\n' ;;
@@ -5738,6 +5741,10 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
             retired) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "retired", "joined_as": "standby"}\n' ;;
             unlisted) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "unlisted", "joined_as": "standby"}\n' ;;
             standby-not-joined) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "joined_as": null}\n' ;;
+            removed-first) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "removed", "joined_as": null}\n' ;;
+            # Joined as a standby, promoted, moved back (or stepped down) and
+            # made a standby again: it keeps the key it led with.
+            standby-led) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "joined_as": "standby", "has_led": true}\n' ;;
             partial) export STUB_FLEET_ADMIN_OUT='{"state": "partial"}\n' ;;
             corrupt) export STUB_FLEET_ADMIN_OUT='{"state": "corrupt"}\n' ;;
         esac
@@ -5747,7 +5754,30 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
         [[ "$output" == *"Nothing was deleted"* ]] || { echo "case $case: $output"; false; }
         if grep -q 'volume rm\|stop fleet-lead\|rm -f' "$DOCKER_LOG"; then echo "case $case acted"; false; fi
         grep -q '^COMPOSE_PROFILES=.*fleet-lead' "$SMOKING_PI_ENV_FILE"
+        case "$case" in standby-not-joined|removed-first)
+            [[ "$output" == *"it was the fleet's first lead"* ]] || { echo "case $case: $output"; false; } ;;
+        esac
+        case "$case" in standby-led)
+            [[ "$output" == *"it led the fleet for a while"* ]] || { echo "case $case: $output"; false; }
+            [[ "$output" == *"fleet lead remove NAME' first"* ]] || { echo "case $case: $output"; false; } ;;
+        esac
     done
+    # One that led, once the active lead removed it: deleted, and the text
+    # says its signing key and its records from when it led go too.
+    export STUB_FLEET_ADMIN_RC=0 STUB_FLEET_ADMIN_ERR='' STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "removed", "joined_as": "standby", "has_led": true, "name": "Staging"}\n'
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead leave --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"its SIGNING KEY, under which it issued probe certificates, and its RECORDS FROM WHEN IT LED are deleted too"* ]]
+    grep -q 'volume rm pro_fleet-lead-state' "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.20:8443\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    # A standby the active lead removed (it joined as a standby): deleted.
+    export STUB_FLEET_ADMIN_RC=0 STUB_FLEET_ADMIN_ERR='' STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "removed", "joined_as": "standby", "name": "Staging"}\n'
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead leave --yes
+    [ "$status" -eq 0 ]
+    grep -q 'volume rm pro_fleet-lead-state' "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.20:8443\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
     export STUB_FLEET_ADMIN_RC=0 STUB_FLEET_ADMIN_ERR='' STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "joined_as": "standby", "name": "Staging"}\n'
     : > "$DOCKER_LOG"
     run bash -c "'$CLI' fleet lead leave < /dev/null"
@@ -5848,6 +5878,111 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     [[ "$output" == *"already the fleet's lead"* ]]
     if compose_calls | grep -q 'fleet.promote'; then false; fi
     grep -qx 'FLEET_LEAD_URLS=https://192.0.2.20:8443' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "fleet lead promote --old-lead-gone: says what is lost, needs the fleet's name, then takes the role" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.20:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_LEAD_ID=abc123
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "name": "Staging", "urls": ["https://192.0.2.20:8443"]}\n'
+    export STUB_PROMOTE='{"preview": true, "fleet_name": "Home fleet", "role": "standby", "as_of": "2027-01-15T08:00:00Z", "age_seconds": 2400, "age_text": "40 min old", "needs_ack": false, "risks": [], "known_epoch": 8, "copy": {"state": "failing", "taken_at": "2027-01-15T08:00:00Z", "failures": 4, "last_error": "https://192.0.2.10:8443: timeout"}, "nodes": 3, "old_lead": {"lead_id": "x", "name": "Home", "urls": ["https://192.0.2.10:8443"]}, "promoted": true, "unplanned": true, "epoch": 9, "urls": ["https://192.0.2.20:8443"]}'
+    # Not on a terminal, no name: what it would do, nothing changed.
+    run bash -c "'$CLI' fleet lead promote --old-lead-gone < /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"No lead of this fleet answers, from this Pi, at the active lead's address(es) (Home): https://192.0.2.10:8443"* ]]
+    [[ "$output" == *"taken at 2027-01-15T08:00:00Z: it is 40 min old (3 probe(s)). Enrollments, labels and REVOCATIONS"* ]]
+    [[ "$output" == *"Its copy loop: failing, last success 2027-01-15T08:00:00Z, 4 failure(s) in a row, last error: https://192.0.2.10:8443: timeout"* ]]
+    [[ "$output" == *"a broken path between these two Pis rather than a dead lead"* ]]
+    [[ "$output" == *"REVOKE THEM AGAIN"* ]]
+    [[ "$output" == *"Nothing is deleted"* ]]
+    [[ "$output" == *"--fleet-name NAME"* ]]
+    if [[ "$output" == *"--accept-risk"* ]]; then false; fi
+    if grep -q -- '--confirm\|stop fleet-lead' "$DOCKER_LOG"; then false; fi
+    # The wrong name: nothing changed.
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead promote --old-lead-gone --fleet-name "Home"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not the fleet's name"* ]]
+    if grep -q -- '--confirm\|stop fleet-lead' "$DOCKER_LOG"; then false; fi
+    # The name: stop, promote with it, own URLs, start.
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead promote --old-lead-gone --fleet-name "Home fleet"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"without the old lead"* ]]
+    [[ "$output" == *"REVOKE AGAIN, here, any probe you revoked on the old lead after 2027-01-15T08:00:00Z"* ]]
+    [[ "$output" == *"adopted"* ]]
+    [[ "$output" == *"steps down by itself"* ]]
+    [[ "$output" == *"fleet lead standby Home"* ]]
+    compose_calls | grep -n 'stop fleet-lead\|fleet.promote --old-lead-gone --confirm Home fleet\|force-recreate fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
+    grep -c . "$BATS_TEST_TMPDIR/order" | grep -qx 3
+    head -1 "$BATS_TEST_TMPDIR/order" | grep -q 'stop fleet-lead'
+    tail -1 "$BATS_TEST_TMPDIR/order" | grep -q 'force-recreate fleet-lead'
+}
+
+@test "fleet lead promote --old-lead-gone: each risk is shown and needs a second acknowledgement; --yes is refused" {
+    export STUB_FLEET_LEAD_ID=abc123
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "retired", "urls": ["https://192.0.2.20:8443"]}\n'
+    export STUB_PROMOTE='{"preview": true, "fleet_name": "Home fleet", "role": "retired", "as_of": "2027-01-15T08:00:00Z", "age_seconds": 11520, "age_text": "3 h 12 min old", "needs_ack": true, "risks": ["the records this Pi would lead from are 3 h 12 min old (more than 60 minutes): enrollments, labels and revocations made on the old lead since then are not on this Pi.", "something answers at https://192.0.2.30:8443, but it is not this fleet'"'"'s lead (no TLS at all)"], "notes": ["nothing accepted a connection at https://192.0.2.31:8443 within 5 s: from here, a Pi that is off and a firewall dropping this Pi'"'"'s packets look the same."], "known_epoch": 8, "copy": null, "nodes": 3, "old_lead": {"lead_id": "x", "name": "Cabin", "urls": ["https://192.0.2.30:8443", "https://192.0.2.31:8443"]}, "promoted": true, "unplanned": true, "epoch": 9, "urls": ["https://192.0.2.20:8443"]}'
+    run "$CLI" fleet lead promote --old-lead-gone --yes
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"--yes does not apply to --old-lead-gone"* ]]
+    run bash -c "'$CLI' fleet lead promote --old-lead-gone --fleet-name 'Home fleet' < /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"last knew the fleet at lead list epoch 8, when it handed the lead role over at 2027-01-15T08:00:00Z (3 h 12 min old)"* ]]
+    [[ "$output" == *"RISK: the records this Pi would lead from are 3 h 12 min old"* ]]
+    [[ "$output" == *"RISK: something answers at https://192.0.2.30:8443, but it is not this fleet's lead (no TLS at all)"* ]]
+    [[ "$output" == *"NOTE: nothing accepted a connection at https://192.0.2.31:8443 within 5 s: from here, a Pi that is off and a firewall dropping this Pi's packets look the same."* ]]
+    [[ "$output" == *"run it again with --accept-risk as well"* ]]
+    if grep -q -- '--confirm\|stop fleet-lead' "$DOCKER_LOG"; then false; fi
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead promote --old-lead-gone --fleet-name "Home fleet" --accept-risk
+    [ "$status" -eq 0 ]
+    compose_calls | grep -q -- '--confirm Home fleet --accept-risk'
+}
+
+@test "fleet lead promote --old-lead-gone: refused while the old lead answers, and on the active lead" {
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "urls": ["https://192.0.2.20:8443"]}\n'
+    export STUB_PROMOTE='{"promoted": false, "code": "old_lead_answers"}' STUB_PROMOTE_RC=1
+    run "$CLI" fleet lead promote --old-lead-gone --fleet-name "Home fleet"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Not promoted"* ]]
+    if grep -q -- '--confirm\|stop fleet-lead' "$DOCKER_LOG"; then false; fi
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "active", "urls": ["https://192.0.2.20:8443"]}\n'
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead promote --old-lead-gone --fleet-name "Home fleet"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no lead to replace"* ]]
+    if grep -q 'fleet.promote' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet lead standby asks, and restarts the lead around the change" {
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Home", "urls": ["https://192.0.2.10:8443"], "standby": false}\n'
+    run bash -c "'$CLI' fleet lead standby Home < /dev/null"
+    [ "$status" -eq 1 ]
+    if grep -q -- '--confirm' "$DOCKER_LOG"; then false; fi
+    export STUB_FLEET_LEAD_ID=abc123
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead standby Home --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"a standby again"* ]]
+    compose_calls | grep -n 'stop fleet-lead\|fleet.admin lead-standby 1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a --confirm\|up -d --no-deps fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
+    grep -c . "$BATS_TEST_TMPDIR/order" | grep -qx 3
+    head -1 "$BATS_TEST_TMPDIR/order" | grep -q 'stop fleet-lead'
+    # The service did not stop: nothing is written under it.
+    export STUB_LEAD_STOP_RC=1
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead standby Home --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"did not stop"*"nothing was changed"* ]]
+    if compose_calls | grep -q -- '--confirm\|up -d'; then false; fi
+}
+
+@test "fleet lead commands that rewrite the lead's state never do it under a service that did not stop" {
+    export STUB_FLEET_LEAD_ID=abc123 STUB_LEAD_STOP_RC=1
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Home", "urls": ["https://192.0.2.10:8443"]}\n'
+    run "$CLI" fleet lead remove Home --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"did not stop"* ]]
+    if compose_calls | grep -q -- '--confirm'; then false; fi
 }
 
 @test "fleet lead catch-up shows the probes, asks, and restarts the lead around the change" {
