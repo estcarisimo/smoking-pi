@@ -27,7 +27,11 @@ version gets a matching GitHub release and git tag.
   old lead's own agent follows like any probe (or joins, with the printed
   lines). A just-promoted lead counts a probe's silence from the move, so
   no probe is shown `no new data` while its data is on its way
-  (docs/fleet.md, "Moving the lead").
+  (docs/fleet.md, "Moving the lead"). An old lead too busy to hand over
+  says so and changes nothing on the new one (run the command again); the
+  lead commands on a lead an older release made ask to start it once
+  first; and the root key stays where it was, with `fleet ca restore-root`
+  refused on a standby (docs/fleet.md, "The root key").
 
 ## [2.59.0] — 2026-11-30
 

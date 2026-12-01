@@ -509,9 +509,15 @@ the active lead:
   an enrollment, renewal, revocation or leave that committed before is in
   the copy; one already past the dispatch that would commit after is
   refused by the registry (`RegistryRetired`, answered `not_current_lead`),
-  never committed where nobody reads it. Closing the stores is idempotent
-  and runs on every handover answer and at a retired lead's start, so a
-  lead stopped between retiring and closing still closes.
+  never committed where nobody reads it. The stores close **after** that
+  transaction, so a store an enrollment opened just before is closed too.
+  Closing is idempotent and runs on every handover answer and at a retired
+  lead's start, so a lead stopped between retiring and closing still
+  closes.
+- **A busy registry** (another task held it past SQLite's 15 s wait) is
+  answered `unavailable` (503, `Retry-After`). The lead may already have
+  retired; `fleet lead promote` says the old lead was busy, writes nothing
+  on the new lead, and asks to run it again, which finishes the move.
 - **Asked again by the same lead** after it handed over (an answer lost on
   the way), it answers the same way, with no new epoch. That is what makes
   `fleet lead promote` safe to run again. Anything else on a retired lead

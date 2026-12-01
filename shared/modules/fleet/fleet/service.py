@@ -27,6 +27,7 @@ import logging
 import re
 import secrets
 import socket
+import sqlite3
 import threading
 import time
 import zlib
@@ -571,18 +572,26 @@ class LeadService:
             raise Refused("lead_exists", f"handover to lead {lead_id}: not a standby or "
                           "retired lead of this roster, or fleet.json could not be written",
                           _version=version)
-        # On every answer, the first or a repeated one: closing is idempotent,
-        # so a lead stopped between its retirement and this still closes.
-        closed = self.registry.close_all_stores()
+        # The final copy first, in the same transaction that marks the
+        # registry retired: what an enrollment, renewal or revocation in
+        # flight committed is in it; anything later is refused
+        # (RegistryRetired). Then, on every answer (the first or a repeated
+        # one), the stores close: idempotent, and after the mark, so a store
+        # an enrollment opened just before is closed too.
+        try:
+            final = self.registry.retire_and_snapshot()
+            closed = self.registry.close_all_stores()
+        except sqlite3.OperationalError:
+            # A slow writer holds the registry (SQLite's own wait ran out):
+            # this lead has retired already; the same request again finishes.
+            raise Refused("unavailable", "handover: the registry was busy; ask again",
+                          retry_after=10, _version=version) from None
         if closed:
             log.warning("retired: %d probe store(s) closed here (their data stays; the write "
                         "tokens are deleted)", closed)
-        # The final copy, in the same transaction that marks the registry
-        # retired: what an enrollment, renewal or revocation in flight
-        # committed is in it; anything later is refused (RegistryRetired).
         return 200, self._snapshot_body({"handover": {
             "epoch": endpoints.epoch, "from_lead_id": self.lead.lead_id,
-            "retired_at": self._server_time()}}, self.registry.retire_and_snapshot())
+            "retired_at": self._server_time()}}, final)
 
     def _invalid_token(self, source: str, version: int, detail: str):
         """Refuse an invalid token: token_invalid, or rate_limited once this

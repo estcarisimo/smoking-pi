@@ -443,3 +443,101 @@ def test_a_seed_hint_left_by_a_stop_is_harmless_and_cleaned(fleet2, monkeypatch)
     again = store.ensure_bucket(NODE)  # the row exists: the hint changes nothing
     assert again["seed_since"] == first["seed_since"]
     assert registry.Registry(spaths.registry).seed_hint(NODE) is None
+
+
+# -- the second pass on #499 -------------------------------------------------------
+
+
+def test_an_enrollment_at_the_retirement_is_copied_and_its_store_closed(fleet2, monkeypatch):
+    """R1: the final copy is taken first, then the stores close. An
+    enrollment (with its store and write token) that commits just before the
+    copy is in it and its store is closed with the rest; one that tries
+    after the copy is refused, so no open store is left behind."""
+    from fakeinflux import FakeInflux
+    apaths, active, spaths, result, resp, clock = fleet2
+    store = attach_store(active, FakeInflux())
+    late = "7a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+    later = "8b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e"
+    from leadkit import enroll_body, new_join
+    _key, body = enroll_body(new_join(apaths), node_id=late, instance="9c4d5e6f-7a8b-4c9d-8e1f-2a3b4c5d6e7f")
+    real = registry.Registry.retire_and_snapshot
+    after = []
+
+    def racing(self):
+        # A handler past the dispatch before the role moved (as in S3).
+        active.lead.role = "active"
+        status, _out = call(active, "POST", "/fleet/enroll", body)
+        active.lead.role = "retired"
+        assert status == 200
+        assert store.issue(late, "enroll") is not None  # its store, a live token
+        final = real(self)
+        with pytest.raises(registry.RegistryRetired):  # after the copy: refused
+            store.issue(later, "enroll")
+        after.append(final)
+        return final
+    monkeypatch.setattr(registry.Registry, "retire_and_snapshot", racing)
+    status, out = _handover(active, spaths, result["lead_id"])
+    assert status == 200 and after
+    assert late in {n["node_id"] for n in out["registry"]["nodes"]}
+    row = registry.Registry(apaths.registry).node_store(late)
+    assert row["closed_at"] is not None and row["auth_id"] is None
+    assert registry.Registry(apaths.registry).node_store(later) is None
+
+
+def test_a_busy_registry_at_the_handover_says_run_it_again(fleet2, monkeypatch):
+    """R2: the old lead's registry locked past SQLite's wait: 503, and the
+    promote says the old lead was busy, nothing on this Pi changed, run it
+    again; the repeat finishes the move."""
+    import sqlite3
+    apaths, active, spaths, result, resp, clock = fleet2
+    real = registry.Registry.close_all_stores
+
+    def locked(self):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(registry.Registry, "close_all_stores", locked)
+    with pytest.raises(StandbyFailed) as err:
+        _promote(spaths, (LEAD_URL, active))
+    assert err.value.code == "busy"
+    assert "busy" in err.value.message and "promote' again" in err.value.message
+    assert fleet_json(spaths)["lead_list"]["epoch"] == 2  # this Pi unchanged
+    monkeypatch.setattr(registry.Registry, "close_all_stores", real)
+    out, _said = _promote(spaths, (LEAD_URL, active))
+    assert out["promoted"] and out["epoch"] == 3
+
+
+def test_a_lead_from_before_the_roster_writes_it_at_start_and_lead_commands_wait(fleet2):
+    """R3: a fleet.json an older release made (no roster, no list) is an
+    active lead. The node commands go on; the lead commands refuse until it
+    starts once on this release, and its start writes the roster."""
+    from test_roster import as_v258
+    apaths, active, spaths, result, resp, clock = fleet2
+    as_v258(apaths, 2)
+    for fn in (lambda: admin.lead_token(apaths, cfg(), 900, None),
+               lambda: admin.lead_approve(apaths, "Staging", None),
+               lambda: admin.lead_remove(apaths, "Staging", None)):
+        with pytest.raises(admin.Refusal) as err:
+            fn()
+        assert "Start it once" in str(err.value) and "Nothing was changed" in str(err.value)
+    assert admin.token(apaths, cfg(), 900, None, None)  # a node still joins
+    assert "leads" not in fleet_json(apaths)
+    lead.build(cfg(), apaths)  # the start writes the roster
+    leads = fleet_json(apaths)["leads"]
+    assert [e["role"] for e in leads] == ["active"]
+    assert admin.lead_token(apaths, cfg(), 900, None)[0]
+
+
+def test_the_root_key_is_restored_on_an_active_or_retired_lead_never_a_standby(fleet2):
+    """R4: `fleet ca restore-root` acts on this host's copy: refused on a
+    standby (it signs nothing), allowed on the active lead and on a retired
+    one, which still holds the root it was left with after a move."""
+    apaths, active, spaths, result, resp, clock = fleet2
+    key = admin.export_root_key(apaths)
+    with pytest.raises(admin.Refusal) as err:
+        admin.restore_root_key(spaths, key)
+    assert "standby" in str(err.value) and not spaths.root_key.exists()
+    _promote(spaths, (LEAD_URL, active))
+    assert apaths.root_key.exists()  # the move copies it nowhere
+    admin.remove_root_key(apaths, key)  # taken offline on the retired lead
+    assert not apaths.root_key.exists()
+    assert "back" in admin.restore_root_key(apaths, key)
+    assert apaths.root_key.exists() and not spaths.root_key.exists()

@@ -71,6 +71,13 @@ def _answer(paths, fleet: dict, me: str, held: protocol.LeadEndpoints, transport
             code = json.loads(data).get("code")
         except (ValueError, AttributeError):
             code = None
+        if status == 503 and code == "unavailable":
+            raise StandbyFailed(
+                "busy",
+                f"The lead at {url} was busy (its records were locked by another task) and "
+                "could not finish the handover. It may already have retired: run "
+                "'smoking-pi fleet lead promote' again (safe at every step); probes keep "
+                "their data queued meanwhile.")
         if status == 401:
             raise StandbyFailed(
                 "refused",

@@ -615,6 +615,16 @@ def remove_root_key(paths: LeadPaths, offered: bytes) -> str:
 
 
 def restore_root_key(paths: LeadPaths, offered: bytes) -> str:
+    """Put the root key back on THIS host's volume. Refused on a standby (or
+    a lead out of the roster): it signs nothing, so the key there would only
+    be one more copy to lose. An active or retired lead may hold it: after a
+    move the root stays where the operator left it (docs/fleet.md, "Moving
+    the lead")."""
+    role = lead_self(paths).get("role")
+    if role in ("standby", "unlisted"):
+        raise Refusal(f"This lead is a {role}: it never holds the root key, which signs "
+                      "only on the active lead ('smoking-pi fleet lead approve --root-key "
+                      "FILE' there). Nothing was written.")
     _fleet, ca, _registry = _loaded(paths)
     if not pki.root_key_matches(ca, offered):
         raise Refusal("The key offered is not this fleet's root key; nothing was written.")
@@ -627,14 +637,23 @@ def restore_root_key(paths: LeadPaths, offered: bytes) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _serving_roster(fleet: dict) -> list[dict]:
-    """The roster of a lead that publishes; Refusal on any other."""
+def _serving_roster(fleet: dict, need_roster: bool = False) -> list[dict]:
+    """The roster of a lead that publishes; Refusal on any other.
+
+    A fleet.json from before the roster (v2.59.0) is an active lead, and its
+    first start on this release writes the roster (roster.ensure). Until
+    then the node commands go on as before (an empty roster), and the lead
+    commands (``need_roster``) refuse: they change the roster."""
     try:
         leads = roster.roster_of(fleet)
     except roster.RosterError:
         raise Refusal("This lead's fleet.json has an unusable lead roster; nothing is "
                       "changed (docs/fleet.md).") from None
     if leads is None and not fleet.get("superseded"):
+        if need_roster:
+            raise Refusal("This lead has no lead roster yet: it was made by an older "
+                          "release and has not started on this one. Start it once "
+                          "('smoking-pi up'), then run this again. Nothing was changed.")
         return []  # before the roster (an older release made it): an active lead
     leads = leads or []
     me = next((e for e in leads if e["lead_id"] == fleet.get("lead_id")), None)
@@ -657,7 +676,7 @@ def lead_token(paths: LeadPaths, cfg: settings.Settings, ttl: int,
     if name is not None and not protocol.valid_name(name):
         raise Refusal("--name: 1 to 64 letters, digits, spaces and . _ - ' ( )")
     fleet, ca, registry = _loaded(paths)
-    _serving_roster(fleet)
+    _serving_roster(fleet, need_roster=True)
     if not cfg.lead_urls:
         raise Refusal("FLEET_LEAD_URLS is empty: a lead join string must say where this "
                       "lead is.")
@@ -700,7 +719,7 @@ def lead_approve(paths: LeadPaths, ref: str, confirm: str | None,
     never written, never logged). The running lead adds the new lead to the
     roster when it fetches the intermediate."""
     fleet, ca, registry = _loaded(paths)
-    _serving_roster(fleet)
+    _serving_roster(fleet, need_roster=True)
     lead_id_given, _, key_given = (confirm or "").partition(":")
     row = _pending(registry, lead_id_given if confirm else ref, exact_id=confirm is not None)
     try:
@@ -765,7 +784,7 @@ def lead_remove(paths: LeadPaths, ref: str, confirm: str | None) -> dict:
     with this lead's service stopped by the command: written to fleet.json;
     the lead publishes the list without it, at a new epoch, when it starts."""
     fleet, _ca, _registry = _loaded(paths)
-    entry = _roster_match(_serving_roster(fleet), ref)
+    entry = _roster_match(_serving_roster(fleet, need_roster=True), ref)
     if entry["role"] == "active":
         raise Refusal("That is the active lead (this one); it cannot be removed.")
     about = {"lead_id": entry["lead_id"], "name": entry.get("name"),

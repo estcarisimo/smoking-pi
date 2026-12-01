@@ -1021,7 +1021,8 @@ The same command, on the old lead (retired):
 sudo smoking-pi fleet lead promote
 ```
 
-No root key is needed: a retired lead keeps its signing key. That also
+No root key is needed: a retired lead keeps its signing key (where the
+root key itself is after a move: [The root key](#the-root-key)). That also
 means **a retired lead keeps the power to become the lead again**; to take
 it away (the old Pi given away, say), `sudo smoking-pi fleet lead remove
 NAME` on the active lead: removed from the roster, it can ask for nothing. Its probes'
@@ -1339,10 +1340,21 @@ when you approve one ([A second lead](#a-second-lead)). With the key on the
 lead, `fleet lead approve` uses it there; with it offline, `fleet lead
 approve NAME --root-key FILE` reads the file, signs, and writes nothing of
 it on the lead. Bring the file to the lead itself (a USB stick plugged into
-it): never copy the key over the network. Moving the lead role will need it
-too ([not built](#planned-not-built)). Taking it offline has not been tried
-on a real Pi yet
+it): never copy the key over the network. Taking it offline has not been
+tried on a real Pi yet
 ([What has and has not been tried](#what-has-and-has-not-been-tried)).
+
+**After a move** ([Moving the lead](#moving-the-lead)) the root key stays
+where it was: the move needs it nowhere and copies it nowhere. If it was
+online on the old lead, it is still there, on a lead that is now retired;
+if you took it offline, it is still in your file.
+- `fleet ca status`, `offline-root` and `restore-root` act on **this
+  host's** copy, whatever the role. Run `fleet ca offline-root FILE` on the
+  retired lead to take its copy offline, as on any lead.
+- The new lead signs with it only through `fleet lead approve NAME
+  --root-key FILE`, on the new lead.
+- `fleet ca restore-root` is refused on a standby: a standby signs nothing,
+  so the key there would only be one more copy to lose.
 
 ### Two installations, one node id
 
@@ -1371,7 +1383,7 @@ then a new join.
 | Join string | nowhere on the probe: read from the terminal or stdin, sent once; the lead keeps a fingerprint only | arguments, the environment, the env file, logs, status |
 | Probe's private key | the probe's `fleet-agent-state` volume, mode 0600 | any message |
 | Probe's write key for the lead | the same volume, and the probe's InfluxDB (which never shows it back) | logs, status, reports |
-| Root key | the lead's `fleet-lead-state` volume, mode 0600, until `fleet ca offline-root` moves it to a file you keep; on `fleet lead approve --root-key FILE`, read from the file into memory for that signature only | any message, the standby, the network, any log |
+| Root key | the `fleet-lead-state` volume of the lead that created the fleet (still there after a move, on a retired lead), mode 0600, until `fleet ca offline-root` moves it to a file you keep; on `fleet lead approve --root-key FILE`, read from the file into memory for that signature only | any message, the standby, the network, any log |
 | Lead join string | nowhere on the new lead: read from the terminal or stdin, sent until approved; the active lead keeps a fingerprint only | arguments, the environment, the env file, logs, status |
 | A standby's keys (its signing key, TLS key, client key) | the standby's `fleet-lead-state` volume, mode 0600 | any message |
 | The lead's own keys (its signing key, its TLS key) | the lead's `fleet-lead-state` volume, mode 0600 | any message |
