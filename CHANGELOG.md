@@ -25,9 +25,18 @@ version gets a matching GitHub release and git tag.
     `adopted`).
   - A probe that joined after the copy must join again; a revocation made
     after it must be made again.
-  - If the old lead is ever started again, it steps down by itself and keeps
-    what it received meanwhile; the new lead copies that from the probes.
-    `fleet lead standby NAME` then makes it a standby again.
+  - If the old lead is ever started again, it steps down by itself (also when
+    restored from an older backup), keeps what it received meanwhile (the new
+    lead copies that from the probes), and hands over the revocations made
+    on it after the copy, which the new lead applies and lists. `fleet lead
+    standby NAME` then makes it a standby again.
+  - "Gone" means nothing answers at any of the old lead's addresses: a TLS or
+    certificate failure is an answer. The prompt shows the copy's real age
+    and how the copies were going, warns that "no answer from here" can be a
+    broken path, and records over an hour old need a second
+    acknowledgement.
+  - A standby removed from the roster is told so when it next reaches the
+    active lead, and refuses every promotion from then on.
   - The same command on a retired lead takes the role back when the lead it
     handed over to is lost.
   - The doctor names the command on a standby only after an hour without the

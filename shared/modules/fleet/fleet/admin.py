@@ -345,6 +345,31 @@ def _store_state_from_status(paths: LeadPaths) -> str | None:
     return state if isinstance(state, str) else None
 
 
+def _unplanned_note(paths: LeadPaths) -> str | None:
+    """On a lead that took the role without the old one: until every old
+    lead confirmed it stepped down (or was removed), what that means for
+    this list. And what was applied from the old lead when it did."""
+    me = lead_self(paths)
+    rec = me.get("unplanned")
+    if me.get("role") != "active" or not isinstance(rec, dict):
+        return None
+    lines = []
+    if rec.get("unconfirmed"):
+        lines.append(
+            f"This lead took the role without the old lead at {rec.get('at')}, from records "
+            f"as of {rec.get('as_of')}. A probe revoked on the old lead after that is active "
+            "here: revoke it again. 'adopted' marks probes the old lead renewed after it. "
+            "(Until the old lead says it stepped down, or 'smoking-pi fleet lead remove' "
+            "takes it out.)")
+    applied = rec.get("revocations_applied") or []
+    if applied:
+        names = ", ".join(f"{a.get('node_name') or a.get('node_id')} (revoked there at "
+                          f"{a.get('revoked_at')})" for a in applied[:8])
+        lines.append(f"Revoked here when the old lead stepped down (revoked on it after the "
+                     f"records this lead took the role from): {names}.")
+    return "\n".join(lines) or None
+
+
 def _retired_note(paths: LeadPaths) -> str | None:
     """On a lead that handed the role over: say so before its (frozen) list."""
     me = lead_self(paths)
@@ -902,6 +927,8 @@ def lead_self(paths: LeadPaths) -> dict:
         return {"state": "corrupt"}
     me = next((e for e in leads or [] if e["lead_id"] == read.get("lead_id")), None)
     role = "active" if leads is None else (me["role"] if me else "unlisted")
+    if isinstance(read.get("removed"), dict):
+        role = "removed"
     return {"state": "lead", "fleet_id": read["fleet_id"], "role": role,
             "joined_as": read.get("joined_as"), "name": (me or {}).get("name"),
             "superseded": bool(read.get("superseded")),
@@ -1030,7 +1057,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.json:
                 print(json.dumps(views, indent=1))
             else:
-                note = _retired_note(paths)
+                note = _retired_note(paths) or _unplanned_note(paths)
                 print((note + "\n" if note else "") + nodes_text(views, time.time()))
         elif args.command == "revoke":
             print(revoke(paths, args.node, cfg))

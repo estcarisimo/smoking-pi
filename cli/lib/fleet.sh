@@ -1311,11 +1311,12 @@ else:
 #      store at the old lead (fleet.dropstore: its data is this lead's own
 #      bucket now); the lead service (and the agent) started.
 fleet_lead_promote() {
-    local yes=0 gone=0 typed="" self state role name out rc=0 was_on=0 urls epoch old_urls old_name
+    local yes=0 gone=0 typed="" accept=0 self state role name out rc=0 was_on=0 urls epoch old_urls old_name
     while [ $# -gt 0 ]; do
         case "$1" in
             --yes) yes=1; shift ;;
             --old-lead-gone) gone=1; shift ;;
+            --accept-old-records) accept=1; shift ;;
             --fleet-name)
                 [ $# -ge 2 ] || { echo "--fleet-name needs the fleet's name" >&2; return 2; }
                 typed="$2"; shift 2 ;;
@@ -1341,7 +1342,11 @@ fleet_lead_promote() {
             urls="$(fleet_json_get "$self" urls)" ;;
         standby|retired)
             if [ "$gone" = 1 ]; then
-                fleet_lead_promote_gone "$typed" || return 1
+                if [ "$yes" = 1 ]; then
+                    echo "--yes does not apply to --old-lead-gone: type the fleet's name, or give it with --fleet-name NAME." >&2
+                    return 2
+                fi
+                fleet_lead_promote_gone "$typed" "$accept" || return 1
                 out="$FLEET_PROMOTED"
             else
             echo "This makes this Pi${name:+ ($name)} the fleet's lead. The active lead is asked to hand over: it retires (it keeps its data, its keys and its Fleet views as they are), and every probe is handed a lead list naming this Pi, at its next report."
@@ -1394,6 +1399,7 @@ fleet_lead_promote() {
     fi
     [ "$role" = active ] && { echo "Done."; return 0; }
     if [ "$gone" = 1 ]; then
+        echo "REVOKE AGAIN, here, any probe you revoked on the old lead after ${FLEET_AS_OF:-the copy}: it is active here ('$(cli_name) fleet revoke NAME'). If the old lead comes back, it hands its revocations over and this lead applies them."
         echo "This Pi is the fleet's lead (lead list epoch $epoch), without the old lead. Each probe that cannot reach the old lead tries this Pi (it is in its lead list), takes the new list, and copies its history here at most 64 KiB/s; a probe the old lead renewed after the copy is adopted ('$(cli_name) fleet nodes' says 'adopted'). A probe that joined after the copy is refused: on it, '$(cli_name) fleet leave', then join again with '$(cli_name) fleet token' here."
         echo "If the old lead${old_name:+ ($old_name)} is ever started again, it asks this lead, steps down by itself and keeps what it received meanwhile; until then '$(cli_name) doctor' here warns about it. Then: '$(cli_name) fleet lead standby ${old_name:-NAME}' here makes it a standby again, or '$(cli_name) fleet lead remove ${old_name:-NAME}' takes it out of the fleet for good."
         return 0
@@ -1409,7 +1415,8 @@ fleet_lead_promote() {
 # without it (docs/fleet.md, "When the lead is lost"). Refused while the old
 # lead answers at any of its addresses. Deletes nothing. Sets FLEET_PROMOTED.
 fleet_lead_promote_gone() {
-    local typed="$1" preview fleet_name as_of age nodes role old_name old_urls rc=0
+    local typed="$1" accept="$2" preview fleet_name as_of age_text nodes role old_name old_urls epoch
+    local needs_ack cstate ctaken cfails cerr ack rc=0 extra=()
     FLEET_PROMOTED=""
     echo "Checking that the active lead is gone (each of its addresses, 5 s each)..."
     preview="$(compose run --rm --no-deps -T fleet-lead python -m fleet.promote --old-lead-gone </dev/null)" || {
@@ -1418,24 +1425,32 @@ fleet_lead_promote_gone() {
     }
     fleet_name="$(fleet_json_get "$preview" fleet_name)"
     as_of="$(fleet_json_get "$preview" as_of)"
-    age="$(fleet_json_get "$preview" age_seconds)"
+    age_text="$(fleet_json_get "$preview" age_text)"
     nodes="$(fleet_json_get "$preview" nodes)"
     role="$(fleet_json_get "$preview" role)"
+    epoch="$(fleet_json_get "$preview" known_epoch)"
+    needs_ack="$(fleet_json_get "$preview" needs_old_ack)"
     old_name="$(fleet_json_get "$preview" old_lead name)"
     old_urls="$(fleet_json_get "$preview" old_lead urls)"
-    echo "The active lead${old_name:+ ($old_name)} does not answer at ${old_urls//,/, }."
+    echo "Nothing answers at the active lead's address(es)${old_name:+ ($old_name)}, from this Pi: ${old_urls//,/, }."
     if [ "$role" = retired ]; then
-        echo "This Pi handed the lead role over at ${as_of:-?}; it takes it back from its own records as they were then ($nodes probe(s))."
-        echo "LOST: everything only that lead knew since: probes that joined there must join again; probes revoked there are active here again (revoke them again); settings and labels changed there are as they were. Probes it renewed are adopted."
+        echo "This Pi last knew the fleet at lead list epoch ${epoch:-?}, when it handed the lead role over at ${as_of:-?} ($age_text). It takes the role back from its own records as they were then ($nodes probe(s))."
+        echo "LOST: everything only the lead it handed over to knew since (and any lead after it, which this Pi never heard of): probes that joined there must join again; probes revoked there are active here again: REVOKE THEM AGAIN; labels changed there are as they were. Probes it renewed are adopted."
     else
-        echo "This standby's last copy of the lead's records was taken at ${as_of:-?}$([ -n "$age" ] && echo " ($((age / 60)) minutes ago)") ($nodes probe(s)); it leads from that copy."
-        echo "LOST: what the old lead did after the copy (at most 10 minutes of it while copies were working): probes that joined after it must join again; probes revoked after it are active here again (revoke them again); labels changed after it are as they were. Probes it renewed after the copy are adopted."
+        cstate="$(fleet_json_get "$preview" copy state)"
+        ctaken="$(fleet_json_get "$preview" copy taken_at)"
+        cfails="$(fleet_json_get "$preview" copy failures)"
+        cerr="$(fleet_json_get "$preview" copy last_error)"
+        echo "This standby's last copy of the lead's records was taken at ${as_of:-?}: it is $age_text ($nodes probe(s)). Enrollments, labels and REVOCATIONS made on the old lead since then are not on this Pi."
+        echo "Its copy loop: ${cstate:-not running}, last success ${ctaken:-never}, ${cfails:-0} failure(s) in a row${cerr:+, last error: $cerr}."
+        echo "A copy that worked minutes ago, and a lead that does not answer from here, can be a broken path between these two Pis rather than a dead lead. Check first: on a probe, '$(cli_name) fleet status' (its lead now, its last heartbeat): if probes still reach the old lead, it is alive; from another machine, whether the old lead's port answers."
+        echo "LOST: what the old lead did after the copy: probes that joined after it must join again; probes revoked after it are active here again: REVOKE THEM AGAIN; labels changed after it are as they were. Probes it renewed after the copy are adopted."
     fi
     echo "Nothing is deleted, here or anywhere. Probes' data since then comes back from the probes."
-    echo "Do this only if the old lead is gone for good, not restarting or cut off for a while: if it is ever started again it steps down by itself, and what it received meanwhile stays there."
+    echo "Do this only if the old lead is gone for good, not restarting or cut off for a while: if it is ever started again it steps down by itself, hands over the revocations made on it, and keeps what it received meanwhile."
     if [ -z "$typed" ]; then
         if [ ! -t 0 ]; then
-            echo "Not on a terminal: run it again with --fleet-name NAME (the fleet's name)." >&2
+            echo "Not on a terminal: run it again with --fleet-name NAME (the fleet's name)$([ "$needs_ack" = True ] && echo " and --accept-old-records")." >&2
             return 1
         fi
         printf "Type the fleet's name (%s) to go ahead: " "$fleet_name"
@@ -1445,15 +1460,28 @@ fleet_lead_promote_gone() {
         echo "That is not the fleet's name. Nothing changed." >&2
         return 1
     fi
+    if [ "$needs_ack" = True ]; then
+        if [ "$accept" != 1 ]; then
+            if [ ! -t 0 ]; then
+                echo "These records are $age_text: run it again with --accept-old-records as well." >&2
+                return 1
+            fi
+            printf "These records are %s. Type 'accept the loss' to lead from them anyway: " "$age_text"
+            IFS= read -r ack || ack=""
+            [ "$ack" = "accept the loss" ] || { echo "Nothing changed." >&2; return 1; }
+        fi
+        extra=(--accept-old-records)
+    fi
     if [ -n "$(compose ps -q --status running fleet-lead 2>/dev/null)" ]; then
         compose stop fleet-lead >/dev/null 2>&1 || true
     fi
-    FLEET_PROMOTED="$(compose run --rm --no-deps -T fleet-lead python -m fleet.promote --old-lead-gone --confirm "$typed" </dev/null)" || rc=$?
+    FLEET_PROMOTED="$(compose run --rm --no-deps -T fleet-lead python -m fleet.promote --old-lead-gone --confirm "$typed" ${extra[@]+"${extra[@]}"} </dev/null)" || rc=$?
     if [ "$rc" -ne 0 ] || [ "$(fleet_json_get "$FLEET_PROMOTED" promoted)" != True ]; then
         compose up -d --no-deps fleet-lead >/dev/null 2>&1 || true
         echo "Not promoted (see above). This Pi's lead service is as it was." >&2
         return 1
     fi
+    FLEET_AS_OF="$as_of"
 }
 
 # fleet lead standby NAME [--yes]: on the active lead, a retired lead (one
@@ -1698,6 +1726,7 @@ fleet_lead_remove() {
     fi
     [ "$rc" -eq 0 ] || return 1
     echo "Removed. On $lname itself, '$(cli_name) fleet lead leave' turns its lead service off and deletes its lead state."
+    echo "Wipe that Pi's lead state that way: until then it keeps its signing key and an old copy of this lead's records, and it can still claim the fleet from probes that have not taken the new lead list (they still trust it). When it next reaches this lead, it is told it was removed and refuses to take any role."
 }
 
 # On any lead: the fleet's leads, what is waiting, and the probes' lists.

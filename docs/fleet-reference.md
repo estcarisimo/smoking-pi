@@ -628,17 +628,34 @@ this lead's service stopped. In order, each refusal changing nothing:
    (`lead/snapshot.json`: refused without one); a retired lead, from its
    own registry, frozen when it handed over (`retired_at`).
 3. **The old lead is gone:** `GET /fleet/root` at every URL of the
-   roster's active lead, 5 s each. Any HTTP answer, whatever the status,
-   refuses ("use the planned move"). There is no flag for a lead that
+   roster's active lead, 5 s each.
+   - Gone only when every URL fails with a kind of `NO_ANSWER_KINDS`
+     (`refused`, `timeout`, `dns`, `network`, i.e. no route).
+   - Any HTTP status, and any other failure kind (`tls`, `certificate`,
+     `hostname`, `not_pinned`, `reset`, which is a connection reset or
+     abort after it was accepted), is an answer and refuses ("use the
+     planned move"), naming the URL and how it answered.
+   - The lead that answered is then asked `POST /fleet/lead/state`, and the
+     refusal names the lead list's current lead as it says. A retired lead
+     whose successor handed over again is told the real lead this way. There is no flag for a lead that
    answers but is broken: such a lead can be stopped or fixed, and then
    either this or the planned move works. A flag that skipped the check
    would make two leads serving at once one typo away.
 4. **Nobody else took the role:** `POST /fleet/lead/state` to every other
    lead of the roster. One that answers it serves as the active lead
    refuses (another standby was promoted first).
-5. **Without `--confirm`:** a preview (`preview: true`): the fleet's name,
-   the role, the records' time (`as_of`) and age, the number of probes,
-   and the old lead. With it, the name must be the fleet's.
+5. **Without `--confirm`:** a preview (`preview: true`). It holds:
+   - the fleet's name and the role;
+   - the records' time (`as_of`), age and `age_text`;
+   - `known_epoch`, the number of probes and the old lead;
+   - on a standby, `copy`: the copy loop's state, last success, failures in
+     a row and last error, from the running service's status file;
+   - `needs_old_ack`: the records are more than `OLD_RECORDS_SECONDS`
+     (3600) old, or of unknown age.
+
+   With `--confirm`, the name must be the fleet's, and with
+   `needs_old_ack`, `--accept-old-records` must be given too (code
+   `old_records` otherwise).
 6. **The change:**
    - The registry: the copy imported (`Registry.import_snapshot`, as
      after a planned move: a new store id, seed hints), or on a retired
@@ -699,8 +716,18 @@ lead after the copy) makes this lead publish its own list above it
     go.
   - It marks its registry retired and closes its stores (as a handover
     does).
-  - It asks once more with `stepped_down: true`, and the new lead drops it
-    from `unplanned.unconfirmed` (`roster.confirm_stepped_down`).
+  - It asks once more with `stepped_down: true` and `revoked` (`RevokedNode`:
+    every node an operator revoked on it, newest 4096). The new lead revokes
+    those revoked after its records' `as_of` that are still active there (a
+    revocation only adds a restriction; the caller proved it is that old
+    lead with its lead certificate), records them in
+    `unplanned.revocations_applied`, and drops it from
+    `unplanned.unconfirmed` (`roster.confirm_stepped_down`). `fleet nodes`
+    and the doctor list what was applied.
+  - It steps down when the answer's list is newer, or when the answer's
+    roster names it `retired`, whatever the epochs (it was restored from an
+    older backup, or a probe made it catch up above the new lead). A lead
+    never steps down to a lead that is `retired` in its own roster.
 - The other way, when the leads cannot reach each other: a probe holding
   the new list supersedes it (fleet/service.py `_ahead`). That includes a
   probe whose certificate the new lead renewed: an unknown certificate
@@ -718,6 +745,16 @@ lead after the copy) makes this lead publish its own list above it
   and pinned alike), so there is no new epoch. The retired lead's copy loop
   (it now runs on retired leads too, refused until then) takes the roster
   at the same epoch when a role differs (`roster.adopt`).
+
+**A removed lead is told so:** `roster.remove_lead` keeps the removed id in
+`fleet.json` `removed_leads` (the last 64). A lead route asked by a
+certificate naming such a lead answers `lead_removed` (403). The standby's
+copy loop, or `fleet lead promote`, then records `removed: {at, by_lead}`
+in its own `fleet.json` (`roster.mark_removed`, over TLS pinned to the
+active lead), stops copying, and both promotions refuse (`removed`).
+`lead-self` reads `"role": "removed"`. A removed lead that never reaches
+the active lead again is not stopped (docs/fleet.md, "Security in plain
+words").
 
 **What the doctor reads** (`fleet status`, the lead's `lead` facts):
 `unplanned`, `stepped_down`, `adopted` (node ids and names), and on a
@@ -1888,6 +1925,16 @@ One lead of the fleet's roster, as a standby receives it (enrollment, registry c
 | `lead_id` | UUID | yes | The caller's lead id (its certificate names it too). |
 | `held_epoch` | integer | yes | The epoch of the lead list the caller holds. (0..9007199254740992) |
 | `stepped_down` | boolean | yes | The caller has just stepped down (it was replaced while away). |
+| `revoked` | list of `RevokedNode` | no | With stepped_down: the nodes an operator revoked on the caller (the new lead applies those made after its copy; a revocation only ever adds a restriction). (0..4096 items) |
+
+#### RevokedNode
+
+A node an operator revoked on the lead that sends it.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `node_id` | UUID | yes | The node. |
+| `revoked_at` | time | yes | When it was revoked there. |
 
 #### LeadStateResponse
 
@@ -1909,7 +1956,7 @@ Every non-2xx body. ``message`` is a fixed sentence chosen by ``code``, never de
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
 | `protocol` | integer | yes | Version of this answer. (1..65535) |
-| `code` | token | yes | What went wrong (open; unknown = internal). (known: `bad_request`, `protocol_unsupported`, `unauthenticated`, `token_invalid`, `revoked`, `node_exists`, `duplicate_node`, `lead_exists`, `not_current_lead`, `too_large`, `rate_limited`, `internal`, `unavailable`) |
+| `code` | token | yes | What went wrong (open; unknown = internal). (known: `bad_request`, `protocol_unsupported`, `unauthenticated`, `token_invalid`, `revoked`, `node_exists`, `duplicate_node`, `lead_exists`, `lead_removed`, `not_current_lead`, `too_large`, `rate_limited`, `internal`, `unavailable`) |
 | `message` | string | yes | A fixed, human sentence. (≤ 300 chars) |
 | `error_id` | string | yes | Find the detail in the sender's log. |
 | `reasons` | list of string | no | bad_request: which fields failed (schema paths). (0..32 items) |
@@ -1930,6 +1977,7 @@ Every non-2xx body. ``message`` is a fixed sentence chosen by ``code``, never de
 | `node_exists` | 409 | stop | A node with this id is already enrolled. |
 | `duplicate_node` | 409 | stop | Two installations are using this node id. |
 | `lead_exists` | 409 | stop | That lead id or address is already one of this fleet's leads. |
+| `lead_removed` | 403 | stop | This lead was removed from the fleet's leads. |
 | `not_current_lead` | 421 | next_lead | This lead is not the current one. |
 | `too_large` | 413 | fix_request | The request body is too large. |
 | `rate_limited` | 429 | backoff | Too many requests. |

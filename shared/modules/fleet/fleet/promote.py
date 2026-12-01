@@ -44,7 +44,7 @@ from . import store as store_mod
 from .layout import LeadPaths, lead_paths
 from .lead import open_state, read_fleet
 from .standby import SNAPSHOT_MAX_BYTES, StandbyFailed, _valid_snapshot
-from .transport import HttpsTransport, Tls, Transport, TransportError
+from .transport import NO_ANSWER_KINDS, HttpsTransport, Tls, Transport, TransportError
 
 
 def _answer(paths, fleet: dict, me: str, held: protocol.LeadEndpoints, transport: Transport,
@@ -83,6 +83,11 @@ def _answer(paths, fleet: dict, me: str, held: protocol.LeadEndpoints, transport
                 "could not finish the handover. It may already have retired: run "
                 "'smoking-pi fleet lead promote' again (safe at every step); probes keep "
                 "their data queued meanwhile.")
+        if status == 403 and code == "lead_removed":
+            roster.mark_removed(paths, None, held.lead_id, protocol.now_rfc3339())
+            raise StandbyFailed(
+                "removed", f"{url} says this lead was removed from the fleet's leads: it "
+                "takes no role. Nothing changed (smoking-pi fleet lead leave turns it off).")
         if status == 401:
             raise StandbyFailed(
                 "refused",
@@ -103,6 +108,10 @@ def promote(cfg: settings.Settings, paths: LeadPaths, transport: Transport,
         raise StandbyFailed("no_lead_state", "This Pi has no usable lead state: it is not a "
                             "standby of a fleet. Nothing changed.")
     me = str(fleet.get("lead_id", ""))
+    if isinstance(fleet.get("removed"), dict):
+        raise StandbyFailed("removed", "The active lead said this lead was removed from the "
+                            f"fleet (at {fleet['removed'].get('at')}): it takes no role. "
+                            "Nothing changed.")
     try:
         leads = roster.roster_of(fleet) or []
         held = roster._held_list(fleet)
@@ -170,14 +179,62 @@ def promote(cfg: settings.Settings, paths: LeadPaths, transport: Transport,
 GONE_TIMEOUT_SECONDS = 5
 
 
-def _answers(transport: Transport, paths, url: str) -> bool:
-    """Whether anything answers at this lead URL (any HTTP status)."""
+#: Records older than this need a second acknowledgement (`--accept-old-records`;
+#: the doctor's own threshold for "the lead looks gone", FLEET_LEAD_GONE_AFTER).
+OLD_RECORDS_SECONDS = 3600
+
+
+def _answers(transport: Transport, paths, url: str) -> str | None:
+    """How something answered at this lead URL, or None when nothing did.
+    Nothing: refused, timed out, no route, no such name (NO_ANSWER_KINDS).
+    Anything else is an answer, whatever it says: an HTTP status, and also a
+    TLS handshake or certificate that failed (a live lead with a wrong clock
+    or certificate), or a connection reset after it was accepted."""
     try:
-        transport.request("GET", url.rstrip("/") + "/fleet/root", None,
-                          Tls(root=paths.root_cert))
-    except TransportError:
-        return False
-    return True
+        status, _data = transport.request("GET", url.rstrip("/") + "/fleet/root", None,
+                                          Tls(root=paths.root_cert))
+    except TransportError as err:
+        if err.reason in NO_ANSWER_KINDS:
+            return None
+        if err.reason == "local_credentials":
+            raise StandbyFailed("local_credentials", "This Pi's own lead certificates could "
+                                "not be read, so it cannot tell whether the active lead "
+                                "answers. Nothing changed.") from None
+        return f"something there spoke TLS but the check failed ({err.reason})"
+    return f"HTTP {status}"
+
+
+def _who_leads_per(transport: Transport, paths, me: str, leads: list[dict], url: str,
+                   held_epoch: int) -> str | None:
+    """The lead list's current URL as the lead at ``url`` holds it, if it tells."""
+    from .stepdown import _ask, _request
+    tls = Tls(root=paths.root_cert, chain=paths.lead_client, key=paths.lead_client,
+              pins=tuple(e["intermediate_sha256"] for e in leads))
+    state = roster.LeadState(lead_id=me, role="standby", endpoints=protocol.LeadEndpoints(
+        epoch=held_epoch, current=url, urls=(url,), lead_mode="node"))
+    answer = _ask(transport, url, tls, _request(state))
+    if answer is None:
+        return None
+    return (f"{answer.lead_endpoints.current} (lead {answer.lead_endpoints.lead_id}, epoch "
+            f"{answer.lead_endpoints.epoch}; the lead at {url} is {answer.role})")
+
+
+def _copy_facts(paths) -> dict | None:
+    """The standby's copy loop as its running service last reported it."""
+    read = statefile.read_object(paths.status)
+    if not isinstance(read, dict):
+        return None
+    copy = (read.get("lead") or {}).get("copy")
+    if not isinstance(copy, dict):
+        return None
+    return {k: copy.get(k) for k in ("state", "taken_at", "failures", "last_error")}
+
+
+def _age_text(age: int | None) -> str:
+    if age is None:
+        return "of unknown age"
+    hours, minutes = divmod(max(age, 0) // 60, 60)
+    return (f"{hours} h {minutes} min old" if hours else f"{minutes} min old")
 
 
 def _someone_leads(transport: Transport, paths, me: str, leads: list[dict], skip: str,
@@ -203,7 +260,8 @@ def _someone_leads(transport: Transport, paths, me: str, leads: list[dict], skip
 
 def promote_unplanned(cfg: settings.Settings, paths: LeadPaths, transport: Transport,
                       say: Callable[[str], None], confirm: str | None,
-                      now: Callable[[], float] = time.time) -> dict:
+                      now: Callable[[], float] = time.time,
+                      accept_old: bool = False) -> dict:
     """Take the role without the active lead (docs/fleet.md, "When the lead
     is lost"). On a standby: from its last registry copy. On a retired lead
     whose successor is gone: from its own registry, as it was when it
@@ -231,6 +289,10 @@ def promote_unplanned(cfg: settings.Settings, paths: LeadPaths, transport: Trans
         raise StandbyFailed("not_standby", "This Pi is not in its fleet's roster: a lead on "
                             "its own has no other lead to take the role from. Nothing "
                             "changed.")
+    if isinstance(fleet.get("removed"), dict):
+        raise StandbyFailed("removed", "The active lead said this lead was removed from the "
+                            f"fleet (at {fleet['removed'].get('at')}): it takes no role. "
+                            "Nothing changed.")
     if entry["role"] == "active" and not fleet.get("superseded"):
         if isinstance(fleet.get("unplanned"), dict):
             return {"promoted": True, "already": True, "unplanned": True,
@@ -262,21 +324,33 @@ def promote_unplanned(cfg: settings.Settings, paths: LeadPaths, transport: Trans
         age = int(now() - protocol.parse_time(as_of).timestamp()) if as_of else None
     except ValueError:
         age = None
-    for url in gone["urls"]:
-        if _answers(transport, paths, url):
-            raise StandbyFailed(
-                "old_lead_answers",
-                f"The active lead answers at {url}: it is not gone. Use the planned move, "
-                "'smoking-pi fleet lead promote' without --old-lead-gone (it hands over "
-                "everything; this would lose what it did since the copy). If it answers but "
-                "is broken, fix or stop it first: once it no longer answers, this works. "
-                "Nothing changed.")
     pki_ok = open_state(paths)
     if pki_ok[2] is not None:
         raise StandbyFailed("ca_broken", f"This Pi's lead state is broken ({pki_ok[2]}). "
                             "Nothing changed.")
     ca, registry = pki_ok[0], pki_ok[1]
     pki.ensure_lead_client(paths, ca, me)
+    for url in gone["urls"]:
+        how = _answers(transport, paths, url)
+        if how is None:
+            continue
+        real = _who_leads_per(transport, paths, me, leads, url, held.epoch)
+        if real is not None and entry["role"] == "retired":
+            raise StandbyFailed(
+                "old_lead_answers",
+                f"The lead this Pi handed over to answers at {url} ({how}), and says the "
+                f"fleet's lead is now {real}. Nothing is lost: nothing changed here. To take "
+                "the role back, ask that lead for it: run 'smoking-pi fleet lead promote' "
+                "(without --old-lead-gone) once this Pi is a standby or retired lead of its "
+                "roster.")
+        raise StandbyFailed(
+            "old_lead_answers",
+            f"The active lead answers at {url} ({how}): it is not gone"
+            + (f"; it says the fleet's lead is {real}" if real else "") + ". Use the planned "
+            "move, 'smoking-pi fleet lead promote' without --old-lead-gone (it hands over "
+            "everything; this would lose what it did since the copy). If it answers but is "
+            "broken, fix it, or stop it (smoking-pi disable fleet-lead there, or unplug it): "
+            "once nothing answers at its addresses, this works. Nothing changed.")
     other = _someone_leads(transport, paths, me, leads, gone["lead_id"], held.epoch)
     if other is not None:
         raise StandbyFailed(
@@ -288,8 +362,11 @@ def promote_unplanned(cfg: settings.Settings, paths: LeadPaths, transport: Trans
         nodes = len(snap["registry"]["nodes"])
     else:
         nodes = len(registry.nodes())
+    old = age is None or age > OLD_RECORDS_SECONDS
     about = {"fleet_name": str(fleet.get("name") or ""), "role": entry["role"],
-             "as_of": as_of or None, "age_seconds": age, "nodes": nodes,
+             "as_of": as_of or None, "age_seconds": age, "age_text": _age_text(age),
+             "nodes": nodes, "known_epoch": held.epoch, "needs_old_ack": old,
+             "copy": _copy_facts(paths) if entry["role"] == "standby" else None,
              "old_lead": {"lead_id": gone["lead_id"], "name": gone.get("name"),
                           "urls": list(gone["urls"])}}
     if confirm is None:
@@ -297,6 +374,12 @@ def promote_unplanned(cfg: settings.Settings, paths: LeadPaths, transport: Trans
     if confirm != about["fleet_name"]:
         raise StandbyFailed("not_confirmed", "That is not this fleet's name: nothing "
                             "changed.")
+    if old and not accept_old:
+        raise StandbyFailed(
+            "old_records", f"The records this Pi would lead from are {_age_text(age)} "
+            f"(more than {OLD_RECORDS_SECONDS // 60} minutes): enrollments, labels and "
+            "revocations made on the old lead since then are not on this Pi. Accept that "
+            "explicitly (--accept-old-records). Nothing changed.")
     new_roster = []
     for e in leads:
         if e["lead_id"] == gone["lead_id"]:
@@ -352,7 +435,8 @@ def main(argv: list[str] | None = None, *, stdout=None, stderr=None,
             result: dict[str, Any] = promote_unplanned(
                 settings.load(), paths or lead_paths(),
                 transport or HttpsTransport(timeout=GONE_TIMEOUT_SECONDS,
-                                            max_body=SNAPSHOT_MAX_BYTES), say, confirm)
+                                            max_body=SNAPSHOT_MAX_BYTES), say, confirm,
+                accept_old="--accept-old-records" in argv)
             print(json.dumps(result), file=stdout)
             return 0
         result = promote(

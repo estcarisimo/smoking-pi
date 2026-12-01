@@ -582,6 +582,11 @@ class LeadService:
         except ValueError:
             raise Refused("unauthenticated", "client certificate unreadable") from None
         lead_id = pki.lead_id_of(cert)
+        if lead_id and lead_id in self.lead.removed_ids and not any(
+                e["lead_id"] == lead_id for e in self.lead.roster):
+            # Taken out by `fleet lead remove`: said so, so that it marks
+            # itself removed (roster.mark_removed) and takes no role.
+            raise Refused("lead_removed", f"lead {lead_id} was removed from this roster")
         entry = next((e for e in self.lead.roster if lead_id and e["lead_id"] == lead_id
                       and e["role"] in roles and e.get("intermediate_pem")), None)
         if entry is None:
@@ -684,12 +689,45 @@ class LeadService:
         if lead_id != req.lead_id:
             raise Refused("unauthenticated", "state: the certificate names another lead",
                           _version=version)
-        if req.stepped_down and self.paths is not None:
-            roster.confirm_stepped_down(self.paths, self.lead, lead_id)
+        if req.stepped_down and self.paths is not None and roster.awaits(self.lead, lead_id):
+            applied = self._apply_old_revocations(lead_id, req.revoked or ())
+            roster.confirm_stepped_down(self.paths, self.lead, lead_id, applied)
         return 200, protocol.LeadStateResponse(
             protocol=version, lead_id=self.lead.lead_id, role=self.lead.role,
             serving=self.lead.serving, lead_endpoints=self.endpoints,
             leads=tuple(roster_entry(e) for e in self._roster_out()))
+
+    def _apply_old_revocations(self, lead_id: str, revoked) -> list[dict]:
+        """The old lead (replaced without it, now stepped down) sends the
+        nodes an operator revoked on it. Those revoked after the records this
+        lead took the role from, and still active here, are revoked here
+        too: a revocation only ever adds a restriction. Returns what was
+        applied (node id, name, when it was revoked there)."""
+        as_of = (self.lead.unplanned or {}).get("as_of")
+        try:
+            since = protocol.parse_time(as_of).timestamp() if as_of else None
+        except ValueError:
+            since = None
+        applied = []
+        for r in revoked:
+            try:
+                when = protocol.parse_time(r.revoked_at).timestamp()
+            except ValueError:
+                continue
+            if since is not None and when <= since:
+                continue
+            node = self.registry.node(r.node_id)
+            if node is None or node["state"] != "active":
+                continue
+            if self.registry.set_state(r.node_id, "revoked", "operator"):
+                if self.store is not None:
+                    self.store.close(r.node_id)
+                applied.append({"node_id": r.node_id, "node_name": node["node_name"],
+                                "revoked_at": r.revoked_at})
+                log.warning("revoked node %s (%s) here: it was revoked on lead %s at %s, "
+                            "after the records this lead took the role from", r.node_id,
+                            node["node_name"], lead_id, r.revoked_at)
+        return applied
 
     def _invalid_token(self, source: str, version: int, detail: str):
         """Refuse an invalid token: token_invalid, or rate_limited once this

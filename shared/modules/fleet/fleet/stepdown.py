@@ -54,10 +54,22 @@ def _ask(transport: Transport, url: str, tls: Tls, request) -> protocol.LeadStat
         return None
 
 
-def _request(state: roster.LeadState, stepped_down: bool = False):
+def _request(state: roster.LeadState, stepped_down: bool = False, revoked: tuple = ()):
     return protocol.LeadStateRequest(
         protocol=protocol.PROTOCOL_MAX, protocol_min=protocol.PROTOCOL_MIN,
-        lead_id=state.lead_id, held_epoch=state.endpoints.epoch, stepped_down=stepped_down)
+        lead_id=state.lead_id, held_epoch=state.endpoints.epoch, stepped_down=stepped_down,
+        revoked=revoked)
+
+
+def _revoked_here(registry: Registry) -> tuple:
+    """Every node an operator revoked on this lead (newest 4096): sent with
+    stepped_down, so the new lead applies those it does not know of."""
+    rows = [n for n in registry.nodes() if n.get("state") == "revoked"
+            and n.get("state_reason") == "operator" and n.get("state_at")]
+    rows.sort(key=lambda n: n["state_at"], reverse=True)
+    return tuple(protocol.RevokedNode(node_id=n["node_id"],
+                                      revoked_at=roster._rfc(n["state_at"]))
+                 for n in rows[:4096])
 
 
 def check_once(paths: LeadPaths, state: roster.LeadState, ca: pki.CA, registry: Registry,
@@ -82,10 +94,13 @@ def check_once(paths: LeadPaths, state: roster.LeadState, ca: pki.CA, registry: 
             answer = _ask(transport, url, tls, _request(state))
             if answer is None:
                 continue
+            retired_there = any(x.lead_id == state.lead_id and x.role == "retired"
+                                for x in answer.leads)
             if not (answer.serving and answer.role == "active"
                     and answer.lead_id == e["lead_id"]
                     and answer.lead_endpoints.lead_id == answer.lead_id
-                    and answer.lead_endpoints.epoch > state.endpoints.epoch):
+                    and (answer.lead_endpoints.epoch > state.endpoints.epoch
+                         or retired_there)):
                 break  # this lead answered and does not lead: the next one
             leads = [protocol.encode(x) for x in answer.leads]
             if not roster.step_down(paths, state, leads,
@@ -95,7 +110,8 @@ def check_once(paths: LeadPaths, state: roster.LeadState, ca: pki.CA, registry: 
             _retire_here(registry, store)
             # Tell the new lead (it warns until then); a lost answer is
             # harmless: it keeps warning, and the doctor says what to do.
-            _ask(transport, url, tls, _request(state, stepped_down=True))
+            _ask(transport, url, tls, _request(state, stepped_down=True,
+                                               revoked=_revoked_here(registry)))
             return answer.lead_id
     return None
 

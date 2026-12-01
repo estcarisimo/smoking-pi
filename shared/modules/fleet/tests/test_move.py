@@ -173,7 +173,16 @@ def test_a_removed_standby_cannot_take_the_role(fleet2):
     again.paths = apaths
     with pytest.raises(StandbyFailed) as err:
         _promote(spaths, (LEAD_URL, again))
-    assert err.value.code == "refused" and again.lead.serving
+    assert err.value.code == "removed" and again.lead.serving
+    # It recorded what the active lead said: refused from then on, without
+    # asking anyone, the unplanned way too.
+    assert admin.lead_self(spaths)["role"] == "removed"
+    for attempt in (lambda: _promote(spaths, (LEAD_URL, again)),
+                    lambda: promote.promote_unplanned(standby_cfg(), spaths, Wsgi(),
+                                                      lambda s: None, None)):
+        with pytest.raises(StandbyFailed) as err:
+            attempt()
+        assert err.value.code == "removed"
 
 
 def test_the_move_back_needs_no_root_key(fleet2):

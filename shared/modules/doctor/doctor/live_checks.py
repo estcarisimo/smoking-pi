@@ -1084,6 +1084,12 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
             + ("" if sup.get("saved", True) else
                ". It could not record this on its disk: a restart would serve again until "
                "a probe tells it again"))], "")
+    if isinstance(lead.get("removed"), dict):
+        return result(name, [Finding(
+            f"the active lead said this lead was removed from the fleet (at "
+            f"{lead['removed'].get('at')}): it takes no role and copies nothing. sudo "
+            "smoking-pi fleet lead leave turns it off and deletes its lead state (docs/fleet.md, "
+            "\"Security in plain words\")")], "", status=Status.WARN)
     if role == "unlisted":
         return result(name, [Finding(
             "this lead is missing from its own fleet's lead roster (fleet.json), so it "
@@ -1144,9 +1150,11 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
         return result(name, [Finding(
             f"this lead took the role without the old lead at {unplanned.get('at')} (from "
             f"records as of {unplanned.get('as_of')}); lead(s) "
-            f"{', '.join(unplanned['unconfirmed'])} have not said they stepped down. Started "
-            "again, such a lead steps down by itself; one gone for good: sudo smoking-pi "
-            "fleet lead remove NAME"
+            f"{', '.join(unplanned['unconfirmed'])} have not said they stepped down. A probe "
+            f"revoked on the old lead after {unplanned.get('as_of')} is active here: revoke "
+            "it again. Started again, such a lead steps down by itself (and its later "
+            "revocations are applied here); one gone for good: sudo smoking-pi fleet lead "
+            "remove NAME"
             + (f". Probes adopted (renewed by the old lead after the copy): "
                f"{', '.join(adopted[:8])}" if adopted else "")
             + " (docs/fleet.md, \"When the lead is lost\")")], "", status=Status.WARN)
@@ -1182,9 +1190,14 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
             "nodes --json shows each probe's lead_epoch, and sudo smoking-pi fleet lead "
             "catch-up brings a restored lead above them (docs/fleet.md, \"The doctor's Fleet "
             "warnings\")")], "", status=Status.WARN)
+    applied = [a.get("node_name") or a.get("node_id")
+               for a in (unplanned or {}).get("revocations_applied") or []
+               if isinstance(a, dict)] if isinstance(unplanned, dict) else []
     return result(name, [], f"{role} lead, lead list epoch {epoch}"
                   + (f"; probes adopted after the unplanned promotion: {', '.join(adopted[:8])}"
-                     if adopted else ""))
+                     if adopted else "")
+                  + (f"; revoked here from the old lead when it stepped down: "
+                     f"{', '.join(applied[:8])}" if applied else ""))
 
 
 PROC_ROUTE = pathlib.Path("/proc/net/route")

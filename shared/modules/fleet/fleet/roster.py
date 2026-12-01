@@ -161,6 +161,11 @@ class LeadState:
     #: fleet.json's ``stepped_down``: this lead came back after another took
     #: the role without it, and stepped down by itself (step_down).
     stepped_down: dict | None = None
+    #: fleet.json's ``removed``: the active lead said this lead was removed.
+    removed: dict | None = None
+    #: Lead ids `fleet lead remove` took out (fleet.json ``removed_leads``):
+    #: told ``lead_removed`` when they ask.
+    removed_ids: frozenset = frozenset()
     #: (node, claimed epoch) already logged: one line each, not one a minute.
     _logged: set = field(default_factory=set, repr=False)
     migrated_from: int | None = None  # the registry's epoch, when this start migrated it
@@ -181,6 +186,7 @@ class LeadState:
                 else None,
                 "unplanned": dict(self.unplanned) if self.unplanned else None,
                 "stepped_down": dict(self.stepped_down) if self.stepped_down else None,
+                "removed": dict(self.removed) if self.removed else None,
                 "pinned": bool(self.endpoints.lead_intermediates)}
 
 
@@ -251,7 +257,12 @@ def ensure(paths, fleet: dict, registry, lead_id: str, urls: tuple[str, ...],
     return LeadState(lead_id=lead_id, role=role, endpoints=endpoints,
                      superseded=superseded, migrated_from=migrated_from,
                      roster_ids=frozenset(e["lead_id"] for e in roster), roster=roster,
-                     unplanned=unplanned, stepped_down=stepped)
+                     unplanned=unplanned, stepped_down=stepped,
+                     removed=fleet.get("removed") if isinstance(fleet.get("removed"), dict)
+                     else None,
+                     removed_ids=frozenset(str(r.get("lead_id")) for r in
+                                           fleet.get("removed_leads") or []
+                                           if isinstance(r, dict)))
 
 
 def _urls_taken(roster: list[dict], urls) -> bool:
@@ -374,7 +385,18 @@ def step_down(paths, state: LeadState, leads: list, lead_list: dict, by_lead: st
             fresh = roster_of({"leads": leads}) or []
         except (protocol.ValidationError, RosterError):
             return False
-        if (new_list.epoch <= state.endpoints.epoch or new_list.lead_id != by_lead
+        me_there = next((e for e in fresh if e["lead_id"] == state.lead_id), None)
+        # A newer list, or (whatever the epochs: this lead restored from an
+        # older backup, or caught up by a probe above the new lead's) a
+        # roster in which the new lead says this one is retired.
+        replaced = (new_list.epoch > state.endpoints.epoch
+                    or (me_there is not None and me_there["role"] == "retired"))
+        # Never to a lead this one replaced (retired in its own roster): an
+        # old lead whose epoch a probe pushed up must not take the role back
+        # this way; it steps down to this one instead.
+        theirs = next((e for e in state.roster if e["lead_id"] == by_lead), None)
+        if (not replaced or new_list.lead_id != by_lead or theirs is None
+                or theirs["role"] == "retired"
                 or by_lead not in state.roster_ids or by_lead == state.lead_id
                 or not any(e["lead_id"] == by_lead and e["role"] == "active" for e in fresh)):
             return False
@@ -407,23 +429,36 @@ def step_down(paths, state: LeadState, leads: list, lead_list: dict, by_lead: st
         return True
 
 
-def confirm_stepped_down(paths, state: LeadState, lead_id: str) -> bool:
+def awaits(state: LeadState, lead_id: str) -> bool:
+    """Whether ``lead_id`` is a lead this one took the role from without it,
+    not yet confirmed stepped down."""
+    return bool(state.unplanned) and lead_id in (state.unplanned.get("unconfirmed") or [])
+
+
+def confirm_stepped_down(paths, state: LeadState, lead_id: str,
+                         applied: list | None = None) -> bool:
     """A lead this one took the role from without it says it stepped down:
-    it is no longer awaited (fleet.json ``unplanned.unconfirmed``)."""
+    it is no longer awaited (fleet.json ``unplanned.unconfirmed``). The
+    revocations taken from it (``applied``) are recorded beside."""
     with state._lock:
-        if not state.unplanned or lead_id not in (state.unplanned.get("unconfirmed") or []):
+        if not awaits(state, lead_id):
             return False
         read = statefile.read_object(paths.fleet)
         if not isinstance(read, dict) or not isinstance(read.get("unplanned"), dict):
             return False
         left = [i for i in state.unplanned.get("unconfirmed") or [] if i != lead_id]
         record = dict(read["unplanned"], unconfirmed=left)
+        if applied:
+            record["revocations_applied"] = (list(record.get("revocations_applied") or [])
+                                             + list(applied))[-256:]
         try:
             _write(paths, dict(read, unplanned=record))
         except OSError:
             return False
-        state.unplanned = dict(state.unplanned, unconfirmed=left)
-        log.warning("lead %s confirmed it stepped down", lead_id)
+        state.unplanned = dict(record)
+        log.warning("lead %s confirmed it stepped down%s", lead_id,
+                    f"; {len(applied)} revocation(s) made there after the copy applied here"
+                    if applied else "")
         return True
 
 
@@ -471,8 +506,34 @@ def remove_lead(paths, lead_id: str) -> dict:
     gone = next((e for e in current if e["lead_id"] == lead_id), None)
     if gone is None or gone["role"] == "active":
         raise RosterError()
-    _write(paths, dict(read, leads=[e for e in current if e["lead_id"] != lead_id]))
+    # Kept, so that the removed lead, when it asks again, is told so (and
+    # marks itself removed: mark_removed) rather than just refused.
+    removed = [r for r in read.get("removed_leads") or [] if isinstance(r, dict)
+               and r.get("lead_id") != lead_id][-63:]
+    removed.append({"lead_id": lead_id, "at": _rfc(time.time())})
+    _write(paths, dict(read, leads=[e for e in current if e["lead_id"] != lead_id],
+                       removed_leads=removed))
     return gone
+
+
+def mark_removed(paths, state: "LeadState | None", by_lead: str | None, at: str) -> bool:
+    """The active lead answered this lead ``lead_removed`` (over TLS pinned to
+    its intermediate): record it in fleet.json, so that this Pi refuses to
+    take any role from then on (fleet lead promote, with or without
+    --old-lead-gone), across restarts. Its keys and data stay; `fleet lead
+    leave` deletes its lead state."""
+    read = statefile.read_object(paths.fleet)
+    if not isinstance(read, dict) or isinstance(read.get("removed"), dict):
+        return False
+    try:
+        _write(paths, dict(read, removed={"at": at, "by_lead": by_lead}))
+    except OSError:
+        return False
+    if state is not None:
+        state.removed = {"at": at, "by_lead": by_lead}
+    log.error("the active lead says this lead was removed from the fleet: it takes no role "
+              "any more (smoking-pi fleet lead leave turns it off and deletes its lead state)")
+    return True
 
 
 def adopt(paths, state: LeadState, leads: list, lead_list: dict) -> bool:

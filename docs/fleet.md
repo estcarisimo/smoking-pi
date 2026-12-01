@@ -1081,20 +1081,39 @@ sudo smoking-pi fleet lead promote --old-lead-gone
 ```
 
 It first knocks on **every address of the active lead** (5 seconds each).
-If any answers, it stops: "use the planned move". It also asks the other
-leads of the roster, and stops if one of them already took the role. Then
-it says what it would lead from and what is lost:
+The lead counts as gone only when **nothing** answers at any of them:
+refused, no answer in time, no route, no such name. Anything else is an
+answer, and it stops with "use the planned move", naming the address and
+how it answered:
+- an HTTP reply, whatever its status;
+- a TLS handshake or a certificate that fails, as from a live lead with a
+  wrong clock;
+- a connection reset after it was accepted.
+
+It also asks the other leads of the roster, and stops if one of them
+already took the role. Then it says what it would lead from, how old that
+is, how its copies were going, and what is lost:
 
 ```
-The active lead (Home) does not answer at https://192.168.1.10:8443.
-This standby's last copy of the lead's records was taken at 2027-01-15T08:50:00Z (12 minutes ago) (6 probe(s)); it leads from that copy.
-LOST: what the old lead did after the copy (at most 10 minutes of it while copies were working): probes that joined after it must join again; probes revoked after it are active here again (revoke them again); labels changed after it are as they were. Probes it renewed after the copy are adopted.
+Nothing answers at the active lead's address(es) (Home), from this Pi: https://192.168.1.10:8443.
+This standby's last copy of the lead's records was taken at 2027-01-15T08:50:00Z: it is 12 min old (6 probe(s)). Enrollments, labels and REVOCATIONS made on the old lead since then are not on this Pi.
+Its copy loop: failing, last success 2027-01-15T08:50:00Z, 1 failure(s) in a row, last error: https://192.168.1.10:8443: timeout.
+A copy that worked minutes ago, and a lead that does not answer from here, can be a broken path between these two Pis rather than a dead lead. Check first: on a probe, 'smoking-pi fleet status' (its lead now, its last heartbeat): if probes still reach the old lead, it is alive; from another machine, whether the old lead's port answers.
+LOST: what the old lead did after the copy: probes that joined after it must join again; probes revoked after it are active here again: REVOKE THEM AGAIN; labels changed after it are as they were. Probes it renewed after the copy are adopted.
 Nothing is deleted, here or anywhere. Probes' data since then comes back from the probes.
-Do this only if the old lead is gone for good, not restarting or cut off for a while: if it is ever started again it steps down by itself, and what it received meanwhile stays there.
+Do this only if the old lead is gone for good, not restarting or cut off for a while: if it is ever started again it steps down by itself, hands over the revocations made on it, and keeps what it received meanwhile.
 Type the fleet's name (Home fleet) to go ahead:
 ```
 
-Type the fleet's name. (In a script: `--fleet-name "Home fleet"`.) This Pi
+**"Does not answer from here" is this Pi's view only.** If the two leads
+cannot reach each other while the probes still reach the old lead (a
+broken route, a firewall between two sites), the old lead is alive, and
+this would make a second lead. Check from a probe first.
+
+Type the fleet's name. (In a script: `--fleet-name "Home fleet"`; `--yes`
+does not apply.) When the records are **more than an hour old** (the
+doctor's own threshold), it also asks you to type `accept the loss`
+(`--accept-old-records` in a script). This Pi
 becomes the lead at a new lead list epoch. In its roster, the old lead is
 **retired**, and awaits its confirmation. No root key is needed, and nothing
 is deleted on any Pi. Each probe then finds the new lead by itself, from
@@ -1113,9 +1132,10 @@ the lead list it already holds:
 | every probe that was in the copy | follows by itself; its data since the copy arrives from its queue, its history from its own disk |
 | a probe the old lead **renewed** after the copy | **adopted**: its new certificate chains to the fleet's root through the old lead's signing certificate (which the copy carries), it names a probe the copy knows and does not show revoked, and it has not expired. `fleet nodes` shows `active, adopted`; it renews from the new lead at once |
 | a probe that **joined** after the copy | refused (`unauthenticated`): the new lead never heard of it. On it, `sudo smoking-pi fleet leave --force`, then join again with a join string from the new lead |
-| a probe **revoked** after the copy | active again: the revocation is lost. Revoke it again on the new lead |
+| a probe **revoked** after the copy | active again: **revoke it again** on the new lead (the command says so, and `fleet nodes` there opens with it until the old lead is settled). If the old lead comes back, it hands its revocations over as it steps down, and the new lead applies those made after its copy (`fleet nodes` and the doctor list them) |
 | names, sites and labels changed after the copy | as they were in the copy |
 | a standby waiting for approval | its request is lost: ask it to join again |
+| a retired lead taking the role back | it knows only the lead it handed over to. If that lead answers (retired since, say), it is refused and told which lead leads now. If none answers, it cannot know about a lead after that one: it says how old its own view of the fleet is (the lead list epoch, and when it handed over) |
 | the old lead's **own** measurements (when it measured) | on its disk, gone with it, unless its own agent was a probe of the fleet *and* its data had already reached the lead. Nothing brings back what only that disk held |
 
 The window is at most 10 minutes (the copy's period) while the standby's
@@ -1135,7 +1155,12 @@ itself**:
 
 A probe that holds the new list and reaches it also makes it stop, which
 covers leads that cannot reach each other. Its `fleet status` and the
-doctor say "stepped down".
+doctor say "stepped down". It steps down even when it was restored from a
+backup older than the takeover, or when a probe made it catch up above
+the new lead's epoch: the new lead's roster names it retired, and that
+decides. The new lead never steps down to a lead it replaced, and probes
+that still hold the old lead's higher list make the new lead catch up
+above it (at most 64 above, as for a lead restored from a backup).
 
 Between its start and its first check (seconds), it may serve a probe that
 was off too and still holds the old list. What that probe sends it then
@@ -1437,6 +1462,16 @@ What to protect:
   long as it is in the roster. Protect it like the lead; when a former
   lead leaves your hands (given away, sold), `smoking-pi fleet lead remove
   NAME` on the active lead first ([Moving back](#moving-back)).
+- **A removed standby.** `fleet lead remove` takes a standby out of the
+  roster. But a Pi removed while it was off still holds its signing key, an
+  old copy of the records and a roster naming itself a standby, and probes
+  that were off during the removal still trust its signing certificate.
+  Until its lead state is wiped, it could still claim the fleet from those
+  probes. Nothing can stop that without a role certificate signed by the
+  root, which is not built. When it next reaches the active lead, it is
+  told it was removed: it records that and refuses every promotion from
+  then on. The remedy is on that Pi: `sudo smoking-pi fleet lead leave`
+  (`fleet lead remove` says so).
 - **The root key**, below.
 
 ### The root key
@@ -1546,6 +1581,7 @@ The doctor also checks that the lead is the fleet's current one
 | failure: `this lead was replaced` | a probe reported a newer list from another lead of this fleet: this lead refuses every probe and collects no data | another lead took the role while this one was away ([When the lead is lost](#when-the-lead-is-lost)). On the active lead, `sudo smoking-pi fleet lead remove NAME` takes this one out; then `sudo smoking-pi disable fleet-lead` here. To keep it, restart it once (`sudo smoking-pi up`): it asks the active lead, steps down (the warning below), and `fleet lead standby NAME` there makes it a standby |
 | warning: `this lead stepped down at …` | another lead took the role while this one was away; this one serves no probe and keeps what it received | on the active lead: `sudo smoking-pi fleet lead standby NAME` (a standby again) or `sudo smoking-pi fleet lead remove NAME` |
 | warning: `this lead took the role without the old lead … have not said they stepped down` | after `fleet lead promote --old-lead-gone`; lists the probes it adopted | nothing while the old lead is off. Started again, it steps down by itself and the warning goes; gone for good: `sudo smoking-pi fleet lead remove NAME` |
+| warning: `the active lead said this lead was removed from the fleet` | `fleet lead remove` took this standby (or retired lead) out; it learned so when it next reached the active lead, and refuses every promotion | `sudo smoking-pi fleet lead leave` here turns it off and deletes its lead state |
 | warning (on a standby): `the active lead has not answered this standby for over 60 minutes` | an hour without the active lead, and six copies in a row failed | if the active lead is gone for good: [When the lead is lost](#when-the-lead-is-lost). If it is only down, bring it back |
 | failure: `this lead is missing from its own fleet's lead roster` | its `fleet.json` was edited or restored from another lead | restore this lead's own backup |
 

@@ -1434,6 +1434,21 @@ def test_a_lead_that_stepped_down_says_what_to_do_with_it():
     assert "fleet lead standby" in msg and "fleet lead remove" in msg
 
 
+def test_a_removed_lead_says_so_and_names_leave():
+    res = live_checks.check_fleet_lead_role(_lead({
+        "role": "standby", "epoch": 3, "superseded": None,
+        "removed": {"at": "2027-01-15T10:00:00Z", "by_lead": "x"}}))
+    assert res.status == Status.WARN and "fleet lead leave" in res.findings[0].message
+
+
+def test_the_revocations_taken_from_a_returning_old_lead_are_listed():
+    res = live_checks.check_fleet_lead_role(_lead({
+        "role": "active", "epoch": 6, "superseded": None, "nodes_ahead": 0,
+        "unplanned": {"at": "t", "as_of": "u", "unconfirmed": [],
+                      "revocations_applied": [{"node_id": "n", "node_name": "Cabin"}]}}))
+    assert res.status == Status.OK and "Cabin" in res.summary
+
+
 def test_no_lead_a_lead_not_serving_or_an_older_lead_skips():
     assert live_checks.check_fleet_lead_role(FakeDocker({PS_LEAD: (0, "")})).status == Status.SKIP
     assert live_checks.check_fleet_lead_role(

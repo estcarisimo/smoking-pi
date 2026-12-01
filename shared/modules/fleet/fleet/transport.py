@@ -42,7 +42,11 @@ class Tls:
 #: ``not_pinned``: the lead's chain reaches the fleet root, through an
 #: intermediate the lead list does not pin (a retired or unknown lead).
 FAILURE_KINDS = ("hostname", "certificate", "tls", "timeout", "refused", "dns",
-                 "local_credentials", "network", "not_pinned")
+                 "local_credentials", "network", "not_pinned", "reset")
+#: The kinds where nothing answered at the address (no listener, no route, no
+#: name, no answer in time). Every other kind means something is there and
+#: spoke: a TLS handshake, a certificate, a connection reset after accepting.
+NO_ANSWER_KINDS = ("timeout", "refused", "dns", "network")
 
 #: OpenSSL's X509_V_ERR_HOSTNAME_MISMATCH and X509_V_ERR_IP_ADDRESS_MISMATCH.
 _NAME_MISMATCH = (62, 64)
@@ -68,6 +72,9 @@ def failure_kind(err: BaseException) -> str:
         return "timeout"
     if isinstance(err, ConnectionRefusedError):
         return "refused"
+    if isinstance(err, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError,
+                        http.client.HTTPException)):
+        return "reset"
     if isinstance(err, socket.gaierror):
         return "dns"
     return "network"
