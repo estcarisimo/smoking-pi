@@ -1472,6 +1472,8 @@ fleet_lead_promote_gone() {
     epoch="$(fleet_json_get "$preview" known_epoch)"
     needs_ack="$(fleet_json_get "$preview" needs_ack)"
     old_desc="$(fleet_json_get "$preview" old_lead described)"
+    # A lead image older than this command says no "described": its URLs.
+    [ -n "$old_desc" ] || { old_desc="$(fleet_json_get "$preview" old_lead urls)"; old_desc="${old_desc//,/, }"; }
     echo "No lead of this fleet answers, from this Pi, at the address(es) of the active lead, ${old_desc:-?}."
     if [ "$role" = retired ]; then
         echo "This Pi last knew the fleet at lead list epoch ${epoch:-?}, when it handed the lead role over at ${as_of:-?} ($age_text). It takes the role back from its own records as they were then ($nodes probe(s))."

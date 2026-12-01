@@ -390,8 +390,11 @@ class Agent:
                      iso(local.creds.not_after))
             self._renew(local, now)
         due = self.stopped_until if self.stopped_until is not None else self.next_attempt
-        if not self.influx_answered and self.data_retry_at:
-            # The startup backoff: wake for the next try at InfluxDB.
+        if not self.influx_answered and self.data_retry_at > self.clock():
+            # The startup backoff: wake for the next try at InfluxDB. Only
+            # while that try is ahead: data_step may return before trying
+            # (writes refused, no store yet), and a past retry time must not
+            # turn the minute's tick into one a second.
             due = min(due, self.data_retry_at)
         return max(1.0, min(status.TICK_SECONDS, due - self.clock()))
 
@@ -753,8 +756,13 @@ class Agent:
     def _data_failed(self, what: str, err: InfluxError, now: float) -> str:
         error_id = protocol.new_error_id()
         self.data_error = f"{what}: {err.reason} (error id {error_id})"
+        # An HTTP status means it answered (an error is an answer). Status 0
+        # is "no answer", but also an answer that could not be used (cut, not
+        # JSON, no such organization): a misconfiguration then walks the
+        # startup backoff 5 s ... 300 s before settling on the usual 5 min,
+        # a few extra tries and log lines, no harm.
         if err.status:
-            self.influx_answered = True  # it answered, with an error
+            self.influx_answered = True
         if not self.influx_answered:
             # Not answered once since the agent started: it is most likely
             # still starting, so try again soon (5 s, 10 s, 20 s...).

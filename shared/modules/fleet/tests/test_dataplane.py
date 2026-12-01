@@ -318,8 +318,12 @@ def test_influxdb_not_up_yet_at_the_start_is_tried_again_within_seconds(paths):
         before = a.clock()
         sleep = a.step()
         waits.append(round(a.data_retry_at - before))
-        # The loop wakes for the next try, not a minute later.
-        assert sleep <= max(1.0, a.data_retry_at - a.clock())
+        # The loop wakes for the try, the heartbeat or the minute's tick,
+        # whichever comes first: exactly, not merely "no later than".
+        assert sleep == pytest.approx(
+            max(1.0, min(60.0, a.data_retry_at - before, a.next_attempt - before)), abs=0.01)
+        if waits[-1] < 60 and a.next_attempt - before > waits[-1]:
+            assert sleep == pytest.approx(waits[-1], abs=0.01)
     assert waits == [5, 10, 20, 40, 80, 160, 300, 300, 300]
     assert enrollment(paths)["store"]["applied"] is False
     db.down = False
@@ -336,6 +340,23 @@ def test_influxdb_not_up_yet_at_the_start_is_tried_again_within_seconds(paths):
     now = a.clock()
     a.step()
     assert a.data_retry_at - now == agent.DATA_RETRY_SECONDS
+
+
+def test_a_past_retry_time_never_shortens_the_tick(paths):
+    """InfluxDB has not answered yet, its retry time is past, and data_step
+    returns before trying (the lead refuses this node's writes): the agent
+    ticks every minute as before, not every second."""
+    lead = joined(paths, store())
+    db = FakeInflux(down=True)
+    a = make(paths, lead, db)
+    a.step()
+    assert not a.influx_answered and a.data_retry_at > a.clock()
+    a.refused = "unavailable"
+    a.failures = 1  # not the "heartbeat at once to learn why" turn
+    a.clock.advance(30)
+    assert a.data_retry_at < a.clock()
+    assert a.step() == pytest.approx(min(60.0, a.next_attempt - a.clock()), abs=0.01)
+    assert a.step() > 1.0
 
 
 def test_an_influxdb_that_answers_with_an_error_waits_the_normal_interval(paths):

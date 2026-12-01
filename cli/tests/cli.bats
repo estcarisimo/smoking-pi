@@ -5937,6 +5937,8 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     run bash -c "'$CLI' fleet lead promote --old-lead-gone --fleet-name 'Home fleet' < /dev/null"
     [ "$status" -eq 1 ]
     [[ "$output" == *"last knew the fleet at lead list epoch 8, when it handed the lead role over at 2027-01-15T08:00:00Z (3 h 12 min old)"* ]]
+    # A lead image older than the command sends no "described": its URLs.
+    [[ "$output" == *"at the address(es) of the active lead, https://192.0.2.30:8443, https://192.0.2.31:8443."* ]]
     [[ "$output" == *"RISK: the records this Pi would lead from are 3 h 12 min old"* ]]
     [[ "$output" == *"RISK: something answers at https://192.0.2.30:8443, but it is not this fleet's lead (no TLS at all)"* ]]
     [[ "$output" == *"NOTE: nothing accepted a connection at https://192.0.2.31:8443 within 5 s: from here, a Pi that is off and a firewall dropping this Pi's packets look the same."* ]]
