@@ -160,6 +160,7 @@ def promote(cfg: settings.Settings, paths: LeadPaths, transport: Transport,
     old = next((e for e in new_roster if e["lead_id"] == old_id), {})
     out = dict(fleet, leads=new_roster, lead_list=protocol.encode(new_list),
                promoted_at=protocol.now_rfc3339(), handover_from=old_id or None)
+    out.setdefault("led_at", out["promoted_at"])
     for gone in ("superseded", "retired_at"):
         out.pop(gone, None)
     # The commit point: one atomic write. Before it this lead is what it was
@@ -213,6 +214,10 @@ def peer_category(peer, gone: dict, leads: list[dict], root) -> tuple[str, str]:
             certs.append(x509.load_der_x509_certificate(der))
         except ValueError:
             continue
+    if not certs:
+        # A handshake with no certificate read (or none that parses) says
+        # nothing about who is there.
+        return ("unsure", "it presented no certificate this Pi could read")
     known_sha = {e["intermediate_sha256"]: e["lead_id"] for e in leads}
     inters: dict[str, Any] = {}
     for e in leads:
@@ -237,9 +242,13 @@ def peer_category(peer, gone: dict, leads: list[dict], root) -> tuple[str, str]:
 
 
 def _answers(transport: Transport, paths, url: str, gone: dict, leads: list[dict],
-             root) -> tuple[str, str] | None:
-    """What is at this lead URL: None when nothing answers (refused, timed
-    out, no route: transport.NO_ANSWER_KINDS); otherwise (category, how):
+             root) -> tuple[str, str]:
+    """What is at this lead URL: ("gone", kind) when nothing accepts a TCP connection
+    (refused, no route, the connection attempt timed out:
+    transport.NO_ANSWER_KINDS); otherwise (category, how). A timeout after
+    the connection was accepted is never "gone": something is there (a lead
+    that hangs, or a paused container behind a proxy), and what it presents
+    decides, as for any other failure:
     ``lead`` (refused: the lead is alive), ``not_lead`` or ``unsure`` (risks).
 
     First the ordinary check, TLS against the fleet root: an HTTP answer
@@ -255,7 +264,7 @@ def _answers(transport: Transport, paths, url: str, gone: dict, leads: list[dict
                                           Tls(root=paths.root_cert))
     except TransportError as err:
         if err.reason in NO_ANSWER_KINDS:
-            return None
+            return ("gone", err.reason)
         if err.reason == "local_credentials":
             raise StandbyFailed("local_credentials", "This Pi's own lead certificates could "
                                 "not be read, so it cannot tell whether the active lead "
@@ -402,11 +411,17 @@ def promote_unplanned(cfg: settings.Settings, paths: LeadPaths, transport: Trans
     known = [dict(e, intermediate_pem=e.get("intermediate_pem")
                   or (their.get(e["lead_id"]) or {}).get("intermediate_pem")) for e in leads]
     risks: list[str] = []
+    notes: list[str] = []
     for url in gone["urls"]:
-        answer = _answers(transport, paths, url, gone, known, ca.root)
-        if answer is None:
+        kind, how = _answers(transport, paths, url, gone, known, ca.root)
+        if kind == "gone":
+            if how == "connect_timeout":
+                notes.append(f"nothing accepted a connection at {url} within "
+                             f"{GONE_TIMEOUT_SECONDS} s: from here, a Pi that is off and a "
+                             "firewall dropping this Pi's packets look the same. If the "
+                             "old lead may be running behind such a firewall, stop it "
+                             "first (unplug it).")
             continue
-        kind, how = answer
         if kind == "not_lead":
             risks.append(f"something answers at {url}, but it is not this fleet's lead "
                          f"({how}): the address may have gone to another device, or a proxy "
@@ -451,7 +466,7 @@ def promote_unplanned(cfg: settings.Settings, paths: LeadPaths, transport: Trans
                      "revocations made on the old lead since then are not on this Pi.")
     about = {"fleet_name": str(fleet.get("name") or ""), "role": entry["role"],
              "as_of": as_of or None, "age_seconds": age, "age_text": _age_text(age),
-             "nodes": nodes, "known_epoch": held.epoch, "risks": risks,
+             "nodes": nodes, "known_epoch": held.epoch, "risks": risks, "notes": notes,
              "needs_ack": bool(risks),
              "copy": _copy_facts(paths) if entry["role"] == "standby" else None,
              "old_lead": {"lead_id": gone["lead_id"], "name": gone.get("name"),
@@ -490,6 +505,7 @@ def promote_unplanned(cfg: settings.Settings, paths: LeadPaths, transport: Trans
                handover_from=gone["lead_id"],
                unplanned={"at": at, "from_lead_id": gone["lead_id"], "as_of": as_of or None,
                           "unconfirmed": [gone["lead_id"]]})
+    out.setdefault("led_at", at)
     for drop in ("superseded", "retired_at", "stepped_down"):
         out.pop(drop, None)
     # The commit point: one atomic write. Before it this Pi is what it was.

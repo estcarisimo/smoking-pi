@@ -64,6 +64,9 @@ class RosterError(ValueError):
 
 
 ROSTER_PROBLEM = "fleet.json's lead roster or lead list is not usable"
+#: RosterError's one argument when a change needs a new lead list epoch and
+#: none can be made (none held, or the epoch at its limit).
+NO_NEW_EPOCH = "no_new_epoch"
 
 
 def _entry_ok(e: Any) -> bool:
@@ -490,15 +493,16 @@ def make_standby(paths, lead_id: str) -> dict:
         raise RosterError()
     new_roster = [dict(e, role="standby") if e["lead_id"] == lead_id else e for e in current]
     held = _held_list(read)
-    out = dict(read, leads=new_roster)
-    if held is not None:
-        # A new epoch even though the list's URLs and pins may be the same
-        # (a retired lead is listed and pinned last already): probes and the
-        # lead itself see the change at once, as for any roster change.
-        fresh = list_for(new_roster, held.lead_mode, held.epoch + 1)
-        if fresh is not None and held.epoch + 1 <= EPOCH_LIMIT:
-            out["lead_list"] = protocol.encode(fresh)
-    _write(paths, out)
+    # A new epoch even though the list's URLs and pins may be the same (a
+    # retired lead is listed and pinned last already): probes and the lead
+    # itself see the change at once, as for any roster change. No new epoch
+    # (none held, the list cannot be made, or at the limit): nothing changes,
+    # never the role alone.
+    fresh = (list_for(new_roster, held.lead_mode, held.epoch + 1)
+             if held is not None and held.epoch + 1 <= EPOCH_LIMIT else None)
+    if fresh is None:
+        raise RosterError(NO_NEW_EPOCH)
+    _write(paths, dict(read, leads=new_roster, lead_list=protocol.encode(fresh)))
     return entry
 
 

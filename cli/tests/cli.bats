@@ -106,6 +106,8 @@ case "$*" in
     # exit STUB_FLEET_ADMIN_RC; the root-key commands' stdin is kept.
     *"exec -T fleet-lead python -m fleet.status"*) [ -n "${STUB_FLEET_LEAD:-}" ] || exit 1; printf '%b' "$STUB_FLEET_LEAD" ;;
     *"ps -q --status running fleet-lead"*) printf '%b' "${STUB_FLEET_LEAD_ID:-}" ;;
+    # Stopping it: exit STUB_LEAD_STOP_RC (unset = 0).
+    *"stop fleet-lead"*) exit "${STUB_LEAD_STOP_RC:-0}" ;;
     # `fleet lead join` in a one-off lead container: stdin kept in
     # $DOCKER_LOG.lead-stdin, the result STUB_LEAD_JOIN, the exit status
     # STUB_LEAD_JOIN_RC (unset = 0). The lead's volume: there when
@@ -5729,7 +5731,7 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.20:8443\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
     # Anything but a positive "standby that fleet lead join made": refused,
     # nothing stopped, nothing deleted.
-    for case in fail empty nostate active retired unlisted standby-not-joined removed-first partial corrupt; do
+    for case in fail empty nostate active retired unlisted standby-not-joined removed-first standby-led partial corrupt; do
         export STUB_FLEET_ADMIN_RC=0 STUB_FLEET_ADMIN_ERR=''
         case "$case" in
             fail) export STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_OUT='' STUB_FLEET_ADMIN_ERR='database is locked\n' ;;
@@ -5740,6 +5742,9 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
             unlisted) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "unlisted", "joined_as": "standby"}\n' ;;
             standby-not-joined) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "joined_as": null}\n' ;;
             removed-first) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "removed", "joined_as": null}\n' ;;
+            # Joined as a standby, promoted, moved back (or stepped down) and
+            # made a standby again: it keeps the key it led with.
+            standby-led) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "joined_as": "standby", "has_led": true}\n' ;;
             partial) export STUB_FLEET_ADMIN_OUT='{"state": "partial"}\n' ;;
             corrupt) export STUB_FLEET_ADMIN_OUT='{"state": "corrupt"}\n' ;;
         esac
@@ -5752,7 +5757,20 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
         case "$case" in standby-not-joined|removed-first)
             [[ "$output" == *"it was the fleet's first lead"* ]] || { echo "case $case: $output"; false; } ;;
         esac
+        case "$case" in standby-led)
+            [[ "$output" == *"it led the fleet for a while"* ]] || { echo "case $case: $output"; false; }
+            [[ "$output" == *"fleet lead remove NAME' first"* ]] || { echo "case $case: $output"; false; } ;;
+        esac
     done
+    # One that led, once the active lead removed it: deleted, and the text
+    # says its signing key and its records from when it led go too.
+    export STUB_FLEET_ADMIN_RC=0 STUB_FLEET_ADMIN_ERR='' STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "removed", "joined_as": "standby", "has_led": true, "name": "Staging"}\n'
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead leave --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"its SIGNING KEY, under which it issued probe certificates, and its RECORDS FROM WHEN IT LED are deleted too"* ]]
+    grep -q 'volume rm pro_fleet-lead-state' "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.20:8443\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
     # A standby the active lead removed (it joined as a standby): deleted.
     export STUB_FLEET_ADMIN_RC=0 STUB_FLEET_ADMIN_ERR='' STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "removed", "joined_as": "standby", "name": "Staging"}\n'
     : > "$DOCKER_LOG"
@@ -5903,7 +5921,7 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
 @test "fleet lead promote --old-lead-gone: each risk is shown and needs a second acknowledgement; --yes is refused" {
     export STUB_FLEET_LEAD_ID=abc123
     export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "retired", "urls": ["https://192.0.2.20:8443"]}\n'
-    export STUB_PROMOTE='{"preview": true, "fleet_name": "Home fleet", "role": "retired", "as_of": "2027-01-15T08:00:00Z", "age_seconds": 11520, "age_text": "3 h 12 min old", "needs_ack": true, "risks": ["the records this Pi would lead from are 3 h 12 min old (more than 60 minutes): enrollments, labels and revocations made on the old lead since then are not on this Pi.", "something answers at https://192.0.2.30:8443, but it is not this fleet'"'"'s lead (no TLS at all)"], "known_epoch": 8, "copy": null, "nodes": 3, "old_lead": {"lead_id": "x", "name": "Cabin", "urls": ["https://192.0.2.30:8443"]}, "promoted": true, "unplanned": true, "epoch": 9, "urls": ["https://192.0.2.20:8443"]}'
+    export STUB_PROMOTE='{"preview": true, "fleet_name": "Home fleet", "role": "retired", "as_of": "2027-01-15T08:00:00Z", "age_seconds": 11520, "age_text": "3 h 12 min old", "needs_ack": true, "risks": ["the records this Pi would lead from are 3 h 12 min old (more than 60 minutes): enrollments, labels and revocations made on the old lead since then are not on this Pi.", "something answers at https://192.0.2.30:8443, but it is not this fleet'"'"'s lead (no TLS at all)"], "notes": ["nothing accepted a connection at https://192.0.2.31:8443 within 5 s: from here, a Pi that is off and a firewall dropping this Pi'"'"'s packets look the same."], "known_epoch": 8, "copy": null, "nodes": 3, "old_lead": {"lead_id": "x", "name": "Cabin", "urls": ["https://192.0.2.30:8443", "https://192.0.2.31:8443"]}, "promoted": true, "unplanned": true, "epoch": 9, "urls": ["https://192.0.2.20:8443"]}'
     run "$CLI" fleet lead promote --old-lead-gone --yes
     [ "$status" -eq 2 ]
     [[ "$output" == *"--yes does not apply to --old-lead-gone"* ]]
@@ -5912,6 +5930,7 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     [[ "$output" == *"last knew the fleet at lead list epoch 8, when it handed the lead role over at 2027-01-15T08:00:00Z (3 h 12 min old)"* ]]
     [[ "$output" == *"RISK: the records this Pi would lead from are 3 h 12 min old"* ]]
     [[ "$output" == *"RISK: something answers at https://192.0.2.30:8443, but it is not this fleet's lead (no TLS at all)"* ]]
+    [[ "$output" == *"NOTE: nothing accepted a connection at https://192.0.2.31:8443 within 5 s: from here, a Pi that is off and a firewall dropping this Pi's packets look the same."* ]]
     [[ "$output" == *"run it again with --accept-risk as well"* ]]
     if grep -q -- '--confirm\|stop fleet-lead' "$DOCKER_LOG"; then false; fi
     : > "$DOCKER_LOG"
@@ -5948,6 +5967,22 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     compose_calls | grep -n 'stop fleet-lead\|fleet.admin lead-standby 1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a --confirm\|up -d --no-deps fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
     grep -c . "$BATS_TEST_TMPDIR/order" | grep -qx 3
     head -1 "$BATS_TEST_TMPDIR/order" | grep -q 'stop fleet-lead'
+    # The service did not stop: nothing is written under it.
+    export STUB_LEAD_STOP_RC=1
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead standby Home --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"did not stop"*"nothing was changed"* ]]
+    if compose_calls | grep -q -- '--confirm\|up -d'; then false; fi
+}
+
+@test "fleet lead commands that rewrite the lead's state never do it under a service that did not stop" {
+    export STUB_FLEET_LEAD_ID=abc123 STUB_LEAD_STOP_RC=1
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Home", "urls": ["https://192.0.2.10:8443"]}\n'
+    run "$CLI" fleet lead remove Home --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"did not stop"* ]]
+    if compose_calls | grep -q -- '--confirm'; then false; fi
 }
 
 @test "fleet lead catch-up shows the probes, asks, and restarts the lead around the change" {

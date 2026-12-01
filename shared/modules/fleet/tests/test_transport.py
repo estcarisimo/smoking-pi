@@ -5,6 +5,7 @@ The handshakes run between two SSLObjects over in-memory BIOs: no socket."""
 
 import ast
 import errno
+import socket
 import ssl
 from pathlib import Path
 
@@ -165,3 +166,162 @@ def _verify_error(code):
 ])
 def test_failure_kinds_are_literal(err, kind):
     assert transport.failure_kind(err) == kind
+
+
+# -- HttpsTransport over a socketpair: the socket code itself, no network -----
+
+
+class _NoDelay(socket.socket):
+    def setsockopt(self, level, option, value, *rest):
+        if (level, option) == (socket.IPPROTO_TCP, socket.TCP_NODELAY):
+            return None
+        return super().setsockopt(level, option, value, *rest)
+
+
+class Pair:
+    """socket.create_connection replaced: each call hands the client one end
+    of a socketpair and runs ``serve(end, n)`` on the other in a thread
+    (``n``: which connection this is, from 0). ``serve=None``: the
+    connection attempt times out."""
+
+    def __init__(self, monkeypatch, serve):
+        import threading
+        self.serve, self.calls, self.threads = serve, 0, []
+
+        def connect(address, timeout=None, *args, **kwargs):
+            if self.serve is None:
+                raise TimeoutError()
+            unix, server = socket.socketpair()
+            # http.client sets TCP_NODELAY, which an AF_UNIX pair refuses.
+            client = _NoDelay(unix.family, unix.type, fileno=unix.detach())
+            client.settimeout(timeout)
+            server.settimeout(5)
+            n, self.calls = self.calls, self.calls + 1
+            t = threading.Thread(target=self._run, args=(server, n), daemon=True)
+            t.start()
+            self.threads.append(t)
+            return client
+
+        monkeypatch.setattr(socket, "create_connection", connect)
+
+    def _run(self, server, n):
+        try:
+            self.serve(server, n)
+        except (OSError, ssl.SSLError):
+            pass
+        finally:
+            server.close()
+
+    def join(self):
+        for t in self.threads:
+            t.join(5)
+
+
+def _tls_server(tmp_path, issuer, **kw):
+    ctx = server_context(tmp_path, issuer, dns=("lead.example",))
+    for k, v in kw.items():
+        setattr(ctx, k, v)
+    return ctx
+
+
+def _chain_der(tmp_path):
+    from cryptography import x509
+    pems = x509.load_pem_x509_certificates((tmp_path / "srv.pem").read_bytes())
+    return tuple(chain.der(c) for c in pems)
+
+
+def test_peer_reads_the_chain_a_tls_server_presents(tmp_path, ca, monkeypatch):
+    ctx = _tls_server(tmp_path, ca)
+
+    def serve(end, n):
+        with ctx.wrap_socket(end, server_side=True) as tls:
+            tls.recv(1)  # until the client closes
+
+    pair = Pair(monkeypatch, serve)
+    peer = transport.HttpsTransport(timeout=2).peer("https://lead.example:8443")
+    pair.join()
+    assert peer.kind == "chain" and peer.certs == _chain_der(tmp_path)
+    assert pair.calls == 1  # no plain HTTP attempt after a chain
+
+
+def test_peer_keeps_the_chain_when_a_tls12_handshake_fails_after_it(tmp_path, ca,
+                                                                    monkeypatch):
+    """Q6: a lead that wants a client certificate, over TLS 1.2: the
+    handshake fails after its certificates arrived. They are still read
+    (the lead), not thrown away for a plain HTTP try."""
+    ctx = _tls_server(tmp_path, ca, maximum_version=ssl.TLSVersion.TLSv1_2,
+                      verify_mode=ssl.CERT_REQUIRED)
+    ctx.load_verify_locations(cadata=ca.root_pem)
+
+    def serve(end, n):
+        with ctx.wrap_socket(end, server_side=True) as tls:
+            tls.recv(1)
+
+    pair = Pair(monkeypatch, serve)
+    peer = transport.HttpsTransport(timeout=2).peer("https://lead.example:8443")
+    pair.join()
+    assert peer.kind == "chain" and peer.certs == _chain_der(tmp_path)
+
+
+def test_peer_falls_back_to_plain_http(monkeypatch):
+    def serve(end, n):
+        if n == 0:  # the TLS attempt: an HTTP server answers a ClientHello
+            end.recv(4096)
+            end.sendall(b"HTTP/1.0 400 Bad Request\r\n\r\n")
+            return
+        assert end.recv(4096).startswith(b"HEAD / HTTP/1.0\r\nHost: lead.example\r\n")
+        end.sendall(b"HTTP/1.0 200 OK\r\n\r\n")
+
+    pair = Pair(monkeypatch, serve)
+    peer = transport.HttpsTransport(timeout=2).peer("https://lead.example:8443")
+    pair.join()
+    assert peer == transport.Peer("http") and pair.calls == 2
+
+
+@pytest.mark.parametrize("how", ["close", "reset", "silent"])
+def test_peer_reads_nothing_from_a_peer_that_closes_resets_or_hangs(monkeypatch, how):
+    """Accepted, then closed, reset or silent (a paused container behind a
+    proxy): nothing read, with the kind; the plain HTTP try reads nothing
+    either."""
+    import struct
+    import time
+
+    def serve(end, n):
+        end.recv(4096)
+        if how == "reset":
+            end.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        elif how == "silent":
+            time.sleep(0.6)
+
+    pair = Pair(monkeypatch, serve)
+    peer = transport.HttpsTransport(timeout=0.3).peer("https://lead.example:8443")
+    pair.join()
+    assert peer.kind == "none" and peer.certs == ()
+    if how == "silent":
+        assert peer.detail == "timeout"
+
+
+def test_peer_says_a_connection_attempt_timed_out(monkeypatch):
+    Pair(monkeypatch, None)
+    peer = transport.HttpsTransport(timeout=0.3).peer("https://lead.example:8443")
+    assert peer == transport.Peer("none", detail="connect_timeout")
+
+
+def test_request_tells_a_connect_timeout_from_a_timeout_after_it(monkeypatch, root_file):
+    """Q1: the connection attempt timing out is ``connect_timeout`` (gone,
+    to the unplanned promote); a peer that accepted and then said nothing
+    is ``timeout`` (something is there)."""
+    import time
+    t = transport.HttpsTransport(timeout=0.3)
+    url = "https://lead.example:8443/fleet/root"
+    Pair(monkeypatch, None)
+    with pytest.raises(TransportError) as err:
+        t.request("GET", url, None, Tls(root=root_file))
+    assert err.value.reason == "connect_timeout"
+    pair = Pair(monkeypatch, lambda end, n: (end.recv(4096), time.sleep(0.6)))
+    with pytest.raises(TransportError) as err:
+        t.request("GET", url, None, Tls(root=root_file))
+    pair.join()
+    assert err.value.reason == "timeout"
+    assert "connect_timeout" in transport.NO_ANSWER_KINDS
+    assert "timeout" not in transport.NO_ANSWER_KINDS

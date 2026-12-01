@@ -34,8 +34,11 @@ version gets a matching GitHub release and git tag.
   - Adoption is bounded: only certificates issued before the takeover, of an
     ordinary lifetime, once per probe, within 90 days. `fleet lead remove`
     the old lead if it is not coming back.
-  - "Gone" means nothing answers at any of the old lead's addresses, and a
-    lead of this fleet answering refuses: decided from the certificates the
+  - "Gone" means nothing accepts a connection at any of the old lead's
+    addresses (a connection attempt that times out is said, since a
+    firewall dropping this Pi's packets looks the same; one accepted that
+    then hangs, like a paused lead, is never gone), and a lead of this
+    fleet answering refuses: decided from the certificates the
     peer actually presents, so a live lead with a TLS problem (an expired
     certificate, a missing intermediate, a version mismatch) still refuses.
     Something that is not this fleet's lead at the address, nothing
@@ -45,6 +48,11 @@ version gets a matching GitHub release and git tag.
     here" can be a broken path.
   - A standby removed from the roster is told so when it next reaches the
     active lead, and refuses every promotion from then on.
+  - `fleet lead leave` never deletes a standby that led for a while (it
+    keeps the signing key it led with, as a retired lead does) until the
+    active lead removed it. `fleet lead standby`, `remove`, `promote` and
+    `catch-up` stop if the lead service did not stop, instead of
+    rewriting its state under it.
   - The same command on a retired lead takes the role back when the lead it
     handed over to is lost.
   - The doctor names the command on a standby only after an hour without the

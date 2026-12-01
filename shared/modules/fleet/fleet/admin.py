@@ -955,9 +955,28 @@ def lead_standby(paths: LeadPaths, ref: str, confirm: str | None) -> dict:
         raise Refusal("That is not the lead's id; nothing was changed.")
     try:
         roster.make_standby(paths, entry["lead_id"])
-    except roster.RosterError:
+    except roster.RosterError as err:
+        if err.args == (roster.NO_NEW_EPOCH,):
+            raise Refusal("This lead cannot publish a new lead list (it holds none, or its "
+                          "epoch is at its limit), so the probes could not learn of the "
+                          "change: nothing was changed.") from None
         raise Refusal("The roster changed; nothing was changed. Run it again.") from None
     return dict(about, standby=True)
+
+
+#: fleet.json keys only a lead that held the lead role ever has: ``led_at``
+#: (written at its first promotion, never removed) and the records a
+#: tenure leaves, which a lead from before ``led_at`` has instead.
+LED_KEYS = ("led_at", "promoted_at", "retired_at", "stepped_down", "unplanned",
+            "handover_from", "superseded")
+
+
+def has_led(fleet: dict) -> bool:
+    """Whether this lead ever held the lead role (a standby promoted, then
+    moved back or stepped down, and made a standby again): its volume then
+    holds the signing key it issued probe certificates under and its
+    records from then, which a retired lead keeps."""
+    return any(fleet.get(k) for k in LED_KEYS)
 
 
 def lead_self(paths: LeadPaths) -> dict:
@@ -966,8 +985,9 @@ def lead_self(paths: LeadPaths) -> dict:
     it. ``state``: ``none`` (no lead directory at all), ``partial`` (a lead
     directory without fleet.json), ``corrupt`` (fleet.json or its roster
     unreadable), or ``lead`` with ``role`` (this lead's roster role; a
-    fleet.json from before the roster is an active lead) and ``joined_as``
-    (``standby`` only when `fleet lead join` made it)."""
+    fleet.json from before the roster is an active lead), ``joined_as``
+    (``standby`` only when `fleet lead join` made it) and ``has_led``
+    (it held the lead role at some point: :func:`has_led`)."""
     if not paths.fleet.parent.exists():
         return {"state": "none"}
     read = read_fleet(paths)
@@ -984,7 +1004,8 @@ def lead_self(paths: LeadPaths) -> dict:
     if isinstance(read.get("removed"), dict):
         role = "removed"
     return {"state": "lead", "fleet_id": read["fleet_id"], "role": role,
-            "joined_as": read.get("joined_as"), "name": (me or {}).get("name"),
+            "joined_as": read.get("joined_as"), "has_led": has_led(read),
+            "name": (me or {}).get("name"),
             "superseded": bool(read.get("superseded")),
             "urls": list((me or {}).get("urls") or []),
             "retired_at": read.get("retired_at"), "promoted_at": read.get("promoted_at"),

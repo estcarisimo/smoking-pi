@@ -46,12 +46,18 @@ class Tls:
 #: (self-signed, or another CA): not a lead of this fleet. ``certificate``:
 #: any other failed check (expired, not yet valid: a lead with a wrong
 #: clock looks like this). ``no_route``: no route to the host or network.
-#: ``network``: any other socket error.
-FAILURE_KINDS = ("hostname", "certificate", "foreign", "tls", "timeout", "refused", "dns",
-                 "local_credentials", "network", "no_route", "not_pinned", "reset")
-#: Nothing answered at the address: no listener, no route, no answer in
-#: time (`fleet lead promote --old-lead-gone`: gone).
-NO_ANSWER_KINDS = ("timeout", "refused", "no_route")
+#: ``connect_timeout``: the TCP connection itself was not accepted in time;
+#: ``timeout``: it was, and then the TLS handshake or the answer did not come
+#: in time (a lead that hangs, or a paused container behind a proxy that
+#: accepts the connection). ``network``: any other socket error.
+FAILURE_KINDS = ("hostname", "certificate", "foreign", "tls", "timeout", "connect_timeout",
+                 "refused", "dns", "local_credentials", "network", "no_route",
+                 "not_pinned", "reset")
+#: Nothing accepted a TCP connection at the address: no listener, no route,
+#: or no answer to the connection attempt in time (`fleet lead promote
+#: --old-lead-gone`: gone). A timeout after the connection was accepted is
+#: not one of them: something is there.
+NO_ANSWER_KINDS = ("connect_timeout", "refused", "no_route")
 #: Any other failure does not say by itself whether a lead answered:
 #: `fleet lead promote --old-lead-gone` then reads what the peer presents
 #: (HttpsTransport.peer) and decides from that (promote.peer_category).
@@ -98,6 +104,13 @@ def failure_kind(err: BaseException) -> str:
     if isinstance(err, OSError) and err.errno in _NO_ROUTE:
         return "no_route"
     return "network"
+
+
+def _connect_kind(err: BaseException) -> str:
+    """failure_kind for an error while the TCP connection was being made:
+    a timeout there is ``connect_timeout``."""
+    kind = failure_kind(err)
+    return "connect_timeout" if kind == "timeout" else kind
 
 
 class Transport(Protocol):
@@ -197,13 +210,23 @@ class HttpsTransport:
         try:
             raw = socket.create_connection((host, port), timeout=self.timeout)
         except OSError as err:
-            return Peer("none", detail=failure_kind(err))
+            return Peer("none", detail=_connect_kind(err))
+        tls = unverified_context().wrap_socket(raw, server_hostname=host,
+                                               do_handshake_on_connect=False)
         try:
-            with unverified_context().wrap_socket(raw, server_hostname=host) as tls:
-                return Peer("chain", chain_of(tls))
+            tls.do_handshake()
+            certs, kind = chain_of(tls), ""
         except (OSError, ssl.SSLError) as err:
-            kind = failure_kind(err)
-            raw.close()
+            # A handshake can fail after the peer's certificates arrived (a
+            # lead that wants a client certificate, over TLS 1.2): what was
+            # presented is still read.
+            certs, kind = chain_of(tls), failure_kind(err)
+        finally:
+            tls.close()
+        if certs:
+            return Peer("chain", certs)
+        if not kind:
+            return Peer("none", detail="no_certificates")
         try:
             with socket.create_connection((host, port), timeout=self.timeout) as plain:
                 plain.sendall(b"HEAD / HTTP/1.0\r\nHost: " + host.encode("ascii", "ignore")
@@ -225,6 +248,14 @@ class HttpsTransport:
         headers = {"User-Agent": "smoking-pi-fleet-agent", "Accept": "application/json"}
         if body is not None:
             headers["Content-Type"] = "application/json"
+        connected = []
+
+        def tcp(*args, **kwargs):
+            sock = socket.create_connection(*args, **kwargs)
+            connected.append(True)
+            return sock
+
+        conn._create_connection = tcp
         try:
             conn.connect()
             check_pins(conn.sock, tls)
@@ -232,7 +263,8 @@ class HttpsTransport:
             resp = conn.getresponse()
             return resp.status, resp.read(self.max_body + 1)
         except (OSError, ssl.SSLError, http.client.HTTPException) as err:
-            raise TransportError(failure_kind(err)) from None
+            kind = failure_kind(err) if connected else _connect_kind(err)
+            raise TransportError(kind) from None
         finally:
             conn.close()
 

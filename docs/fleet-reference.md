@@ -440,10 +440,19 @@ at its start the lead publishes the list without it at the next epoch
 `smoking-pi fleet lead leave` on the standby turns its service off and
 deletes its volume, only after `fleet.admin lead-self` positively reads,
 from `fleet.json` alone (no registry, no CA, no running service needed),
-`state: lead`, `role: standby` and `joined_as: standby` (or `state: none`,
-a volume holding no lead state). Anything else, including a read that
-fails, a pre-roster `fleet.json` (an active lead), a retired or unlisted
-lead, is refused and nothing is touched. A `fleet lead join` that fails
+`state: lead`, `joined_as: standby`, and either `role: standby` with
+`has_led: false` or `role: removed` (or `state: none`, a volume holding no
+lead state). Anything else, including a read that fails, a pre-roster
+`fleet.json` (an active lead), a retired or unlisted lead, or a standby
+that led, is refused and nothing is touched. `has_led` (`admin.has_led`)
+is true when `fleet.json` holds `led_at` (written at the first promotion,
+planned or not, and never removed) or any record a tenure leaves
+(`promoted_at`, `retired_at`, `stepped_down`, `unplanned`,
+`handover_from`, `superseded`). A standby that led keeps the
+intermediate key it issued probe certificates under and its registry of
+that tenure, as a retired lead does; once the active lead removed it,
+`leave` deletes it, and its text says so (the signing key and the records
+from when it led). A `fleet lead join` that fails
 deletes the volume its one-off container created only when `lead-self`
 reads `state: none`.
 
@@ -646,13 +655,31 @@ this lead's service stopped. In order, each refusal changing nothing:
        its intermediate, and a version or cipher mismatch.
      - A chain under no lead whose certificate this Pi holds, or a plain
        HTTP answer, is **not this fleet's lead**.
-     - No chain (EOF, reset, alert), or no signing certificate here to
-       check the old lead's, is **cannot tell**.
-     - Tested with real in-memory handshakes: a valid chain, an expired
-       leaf, a leaf only, a foreign CA, an EOF, and plain HTTP.
+     - No chain (EOF, reset, alert, a timeout), a chain of which no
+       certificate parses, or no signing certificate here to check the old
+       lead's, is **cannot tell**.
+     - A handshake that fails after the certificates arrived (a lead that
+       wants a client certificate, over TLS 1.2) keeps them: `peer` hands
+       the socket `do_handshake_on_connect=False` and reads the chain after
+       the failure too.
+     - Tested with real in-memory handshakes (a valid chain, an expired
+       leaf, a leaf only, a foreign CA, an EOF, plain HTTP), and `peer`
+       itself over a socketpair (a chain; the TLS 1.2 client-certificate
+       failure; the plain-HTTP fallback; close, reset and silence; a
+       connection attempt that times out).
    - **Gone:** every other URL fails with a kind of `NO_ANSWER_KINDS`:
-     `refused`, `timeout`, `no_route` (`EHOSTUNREACH`, `ENETUNREACH`,
-     `EHOSTDOWN`, `ENETDOWN`).
+     `refused`, `connect_timeout`, `no_route` (`EHOSTUNREACH`,
+     `ENETUNREACH`, `EHOSTDOWN`, `ENETDOWN`): no TCP connection was made.
+     `HttpsTransport.request` reports a timeout while the TCP connection
+     was being made as `connect_timeout`, and any later one (in the TLS
+     handshake, or waiting for the answer) as `timeout`, which goes
+     through `peer` like any other failure: something accepted the
+     connection (a lead that hangs on a lock, or a paused container behind
+     docker-proxy), so it is never "gone". A `connect_timeout` is put in
+     the preview's `notes` (the CLI's `NOTE:` line), not in `risks`: it is
+     what a Pi that is off looks like, the case the command is for, and a
+     risk there would ask for `--accept-risk` every time. The note says a
+     firewall dropping this Pi's packets looks the same.
    - **Cannot tell** (a risk): `dns` (the name does not resolve from this
      Pi, whose own resolver may be what is broken).
    - Both risks end with `promote.TWO_LEADS`: if the lead is in fact alive,
@@ -676,7 +703,9 @@ this lead's service stopped. In order, each refusal changing nothing:
    - `risks`: one sentence each, for records more than
      `OLD_RECORDS_SECONDS` (3600) old or of unknown age, and for each URL
      where something not this fleet's lead answers or nothing can be told;
-     `needs_ack` when there is any.
+     `needs_ack` when there is any;
+   - `notes`: one sentence for each URL whose connection attempt timed
+     out (above).
 
    With `--confirm`, the name must be the fleet's, and with `needs_ack`,
    `--accept-risk` must be given too (code `risk_not_accepted` otherwise;
@@ -731,7 +760,10 @@ with no registry record is taken in only when all of these hold:
     `promoted_at`. By then every certificate the old lead issued before
     the takeover has expired, and every probe that reported renewed here;
   - the node was not adopted already, and holds no certificate this lead
-    issued since `promoted_at`.
+    issued since `promoted_at` (`Registry.has_cert_from(node, issuer,
+    since=promoted_at)`, compared with the time the registry recorded when
+    this lead issued it, not with the certificate's `not_before`: no
+    margin, since both times are this lead's own clock).
 
 `service.adoption_facts` gives `adoption: {state, until, why}` in `fleet
 status` and the `fleet nodes` header. It is `closed` when the window ended
@@ -806,7 +838,8 @@ lead after the copy) makes this lead publish its own list above it
   standby` on disk.
 - Its `joined_as` stays absent: it was the fleet's first lead, not made by
   `fleet lead join`. `fleet lead leave` deletes a lead's state only when
-  `joined_as` is `standby` and the role is `standby` or `removed`. On a
+  `joined_as` is `standby` and the role is `standby` (one that never led)
+  or `removed` (above). On a
   former first lead it refuses: its state holds the fleet's root
   certificate, its records of every probe and perhaps the root key.
   `disable fleet-lead` turns it off and keeps everything.

@@ -318,11 +318,62 @@ def test_the_old_lead_comes_back_steps_down_and_returns_by_the_planned_move(worl
     out = promote.promote(standby_cfg((LEAD_URL,)), w["paths"][LEAD_URL],
                           Wsgi(**{STANDBY_URL: l2}), lambda s: None)
     assert out["promoted"] and not out["already"]
-    _start(w, LEAD_URL)
+    l1 = _start(w, LEAD_URL)
     _start(w, STANDBY_URL)
     probe = w["probes"][NODE]
     probe.settle(w["leads"])
     assert probe.served_by == LEAD_URL and probe.write(w["leads"]) == 204
+    # Q3: L2 joined as a standby, led, and handed back: retired, and it
+    # says it led. Made a standby again (on L1, then its next copy), it
+    # still does: `fleet lead leave` refuses to delete the key it led with.
+    l2_id = w["standby_id"]
+    me = admin.lead_self(w["paths"][STANDBY_URL])
+    assert (me["role"], me["joined_as"], me["has_led"]) == ("retired", "standby", True)
+    admin.lead_standby(w["paths"][LEAD_URL], l2_id, l2_id)
+    l1 = _start(w, LEAD_URL)
+    l2 = _start(w, STANDBY_URL)
+    copy = standby.CopyState()
+    standby.copy_once(w["paths"][STANDBY_URL], l2.lead, l2.fleet.fleet_id, l2.ca,
+                      Wsgi(**{LEAD_URL: l1}), copy, (STANDBY_URL,))
+    assert copy.state == "ok", copy.last_error
+    me = admin.lead_self(w["paths"][STANDBY_URL])
+    assert (me["role"], me["joined_as"], me["has_led"]) == ("standby", "standby", True)
+    assert fleet_json(w["paths"][STANDBY_URL])["led_at"]
+
+
+def test_a_joined_standby_that_never_led_says_so(world):
+    """Q3: what `fleet lead leave` may delete without more: joined as a
+    standby, never promoted."""
+    _copy(world)
+    me = admin.lead_self(world["paths"][STANDBY_URL])
+    assert (me["role"], me["joined_as"], me["has_led"]) == ("standby", "standby", False)
+
+
+def test_making_a_standby_at_the_epoch_limit_changes_nothing(world):
+    """Q5: a role change the probes could not learn of (no new epoch) is
+    refused, never written alone."""
+    from fleet import roster
+    w = world
+    _copy(w)
+    _die(w, LEAD_URL)
+    name = _gone_promote(w, STANDBY_URL, None)["fleet_name"]
+    _gone_promote(w, STANDBY_URL, name)
+    l1_id = fleet_json(w["paths"][LEAD_URL])["lead_id"]
+    paths = w["paths"][STANDBY_URL]
+    f = fleet_json(paths)
+    f["leads"] = [dict(e, role="retired") if e["lead_id"] == l1_id else e
+                  for e in f["leads"]]
+    f["lead_list"]["epoch"] = roster.EPOCH_LIMIT
+    paths.fleet.write_text(json.dumps(f))
+    before = paths.fleet.read_bytes()
+    with pytest.raises(roster.RosterError) as err:
+        roster.make_standby(paths, l1_id)
+    assert err.value.args == (roster.NO_NEW_EPOCH,)
+    assert paths.fleet.read_bytes() == before
+    with pytest.raises(admin.Refusal) as err:
+        admin.lead_standby(paths, l1_id, l1_id)
+    assert "nothing was changed" in str(err.value)
+    assert paths.fleet.read_bytes() == before
 
 
 def test_a_probe_holding_the_new_list_also_makes_the_old_lead_stop(world):
@@ -501,21 +552,70 @@ def _attempt(w, transport, confirm=None, accept=False):
 
 
 @pytest.mark.parametrize("kind,outcome", [
-    ("refused", "gone"), ("timeout", "gone"), ("no_route", "gone"), ("dns", "risk")])
-def test_no_answer_is_gone_and_an_unresolvable_name_is_a_risk(world, kind, outcome):
-    """M4: refused, no answer in time, no route: gone. A name that does not
-    resolve from here: this Pi cannot tell (its resolver may be broken)."""
+    ("refused", "gone"), ("connect_timeout", "gone"), ("no_route", "gone"),
+    ("dns", "risk")])
+def test_no_connection_is_gone_and_an_unresolvable_name_is_a_risk(world, kind, outcome):
+    """M4, Q1: no TCP connection (refused, no route, the connection attempt
+    timed out): gone. A connect timeout is said in a note, since a firewall
+    dropping this Pi's packets looks the same. A name that does not resolve
+    from here: this Pi cannot tell (its resolver may be broken)."""
     w = world
     _copy(w)
     _die(w, LEAD_URL)
     about = _attempt(w, FailingAt(Wsgi(), LEAD_URL, kind=kind))
     assert about["needs_ack"] is (outcome == "risk")
+    notes = about["notes"]
+    assert bool(notes) is (kind == "connect_timeout")
+    if notes:
+        assert LEAD_URL in notes[0] and "firewall" in notes[0]
+
+
+@pytest.mark.parametrize("presented,outcome", [
+    ("lead_chain", "lead"), ("nothing", "unsure")])
+def test_a_timeout_after_the_connection_was_accepted_is_never_gone(world, presented,
+                                                                  outcome):
+    """Q1: a lead that accepts the connection and then hangs (a registry
+    lock, a paused container behind docker-proxy) times out like a dead
+    one would, but something is there: what it presents decides. Its
+    certificates: the lead, refused. Nothing read: cannot tell, a risk;
+    never gone without a word."""
+    from fleet.transport import Peer
+    w = world
+    _copy(w)
+    chain = _server_chain(w["paths"][LEAD_URL])
+    _die(w, LEAD_URL)
+    peer = Peer("chain", chain) if presented == "lead_chain" else Peer("none",
+                                                                       detail="timeout")
+    transport = FailingAt(Wsgi(), LEAD_URL, kind="timeout", peer=peer)
+    if outcome == "lead":
+        with pytest.raises(StandbyFailed) as err:
+            _attempt(w, transport)
+        assert err.value.code == "old_lead_answers"
+        assert "the TLS check failed (timeout)" in err.value.message
+        return
+    about = _attempt(w, transport)
+    assert about["needs_ack"] and not about["notes"]
+    assert "cannot tell whether the lead" in about["risks"][0]
+    assert "(timeout)" in about["risks"][0]
+    with pytest.raises(StandbyFailed) as err:
+        _attempt(w, transport, about["fleet_name"])
+    assert err.value.code == "risk_not_accepted"
+
+
+@pytest.mark.parametrize("certs", [(), (b"not a certificate", b"\x30\x00")])
+def test_a_handshake_with_no_readable_certificate_is_unsure(certs):
+    """Q2: a TLS handshake that yielded no certificate, or none that
+    parses, says nothing about who is there."""
+    from fleet.transport import Peer
+    kind, how = promote.peer_category(Peer("chain", certs), {"lead_id": "x"}, [], None)
+    assert kind == "unsure" and "no certificate" in how
 
 
 @pytest.mark.parametrize("presented,outcome", [
     ("lead_chain", "lead"), ("lead_leaf_only", "lead"), ("foreign", "not_lead"),
     ("http", "not_lead"), ("nothing", "unsure")])
-@pytest.mark.parametrize("kind", ["tls", "certificate", "foreign", "reset", "network"])
+@pytest.mark.parametrize("kind", ["tls", "certificate", "foreign", "reset", "network",
+                                  "timeout"])
 def test_whether_it_is_the_lead_is_decided_from_what_it_presents(world, tmp_path, kind,
                                                                   presented, outcome):
     """P1: whatever the TLS check's failure kind, a peer presenting the old

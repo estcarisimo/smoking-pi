@@ -1090,9 +1090,9 @@ presents, and looks whether they are a lead's of this fleet:
 | At the address | It counts as | What happens |
 | --- | --- | --- |
 | a lead of this fleet: it answers over the fleet's TLS, or it presents a lead's signing certificate or a certificate one issued, even when the check failed (an out-of-date certificate, a chain without its intermediate, a TLS version it refuses) | **the lead answers** | refused, "use the planned move", naming the address and how it answered |
-| nothing: refused, no answer in time, no route | **gone** | goes on |
+| nothing accepts a connection: refused, no route, or the connection attempt itself gets no answer in 5 seconds | **gone** | goes on. A connection attempt that times out is said in a `NOTE:` line: from this Pi, a Pi that is off and a firewall dropping this Pi's packets look the same |
 | something that is provably **not this fleet's lead**: a plain HTTP server (no TLS), or certificates that no lead of this fleet issued (the address went to another device) | a **risk** | goes on only if you accept it (below) |
-| nothing can be told: no certificates could be read (an EOF, a reset, a refused handshake: a lead restarting or overloaded looks like this), the name does not resolve from this Pi (its own resolver may be what is broken), or this Pi does not hold the old lead's signing certificate to check them | a **risk** | goes on only if you accept it |
+| nothing can be told: the connection is accepted but then nothing comes in time (a lead that hangs, or a paused container behind a proxy that accepts connections for it), or no certificates could be read (an EOF, a reset, a refused handshake: a lead restarting or overloaded looks like this), the name does not resolve from this Pi (its own resolver may be what is broken), or this Pi does not hold the old lead's signing certificate to check them | a **risk** | goes on only if you accept it |
 
 Each risk says it plainly: if the lead is in fact alive, the fleet will
 have two leads, and its probes will be split between them until one steps
@@ -1125,6 +1125,12 @@ risks are:
 - records **more than an hour old** (the doctor's own threshold);
 - something that is not this fleet's lead answers at an old lead's address;
 - nothing can be told from here.
+
+A timed-out connection attempt is not a risk: it is what a Pi that is off
+looks like, the very case this command is for. It is said, in a `NOTE:`
+line, because a firewall dropping this Pi's packets looks the same; if
+the old lead may be running behind one, stop it first (unplug it). A
+connection that is accepted and then hangs is never counted as gone.
 
 This Pi
 becomes the lead at a new lead list epoch. In its roster, the old lead is
@@ -1223,6 +1229,14 @@ fleet's first lead, not made by `fleet lead join`, and its state holds the
 fleet's root certificate, its records and perhaps the root key. `leave`
 deletes only what `fleet lead join` made. To stop it, use `sudo smoking-pi
 disable fleet-lead`, which keeps everything.
+
+Nor does it delete a standby that **led** for a while (joined as a
+standby, promoted, then moved back or stepped down, and made a standby
+again): it keeps the signing key it issued probe certificates under, and
+its records from when it led, as a retired lead does. To delete it all the
+same, first take it out of the fleet on the active lead (`sudo
+smoking-pi fleet lead remove NAME`); then `fleet lead leave` there deletes
+it, and says that its signing key and those records go too.
 
 ### The doctor's part
 
