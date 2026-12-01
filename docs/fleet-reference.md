@@ -675,7 +675,11 @@ this lead's service stopped. In order, each refusal changing nothing:
      handshake, or waiting for the answer) as `timeout`, which goes
      through `peer` like any other failure: something accepted the
      connection (a lead that hangs on a lock, or a paused container behind
-     docker-proxy), so it is never "gone". A `connect_timeout` is put in
+     docker-proxy), so it is never "gone". Fail safe: a kind is the
+     connection attempt's only when that attempt was seen raising the
+     error; any other error (after the connection was made, or when that
+     is unknown) is never one of `NO_ANSWER_KINDS` (`refused` becomes
+     `reset`, `no_route` becomes `network`). A `connect_timeout` is put in
      the preview's `notes` (the CLI's `NOTE:` line), not in `risks`: it is
      what a Pi that is off looks like, the case the command is for, and a
      risk there would ask for `--accept-risk` every time. The note says a
@@ -763,7 +767,8 @@ with no registry record is taken in only when all of these hold:
     issued since `promoted_at` (`Registry.has_cert_from(node, issuer,
     since=promoted_at)`, compared with the time the registry recorded when
     this lead issued it, not with the certificate's `not_before`: no
-    margin, since both times are this lead's own clock).
+    margin, since both times are this lead's own clock; `since` is taken
+    to the second).
 
 `service.adoption_facts` gives `adoption: {state, until, why}` in `fleet
 status` and the `fleet nodes` header. It is `closed` when the window ended

@@ -1499,7 +1499,7 @@ for r in data.get("risks") or []:
 # still run (fleet.json rewritten under it), so the caller returns.
 fleet_lead_stop() {
     compose stop fleet-lead >/dev/null 2>&1 && return 0
-    echo "This Pi's lead service did not stop ('$(cli_name) logs fleet-lead' says why): nothing was changed, and it runs as it was." >&2
+    echo "This Pi's lead service did not stop ('$(cli_name) logs fleet-lead' says why): nothing was changed, and it may still be running." >&2
     return 1
 }
 

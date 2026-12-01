@@ -107,10 +107,22 @@ def failure_kind(err: BaseException) -> str:
 
 
 def _connect_kind(err: BaseException) -> str:
-    """failure_kind for an error while the TCP connection was being made:
-    a timeout there is ``connect_timeout``."""
+    """failure_kind for an error positively raised by the TCP connection
+    attempt itself: a timeout there is ``connect_timeout``."""
     kind = failure_kind(err)
     return "connect_timeout" if kind == "timeout" else kind
+
+
+def _later_kind(err: BaseException) -> str:
+    """failure_kind for an error NOT known to come from the connection
+    attempt: never one of NO_ANSWER_KINDS (something may be there), so a
+    refused or unroutable established flow is ``reset`` or ``network``."""
+    kind = failure_kind(err)
+    if kind == "refused":
+        return "reset"
+    if kind in NO_ANSWER_KINDS:
+        return "network"
+    return kind
 
 
 class Transport(Protocol):
@@ -211,8 +223,12 @@ class HttpsTransport:
             raw = socket.create_connection((host, port), timeout=self.timeout)
         except OSError as err:
             return Peer("none", detail=_connect_kind(err))
-        tls = unverified_context().wrap_socket(raw, server_hostname=host,
-                                               do_handshake_on_connect=False)
+        try:
+            tls = unverified_context().wrap_socket(raw, server_hostname=host,
+                                                   do_handshake_on_connect=False)
+        except (OSError, ValueError, ssl.SSLError) as err:
+            raw.close()
+            return Peer("none", detail=_later_kind(err))
         try:
             tls.do_handshake()
             certs, kind = chain_of(tls), ""
@@ -220,7 +236,7 @@ class HttpsTransport:
             # A handshake can fail after the peer's certificates arrived (a
             # lead that wants a client certificate, over TLS 1.2): what was
             # presented is still read.
-            certs, kind = chain_of(tls), failure_kind(err)
+            certs, kind = chain_of(tls), _later_kind(err)
         finally:
             tls.close()
         if certs:
@@ -248,12 +264,18 @@ class HttpsTransport:
         headers = {"User-Agent": "smoking-pi-fleet-agent", "Accept": "application/json"}
         if body is not None:
             headers["Content-Type"] = "application/json"
-        connected = []
+        # Fail safe: an error counts as the connection attempt's own (a
+        # connect timeout is "gone" to the unplanned promote) only when this
+        # positively saw the attempt raise it; anything else, including the
+        # hook never being called, is an error after it.
+        connect_failed: list[BaseException] = []
 
         def tcp(*args, **kwargs):
-            sock = socket.create_connection(*args, **kwargs)
-            connected.append(True)
-            return sock
+            try:
+                return socket.create_connection(*args, **kwargs)
+            except BaseException as err:
+                connect_failed.append(err)
+                raise
 
         conn._create_connection = tcp
         try:
@@ -263,7 +285,10 @@ class HttpsTransport:
             resp = conn.getresponse()
             return resp.status, resp.read(self.max_body + 1)
         except (OSError, ssl.SSLError, http.client.HTTPException) as err:
-            kind = failure_kind(err) if connected else _connect_kind(err)
+            if connect_failed and connect_failed[-1] is err:
+                kind = _connect_kind(err)
+            else:
+                kind = _later_kind(err)
             raise TransportError(kind) from None
         finally:
             conn.close()

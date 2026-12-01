@@ -325,3 +325,62 @@ def test_request_tells_a_connect_timeout_from_a_timeout_after_it(monkeypatch, ro
     assert err.value.reason == "timeout"
     assert "connect_timeout" in transport.NO_ANSWER_KINDS
     assert "timeout" not in transport.NO_ANSWER_KINDS
+
+
+def test_a_timeout_not_known_to_be_the_connection_attempts_is_not_gone(monkeypatch,
+                                                                       root_file):
+    """R1, fail safe: when nothing positively says the connection attempt
+    timed out (here http.client never calls the hook), the timeout is
+    ``timeout`` (the certificates decide), never ``connect_timeout``."""
+    import http.client
+
+    def connect(self):
+        raise TimeoutError()
+
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", connect)
+    with pytest.raises(TransportError) as err:
+        transport.HttpsTransport(timeout=0.3).request(
+            "GET", "https://lead.example:8443/fleet/root", None, Tls(root=root_file))
+    assert err.value.reason == "timeout"
+
+
+@pytest.mark.parametrize("raised,kind", [
+    (ConnectionRefusedError(), "reset"), (OSError(errno.EHOSTUNREACH, "x"), "network"),
+    (OSError(errno.ENETUNREACH, "x"), "network"), (TimeoutError(), "timeout")])
+def test_after_the_connection_was_made_no_kind_means_gone(monkeypatch, root_file, raised,
+                                                          kind):
+    """R2: once the TCP connection was made, an error is never one of
+    NO_ANSWER_KINDS: something was there."""
+    import http.client
+
+    def connect(self):
+        self.sock = self._create_connection((self.host, self.port), self.timeout)
+        raise raised
+
+    Pair(monkeypatch, lambda end, n: end.recv(1))
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", connect)
+    with pytest.raises(TransportError) as err:
+        transport.HttpsTransport(timeout=0.3).request(
+            "GET", "https://lead.example:8443/fleet/root", None, Tls(root=root_file))
+    assert err.value.reason == kind
+    assert err.value.reason not in transport.NO_ANSWER_KINDS
+
+
+def test_peer_reads_nothing_when_tls_cannot_even_be_set_up(monkeypatch):
+    """R3: an error wrapping the socket is "nothing read" (cannot tell), not
+    a crash, and the socket is closed."""
+    closed = []
+
+    class Raw:
+        def close(self):
+            closed.append(True)
+
+    class Ctx:
+        def wrap_socket(self, *args, **kwargs):
+            raise OSError(errno.ENOTCONN, "x")
+
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: Raw())
+    monkeypatch.setattr(transport, "unverified_context", lambda: Ctx())
+    peer = transport.HttpsTransport(timeout=0.3).peer("https://lead.example:8443")
+    assert peer.kind == "none" and closed == [True]
+    assert peer.detail not in transport.NO_ANSWER_KINDS
