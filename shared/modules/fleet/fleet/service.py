@@ -152,8 +152,10 @@ class Fleet:
 
 #: How often a standby asks again while its request waits for a person.
 LEAD_POLL_SECONDS = 10
-#: The registry copy's format (docs/fleet-reference.md, "The registry copy").
+#: The registry copy's format (docs/fleet-reference.md, "A standby lead"),
+#: and the most the active lead sends (the standby takes no more).
 SNAPSHOT_VERSION = 1
+SNAPSHOT_MAX_BYTES = 16 * 1024 * 1024
 
 
 def roster_entry(e: dict) -> protocol.RosterEntry:
@@ -430,14 +432,17 @@ class LeadService:
         req, version = self._request(environ, protocol.LeadEnrollRequest)
         if req.fleet_id != self.fleet.fleet_id:
             self._invalid_token(source, version, "lead join string for another fleet")
+        # The token first: nothing the caller sent is parsed further, and
+        # nothing about the roster is said, without a valid one (an invalid
+        # one counts against its address like a node's).
+        if not self.registry.lead_token_usable(req.join_token.reveal()):
+            self._invalid_token(source, version, "unknown, used or expired lead join token")
         try:
-            pki.load_intermediate_csr(req.csr_pem, self.fleet.fleet_id)
+            pki.load_intermediate_csr(req.csr_pem, self.fleet.fleet_id, req.lead_id)
         except pki.CsrRejected as err:
             raise Refused("bad_request", "intermediate request refused",
                           reasons=tuple(f"csr_pem: {r}" for r in err.reasons),
                           _version=version) from None
-        # The token first: nothing about the roster is said to a caller
-        # without a valid one.
         code, row = self.registry.lead_request(req.join_token.reveal(), req.lead_id,
                                                req.lead_name, list(req.urls), req.csr_pem)
         if code != "ok":
@@ -446,7 +451,7 @@ class LeadService:
         if known is None and roster._urls_taken(self.lead.roster, req.urls):
             raise Refused("lead_exists", "a lead of the roster already has one of these URLs",
                           _version=version)
-        if row["state"] != "approved":
+        if row["state"] not in ("approved", "done"):
             if known is not None:
                 raise Refused("lead_exists", f"lead {req.lead_id} is already in the roster",
                               _version=version)
@@ -462,6 +467,10 @@ class LeadService:
         if known is not None and known["intermediate_sha256"] != sha:
             raise Refused("lead_exists", f"lead {req.lead_id} is in the roster with another "
                           "intermediate", _version=version)
+        if known is None and row["state"] == "done":
+            # Fetched before, and no longer in the roster: removed since. A
+            # replayed request never brings a removed lead back.
+            self._invalid_token(source, version, "lead join token of a removed lead")
         if known is None:
             entry = {"lead_id": req.lead_id, "urls": list(req.urls),
                      "intermediate_sha256": sha, "intermediate_pem": row["cert_pem"],
@@ -506,13 +515,19 @@ class LeadService:
             raise Refused("unauthenticated", f"lead {lead_id}: certificate not issued by its "
                           "intermediate, or expired")
         self.registry.lead_snapshot_taken(lead_id)
-        return 200, {
+        body = {
             "snapshot": SNAPSHOT_VERSION, "fleet_id": self.fleet.fleet_id,
             "fleet_name": self.fleet.name, "taken_at": self._server_time(),
             "lead_list": protocol.encode(self.endpoints),
             "leads": [dict(e) for e in self.lead.roster],
             "registry": self.registry.snapshot(),
         }
+        size = len(json.dumps(body, separators=(",", ":")))
+        if size > SNAPSHOT_MAX_BYTES:
+            # Never sent cut: the standby says why it has no copy.
+            raise Refused("too_large", f"registry copy of {size} bytes, over the "
+                          f"{SNAPSHOT_MAX_BYTES} a standby takes")
+        return 200, body
 
     def _invalid_token(self, source: str, version: int, detail: str):
         """Refuse an invalid token: token_invalid, or rate_limited once this

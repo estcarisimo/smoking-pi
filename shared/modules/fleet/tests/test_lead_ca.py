@@ -152,7 +152,7 @@ def test_a_second_lead_gets_an_intermediate_from_the_same_root(tmp_path):
     ca = pki.load(paths, with_root_key=True)  # whoever holds the root key
     key2 = pki.new_key()
     csr = pki.intermediate_csr(service.fleet.fleet_id, "lead-two", key2)
-    inter2 = pki.sign_intermediate(csr, ca.root, ca.root_key)
+    inter2 = pki.sign_intermediate(csr, ca.root, ca.root_key, "lead-two")
     other = pki.CA(root=ca.root, intermediate=inter2, intermediate_key=key2)
     _k, pem = csr_pem()
     leaf = other.sign_node(pki.load_node_csr(pem, NODE), NODE)
@@ -160,7 +160,10 @@ def test_a_second_lead_gets_an_intermediate_from_the_same_root(tmp_path):
     # An intermediate request for another fleet is refused.
     with pytest.raises(pki.CsrRejected):
         pki.sign_intermediate(pki.intermediate_csr("another-fleet", "x", key2),
-                              ca.root, ca.root_key)
+                              ca.root, ca.root_key, "x")
+    # A request for one lead id is never signed under another.
+    with pytest.raises(pki.CsrRejected):
+        pki.sign_intermediate(csr, ca.root, ca.root_key, "lead-three")
 
 
 def test_load_refuses_a_ca_that_does_not_hang_together(tmp_path):

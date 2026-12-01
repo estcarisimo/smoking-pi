@@ -224,8 +224,11 @@ def join(js: protocol.LeadJoinString, cfg: settings.Settings, paths: LeadPaths,
                 said = True
                 say(f"Waiting for approval. On the active lead, run:\n"
                     f"  sudo smoking-pi fleet lead approve {name}\n"
-                    f"(with --root-key FILE if its root key is offline). This waits up to "
-                    f"{int(wait)} s; this lead's id is {lead_id}.")
+                    f"(with --root-key FILE if its root key is offline), and check that it "
+                    f"shows this lead's id and key:\n"
+                    f"  lead id:         {lead_id}\n"
+                    f"  its key SHA-256: {pki.public_key_sha256(key.public_key())}\n"
+                    f"This waits up to {int(wait)} s.")
             if clock() >= deadline:
                 raise StandbyFailed(
                     "not_approved" if resp is not None else "unreachable",
@@ -316,7 +319,12 @@ def copy_once(paths: LeadPaths, state: roster.LeadState, fleet_id: str, ca: pki.
                                "of that lead's roster (removed?)")
             copy.failures += 1
             return
-        if status != 200 or len(body) > SNAPSHOT_MAX_BYTES:
+        if status == 413 or len(body) > SNAPSHOT_MAX_BYTES:
+            errors.append(f"{url}: the copy is larger than {SNAPSHOT_MAX_BYTES >> 20} MiB, "
+                          "the most a standby takes (docs/fleet-reference.md, \"A standby "
+                          "lead\")")
+            continue
+        if status != 200:
             errors.append(f"{url}: HTTP {status}")
             continue
         try:

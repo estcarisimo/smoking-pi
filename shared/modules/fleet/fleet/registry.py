@@ -156,6 +156,15 @@ LEAD_PICKUP_SECONDS = 24 * 3600
 #: The default life of a lead join token: long enough for a person to
 #: approve it on the active lead.
 LEAD_TOKEN_TTL_DEFAULT = 60 * 60
+#: After a standby fetched its intermediate, the very same request (token,
+#: lead id, key) is answered the same again for this long: an answer lost
+#: on the way is fetched again instead of leaving a lead in the list that
+#: never got its certificate.
+LEAD_REPLAY_SECONDS = 60 * 60
+#: Lead requests that lapsed (never used, never approved, or approved and
+#: never fetched) are deleted this long after: rows only, never data. A
+#: fetched request stays (it records the standby's last registry copy).
+LEAD_REQUEST_KEEP_SECONDS = 30 * 86400
 
 _NODE_COLUMNS_2 = (("reported_store_id", "TEXT"), ("replication", "TEXT"),
                    ("replication_at", "INTEGER"), ("seed_report", "TEXT"),
@@ -733,14 +742,34 @@ class Registry:
         record = {"token_id": secrets.token_hex(4), "token_name": name,
                   "expires_at": self.now() + ttl}
         with self._db(write=True) as conn:
-            conn.execute("DELETE FROM lead_requests WHERE state IN ('open', 'pending')"
-                         " AND expires_at < ?", (self.now() - 7 * 86400,))
+            conn.execute("DELETE FROM lead_requests WHERE (state IN ('open', 'pending')"
+                         " AND expires_at < ?) OR (state = 'approved' AND approved_at < ?)",
+                         (self.now() - LEAD_REQUEST_KEEP_SECONDS,
+                          self.now() - LEAD_PICKUP_SECONDS - LEAD_REQUEST_KEEP_SECONDS))
             conn.execute(
                 "INSERT INTO lead_requests (token_hash, token_id, created_at, expires_at,"
                 " token_name, state) VALUES (?, ?, ?, ?, ?, 'open')",
                 (token_hash(token), record["token_id"], self.now(), record["expires_at"],
                  name))
         return token, record
+
+    def lead_token_usable(self, token: str) -> bool:
+        """Whether ``token`` may be answered at all (read only): it exists,
+        and is not expired before use, lapsed after approval, or fetched
+        more than LEAD_REPLAY_SECONDS ago. Checked before anything the
+        caller sent is parsed."""
+        now = self.now()
+        with self._db() as conn:
+            row = conn.execute("SELECT state, expires_at, approved_at, done_at FROM"
+                               " lead_requests WHERE token_hash = ?",
+                               (token_hash(token),)).fetchone()
+        if row is None:
+            return False
+        if row["state"] in ("open", "pending"):
+            return row["expires_at"] >= now
+        if row["state"] == "approved":
+            return now - (row["approved_at"] or 0) <= LEAD_PICKUP_SECONDS
+        return now - (row["done_at"] or 0) <= LEAD_REPLAY_SECONDS
 
     def lead_request(self, token: str, lead_id: str, lead_name: str, urls: list[str],
                      csr_pem: str) -> tuple[str, dict]:
@@ -753,7 +782,15 @@ class Registry:
         with self._db(write=True) as conn:
             row = conn.execute("SELECT * FROM lead_requests WHERE token_hash = ?",
                                (token_hash(token),)).fetchone()
-            if row is None or row["state"] == "done":
+            if row is None:
+                return "token_invalid", {}
+            if row["state"] == "done":
+                # The same request again, shortly after the fetch: the same
+                # answer (an answer lost on the way). Anything else: spent.
+                if (row["lead_id"] == lead_id and row["csr_pem"] == csr_pem
+                        and row["urls"] == urls_json and row["lead_name"] == lead_name
+                        and now - (row["done_at"] or 0) <= LEAD_REPLAY_SECONDS):
+                    return "ok", self._lead_row(row)
                 return "token_invalid", {}
             if row["state"] == "open":
                 if row["expires_at"] < now:

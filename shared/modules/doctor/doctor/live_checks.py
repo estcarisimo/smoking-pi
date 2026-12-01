@@ -1028,9 +1028,9 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
     if role == "unlisted":
         return result(name, [Finding(
             "this lead is missing from its own fleet's lead roster (fleet.json), so it "
-            "serves no probe: a standby removed from the fleet (then: sudo smoking-pi fleet "
-            "lead leave), or a fleet.json from another lead (docs/fleet.md, \"The doctor's "
-            "Fleet warnings\")")], "")
+            "serves no probe: its fleet.json was edited or comes from another lead. Nothing "
+            "deletes such a lead's state by itself; restore this lead's own backup "
+            "(docs/fleet.md, \"The doctor's Fleet warnings\")")], "")
     until = _epoch(lead.get("intermediate_not_after") or "")
     if until is not None and until - now() < FLEET_INTERMEDIATE_WARN:
         return result(name, [Finding(

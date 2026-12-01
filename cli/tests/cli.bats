@@ -115,7 +115,9 @@ case "$*" in
         printf '%s\n' "${STUB_LEAD_JOIN:-}"
         exit "${STUB_LEAD_JOIN_RC:-0}" ;;
     *"volume ls -q "*"com.docker.compose.volume=fleet-lead-state"*)
-        [ -z "${STUB_LEAD_VOLUME:-}" ] || echo pro_fleet-lead-state ;;
+        if [ -n "${STUB_LEAD_VOLUME:-}" ] || [ -f "$DOCKER_LOG.lead-stdin" ]; then
+            echo pro_fleet-lead-state
+        fi ;;
     *"python -m fleet.admin"*)
         case "$*" in *-root-key*) cat >> "$DOCKER_LOG.stdin" ;; esac
         printf '%b' "${STUB_FLEET_ADMIN_OUT:-}"; printf '%b' "${STUB_FLEET_ADMIN_ERR:-}" >&2
@@ -5634,8 +5636,18 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     if grep -q 'fleet.standby' "$DOCKER_LOG"; then false; fi
     unset STUB_LEAD_VOLUME
     export STUB_LEAD_JOIN='{"joined": false, "code": "token_invalid"}' STUB_LEAD_JOIN_RC=1
+    # The volume the one-off container made is kept when it cannot be
+    # confirmed empty (here the lead's state cannot be read)...
     run bash -c "printf '%s\n' '$LJS' | '$CLI' fleet lead join --url 192.0.2.20"
     [ "$status" -eq 1 ]
+    [[ "$output" == *"is kept: it could not be confirmed empty"* ]]
+    if grep -q 'volume rm' "$DOCKER_LOG"; then false; fi
+    # ...and removed when it positively holds no lead state.
+    rm -f "$DOCKER_LOG.lead-stdin"
+    export STUB_FLEET_ADMIN_OUT='{"state": "none"}\n'
+    run bash -c "printf '%s\n' '$LJS' | '$CLI' fleet lead join --url 192.0.2.20"
+    [ "$status" -eq 1 ]
+    grep -q 'volume rm pro_fleet-lead-state' "$DOCKER_LOG"
     if grep -q '^FLEET_LEAD_URLS=https://192.0.2.20' "$SMOKING_PI_ENV_FILE"; then false; fi
     if grep -q 'fleet-lead' <(grep '^COMPOSE_PROFILES' "$SMOKING_PI_ENV_FILE"); then false; fi
 }
@@ -5659,7 +5671,7 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     run "$CLI" fleet lead approve Staging --root-key "$key" --yes
     [ "$status" -eq 0 ]
     [[ "$output" == *"Approved."* ]]
-    compose_calls | grep -q 'fleet.admin lead-approve 1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a --confirm 1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a --root-key-stdin'
+    compose_calls | grep -q 'fleet.admin lead-approve Staging --confirm 1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a:ff00 --root-key-stdin'
     grep -q 'ROOTKEYBODY' "$DOCKER_LOG.stdin"
     if grep -q 'ROOTKEYBODY' "$DOCKER_LOG"; then false; fi
     [[ "$output" != *"ROOTKEYBODY"* ]]
@@ -5693,25 +5705,53 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     [ "$status" -eq 0 ]
 }
 
-@test "fleet lead leave: refused on the active lead; on a standby, the service off and its volume gone" {
+@test "fleet lead leave deletes only a lead state it positively reads as a standby" {
     export STUB_LEAD_VOLUME=1
-    export STUB_FLEET_ADMIN_OUT='{"leads": [{"lead_id": "a", "name": null, "role": "active", "this_lead": true}]}\n'
-    run "$CLI" fleet lead leave --yes
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"active lead"* ]]
-    if grep -q 'volume rm' "$DOCKER_LOG"; then false; fi
     printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.20:8443\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
-    export STUB_FLEET_ADMIN_OUT='{"leads": [{"lead_id": "b", "name": "Staging", "role": "standby", "this_lead": true}]}\n'
+    # Anything but a positive "standby that fleet lead join made": refused,
+    # nothing stopped, nothing deleted.
+    for case in fail empty nostate active retired unlisted standby-not-joined partial corrupt; do
+        export STUB_FLEET_ADMIN_RC=0 STUB_FLEET_ADMIN_ERR=''
+        case "$case" in
+            fail) export STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_OUT='' STUB_FLEET_ADMIN_ERR='database is locked\n' ;;
+            empty) export STUB_FLEET_ADMIN_OUT='{}\n' ;;
+            nostate) export STUB_FLEET_ADMIN_OUT='not json\n' ;;
+            active) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "active", "joined_as": null}\n' ;;
+            retired) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "retired", "joined_as": "standby"}\n' ;;
+            unlisted) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "unlisted", "joined_as": "standby"}\n' ;;
+            standby-not-joined) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "joined_as": null}\n' ;;
+            partial) export STUB_FLEET_ADMIN_OUT='{"state": "partial"}\n' ;;
+            corrupt) export STUB_FLEET_ADMIN_OUT='{"state": "corrupt"}\n' ;;
+        esac
+        : > "$DOCKER_LOG"
+        run "$CLI" fleet lead leave --yes
+        [ "$status" -eq 1 ] || { echo "case $case: status $status"; false; }
+        [[ "$output" == *"Nothing was deleted"* ]] || { echo "case $case: $output"; false; }
+        if grep -q 'volume rm\|stop fleet-lead\|rm -f' "$DOCKER_LOG"; then echo "case $case acted"; false; fi
+        grep -q '^COMPOSE_PROFILES=.*fleet-lead' "$SMOKING_PI_ENV_FILE"
+    done
+    export STUB_FLEET_ADMIN_RC=0 STUB_FLEET_ADMIN_ERR='' STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "joined_as": "standby", "name": "Staging"}\n'
+    : > "$DOCKER_LOG"
     run bash -c "'$CLI' fleet lead leave < /dev/null"
     [ "$status" -eq 1 ]
     if grep -q 'volume rm' "$DOCKER_LOG"; then false; fi
     run "$CLI" fleet lead leave --yes
     [ "$status" -eq 0 ]
-    [[ "$output" == *"fleet lead remove Staging"* ]]
     [[ "$output" == *"no longer a lead"* ]]
     grep -q 'volume rm pro_fleet-lead-state' "$DOCKER_LOG"
     if grep -q '^COMPOSE_PROFILES=.*fleet-lead' "$SMOKING_PI_ENV_FILE"; then false; fi
     grep -qx 'FLEET_LEAD_URLS=' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "fleet lead leave on a Pi that is also a probe: the agent's list back, or the setting kept" {
+    export STUB_LEAD_VOLUME=1 STUB_FLEET_VOLUME=1
+    printf 'COMPOSE_PROFILES=influxdb,fleet,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.20:8443\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "joined_as": "standby"}\n'
+    # The agent's list cannot be read (the stub answers "no"): kept, and said.
+    run "$CLI" fleet lead leave --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"FLEET_LEAD_URLS keeps https://192.0.2.20:8443"* ]]
+    grep -qx 'FLEET_LEAD_URLS=https://192.0.2.20:8443' "$SMOKING_PI_ENV_FILE"
 }
 
 @test "fleet status on a probe that is also a standby says both roles" {

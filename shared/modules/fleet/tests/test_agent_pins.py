@@ -322,3 +322,30 @@ def test_a_probe_that_reaches_the_standby_is_sent_back_to_the_active(paths):
     a.step()
     assert lead.calls[-1].url == LEAD + "/fleet/heartbeat"
     assert json.loads(paths.enrollment.read_text())["lead_endpoints"]["current"] == LEAD
+
+
+
+def test_a_probe_that_is_its_own_standby_never_puts_itself_first(paths):
+    """On a Pi that is a probe and a standby, FLEET_LEAD_URLS holds its own
+    lead address. The agent's order is the held list first (the active lead
+    current), the env value only as a last resort, which here is already in
+    the list; a 421 from it never makes it the lead in use."""
+    lead = enrolled(paths, None, LEAD, LEAD2)
+    lead.directives.append([directive(two_leads())])
+    a = make(paths, lead)
+    a.cfg = settings.load({"FLEET_NODE_ID": NODE, "FLEET_LEAD_URLS": LEAD2})
+    a.step()
+    a.next_attempt = 0
+    a.step()
+    assert a.lead_order(a.local.endpoints) == [LEAD, LEAD2]
+    lead.down.add(LEAD)
+    code, body = error("not_current_lead", lead_endpoints=two_leads())
+    lead.answer("POST", LEAD2 + "/fleet/heartbeat", code, body)
+    a.next_attempt = 0
+    a.step()
+    assert a.in_use != LEAD2 and a.lead_order(a.local.endpoints)[0] == LEAD
+    # A restart (enable fleet-lead recreates the containers): the same order.
+    fresh = make(paths, lead)
+    fresh.cfg = a.cfg
+    fresh.step()
+    assert fresh.lead_order(fresh.local.endpoints)[0] == LEAD

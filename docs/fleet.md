@@ -771,7 +771,10 @@ Paste the lead join string (from smoking-pi fleet lead token on the active lead;
 Joining as a standby lead: the active lead's root is checked against the string, then this Pi asks for its own signing certificate (its key is made here and never leaves it).
 Waiting for approval. On the active lead, run:
   sudo smoking-pi fleet lead approve Staging
-(with --root-key FILE if its root key is offline). This waits up to 1800 s; this lead's id is 1d2c3b4a-….
+(with --root-key FILE if its root key is offline), and check that it shows this lead's id and key:
+  lead id:         1d2c3b4a-…
+  its key SHA-256: 5b0f…
+This waits up to 1800 s.
 ```
 
 It waits there (`--wait SECONDS` changes how long). Its name in the fleet
@@ -788,13 +791,16 @@ Lead Staging (1d2c3b4a-…) asks to become a standby lead of this fleet:
   its addresses:   https://192.168.1.20:8443
   asked at:        2027-01-15T08:00:00Z
   its key SHA-256: 5b0f…
+Compare the id and the key SHA-256 with what 'fleet lead join' shows on the new lead.
 Approving signs its certificate with the fleet's root key: it can then lead this fleet's probes.
 Type the new lead's name (Staging) to go ahead: Staging
 Approved. The new lead fetches its certificate within seconds; this lead then lists it as a standby and hands its probes a new lead list ('smoking-pi fleet lead list').
 ```
 
-Check the address and the key with the standby's own screen before you
-type the name: approving gives that Pi the power to lead your probes. If
+Check the address, the id and the key SHA-256 against the standby's own
+screen before you type the name: approving gives that Pi the power to lead
+your probes, and exactly the key shown is what gets signed (if the request
+changed in between, nothing is signed). If
 the root key is offline ([The root key](#the-root-key)), bring its file:
 `sudo smoking-pi fleet lead approve Staging --root-key /media/usb/fleet-root-key.pem`.
 It is read from the file, used to sign, and never written to the lead.
@@ -855,6 +861,10 @@ In its own `fleet-lead-state` volume:
   join token, and none of the store's facts** (buckets, write keys);
 - an empty registry of its own.
 
+The copy is at most 16 MiB (far more than a fleet of a few dozen probes
+needs); a larger one is not sent, and `fleet status` on the standby says
+so.
+
 `smoking-pi backup` copies that volume (as for any service that is on), so
 a backup of the standby holds its signing key: keep it as private as the
 lead's. `smoking-pi restore` puts it back; `smoking-pi purge` deletes it
@@ -879,10 +889,21 @@ standby's copies are refused from then on. `fleet lead leave` turns the
 standby's lead service off and **deletes its `fleet-lead-state` volume**
 (its signing key and certificates, its copy of the registry); on a Pi that
 is also a probe, `FLEET_LEAD_URLS` goes back to the active lead's addresses
-and its agent goes on as before. Its own measurements are never touched.
+(its agent's list; if that cannot be read, the setting is kept and the
+command says what to set) and its agent goes on as before. `fleet lead
+leave` deletes only what it reads, from the Pi's own lead files, as a
+standby made by `fleet lead join`: on the active lead, on any other lead,
+or when it cannot read them, it refuses and deletes nothing. Its own measurements are never touched.
 After both, the two Pis are as they were before, except that the active
 lead's list is at a higher epoch, and its registry remembers the request
 (the token's fingerprint, the name and addresses asked for; no secret).
+Requests that lapsed are deleted after 30 days; a fetched one stays (it
+records when that standby last copied the registry).
+
+If the standby's join stops after the active lead added it (the Pi lost
+power at that moment, say), the active lead's list names a standby that
+does not answer: probes skip it, and nothing is lost. `fleet lead remove`
+takes it out; join again with a new lead join string.
 
 `smoking-pi disable fleet-lead` on the standby only stops its service and
 keeps its state, like on any lead: it is still in the fleet's list, so do

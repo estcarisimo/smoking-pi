@@ -225,40 +225,64 @@ def intermediate_csr(fleet_id: str, lead_id: str,
             .sign(key, hashes.SHA256()))
 
 
-def sign_intermediate(csr: x509.CertificateSigningRequest, root_cert: x509.Certificate,
-                      root_key: ec.EllipticCurvePrivateKey) -> x509.Certificate:
-    """The root signs a lead's intermediate. The subject is taken from the
-    request only after checking it names this fleet; the lifetime never
-    outlives the root."""
-    _check_p256_csr(csr)
+def _fleet_of_root(root_cert: x509.Certificate) -> str | None:
     ou = root_cert.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)
-    csr_ou = csr.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)
-    if not ou or not csr_ou or csr_ou[0].value != ou[0].value:
-        raise CsrRejected("intermediate request: not for this fleet")
+    value = str(ou[0].value) if ou else ""
+    return value[len("fleet "):] if value.startswith("fleet ") else None
+
+
+def _check_intermediate_subject(csr: x509.CertificateSigningRequest, fleet_id: str,
+                                lead_id: str) -> None:
+    """The request must ask for exactly the subject this fleet gives lead
+    ``lead_id``: never another lead's (the active lead's, say), never with
+    anything added."""
+    if csr.subject != intermediate_name(fleet_id, lead_id):
+        raise CsrRejected("intermediate request: not this fleet's subject for this lead")
+
+
+def sign_intermediate(csr: x509.CertificateSigningRequest, root_cert: x509.Certificate,
+                      root_key: ec.EllipticCurvePrivateKey, lead_id: str) -> x509.Certificate:
+    """The root signs lead ``lead_id``'s intermediate. The subject is built
+    here from the fleet (the root's) and ``lead_id``, and a request asking
+    for any other subject is refused; the lifetime never outlives the
+    root."""
+    _check_p256_csr(csr)
+    fleet_id = _fleet_of_root(root_cert)
+    if fleet_id is None:
+        raise CsrRejected("root: names no fleet")
+    _check_intermediate_subject(csr, fleet_id, lead_id)
     days = min(INTERMEDIATE_LIFETIME_DAYS,
                (not_after(root_cert) - _now()).days - 1)
     if days < 30:
         raise CsrRejected("root: expires too soon to sign an intermediate")
-    return (_builder(csr.subject, root_cert.subject, csr.public_key(), days)
+    return (_builder(intermediate_name(fleet_id, lead_id), root_cert.subject,
+                     csr.public_key(), days)
             .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
             .add_extension(_ca_usage(), critical=True)
             .add_extension(_aki(root_cert), critical=False)
             .sign(root_key, hashes.SHA256()))
 
 
-def load_intermediate_csr(pem: str, fleet_id: str) -> x509.CertificateSigningRequest:
+def load_intermediate_csr(pem: str, fleet_id: str, lead_id: str) -> x509.CertificateSigningRequest:
     """A standby's request for its intermediate, checked before anyone is
-    asked to approve it: PEM, P-256, a signature that verifies, and a
-    subject for this fleet (sign_intermediate checks it again)."""
+    asked to approve it: PEM, P-256, a signature that verifies, and exactly
+    this fleet's subject for ``lead_id`` (sign_intermediate checks it again)."""
     try:
         csr = x509.load_pem_x509_csr(pem.encode())
     except (ValueError, TypeError):
         raise CsrRejected("csr: not a PEM certificate request") from None
     _check_p256_csr(csr)
-    ou = csr.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)
-    if not ou or ou[0].value != f"fleet {fleet_id}":
-        raise CsrRejected("intermediate request: not for this fleet")
+    _check_intermediate_subject(csr, fleet_id, lead_id)
     return csr
+
+
+def public_key_sha256(key) -> str:
+    """SHA-256 of a public key's DER (SubjectPublicKeyInfo), lowercase hex:
+    what `fleet lead join` and `fleet lead approve` both show, for a person
+    to compare before the root signs."""
+    return hashlib.sha256(key.public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo)).hexdigest()
 
 
 def _check_p256_csr(csr: x509.CertificateSigningRequest) -> None:
@@ -484,7 +508,8 @@ def create(paths, fleet_id: str, lead_id: str) -> CA:
     root_key = new_key()
     root = make_root(fleet_id, root_key)
     inter_key = new_key()
-    inter = sign_intermediate(intermediate_csr(fleet_id, lead_id, inter_key), root, root_key)
+    inter = sign_intermediate(intermediate_csr(fleet_id, lead_id, inter_key), root, root_key,
+                              lead_id)
     write_private(paths.root_key, key_pem(root_key))
     write_private(paths.intermediate_key, key_pem(inter_key))
     write_public(paths.root_cert, cert_pem(root).encode())

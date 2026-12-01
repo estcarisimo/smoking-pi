@@ -355,18 +355,24 @@ fleet image, in the `fleet-lead` volume, the lead join string on stdin):
 3. The new lead makes its intermediate key (it never leaves the host) and a
    request whose subject names the fleet, and sends `POST
    /fleet/lead/enroll` with the token, its new `lead_id`, its name and its
-   URLs. The active lead checks the token **first** (an invalid one is
+   URLs. The active lead checks the token **first**, read-only and before
+   anything else in the request is parsed (an invalid one is counted and
    throttled like a node's, and nothing about the roster is said without a
-   valid one), then the request (P-256, this fleet), then that neither the
-   id nor a URL is already in the roster (`lead_exists`), and records the
-   request: `pending`. The same request is sent again every `retry_after`
+   valid one), then the request (P-256, and a subject that is exactly
+   `intermediate_name(fleet_id, lead_id)`: never another lead's, nothing
+   added), then that neither the id nor a URL is already in the roster
+   (`lead_exists`), and records the request: `pending`. The same request is sent again every `retry_after`
    (10 s) until approved or the join gives up (`--wait`, 30 minutes by
    default); the token is spent only when the approved intermediate is
    fetched.
 4. A person runs `smoking-pi fleet lead approve` on the active lead
-   (`fleet.admin lead-approve`): it shows the request (name, URLs, the
-   SHA-256 of its public key) and, once the name is typed, signs it with the
-   root key, from the lead's volume or streamed on stdin from `--root-key
+   (`fleet.admin lead-approve`): it shows the request (name, lead id, URLs,
+   the SHA-256 of its public key, which the join prints on the new lead for
+   comparison) and, once the name is typed, signs exactly what it showed
+   (`--confirm LEAD_ID:KEY_SHA256`: a request with another id or key is not
+   signed). `pki.sign_intermediate` builds the subject itself from the
+   fleet and the lead id and refuses a request asking for any other. It
+   signs with the root key, from the lead's volume or streamed on stdin from `--root-key
    FILE` (held in memory for that call, never written, never logged). Only
    the signed certificate is recorded. The serving lead never holds the
    root key.
@@ -377,9 +383,13 @@ fleet image, in the `fleet-lead` volume, the lead join string on stdin):
    the intermediate, the roster and the list. The standby checks them (the
    intermediate signed by the pinned root, for its key, a CA; itself in the
    roster as a standby with that intermediate; its URLs in the list) and
-   writes its state in a scratch directory renamed into place. If anything
-   fails after the token was spent, the standby keeps nothing: `fleet lead
-   remove` on the active lead, and join again with a new string.
+   writes its state in a scratch directory renamed into place. The very
+   same request (token, lead id, key, URLs, name) is answered the same for
+   `LEAD_REPLAY_SECONDS` (an hour) after the fetch, so an answer lost on
+   the way is fetched again; anything else with that token is refused, and
+   a replay never brings back a lead removed since. If the join stops after
+   the fetch (a crash before it wrote), the standby keeps nothing: `fleet
+   lead remove` on the active lead, and join again with a new string.
 
 **The routes between leads** are served by the active lead only (a lead
 that does not serve answers `not_current_lead`, as every probe route):
@@ -395,7 +405,9 @@ intermediate (30 days, clientAuth only, renewed by the standby itself
 (`lead/tls/lead-client.pem`). It opens nothing else: the node routes look a
 certificate up in the registry by fingerprint, and it is in none.
 
-**The registry copy** is JSON, at most 16 MiB:
+**The registry copy** is JSON, at most 16 MiB: a larger one is refused by
+the active lead (`too_large`, logged) and would not be taken by the
+standby; its `fleet status` and the doctor show why:
 
 | Key | What |
 | --- | --- |
@@ -426,7 +438,14 @@ with the active lead's service stopped, the entry goes from `fleet.json`;
 at its start the lead publishes the list without it at the next epoch
 (`roster.ensure`). The active lead is never removed.
 `smoking-pi fleet lead leave` on the standby turns its service off and
-deletes its volume; it refuses on the active lead.
+deletes its volume, only after `fleet.admin lead-self` positively reads,
+from `fleet.json` alone (no registry, no CA, no running service needed),
+`state: lead`, `role: standby` and `joined_as: standby` (or `state: none`,
+a volume holding no lead state). Anything else, including a read that
+fails, a pre-roster `fleet.json` (an active lead), a retired or unlisted
+lead, is refused and nothing is touched. A `fleet lead join` that fails
+deletes the volume its one-off container created only when `lead-self`
+reads `state: none`.
 
 **What the registry stores** for this (`lead_requests`, one row per lead
 join token): the token's SHA-256, its id and expiry, the state (`open`,
@@ -434,6 +453,27 @@ join token): the token's SHA-256, its id and expiry, the state (`open`,
 the signed certificate, and when it was asked, approved, fetched and last
 copied. The table is added to the registry without changing its schema
 number, so a lead taken back to an older release opens the file as before.
+Requests that lapsed are deleted 30 days later (`LEAD_REQUEST_KEEP_SECONDS`);
+fetched ones stay, one per standby ever added.
+
+**Taking the active lead back to an older release** with a standby in its
+roster: PR 1's release reads the roster as it is (a `standby` entry and
+extra keys are valid) and publishes the same list at the same epoch; it
+has no standby routes, so the standby's copies fail (its doctor warns) and
+no new standby can join. v2.58.0 ignores the roster and publishes its own
+URLs alone at the epoch the registry's mirror holds, the one probes already
+have: they keep the two-lead list they hold, which still names it (same
+intermediate), so nothing changes for them; the standby's copies fail.
+Going forward again changes nothing either.
+
+**One serving process.** The lead runs one gunicorn worker with threads
+(`fleet/server.py`), so the roster's lock (`LeadState._lock`) covers every
+in-process change (adding a standby, catching up, being superseded). The
+commands that change `fleet.json` from outside (`lead remove`,
+`catch-up`) stop the lead's service first; `lead approve` writes only the
+registry (SQLite, transactional). Every `fleet.json` write is
+`statefile.write_bytes`: a temporary file, fsync, rename, fsync of the
+directory: a reader or a power cut sees the old file or the new one.
 
 **Compatibility.** Probes of any version handle the two-lead list: the
 active lead's URLs come first, so they use it as before; one that reaches

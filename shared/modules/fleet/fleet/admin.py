@@ -36,7 +36,8 @@ from .directory import DATA_TEXT as _DATA_TEXT
 from .influx import InfluxError
 from .layout import LeadPaths, lead_paths
 from .lead import make_store, open_state, read_fleet
-from .registry import LEAD_TOKEN_TTL_DEFAULT, TOKEN_TTL_DEFAULT, TOKEN_TTL_MAX, Registry
+from .registry import (LEAD_PICKUP_SECONDS, LEAD_TOKEN_TTL_DEFAULT, TOKEN_TTL_DEFAULT,
+                       TOKEN_TTL_MAX, Registry)
 from .statefile import ABSENT, CORRUPT
 
 
@@ -586,13 +587,16 @@ def lead_token(paths: LeadPaths, cfg: settings.Settings, ttl: int,
     return join.to_string(), {"expires_at": _rfc(record["expires_at"]), "name": name}
 
 
-def _pending(registry: Registry, ref: str) -> dict:
+def _pending(registry: Registry, ref: str, exact_id: bool = False) -> dict:
     now = time.time()
     rows = [r for r in registry.lead_requests()
             if r["state"] == "pending" and r["expires_at"] >= now]
     ref = ref.strip()
-    hits = [r for r in rows if ref in (r["token_id"], r["lead_id"], r["lead_name"])
-            or (len(ref) >= 8 and str(r["lead_id"]).startswith(ref.lower()))]
+    if exact_id:
+        hits = [r for r in rows if r["lead_id"] == ref]
+    else:
+        hits = [r for r in rows if ref in (r["token_id"], r["lead_id"], r["lead_name"])
+                or (len(ref) >= 8 and str(r["lead_id"]).startswith(ref.lower()))]
     if not hits:
         raise Refusal(f"No lead request named {ref} is waiting. The new lead asks first: "
                       "'smoking-pi fleet lead join' there, with a lead join string from "
@@ -607,28 +611,33 @@ def _pending(registry: Registry, ref: str) -> dict:
 def lead_approve(paths: LeadPaths, ref: str, confirm: str | None,
                  root_key: bytes | None = None) -> dict:
     """Without ``confirm``: the waiting request, nothing signed (the root key
-    is not needed to look). With ``confirm`` equal to its lead id: the root
-    signs the new lead's intermediate, with the root key on this lead or
-    ``root_key`` (the file `--root-key` streamed on stdin: held in memory
-    for this call, never written, never logged). The running lead adds the
-    new lead to the roster when it fetches the intermediate."""
+    is not needed to look). With ``confirm`` = ``LEAD_ID:KEY_SHA256`` (what
+    the command showed): the root signs exactly that lead's intermediate
+    for exactly that key, with the root key on this lead or ``root_key``
+    (the file `--root-key` streamed on stdin: held in memory for this call,
+    never written, never logged). The running lead adds the new lead to the
+    roster when it fetches the intermediate."""
     fleet, ca, registry = _loaded(paths)
     _serving_roster(fleet)
-    row = _pending(registry, ref)
-    csr = pki.load_intermediate_csr(row["csr_pem"], fleet["fleet_id"]) \
-        if row.get("csr_pem") else None
+    lead_id_given, _, key_given = (confirm or "").partition(":")
+    row = _pending(registry, lead_id_given if confirm else ref, exact_id=confirm is not None)
+    try:
+        csr = pki.load_intermediate_csr(row["csr_pem"] or "", fleet["fleet_id"],
+                                        row["lead_id"])
+    except pki.CsrRejected:
+        raise Refusal("The waiting request is not a valid request for this fleet; nothing "
+                      "was signed.") from None
     about = {"token_id": row["token_id"], "lead_id": row["lead_id"],
              "lead_name": row["lead_name"], "urls": row["urls"],
              "requested_at": _rfc(row["requested_at"]),
-             "key_sha256": hashlib.sha256(csr.public_key().public_bytes(
-                 serialization.Encoding.DER,
-                 serialization.PublicFormat.SubjectPublicKeyInfo)).hexdigest()
-             if csr is not None else None,
+             "key_sha256": pki.public_key_sha256(csr.public_key()),
              "root_key_online": paths.root_key.exists(), "approved": False}
     if confirm is None:
         return about
-    if confirm != row["lead_id"]:
-        raise Refusal("That is not the waiting request's lead id; nothing was signed.")
+    if lead_id_given != row["lead_id"] or key_given != about["key_sha256"]:
+        raise Refusal("The waiting request is not the one shown (another lead id or another "
+                      "key); nothing was signed. Run it again and compare the key with the new "
+                      "lead's screen.")
     if root_key is not None:
         if not pki.root_key_matches(ca, root_key):
             raise Refusal("The key offered is not this fleet's root key; nothing was signed.")
@@ -643,7 +652,7 @@ def lead_approve(paths: LeadPaths, ref: str, confirm: str | None,
             raise Refusal("The root key is offline: bring it with --root-key FILE (it is "
                           "read from the file, used, and never written to this lead).")
     try:
-        inter = pki.sign_intermediate(csr, ca.root, key)
+        inter = pki.sign_intermediate(csr, ca.root, key, row["lead_id"])
     except pki.CsrRejected:
         raise Refusal("The request cannot be signed (not for this fleet, or the root "
                       "expires too soon); nothing was signed.") from None
@@ -690,6 +699,32 @@ def lead_remove(paths: LeadPaths, ref: str, confirm: str | None) -> dict:
     return dict(about, removed=True)
 
 
+def lead_self(paths: LeadPaths) -> dict:
+    """What lead state this host's volume holds, read from fleet.json alone
+    (no registry, no CA, no running service), for the commands that delete
+    it. ``state``: ``none`` (no lead directory at all), ``partial`` (a lead
+    directory without fleet.json), ``corrupt`` (fleet.json or its roster
+    unreadable), or ``lead`` with ``role`` (this lead's roster role; a
+    fleet.json from before the roster is an active lead) and ``joined_as``
+    (``standby`` only when `fleet lead join` made it)."""
+    if not paths.fleet.parent.exists():
+        return {"state": "none"}
+    read = read_fleet(paths)
+    if read == ABSENT:
+        return {"state": "partial"}
+    if read == CORRUPT:
+        return {"state": "corrupt"}
+    try:
+        leads = roster.roster_of(read)
+    except roster.RosterError:
+        return {"state": "corrupt"}
+    me = next((e for e in leads or [] if e["lead_id"] == read.get("lead_id")), None)
+    role = "active" if leads is None else (me["role"] if me else "unlisted")
+    return {"state": "lead", "fleet_id": read["fleet_id"], "role": role,
+            "joined_as": read.get("joined_as"), "name": (me or {}).get("name"),
+            "superseded": bool(read.get("superseded"))}
+
+
 def lead_list(paths: LeadPaths) -> dict:
     """The roster as this lead knows it (on a standby: as of its last
     registry copy), the requests waiting, and how many active probes hold
@@ -726,8 +761,9 @@ def lead_list(paths: LeadPaths) -> dict:
                 "state": "token not used yet" if r["state"] == "open" else r["state"],
                 "expires_at": _rfc(r["expires_at"])}
                for r in registry.lead_requests()
-               if r["state"] in ("open", "pending", "approved") and (
-                   r["state"] == "approved" or r["expires_at"] >= now)]
+               if (r["state"] in ("open", "pending") and r["expires_at"] >= now)
+               or (r["state"] == "approved"
+                   and now - (r["approved_at"] or 0) <= LEAD_PICKUP_SECONDS)]
     return {"fleet_id": fleet["fleet_id"], "lead_id": me, "epoch": epoch,
             "superseded": fleet.get("superseded"), "leads": out_leads, "waiting": waiting,
             "probes": {"active": len(active),
@@ -772,6 +808,7 @@ def _parser() -> argparse.ArgumentParser:
     lr.add_argument("ref")
     lr.add_argument("--confirm")
     sub.add_parser("lead-list")
+    sub.add_parser("lead-self")
     cu = sub.add_parser("catch-up")
     cu.add_argument("--confirm")
     c = sub.add_parser("ca")
@@ -816,6 +853,8 @@ def main(argv: list[str] | None = None) -> int:
                 offered = None
         elif args.command == "lead-remove":
             print(json.dumps(lead_remove(paths, args.ref, args.confirm)))
+        elif args.command == "lead-self":
+            print(json.dumps(lead_self(paths)))
         elif args.command == "lead-list":
             print(json.dumps(lead_list(paths), indent=1))
         elif args.command == "catch-up":

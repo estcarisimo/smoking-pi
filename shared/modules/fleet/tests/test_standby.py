@@ -86,7 +86,8 @@ def run_join(tmp_path, active_paths, service, js, *, approve=True, root_key=None
     def sleep(_seconds):
         if approve and not approved:
             ref = admin.lead_approve(active_paths, name, None)
-            approved.update(admin.lead_approve(active_paths, name, ref["lead_id"], root_key))
+            approved.update(admin.lead_approve(
+                active_paths, name, f"{ref['lead_id']}:{ref['key_sha256']}", root_key))
         clock.t += _seconds
 
     class _C:
@@ -388,3 +389,165 @@ def test_the_active_leads_tls_accepts_a_standbys_client_certificate(tmp_path, ac
     der = handshake(_server_context(apaths), client, hostname="lead.example")
     cert = x509.load_der_x509_certificate(der)
     assert pki.lead_id_of(cert) == result["lead_id"] and pki.node_id_of(cert) is None
+
+
+
+# -- the review's findings ---------------------------------------------------------
+
+
+def _manual(service, apaths, name="Manual", urls=(STANDBY_URL,), lead_id=None, key=None,
+            subject_lead=None):
+    """A lead enrollment by hand: (join string, request, key, lead id)."""
+    import uuid
+    js = token(apaths, name)
+    lead_id = lead_id or str(uuid.uuid4())
+    key = key or pki.new_key()
+    csr = pki.intermediate_csr(js.fleet_id, subject_lead or lead_id, key)
+    req = protocol.LeadEnrollRequest(
+        protocol=1, protocol_min=1, join_token=js.token, fleet_id=js.fleet_id,
+        lead_id=lead_id, lead_name=name, urls=urls,
+        csr_pem=csr.public_bytes(serialization.Encoding.PEM).decode(),
+        software=protocol.Software(version="2.59.0", edition="pro"))
+    return js, req, key, lead_id
+
+
+def _post(service, req):
+    from leadkit import call
+    return call(service, "POST", protocol.LEAD_ENROLL_PATH, protocol.encode(req))
+
+
+def test_a_request_for_another_leads_subject_is_never_signed(active):
+    apaths, service, clock = active
+    active_id = service.lead.lead_id
+    # The active lead's own subject, asked under a new lead id.
+    _js, req, key, lead_id = _manual(service, apaths, subject_lead=active_id)
+    status, out = _post(service, req)
+    assert status == 400 and out["code"] == "bad_request"
+    csr = x509.load_pem_x509_csr(req.csr_pem.encode())
+    ca = pki.load(apaths, with_root_key=True)
+    with pytest.raises(pki.CsrRejected):
+        pki.sign_intermediate(csr, ca.root, ca.root_key, lead_id)
+    # Extra RDNs: refused too; and the subject signed is always built here.
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.x509.oid import NameOID
+    extra = x509.Name(list(pki.intermediate_name(service.fleet.fleet_id, lead_id))
+                      + [x509.NameAttribute(NameOID.COUNTRY_NAME, "AR")])
+    csr2 = x509.CertificateSigningRequestBuilder().subject_name(extra).sign(
+        key, hashes.SHA256())
+    with pytest.raises(pki.CsrRejected):
+        pki.sign_intermediate(csr2, ca.root, ca.root_key, lead_id)
+    good = pki.sign_intermediate(pki.intermediate_csr(service.fleet.fleet_id, lead_id, key),
+                                 ca.root, ca.root_key, lead_id)
+    assert good.subject == pki.intermediate_name(service.fleet.fleet_id, lead_id)
+
+
+def test_approval_signs_only_the_key_that_was_shown(active):
+    apaths, service, clock = active
+    _js, req, key, lead_id = _manual(service, apaths)
+    assert _post(service, req)[0] == 200
+    shown = admin.lead_approve(apaths, "Manual", None)
+    assert shown["key_sha256"] == pki.public_key_sha256(key.public_key())
+    for wrong in (f"{lead_id}:{'00' * 32}", f"{'1' * 8}-0000-4000-8000-000000000000:"
+                  f"{shown['key_sha256']}", lead_id):
+        with pytest.raises(admin.Refusal):
+            admin.lead_approve(apaths, "Manual", wrong)
+    assert admin.lead_approve(apaths, "Manual", f"{lead_id}:{shown['key_sha256']}")["approved"]
+
+
+def test_the_join_shows_its_own_key_to_compare(tmp_path, active):
+    apaths, service, clock = active
+    spaths, result, approved, said = run_join(tmp_path, apaths, service, token(apaths))
+    assert any(approved["key_sha256"] in line and result["lead_id"] in line for line in said)
+
+
+def test_a_lost_answer_is_fetched_again_and_nothing_else(active):
+    apaths, service, clock = active
+    js, req, key, lead_id = _manual(service, apaths)
+    _post(service, req)
+    shown = admin.lead_approve(apaths, "Manual", None)
+    admin.lead_approve(apaths, "Manual", f"{lead_id}:{shown['key_sha256']}")
+    status, first = _post(service, req)
+    assert status == 200 and first["state"] == "approved"
+    epoch = service.endpoints.epoch
+    # The same request again (the answer was lost): the same answer, no new epoch.
+    status, again = _post(service, req)
+    assert status == 200 and again["state"] == "approved"
+    assert again["intermediate_pem"] == first["intermediate_pem"]
+    assert service.endpoints.epoch == epoch
+    assert len(fleet_json(apaths)["leads"]) == 2
+    # Another key with the same token: spent.
+    other = dataclass_replace(req, csr_pem=pki.intermediate_csr(
+        js.fleet_id, lead_id, pki.new_key()).public_bytes(serialization.Encoding.PEM).decode())
+    assert _post(service, other)[1]["code"] == "token_invalid"
+    # After the replay window: spent.
+    service.registry.clock = lambda: clock() + 3601
+    assert _post(service, req)[1]["code"] == "token_invalid"
+
+
+def test_a_replay_never_brings_a_removed_lead_back(active):
+    from leadkit import rebuild
+    apaths, service, clock = active
+    js, req, key, lead_id = _manual(service, apaths)
+    _post(service, req)
+    shown = admin.lead_approve(apaths, "Manual", None)
+    admin.lead_approve(apaths, "Manual", f"{lead_id}:{shown['key_sha256']}")
+    _post(service, req)
+    admin.lead_remove(apaths, lead_id, lead_id)
+    again = rebuild(apaths, clock=clock)
+    again.paths = apaths
+    status, out = _post(again, req)
+    assert out["code"] == "token_invalid"
+    assert [e["role"] for e in fleet_json(apaths)["leads"]] == ["active"]
+
+
+def test_an_invalid_token_is_refused_before_its_request_is_read(active):
+    apaths, service, clock = active
+    _js, req, _key, _lid = _manual(service, apaths)
+    bad = dataclass_replace(req, join_token=protocol.Secret("X" * 43),
+                            csr_pem="-----BEGIN CERTIFICATE REQUEST-----\nAAAA\n"
+                                    "-----END CERTIFICATE REQUEST-----\n")
+    status, out = _post(service, bad)
+    assert status == 403 and out["code"] == "token_invalid"
+    count, _wait = service.registry.failures_from("192.0.2.5")
+    assert count == 1
+
+
+def dataclass_replace(obj, **kw):
+    import dataclasses
+    return dataclasses.replace(obj, **kw)
+
+
+def test_lead_self_reads_only_fleet_json(tmp_path, active):
+    apaths, service, clock = active
+    assert admin.lead_self(layout.lead_paths(tmp_path / "nothing")) == {"state": "none"}
+    me = admin.lead_self(apaths)
+    assert me["state"] == "lead" and me["role"] == "active" and me["joined_as"] is None
+    spaths, *_ = run_join(tmp_path, apaths, service, token(apaths))
+    sb = admin.lead_self(spaths)
+    assert (sb["role"], sb["joined_as"], sb["name"]) == ("standby", "standby", "Staging")
+    # Still read with a broken registry or CA (it opens neither).
+    spaths.registry.write_bytes(b"not sqlite")
+    spaths.intermediate_cert.unlink()
+    assert admin.lead_self(spaths)["role"] == "standby"
+    # A fleet.json from before the roster is an active lead's.
+    f = fleet_json(apaths)
+    for k in ("leads", "lead_list"):
+        f.pop(k)
+    apaths.fleet.write_text(json.dumps(f))
+    assert admin.lead_self(apaths)["role"] == "active"
+    apaths.fleet.write_text("{broken")
+    assert admin.lead_self(apaths) == {"state": "corrupt"}
+    apaths.fleet.unlink()
+    assert admin.lead_self(apaths) == {"state": "partial"}
+
+
+def test_a_restarted_active_lead_keeps_its_standby_and_its_epoch(tmp_path, active):
+    """The roster with a standby (role standby, extra keys) is what PR 1's
+    code reads too: same roster, same list, same epoch at a restart."""
+    from leadkit import rebuild
+    apaths, service, clock = active
+    run_join(tmp_path, apaths, service, token(apaths))
+    before = paths_bytes = apaths.fleet.read_bytes()
+    again = rebuild(apaths, clock=clock)
+    assert again.endpoints == service.endpoints and again.endpoints.epoch == 2
+    assert apaths.fleet.read_bytes() == paths_bytes == before
