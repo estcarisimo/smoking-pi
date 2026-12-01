@@ -54,6 +54,9 @@ def test_the_planned_move_hands_over_in_one_step_and_probes_follow(fleet2):
     out, said = _promote(spaths, (LEAD_URL, active))
     assert out["promoted"] and out["epoch"] == epoch + 1 and out["nodes"] == 1
     assert out["urls"] == [STANDBY_URL] and out["old_lead"]["urls"] == [LEAD_URL]
+    # The first lead has no name: named by its short id and its URL.
+    short = out["old_lead"]["lead_id"][:8]
+    assert out["old_lead"]["described"] == f"lead {short} at {LEAD_URL}"
     assert any("handed over" in s for s in said)
     # The old lead: retired, keeps its keys, serves no probe, points at the new one.
     af = fleet_json(apaths)

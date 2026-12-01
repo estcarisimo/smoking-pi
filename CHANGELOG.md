@@ -9,6 +9,33 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Four frictions of the first real lead move.** On 2026-12-01 the lead
+  role moved from production to staging and back with the packaged
+  commands, without a data gap, but four things misled or slowed the person
+  doing it. (1) `fleet status` on a lead that had stepped down still began
+  with `role: lead, lead mode node`, and only further down said `retired`:
+  the first line now says what the lead is now (`active lead`, `standby
+  lead`, `retired lead`, `removed lead`), from the same facts as the lines
+  below it. (2) A lead without a name (every fleet's first lead) was
+  printed as `The old lead, https://…:8443,https://…:8443`, its addresses
+  glued by a comma and no way to type it back: every message that names a
+  lead (promote preview and result, `fleet lead standby`, `remove`, `list`,
+  `fleet status`) now names it `lead 0ca55c2b at https://… (also https://…)`
+  (its name when it has one), and the commands accept those 8 characters.
+  (3) After the lead restarted during the move, a probe's `fleet status`
+  kept showing the lead's `'unavailable'` refusal as current while its
+  writes were taken again (queue empty, last answer 204): a refusal older
+  than the lead's last accepted write is now shown as `recovered`, with
+  both times. (4) After `smoking-pi upgrade` or a restore the fleet agent
+  starts before the node's InfluxDB answers, and waited 5 minutes to try
+  again, the doctor showing `fleet-probe-sending` skipped meanwhile: until
+  InfluxDB first answers, it now tries again after 5 s, 10 s, 20 s… up to
+  the usual 5 minutes, which stay as they were once it has answered. The
+  lead already tried its InfluxDB again every minute. Nothing was lost in
+  any of the four; a standalone install is not touched.
+
 ## [2.60.0] — 2026-12-01
 
 This release lets a fleet change its lead. Until now a fleet could add a

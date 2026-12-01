@@ -892,7 +892,7 @@ privilege, and leaves the rest absent rather than guessing:
 | `revoked` | stops for good (below). Overrides the rest of the response. |
 | `lead_endpoints` | replaces the lead list, kept in the agent's volume, if its epoch is higher; reported `done`, or `ignored` when not higher. |
 | `renew_now` | renews the certificate at once: `done` or `failed`. Within 15 minutes of a failed renewal it answers `failed` without asking the lead again, so a lead that keeps asking cannot make the node generate a key on every heartbeat. |
-| `repoint_store` | replicates to that store from now on: updates the node's replication **in place** (whatever is queued goes to the new store); `done`, or `failed` with an error id when the node's InfluxDB did not take it (the agent tries again every 5 minutes). `ignored` on a node without InfluxDB. |
+| `repoint_store` | replicates to that store from now on: updates the node's replication **in place** (whatever is queued goes to the new store); `done`, or `failed` with an error id when the node's InfluxDB did not take it (the agent tries again every 5 minutes; until the node's InfluxDB first answers after the agent started, as after `smoking-pi upgrade` or a restore, after 5 s, 10 s, 20 s… up to those 5 minutes). `ignored` on a node without InfluxDB. |
 | `start_seed` | starts copying the history in that time range ([The history seed](#the-history-seed)); `done` once accepted, the progress then rides every heartbeat. `ignored` on a node without InfluxDB. |
 | a type it does not know | `ignored`; one whose arguments fail validation, `invalid`; one without an id is dropped and logged. |
 
@@ -1188,7 +1188,10 @@ smoking-pi fleet status
 `store_url`, `applied`, `applied_at`, `local`, `replication`
 (`remaining_bytes`, `max_queue_bytes`, `latest_response_code`,
 `latest_error`, `queue_full`), `seed`, `forwarder` (writes passed on, kept
-queued, unreachable; the last status) and `error`.
+queued, unreachable; the last status; the lead's last refusal,
+`last_refused` and `last_refused_at`, and `last_accepted_at`, when the
+lead last took a write: a refusal older than that is shown as recovered)
+and `error`.
 
 ### Leaving, with data
 

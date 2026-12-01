@@ -109,7 +109,7 @@ def lead_facts(paths: LeadPaths, ca: pki.CA | None, registry: Registry | None,
         except Exception:  # a locked registry must not stop the status
             done = {}
         out["standbys"] = [
-            {"lead_id": e["lead_id"], "name": e.get("name"), "urls": e["urls"],
+            {**roster.lead_about(e),
              "copied_at": pki.rfc3339(_utc(done[e["lead_id"]]))
              if done.get(e["lead_id"]) else None}
             for e in lead_state.roster if e["role"] == "standby"]

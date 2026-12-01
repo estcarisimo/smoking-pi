@@ -5400,6 +5400,7 @@ assert d["fleet_id"] == "0b1e2f3a-0000-4000-8000-000000000001", d
     [[ "$output" == *"turned away: 5 request(s) from this node's InfluxDB the forwarder refused, last 411 at 2026-11-27T12:07:00Z"* ]]
     [[ "$output" == *"rejected:   2 batch(es) the lead's InfluxDB refused as invalid points, last at 2026-11-27T12:06:00Z"* ]]
     [[ "$output" == *"refused:    the lead last refused this node's writes ('bad_request') at 2026-11-27T12:05:00Z"* ]]
+    [[ "$output" != *"recovered"* ]]
     [[ "$output" == *"seed:       running (as of 2026-11-27T12:09:00Z), 2026-10-01T00:00:00Z to 2026-11-27T12:00:00Z, copied up to 2026-10-15T00:00:00Z, 1.0 MiB sent at most 32.0 KiB/s"* ]]
     run bash -c "'$CLI' fleet status --json 2>/dev/null"
     echo "$output" | python3 -c '
@@ -5408,6 +5409,12 @@ d = json.load(sys.stdin)
 assert d["data"]["replication"]["remaining_bytes"] == 3145728, d
 assert d["data"]["seed"]["state"] == "running", d
 '
+    # The lead took a write after the refusal (it restarted during a move):
+    # the refusal is past, shown with its time, never as the current state.
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "applied": true, "local": false, "replication": {"remaining_bytes": 0, "max_queue_bytes": 268435456, "latest_response_code": 204, "queue_full": false}, "forwarder": {"last_refused": "unavailable", "last_refused_at": "2026-12-01T18:29:04Z", "last_accepted_at": "2026-12-01T18:30:10Z"}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"refused:    last at 2026-12-01T18:29:04Z ('unavailable'), recovered: the lead takes this node's writes again (last at 2026-12-01T18:30:10Z)"* ]]
+    [[ "$output" != *"they stay queued here"* ]]
     export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "data": {"capable": false, "why_not": "this node stores its measurements in ClickHouse"}}'
     run "$CLI" fleet status
     [[ "$output" == *"data:       not sent: this node stores its measurements in ClickHouse"* ]]
@@ -5718,7 +5725,7 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     run "$CLI" fleet lead list
     [ "$status" -eq 0 ]
     [[ "$output" == *"lead list epoch 4"* ]]
-    [[ "$output" == *"active   aaaaaaaa (this Pi): https://lead.example:8443"* ]]
+    [[ "$output" == *"active   lead aaaaaaaa (this Pi): https://lead.example:8443"* ]]
     [[ "$output" == *"standby  Staging: https://192.0.2.20:8443; signs until 2031-12-01T00:00:00Z; registry copied 2027-01-15T08:10:00Z"* ]]
     [[ "$output" == *"waiting for approval: smoking-pi fleet lead approve Cabin"* ]]
     [[ "$output" == *"probes:  1 of 2 hold the current lead list"* ]]
@@ -5830,7 +5837,7 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     printf 'COMPOSE_PROFILES=influxdb,fleet,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.20:8443\n' > "$SMOKING_PI_ENV_FILE"
     export STUB_FLEET_VOLUME=1 STUB_FLEET_LEAD_ID=abc123
     export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "joined_as": "standby", "name": "Staging", "urls": ["https://192.0.2.20:8443"]}\n'
-    export STUB_PROMOTE='{"promoted": true, "already": false, "epoch": 7, "urls": ["https://192.0.2.20:8443"], "old_lead": {"lead_id": "x", "name": "Home", "urls": ["https://192.0.2.10:8443"]}}'
+    export STUB_PROMOTE='{"promoted": true, "already": false, "epoch": 7, "urls": ["https://192.0.2.20:8443"], "old_lead": {"lead_id": "0ca55c2b-1111-4222-8333-444455556666", "name": null, "urls": ["https://192.0.2.10:8443", "https://100.64.0.10:8443"], "label": "lead 0ca55c2b", "described": "lead 0ca55c2b at https://192.0.2.10:8443 (also https://100.64.0.10:8443)"}}'
     run bash -c "'$CLI' fleet lead promote < /dev/null"
     [ "$status" -eq 1 ]
     if grep -q 'fleet.promote' "$DOCKER_LOG"; then false; fi
@@ -5838,7 +5845,9 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     run "$CLI" fleet lead promote --yes
     [ "$status" -eq 0 ]
     [[ "$output" == *"This Pi is the fleet's lead (lead list epoch 7)"* ]]
-    [[ "$output" == *"The old lead (Home), https://192.0.2.10:8443 is retired"* ]]
+    # A lead without a name: its short id and its first URL, never a joined list.
+    [[ "$output" == *"The old lead, lead 0ca55c2b at https://192.0.2.10:8443 (also https://100.64.0.10:8443), is retired"* ]]
+    [[ "$output" != *"8443,https"* ]]
     compose_calls | grep -n 'stop fleet-lead\|fleet.promote\|stop fleet-agent\|fleet.dropstore --force\|up -d --no-deps --force-recreate fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
     head -1 "$BATS_TEST_TMPDIR/order" | grep -q 'stop fleet-lead'
     sed -n 2p "$BATS_TEST_TMPDIR/order" | grep -q 'fleet.promote'
@@ -5884,11 +5893,11 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.20:8443\n' > "$SMOKING_PI_ENV_FILE"
     export STUB_FLEET_LEAD_ID=abc123
     export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "name": "Staging", "urls": ["https://192.0.2.20:8443"]}\n'
-    export STUB_PROMOTE='{"preview": true, "fleet_name": "Home fleet", "role": "standby", "as_of": "2027-01-15T08:00:00Z", "age_seconds": 2400, "age_text": "40 min old", "needs_ack": false, "risks": [], "known_epoch": 8, "copy": {"state": "failing", "taken_at": "2027-01-15T08:00:00Z", "failures": 4, "last_error": "https://192.0.2.10:8443: timeout"}, "nodes": 3, "old_lead": {"lead_id": "x", "name": "Home", "urls": ["https://192.0.2.10:8443"]}, "promoted": true, "unplanned": true, "epoch": 9, "urls": ["https://192.0.2.20:8443"]}'
+    export STUB_PROMOTE='{"preview": true, "fleet_name": "Home fleet", "role": "standby", "as_of": "2027-01-15T08:00:00Z", "age_seconds": 2400, "age_text": "40 min old", "needs_ack": false, "risks": [], "known_epoch": 8, "copy": {"state": "failing", "taken_at": "2027-01-15T08:00:00Z", "failures": 4, "last_error": "https://192.0.2.10:8443: timeout"}, "nodes": 3, "old_lead": {"lead_id": "x", "name": "Home", "urls": ["https://192.0.2.10:8443"], "label": "Home", "described": "Home at https://192.0.2.10:8443"}, "promoted": true, "unplanned": true, "epoch": 9, "urls": ["https://192.0.2.20:8443"]}'
     # Not on a terminal, no name: what it would do, nothing changed.
     run bash -c "'$CLI' fleet lead promote --old-lead-gone < /dev/null"
     [ "$status" -eq 1 ]
-    [[ "$output" == *"No lead of this fleet answers, from this Pi, at the active lead's address(es) (Home): https://192.0.2.10:8443"* ]]
+    [[ "$output" == *"No lead of this fleet answers, from this Pi, at the address(es) of the active lead, Home at https://192.0.2.10:8443."* ]]
     [[ "$output" == *"taken at 2027-01-15T08:00:00Z: it is 40 min old (3 probe(s)). Enrollments, labels and REVOCATIONS"* ]]
     [[ "$output" == *"Its copy loop: failing, last success 2027-01-15T08:00:00Z, 4 failure(s) in a row, last error: https://192.0.2.10:8443: timeout"* ]]
     [[ "$output" == *"a broken path between these two Pis rather than a dead lead"* ]]
@@ -5955,7 +5964,7 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
 }
 
 @test "fleet lead standby asks, and restarts the lead around the change" {
-    export STUB_FLEET_ADMIN_OUT='{"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Home", "urls": ["https://192.0.2.10:8443"], "standby": false}\n'
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Home", "urls": ["https://192.0.2.10:8443"], "label": "Home", "described": "Home at https://192.0.2.10:8443", "standby": false}\n'
     run bash -c "'$CLI' fleet lead standby Home < /dev/null"
     [ "$status" -eq 1 ]
     if grep -q -- '--confirm' "$DOCKER_LOG"; then false; fi
@@ -5963,7 +5972,7 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     : > "$DOCKER_LOG"
     run "$CLI" fleet lead standby Home --yes
     [ "$status" -eq 0 ]
-    [[ "$output" == *"a standby again"* ]]
+    [[ "$output" == *"This makes Home at https://192.0.2.10:8443 (a retired lead; id 1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a) a standby again"* ]]
     compose_calls | grep -n 'stop fleet-lead\|fleet.admin lead-standby 1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a --confirm\|up -d --no-deps fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
     grep -c . "$BATS_TEST_TMPDIR/order" | grep -qx 3
     head -1 "$BATS_TEST_TMPDIR/order" | grep -q 'stop fleet-lead'
@@ -6847,4 +6856,50 @@ STUB
     [[ "$output" == *"PROJECT="* ]]
     [[ "$output" != *"PROJECT=pro"* ]]
     if grep -q 'config --format json' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet lead standby and remove name a lead without a name by its short id and first URL" {
+    export STUB_FLEET_LEAD_ID=abc123
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "0ca55c2b-1111-4222-8333-444455556666", "name": null, "role": "retired", "urls": ["https://192.0.2.27:8443", "https://100.64.0.77:8443"], "label": "lead 0ca55c2b", "described": "lead 0ca55c2b at https://192.0.2.27:8443 (also https://100.64.0.77:8443)", "standby": false, "removed": false}\n'
+    run "$CLI" fleet lead standby 0ca55c2b --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"This makes lead 0ca55c2b at https://192.0.2.27:8443 (also https://100.64.0.77:8443) (a retired lead; id 0ca55c2b-1111-4222-8333-444455556666) a standby again"* ]]
+    [[ "$output" == *"'smoking-pi fleet lead list' on lead 0ca55c2b at https://192.0.2.27:8443"* ]]
+    [[ "$output" != *"8443,https"* ]]
+    run "$CLI" fleet lead remove 0ca55c2b --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"This takes lead 0ca55c2b at https://192.0.2.27:8443 (also https://100.64.0.77:8443) (id 0ca55c2b-1111-4222-8333-444455556666) out of the fleet"* ]]
+    [[ "$output" != *"8443,https"* ]]
+}
+
+@test "fleet status: the first line says what the lead is now" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.20:8443\n' > "$SMOKING_PI_ENV_FILE"
+    base='"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001"'
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"active\", \"epoch\": 4}}"
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"role:       active lead, lead mode"* ]]
+    # A lead that stepped down (planned move, or after an unplanned one).
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"retired\", \"epoch\": 5}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"role:       retired lead: the role moved to another Pi"* ]]
+    [[ "$output" != *"role:       lead, lead mode"* ]]
+    [[ "$output" == *"lead:       retired from fleet"* ]]
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"standby\", \"epoch\": 5}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"role:       standby lead: its lead service serves no probe"* ]]
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"unlisted\", \"epoch\": 6, \"removed\": {\"at\": \"2027-01-15T08:00:00Z\", \"by_lead\": \"x\"}}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"role:       removed lead: the active lead removed it from the fleet's leads"* ]]
+    [[ "$output" == *"fleet lead leave"* ]]
+    # A probe that is also a retired lead says both.
+    printf 'COMPOSE_PROFILES=influxdb,fleet,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.20:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"retired\", \"epoch\": 5}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"role:       probe and retired lead: its agent reports and sends its data to the active lead like any probe; the role moved to another Pi"* ]]
+    # A lead of v2.58 or older reports no role: the line is as before.
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"role:       lead, lead mode"* ]]
 }

@@ -368,6 +368,9 @@ class Stats:
     #: The lead's last own refusal (X-Fleet-Refused) and when.
     last_refused: str | None = None
     last_refused_at: float | None = None
+    #: When the lead last took a write (a 2xx without a refusal): a refusal
+    #: older than this is past, and `fleet status` shows it as recovered.
+    last_accepted_at: float | None = None
     #: InfluxDB-on-the-lead's last held answer (UPSTREAM_HELD) and when.
     upstream_refused: int | None = None
     upstream_refused_at: float | None = None
@@ -405,6 +408,7 @@ class Stats:
                     "last_at": self.last_at, "last_store": self.last_store,
                     "last_refused": self.last_refused,
                     "last_refused_at": self.last_refused_at,
+                    "last_accepted_at": self.last_accepted_at,
                     "upstream_refused": self.upstream_refused,
                     "upstream_refused_at": self.upstream_refused_at,
                     "rejected": self.rejected, "rejected_last_at": self.rejected_last_at,
@@ -748,6 +752,8 @@ class Forwarder:
             self._count(forwarded=1, last_lead_status=resp.status, last_at=self.clock(),
                         last_store=target)
             refused = resp.getheader(protocol.STORE_REFUSED_HEADER)
+            if refused is None and 200 <= resp.status < 300:
+                self._count(last_accepted_at=self.clock())
             if refused is not None:
                 code = refused if refused in protocol.ERROR_STATUS else "internal"
                 self._count(last_refused=code, last_refused_at=self.clock())

@@ -76,6 +76,11 @@ RELOG_SECONDS = 3600
 #: The node's InfluxDB refused or did not answer a data-plane change: the
 #: next attempt is this much later.
 DATA_RETRY_SECONDS = 300
+#: Until the node's InfluxDB first answers after the agent started (it
+#: starts with it after an upgrade or a restore, and takes ~20 s), the
+#: retries come sooner: this, then twice as long each time, up to
+#: DATA_RETRY_SECONDS.
+DATA_START_RETRY_SECONDS = 5
 
 #: The edition: the fleet profile exists only in Pro's compose file.
 EDITION = "pro"
@@ -304,6 +309,11 @@ class Agent:
                                  self.data.seed_bytes_per_second, clock, seed_sleep)
         self.data_retry_at = 0.0
         self.data_error: str | None = None
+        # Whether the node's InfluxDB answered anything since this start
+        # (even an error), and the attempts that found it not answering
+        # before: the startup backoff (DATA_START_RETRY_SECONDS).
+        self.influx_answered = False
+        self.influx_start_failures = 0
         self.replication = None  # influx.Replication, last looked at
         self.replication_at: float | None = None  # when
         self.verified = False  # the replication was seen as applied, this run
@@ -380,6 +390,9 @@ class Agent:
                      iso(local.creds.not_after))
             self._renew(local, now)
         due = self.stopped_until if self.stopped_until is not None else self.next_attempt
+        if not self.influx_answered and self.data_retry_at:
+            # The startup backoff: wake for the next try at InfluxDB.
+            due = min(due, self.data_retry_at)
         return max(1.0, min(status.TICK_SECONDS, due - self.clock()))
 
     def report(self) -> dict:
@@ -740,6 +753,20 @@ class Agent:
     def _data_failed(self, what: str, err: InfluxError, now: float) -> str:
         error_id = protocol.new_error_id()
         self.data_error = f"{what}: {err.reason} (error id {error_id})"
+        if err.status:
+            self.influx_answered = True  # it answered, with an error
+        if not self.influx_answered:
+            # Not answered once since the agent started: it is most likely
+            # still starting, so try again soon (5 s, 10 s, 20 s...).
+            wait = min(DATA_RETRY_SECONDS,
+                       DATA_START_RETRY_SECONDS * 2 ** min(self.influx_start_failures, 16))
+            self.influx_start_failures += 1
+            self.data_retry_at = now + wait
+            self._say(f"data-start:{what}", "%s: the node's InfluxDB does not answer yet (it "
+                      "may be starting); trying again in %d s, then less and less often, up "
+                      "to every %d min (error id %s)", what, wait, DATA_RETRY_SECONDS // 60,
+                      error_id, level=logging.INFO)
+            return error_id
         self.data_retry_at = now + DATA_RETRY_SECONDS
         self._say(f"data:{what}:{err.reason}", "%s failed: %s (error id %s); trying again in "
                   "%d min. The node measures as usual.", what, err.reason, error_id,
@@ -761,6 +788,7 @@ class Agent:
                 except InfluxError as err:
                     self._data_failed("stopping the replication", err, now)
                     return
+                self.influx_answered = True
                 self.replication, self.data_error = None, None
                 enrollment = dict(local.enrollment, data_stopped=iso(now))
                 try:
@@ -802,6 +830,7 @@ class Agent:
         try:
             self.replication = self.plane.look()
             self.replication_at = self.clock()
+            self.influx_answered = True
         except InfluxError as err:
             self._data_failed("reading the replication", err, now)
             return
@@ -855,6 +884,7 @@ class Agent:
             return False, error_id
         local.enrollment = enrollment
         self.verified, self.data_error, self.data_retry_at = True, None, 0.0
+        self.influx_answered = True
         if done.kind == "local":
             log.info("store %s is this node's own InfluxDB: nothing to replicate",
                      store.get("store_id"))
@@ -907,7 +937,8 @@ class Agent:
                 # when, so `fleet status` never passes an old look for now.
                 "as_of": iso(self.replication_at) if self.replication_at else None}
         out["forwarder"] = self.forwarder.stats.as_dict()
-        for k in ("last_at", "last_refused_at", "upstream_refused_at", "rejected_last_at",
+        for k in ("last_at", "last_refused_at", "last_accepted_at", "upstream_refused_at",
+                  "rejected_last_at",
                   "last_local_at", "last_cut_at", "last_unreachable_at", "last_answer_at",
                   "last_saturated_at"):
             if out["forwarder"][k] is not None:

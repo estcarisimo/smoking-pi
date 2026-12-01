@@ -13,7 +13,8 @@ import pytest
 from fakenodeinflux import ADMIN_TOKEN, BUCKET_ID, ORG_ID, FakeInflux, FakeStore
 from fakelead import LEAD, NODE, FakeLead, enrolled, now
 
-from fleet import agent, dataplane, forwarder, layout, nodeinflux, protocol, settings, statefile
+from fleet import (agent, dataplane, forwarder, layout, nodeinflux, nodestate, protocol,
+                   settings, statefile)
 from fleet.forwarder import Nowhere, Route
 
 STORE_ID = "a5e1e000-0000-4000-8000-0000000000b1"
@@ -281,8 +282,15 @@ def test_repoint_directive_updates_in_place_and_reports_done(paths):
 
 def test_influxdb_away_fails_the_directive_and_retries_later_never_crashing(paths):
     lead = joined(paths, store())
-    db = FakeInflux(down=True)
+    db = FakeInflux()
     a = make(paths, lead, db)
+    a.step()  # InfluxDB answered once since the start: the normal retry
+    enrollment_now = enrollment(paths)
+    nodestate.write_enrollment(paths, dict(enrollment_now, store=dict(
+        enrollment_now["store"], applied=False)))
+    a.verified = False
+    db.down = True
+    a.clock.advance(61)
     a.tick()
     assert enrollment(paths)["store"]["applied"] is False
     assert isinstance(a._route, Nowhere)
@@ -295,6 +303,48 @@ def test_influxdb_away_fails_the_directive_and_retries_later_never_crashing(path
     a.clock.advance(agent.DATA_RETRY_SECONDS)
     a.step()
     assert enrollment(paths)["store"]["applied"] is True and isinstance(a._route, Route)
+
+
+def test_influxdb_not_up_yet_at_the_start_is_tried_again_within_seconds(paths):
+    """After an upgrade or a restore the agent starts before the node's
+    InfluxDB answers: 5 s, 10 s, 20 s... (capped at the normal 5 min), only
+    until it first answers."""
+    lead = joined(paths, store())
+    db = FakeInflux(down=True)
+    a = make(paths, lead, db)
+    waits = []
+    for _ in range(9):
+        a.clock.advance(a.data_retry_at - a.clock() if a.data_retry_at > a.clock() else 0)
+        before = a.clock()
+        sleep = a.step()
+        waits.append(round(a.data_retry_at - before))
+        # The loop wakes for the next try, not a minute later.
+        assert sleep <= max(1.0, a.data_retry_at - a.clock())
+    assert waits == [5, 10, 20, 40, 80, 160, 300, 300, 300]
+    assert enrollment(paths)["store"]["applied"] is False
+    db.down = False
+    a.clock.advance(a.data_retry_at - a.clock())
+    a.step()
+    assert enrollment(paths)["store"]["applied"] is True and isinstance(a._route, Route)
+    # Answered once: from now on a failure waits the normal interval.
+    db.down = True
+    a.verified = False
+    enrollment_now = enrollment(paths)
+    nodestate.write_enrollment(paths, dict(enrollment_now, store=dict(
+        enrollment_now["store"], applied=False)))
+    a.clock.advance(61)
+    now = a.clock()
+    a.step()
+    assert a.data_retry_at - now == agent.DATA_RETRY_SECONDS
+
+
+def test_an_influxdb_that_answers_with_an_error_waits_the_normal_interval(paths):
+    lead = joined(paths, store())
+    db = FakeInflux()
+    a = make(paths, lead, db)
+    now = a.clock()
+    a._data_failed("setting up the replication", agent.InfluxError("refused", 500), now)
+    assert a.influx_answered and a.data_retry_at - now == agent.DATA_RETRY_SECONDS
 
 
 def test_no_store_yet_means_writes_stay_queued(paths):
