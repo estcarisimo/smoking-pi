@@ -1314,6 +1314,11 @@ What to protect:
   are on, so a probe's backup holds its private key (that is how a replaced
   SD card keeps its place in the fleet). Keep backups as private as the env
   file they also contain.
+- **A standby, and a retired lead.** Each keeps its own signing key, and
+  with it the power to take the lead role (`fleet lead promote`) for as
+  long as it is in the roster. Protect it like the lead; when a former
+  lead leaves your hands (given away, sold), `smoking-pi fleet lead remove
+  NAME` on the active lead first ([Moving back](#moving-back)).
 - **The root key**, below.
 
 ### The root key
