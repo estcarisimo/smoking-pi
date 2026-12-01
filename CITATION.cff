@@ -17,8 +17,8 @@ authors:
 repository-code: "https://github.com/estcarisimo/smoking-pi"
 url: "https://github.com/estcarisimo/smoking-pi"
 license: MIT
-version: 2.59.0
-date-released: "2026-11-30"
+version: 2.60.0
+date-released: "2026-12-01"
 keywords:
   - network-monitoring
   - latency

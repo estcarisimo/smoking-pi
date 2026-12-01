@@ -9,6 +9,31 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.60.0] — 2026-12-01
+
+This release lets a fleet change its lead. Until now a fleet could add a
+standby lead (v2.59.0) but nothing used it: replacing the lead meant
+re-joining every probe, and a lead that died took the fleet's records
+with it unless there was a backup. Now the role moves to a standby by
+one command and back, and a standby can take it without the old lead
+when that lead is gone for good. A fleet has one active lead at a time;
+the commands refuse what would give it two, and where they cannot tell
+(the old lead accepts a connection and never answers, something else
+answers at its address) they say the risk in words and ask for it to be
+accepted. A fleet with no standby, and a standalone install, behave as
+before. What was tried before the candidate, on throwaway fleets of two
+leads and a probe on the staging Pi: four planned moves in a row,
+including two with the probe off throughout, with every marker point
+found on the lead that held the role; and the takeover without the old
+lead from a copy two minutes old with a probe renewed after the copy,
+the refusals (old lead alive, frozen, a foreign TLS service or a plain
+HTTP server at its address, a wrong fleet name), the old lead stepping
+down on its return, becoming a standby again without a restart, and the
+planned move back. **Not tried on a Pi before this candidate:** the
+`smoking-pi fleet lead promote` and `fleet lead standby` commands on a
+package install (the runs called the modules inside the containers), and
+any move on a real fleet.
+
 ### Added
 
 - **A standby takes the lead role when the lead is gone for good.** Until
