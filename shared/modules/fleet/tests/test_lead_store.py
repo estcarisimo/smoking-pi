@@ -290,6 +290,14 @@ def test_seed_is_asked_once_when_the_node_replicates_to_a_new_bucket(lead_store)
                 results=[{"id": seed.id, "status": "done"}]) == []
     assert beat(service, store_id=sid) == []
     view = admin.nodes(paths, cfg(), service.store)[0]
+    # No serving lead's status to read (this test has none running): the
+    # command does not claim more than it knows.
+    assert view["data"]["state"] == "unchecked"
+    import json as _json
+    import time as _time
+    paths.status.write_text(_json.dumps({"at": _time.time(), "lead": {"store": {
+        "directory": {"state": "ok", "no_new_data": []}}}}))
+    view = admin.nodes(paths, cfg(), service.store)[0]
     assert view["data"]["state"] == "replicating"
     assert view["seed"]["state"] == "running" and view["seed"]["bytes_sent"] == 4096
     assert view["seed"]["reported_at"]  # kept although the last heartbeat had none

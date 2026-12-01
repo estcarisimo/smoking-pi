@@ -963,6 +963,7 @@ def run_all(repo, docker: Docker | None = None) -> list[CheckResult]:
         check_avahi_host_name(),
         check_disk_free(docker),
         check_fleet_lead_role(docker),
+        check_fleet_probe_sending(docker),
         dashboard_queries.check_dashboard_queries_run(repo, docker),
     ]
 
@@ -975,6 +976,57 @@ FLEET_LEAD_STATUS = "/var/lib/fleet/status.json"
 #: A refused catch-up warns this long after it happened (then the lead's
 #: own log keeps it).
 FLEET_REFUSAL_RECENT = 24 * 3600
+
+
+#: A probe's agent's status file, in its own volume (fleet/status.py).
+FLEET_AGENT_STATUS = "/var/lib/fleet/status.json"
+
+
+def check_fleet_probe_sending(docker: Docker | None = None) -> CheckResult:
+    """A fleet probe's data reaches its lead.
+
+    From 2026-11-30 21:15 UTC (found 2026-12-01 about 00:10 UTC) a probe
+    sent nothing while its heartbeats, its own measurements and every status
+    looked fine: the replication queue on
+    the probe grew, and only InfluxDB's log said why. The agent now marks
+    queued data that has not moved for ten minutes as stalled
+    (``stalled_since``); this check reads it.
+    """
+    name = "fleet-probe-sending"
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, "docker is not available here")
+    container = docker.container_for_service("fleet-agent")
+    if not container:
+        return skipped(name, "no fleet agent runs here")
+    code, out = docker.run(["exec", container, "cat", FLEET_AGENT_STATUS])
+    try:
+        report = json.loads(out) if code == 0 else None
+    except ValueError:
+        report = None
+    if not isinstance(report, dict):
+        return result(name, [Finding("could not read the fleet agent's status; see "
+                                     "smoking-pi logs fleet-agent")], "", status=Status.WARN)
+    if report.get("state") != "enrolled":
+        return skipped(name, f"this node is not sending to a fleet ({report.get('state')})")
+    rep = (report.get("data") or {}).get("replication")
+    if not isinstance(rep, dict):
+        return skipped(name, "this node does not replicate (no store yet, or not InfluxDB)")
+    if rep.get("stalled_since"):
+        why = ("the lead does not answer this node" if report.get("lead_link") == "failing"
+               else "the lead answers this node's reports, but the queue does not move")
+        return result(name, [Finding(
+            f"{why}: nothing has reached the lead since {rep.get('stalled_since')} while "
+            f"{rep.get('remaining_bytes')} bytes wait in the replication queue (InfluxDB's "
+            f"last answer {rep.get('latest_response_code')}: "
+            f"{(rep.get('latest_error') or 'none')[:160]}). This node's own data is complete; "
+            "the lead's copy is behind (docs/fleet.md, \"A probe sends nothing\")")], "",
+            status=Status.WARN)
+    if "stalled_since" not in rep:
+        return skipped(name, "this agent does not report whether its queue moves (an older "
+                             "release)")
+    return result(name, [], f"the replication queue moves ({rep.get('remaining_bytes')} "
+                            "bytes waiting)")
 
 
 def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckResult:
@@ -1035,6 +1087,19 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
             "that probe; if this lead was restored from an old backup: sudo smoking-pi fleet "
             "lead catch-up (docs/fleet.md, \"The doctor's Fleet warnings\")")], "",
             status=Status.WARN)
+    silent = ((lead.get("store") or {}).get("directory") or {}).get("no_new_data") or []
+    if role == "active" and silent:
+        names = []
+        for gone in silent[:8]:
+            newest = gone.get("newest_point")
+            age = (f"newest point {int((now() - newest) // 60)} min old"
+                   if isinstance(newest, (int, float)) else "no point at all")
+            names.append(f"{gone.get('node_name') or gone.get('node_id')} ({age})")
+        return result(name, [Finding(
+            f"{len(silent)} probe(s) report in, but no new data arrives from them: "
+            f"{', '.join(names)}. This lead cannot tell why (their data does not move, or "
+            "they measure nothing); on each, smoking-pi fleet status says which "
+            "(docs/fleet.md, \"A probe sends nothing\")")], "", status=Status.WARN)
     if role == "active" and ahead:
         return result(name, [Finding(
             f"{ahead} probe(s) hold a lead list newer than this lead's (epoch {epoch}): this "

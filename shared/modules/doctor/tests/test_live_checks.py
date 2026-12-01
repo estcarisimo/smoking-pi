@@ -349,6 +349,7 @@ def test_run_all_returns_every_check(repo, host_resolv):
         "avahi-host-name",
         "disk-free",
         "fleet-lead-role",
+        "fleet-probe-sending",
         "dashboard-queries-run",
     ]
     # Without a daemon the two Docker checks skip rather than report a broken
@@ -1400,3 +1401,52 @@ def test_no_lead_a_lead_not_serving_or_an_older_lead_skips():
 
 def test_an_unreadable_status_warns():
     assert live_checks.check_fleet_lead_role(_lead(None, rc=1)).status == Status.WARN
+
+
+# -- a probe that sends nothing (2026-11-30) ---------------------------------------
+
+PS_AGENT = "ps --filter label=com.docker.compose.service=fleet-agent --format {{.Names}}"
+EXEC_AGENT = "exec pro-fleet-agent-1 cat /var/lib/fleet/status.json"
+
+
+def _agent(rep, state="enrolled", rc=0):
+    report = {"role": "node", "state": state, "data": {"replication": rep}}
+    return FakeDocker({PS_AGENT: (0, "pro-fleet-agent-1\n"),
+                       EXEC_AGENT: (rc, json.dumps(report) if rc == 0 else "")})
+
+
+def test_a_probe_whose_queue_does_not_move_warns():
+    res = live_checks.check_fleet_probe_sending(_agent({
+        "remaining_bytes": 712105, "latest_response_code": 0, "stalled_since":
+        "2026-11-30T21:20:00Z", "latest_error": 'Post "http://fleet-agent:8186/...": EOF'}))
+    assert res.status == Status.WARN
+    msg = res.findings[0].message
+    assert "2026-11-30T21:20:00Z" in msg and "712105" in msg and "EOF" in msg
+    assert msg.startswith("the lead answers this node's reports, but the queue does not move")
+
+
+def test_a_probe_whose_queue_moves_is_ok_and_others_skip():
+    assert live_checks.check_fleet_probe_sending(_agent({
+        "remaining_bytes": 0, "latest_response_code": 204,
+        "stalled_since": None})).status == Status.OK
+    # An older agent: it does not say; not a pass.
+    assert live_checks.check_fleet_probe_sending(_agent({
+        "remaining_bytes": 0, "latest_response_code": 204})).status == Status.SKIP
+    assert live_checks.check_fleet_probe_sending(_agent(None)).status == Status.SKIP
+    assert live_checks.check_fleet_probe_sending(
+        _agent({}, state="not_enrolled")).status == Status.SKIP
+    assert live_checks.check_fleet_probe_sending(FakeDocker({PS_AGENT: (0, "")})).status \
+        == Status.SKIP
+    assert live_checks.check_fleet_probe_sending(_agent({}, rc=1)).status == Status.WARN
+
+
+def test_the_lead_warns_about_probes_that_report_in_and_send_nothing():
+    at = live_checks._epoch("2026-12-01T00:15:00Z")
+    lead = {"role": "active", "epoch": 3, "superseded": None, "nodes_ahead": 0,
+            "store": {"directory": {"no_new_data": [
+                {"node_id": "971408b3", "node_name": "Staging",
+                 "newest_point": int(at) - 3 * 3600}]}}}
+    res = live_checks.check_fleet_lead_role(_lead(lead), now=lambda: at)
+    assert res.status == Status.WARN
+    assert "Staging (newest point 180 min old)" in res.findings[0].message
+    assert "cannot tell why" in res.findings[0].message

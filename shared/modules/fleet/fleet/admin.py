@@ -27,7 +27,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import pki, protocol, roster, settings
+from . import pki, protocol, roster, settings, statefile
 from . import store as store_mod
 from .directory import DATA_TEXT as _DATA_TEXT
 from .influx import InfluxError
@@ -213,13 +213,24 @@ def data_state(node: dict, row: dict | None, store_id: str | None) -> str:
 
 
 def node_view(node: dict, now: float, row: dict | None = None,
-              store_id: str | None = None) -> dict:
+              store_id: str | None = None, silent: dict | None = None,
+              checked: bool = True) -> dict:
     last = _report(node.get("last_heartbeat"))
     state = node["state"]
     stale = (state == "active" and node.get("last_seen") is not None
              and now - node["last_seen"] > 5 * protocol.HEARTBEAT_DEFAULT)
     replication = _report(node.get("replication"))
     seed = _report(node.get("seed_report"))
+    data = data_state(node, row, store_id)
+    stalled_since = (replication or {}).get("stalled_since")
+    nothing = (silent or {}).get(node["node_id"])
+    if data in ("replicating", "token_sent"):
+        if stalled_since:
+            data = "stalled"        # the probe says its queue does not move
+        elif nothing:
+            data = "no_new_data"    # this lead sees nothing new; it cannot tell why
+        elif data == "replicating" and not checked:
+            data = "unchecked"      # the lead's own view is not available now
     view = {
         "node_id": node["node_id"], "node_name": node["node_name"],
         "name_set_by": "operator" if node.get("name_by_operator") else "node",
@@ -234,7 +245,10 @@ def node_view(node: dict, now: float, row: dict | None = None,
         "instance_id": node["instance_id"], "last_heartbeat": last,
         "data": {
             "location": "bucket" if row else None,
-            "state": data_state(node, row, store_id),
+            "state": data,
+            "stalled_since": stalled_since,
+            "newest_point": _rfc(nothing["newest_point"]) if nothing
+            and nothing.get("newest_point") else None,
             "bucket_name": row["bucket_name"] if row else None,
             "bucket_id": row["bucket_id"] if row else None,
             "token_issued_at": _rfc(row.get("token_issued_at")) if row else None,
@@ -278,21 +292,46 @@ def lead_view(view: dict | None, cfg: settings.Settings, store: store_mod.Store)
     return view
 
 
+def _silent_from_status(paths: LeadPaths) -> dict | None:
+    """The serving lead's directory facts (no_new_data), from its status
+    file: this command runs in another process. None (unknown) when the
+    file is missing, older than 5 minutes (the lead is not running), or the
+    directory has not written yet."""
+    read = statefile.read_object(paths.status)
+    if not isinstance(read, dict) or time.time() - float(read.get("at") or 0) > 300:
+        return None
+    directory = ((read.get("lead") or {}).get("store") or {}).get("directory")
+    if not isinstance(directory, dict) or directory.get("state") not in ("ok", "failing"):
+        return None
+    return {str(e.get("node_id")): e for e in directory.get("no_new_data") or []
+            if isinstance(e, dict)}
+
+
 def nodes(paths: LeadPaths, cfg: settings.Settings,
           store: store_mod.Store | None = None) -> list[dict]:
     _fleet, ca, registry = _loaded(paths)
     store = store or make_store(cfg, ca, registry)
-    return node_views(registry, cfg, store)
+    silent = _silent_from_status(paths)
+    return node_views(registry, cfg, store, silent if silent is not None else {},
+                      checked=silent is not None)
 
 
 def node_views(registry: Registry, cfg: settings.Settings,
-               store: store_mod.Store) -> list[dict]:
+               store: store_mod.Store, silent: dict | None = None,
+               checked: bool = True) -> list[dict]:
     """Every node as `fleet nodes --json` shows it, this lead first when it
-    measures (also what the lead's node directory writes: fleet/directory.py)."""
+    measures (also what the lead's node directory writes: fleet/directory.py).
+    ``silent``: the nodes that report in and send nothing (the directory's
+    facts; in the serving lead, read from its store)."""
     now = time.time()
     rows = registry.node_stores()
     store_id = registry.store_id()
-    views = [node_view(n, now, rows.get(n["node_id"]), store_id) for n in registry.nodes()]
+    if silent is None:
+        facts = getattr(store, "directory_facts", None) or {}
+        silent = {str(e.get("node_id")): e for e in facts.get("no_new_data") or []
+                  if isinstance(e, dict)}
+    views = [node_view(n, now, rows.get(n["node_id"]), store_id, silent, checked)
+             for n in registry.nodes()]
     if store.lead_node_id:
         mine = [v for v in views if v["node_id"] == store.lead_node_id]
         others = [v for v in views if v["node_id"] != store.lead_node_id]
