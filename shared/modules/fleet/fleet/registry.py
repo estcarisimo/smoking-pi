@@ -195,6 +195,12 @@ class RegistryMissing(RegistryError):
     pass
 
 
+class RegistryRetired(Exception):
+    """This lead handed its role over: its registry takes no write that
+    matters any more (enrollments, renewals, revocations, labels, tokens).
+    What it held went to the new lead in the final copy."""
+
+
 class RegistryUnreadable(RegistryError):
     pass
 
@@ -243,7 +249,12 @@ class Registry:
     # -- connection ---------------------------------------------------------
 
     @contextlib.contextmanager
-    def _db(self, write: bool = False):
+    def _db(self, write: bool = False, retired_ok: bool = False):
+        """A connection; ``write``: inside BEGIN IMMEDIATE, refused with
+        RegistryRetired once this lead handed its role over (the marker is
+        set in the same transaction that takes the final copy:
+        retire_and_snapshot), unless ``retired_ok`` (the bookkeeping a
+        retired lead still does)."""
         conn = sqlite3.connect(self.path, timeout=15, isolation_level=None)
         try:
             conn.row_factory = sqlite3.Row
@@ -251,6 +262,15 @@ class Registry:
             conn.execute("PRAGMA busy_timeout = 15000")
             if write:
                 conn.execute("BEGIN IMMEDIATE")
+                if not retired_ok:
+                    try:
+                        retired = conn.execute(
+                            "SELECT 1 FROM meta WHERE key = 'retired'").fetchone()
+                    except sqlite3.OperationalError:  # no meta table yet (create)
+                        retired = None
+                    if retired is not None:
+                        conn.execute("ROLLBACK")
+                        raise RegistryRetired()
                 try:
                     yield conn
                 except BaseException:
@@ -279,7 +299,7 @@ class Registry:
         """Bring a known older schema to SCHEMA_VERSION, in one transaction
         (two processes may open the file at once: the second finds it
         done). True when something changed."""
-        with self._db(write=True) as conn:
+        with self._db(write=True, retired_ok=True) as conn:
             row = conn.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
             if row is None or row["value"] not in KNOWN_SCHEMAS:
                 raise RegistryUnreadable()
@@ -328,7 +348,7 @@ class Registry:
         v2.58.0 or older carries on from the same number for the same URLs
         and mode (it bumps it only when they differ)."""
         current = json.dumps({"urls": list(urls), "mode": mode}, sort_keys=True)
-        with self._db(write=True) as conn:
+        with self._db(write=True, retired_ok=True) as conn:
             conn.execute("INSERT OR REPLACE INTO meta VALUES ('epoch', ?)", (str(epoch),))
             conn.execute("INSERT OR REPLACE INTO meta VALUES ('endpoints', ?)", (current,))
 
@@ -371,7 +391,7 @@ class Registry:
         return count, max(1, (oldest or self.now()) + LOCKOUT_WINDOW - self.now())
 
     def record_failure(self, source: str) -> None:
-        with self._db(write=True) as conn:
+        with self._db(write=True, retired_ok=True) as conn:
             conn.execute("DELETE FROM token_failures WHERE at <= ?",
                          (self.now() - LOCKOUT_WINDOW,))
             conn.execute("INSERT INTO token_failures VALUES (?, ?)", (source, self.now()))
@@ -627,7 +647,7 @@ class Registry:
     def store_id(self) -> str:
         """This lead's store id (created once): what a node reports when it
         replicates here. A different one means another store (repoint)."""
-        with self._db(write=True) as conn:
+        with self._db(write=True, retired_ok=True) as conn:
             row = conn.execute("SELECT value FROM meta WHERE key = 'store_id'").fetchone()
             if row is not None:
                 return row["value"]
@@ -717,22 +737,31 @@ class Registry:
         return [r["auth_id"] for r in rows]
 
     def token_deleted(self, auth_id: str) -> None:
-        with self._db(write=True) as conn:
+        with self._db(write=True, retired_ok=True) as conn:
             conn.execute("DELETE FROM token_deletions WHERE auth_id = ?", (auth_id,))
 
-    def forget_store_if_inactive(self, node_id: str, delete) -> str:
+    def forget_store_if_inactive(self, node_id: str, delete, frozen: bool = False) -> str:
         """Delete a node's data, all or nothing, in one transaction with the
         check that the node is not active (a rejoin that lands meanwhile
         wins): ``delete(row)`` deletes the bucket (it may raise, which
         changes nothing here), then the row goes and its token, if any, is
-        queued for deletion. ``deleted``, ``active`` or ``none``."""
-        with self._db(write=True) as conn:
+        queued for deletion. ``deleted``, ``active`` or ``none``.
+
+        ``frozen``: on a retired lead (fleet lead promote moved the role): the
+        node's record here is as of the move and may still say active, but
+        its store here is closed; that is what is checked."""
+        with self._db(write=True, retired_ok=frozen) as conn:
             node = conn.execute("SELECT state FROM nodes WHERE node_id = ?",
                                 (node_id,)).fetchone()
-            if node is None or node["state"] == "active":
-                return "active"
             row = conn.execute("SELECT * FROM node_stores WHERE node_id = ?",
                                (node_id,)).fetchone()
+            if node is None:
+                return "active"
+            if frozen:
+                if row is not None and row["closed_at"] is None:
+                    return "active"
+            elif node["state"] == "active":
+                return "active"
             if row is None:
                 return "none"
             delete(dict(row))
@@ -866,17 +895,35 @@ class Registry:
         store's facts (buckets, write-token ids, the store's id: a promoted
         lead has its own InfluxDB), never another lead's request."""
         with self._db() as conn:
-            sites = [dict(r) for r in conn.execute(
-                "SELECT site_id, name, created_at FROM sites ORDER BY created_at")]
-            nodes = [dict(r) for r in conn.execute(
-                "SELECT node_id, node_name, name_by_operator, site_id, site_by_operator,"
-                " state, state_reason, state_at, enrolled_at, last_seen, instance_id,"
-                " version, edition, lead_epoch FROM nodes ORDER BY enrolled_at")]
-            certs = [dict(r) for r in conn.execute(
-                "SELECT fingerprint, node_id, serial, issuer, issued_at, not_after, revoked"
-                " FROM certs ORDER BY issued_at")]
-            instances = [dict(r) for r in conn.execute(
-                "SELECT node_id, instance_id, replaced_at FROM instances")]
+            return self._snapshot(conn)
+
+    def retire_and_snapshot(self) -> dict:
+        """The final copy for a handover: in ONE write transaction, mark this
+        registry retired and read the copy. A write already committed is in
+        the copy; any later one (an enrollment or renewal in flight, a
+        revocation) is refused (RegistryRetired). Idempotent."""
+        with self._db(write=True, retired_ok=True) as conn:
+            conn.execute("INSERT OR REPLACE INTO meta VALUES ('retired', '1')")
+            return self._snapshot(conn)
+
+    def retired(self) -> bool:
+        with self._db() as conn:
+            return conn.execute("SELECT 1 FROM meta WHERE key = 'retired'").fetchone() \
+                is not None
+
+    @staticmethod
+    def _snapshot(conn) -> dict:
+        sites = [dict(r) for r in conn.execute(
+            "SELECT site_id, name, created_at FROM sites ORDER BY created_at")]
+        nodes = [dict(r) for r in conn.execute(
+            "SELECT node_id, node_name, name_by_operator, site_id, site_by_operator,"
+            " state, state_reason, state_at, enrolled_at, last_seen, instance_id,"
+            " version, edition, lead_epoch FROM nodes ORDER BY enrolled_at")]
+        certs = [dict(r) for r in conn.execute(
+            "SELECT fingerprint, node_id, serial, issuer, issued_at, not_after, revoked"
+            " FROM certs ORDER BY issued_at")]
+        instances = [dict(r) for r in conn.execute(
+            "SELECT node_id, instance_id, replaced_at FROM instances")]
         return {"sites": sites, "nodes": nodes, "certs": certs, "instances": instances}
 
     # -- taking the lead role over (fleet lead promote) ----------------------------
@@ -892,7 +939,9 @@ class Registry:
         here: copy from when it joined, minus ``seed_days`` (the range the
         handing-over lead held). Idempotent. Returns the nodes imported."""
         now = self.now() if now is None else now
-        with self._db(write=True) as conn:
+        with self._db(write=True, retired_ok=True) as conn:
+            # A retired lead taking the role back: it serves again.
+            conn.execute("DELETE FROM meta WHERE key = 'retired'")
             for site in reg.get("sites") or []:
                 conn.execute(
                     "INSERT INTO sites (site_id, name, created_at) VALUES (?, ?, ?)"
@@ -949,7 +998,7 @@ class Registry:
         return int(row["since"]) if row else None
 
     def drop_seed_hint(self, node_id: str) -> None:
-        with self._db(write=True) as conn:
+        with self._db(write=True, retired_ok=True) as conn:
             conn.execute("DELETE FROM seed_hints WHERE node_id = ?", (node_id,))
 
     def close_all_stores(self) -> int:
@@ -957,7 +1006,7 @@ class Registry:
         on another): the write tokens are queued for deletion, the buckets
         and their data stay. A move back seeds each probe's gap from then."""
         now = self.now()
-        with self._db(write=True) as conn:
+        with self._db(write=True, retired_ok=True) as conn:
             rows = conn.execute("SELECT node_id, auth_id FROM node_stores WHERE closed_at IS"
                                 " NULL").fetchall()
             for r in rows:

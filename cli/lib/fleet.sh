@@ -1360,15 +1360,24 @@ fleet_lead_promote() {
     # This Pi's agent, if it is a probe of this fleet: its data is the lead's
     # own bucket now, so its replication to the old lead goes (what was still
     # queued for the old lead stays in this Pi's own data).
+    local dropfail="" droperr
     if profile_on fleet && [ -n "$(fleet_agent_volume)" ]; then
         compose stop fleet-agent >/dev/null 2>&1 || true
-        compose run --rm --no-deps -T fleet-agent python -m fleet.dropstore --force </dev/null >/dev/null 2>&1 || true
+        if ! droperr="$(compose run --rm --no-deps -T fleet-agent python -m fleet.dropstore --force </dev/null 2>&1 >/dev/null)"; then
+            # Not enrolled: nothing to drop. Anything else: say it, below.
+            case "$droperr" in *"not enrolled"*) ;; *) dropfail="${droperr:-no reason given}" ;; esac
+        fi
     fi
     if ! compose up -d --no-deps --force-recreate fleet-lead >/dev/null 2>&1; then
         echo "Promoted, but the lead's service did not start: $(cli_name) up" >&2
         return 3
     fi
     if profile_on fleet; then compose up -d --no-deps fleet-agent >/dev/null 2>&1 || true; fi
+    if [ -n "$dropfail" ]; then
+        echo "This Pi leads, but its own fleet agent still sends its data to the old lead: its replication there could not be removed ($dropfail)." >&2
+        echo "Run '$(cli_name) fleet lead promote' again here: on a Pi that leads it only finishes this step. Meanwhile its queue for the old lead grows ('$(cli_name) fleet status' here shows it STALLED after 10 minutes); this Pi's own measurements are complete." >&2
+        return 3
+    fi
     [ "$role" = active ] && { echo "Done."; return 0; }
     echo "This Pi is the fleet's lead (lead list epoch $epoch). Each probe takes the new list at its next report, renews its certificate from this lead, sends its new data here, and copies its history here at most 64 KiB/s ('$(cli_name) fleet nodes', 'seeding NN %')."
     echo "The old lead${old_name:+ ($old_name)}${old_urls:+, $old_urls} is retired: keep its Fleet service running until '$(cli_name) fleet lead list' here shows every probe on the new list (it tells late probes where to go). Its data and keys stay there."
@@ -1788,6 +1797,9 @@ print("\t".join(str(a[k]).replace("\t", " ") for k in ("node_id", "node_name", "
 ') || true
     fleet_valid_id "$id" || { echo "The lead did not say which node this is; nothing deleted." >&2; return 1; }
     echo "This deletes everything node $id ($name) sent to this lead: bucket $bucket."
+    if [ "$(fleet_json_get "$about" frozen)" = True ]; then
+        echo "This lead is retired: that bucket is the copy it kept when the lead role moved. The node's data on the current lead is not touched."
+    fi
     echo "The node's own measurements, on the node, are not touched. It cannot be undone."
     if [ "$yes" -ne 1 ]; then
         if [ ! -t 0 ]; then

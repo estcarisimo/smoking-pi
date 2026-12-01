@@ -5817,6 +5817,18 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     grep -qx 'FLEET_LEAD_URLS=https://192.0.2.20:8443' "$SMOKING_PI_ENV_FILE"
 }
 
+@test "fleet lead promote: a failed drop of the agent's old store is said, with the command to finish" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.20:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_VOLUME=1 STUB_FLEET_RC=1 STUB_FLEET_RESULT='{"dropped": false}'
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "active", "urls": ["https://192.0.2.20:8443"]}\n'
+    run "$CLI" fleet lead promote
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"still sends its data to the old lead"* ]]
+    [[ "$output" == *"fleet lead promote' again here"* ]]
+    [[ "$output" == *"STALLED after 10 minutes"* ]]
+    compose_calls | grep -q 'force-recreate fleet-lead'
+}
+
 @test "fleet lead promote: a failure puts the lead service back and says to run it again" {
     export STUB_FLEET_LEAD_ID=abc123
     export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "joined_as": "standby", "urls": ["https://192.0.2.20:8443"]}\n'

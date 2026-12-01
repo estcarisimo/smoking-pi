@@ -373,7 +373,8 @@ def test_delete_data_needs_a_revoked_node_and_its_id(lead_store, monkeypatch):
     admin.revoke(paths, NODE, cfg())
     about = admin.delete_data(paths, cfg(), "Kitchen Pi", None)
     assert about == {"node_id": NODE, "node_name": "Kitchen Pi",
-                     "bucket_name": f"node-{NODE}", "bucket_id": bucket_id, "deleted": False}
+                     "bucket_name": f"node-{NODE}", "bucket_id": bucket_id, "deleted": False,
+                     "frozen": False}
     assert bucket_id in fake.buckets
     with pytest.raises(admin.Refusal, match="not this node's id"):
         admin.delete_data(paths, cfg(), NODE, NODE2)

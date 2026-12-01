@@ -925,6 +925,12 @@ Before you start:
   list;
 - the standby's disk has room for its probes' history (about 1.7 GiB per
   probe per year of history, [Retention](#retention-what-the-lead-keeps)).
+  If its `FLEET_STORE_RETENTION_DAYS` is shorter than a probe's history,
+  InfluxDB drops the older copied points as they arrive: the new lead
+  holds only what its retention keeps (the probe keeps everything);
+- a fresh backup of the standby (`sudo smoking-pi backup` on it): if the
+  standby were lost in the middle of the move, that backup is the way back
+  (below).
 
 ### The move
 
@@ -979,7 +985,7 @@ queue does not move says so itself (`STALLED`), on any lead.
 | It stopped | What is true | What to do |
 | --- | --- | --- |
 | before the old lead answered (the old lead unreachable, a refusal) | nothing changed | fix what it says; run it again |
-| after the old lead handed over, before this Pi finished | the old lead is retired, this Pi is not yet the lead: **no lead serves**, probes queue their data | run `sudo smoking-pi fleet lead promote` again on this Pi: the old lead answers the same handover again, and this Pi finishes |
+| after the old lead handed over, before this Pi finished | the old lead is retired, this Pi is not yet the lead: **no lead serves**, probes queue their data | run `sudo smoking-pi fleet lead promote` again on this Pi: the old lead answers the same handover again, and this Pi finishes. **If this Pi (or its disk) is lost at that moment**: restore its backup taken while it was a standby (`sudo smoking-pi restore`, on this Pi or a replacement at the same address), then run `fleet lead promote` there; the old lead answers it the same. Without such a backup, **no command brings a lead back today**: the retired lead waits for this one and cannot take the role back by itself (taking over from a lead that is gone is planned) |
 | after this Pi became the lead, before its service started | this Pi's records say it leads; its service is stopped | run it again: it only starts the service and finishes its own steps |
 
 Running it again on a Pi that already leads says so and changes nothing.
@@ -1015,7 +1021,10 @@ The same command, on the old lead (retired):
 sudo smoking-pi fleet lead promote
 ```
 
-No root key is needed: a retired lead keeps its signing key. Its probes'
+No root key is needed: a retired lead keeps its signing key. That also
+means **a retired lead keeps the power to become the lead again**; to take
+it away (the old Pi given away, say), `sudo smoking-pi fleet lead remove
+NAME` on the active lead: removed from the roster, it can ask for nothing. Its probes'
 buckets are still there; each probe copies the gap since the move (from
 when the old lead retired, minus an hour; at most the last
 `FLEET_STORE_SEED_DAYS` days). The Pi that led meanwhile
@@ -1030,8 +1039,13 @@ running until every probe holds the new list. `smoking-pi disable
 fleet-lead` there stops it (it then tells nobody anything) and removes its
 Fleet folder from Grafana when empty; its state stays in its volume, and
 `smoking-pi enable fleet-lead` brings the retired lead back as it was.
-`fleet lead leave` refuses on a retired lead: its data is not deleted by
-any Fleet command.
+`fleet lead leave` refuses on a retired lead. On a retired lead, `fleet
+nodes`, `fleet lead list` and `fleet ca …` work; `fleet token`, `fleet
+revoke`, `fleet label` and the `fleet lead` commands that change the fleet
+refuse and name the active lead (its records went to the new lead at the
+move; a change here would reach nobody). Its probes' copies stay until you
+delete one: `fleet delete-data NAME` there deletes the copy it kept at the
+move, after you type the probe's name; nothing else of the fleet is touched.
 
 **Do not take a retired lead back to v2.59.0 or older** with its Fleet
 service on: those releases do not know a lead can retire (v2.59.0 has the

@@ -300,3 +300,146 @@ def test_an_enrollment_without_a_lead_list_never_falls_back_to_the_env(tmp_path)
     lead_.calls.clear()
     a.step()
     assert a.report()["state"] == "state_corrupt" and lead_.calls == []
+
+
+# -- the review of #499 ------------------------------------------------------------
+
+
+def _handover(service, spaths, lead_id, held=2, cert_pem=None):
+    req = protocol.LeadHandoverRequest(protocol=1, protocol_min=1, lead_id=lead_id,
+                                       held_epoch=held)
+    tls = promote.Tls(root=spaths.root_cert, chain=spaths.lead_client, key=spaths.lead_client)
+    if cert_pem is not None:
+        return call(service, "POST", protocol.LEAD_HANDOVER_PATH, protocol.encode(req),
+                    cert_pem=cert_pem)
+    status, data = Wsgi(**{LEAD_URL: service}).request(
+        "POST", LEAD_URL + protocol.LEAD_HANDOVER_PATH, protocol.encode_json(req).encode(),
+        tls)
+    return status, json.loads(data)
+
+
+def test_stores_close_even_when_the_lead_stops_between_retiring_and_closing(
+        fleet2, monkeypatch):
+    """S1: stopped after fleet.json said retired and before its stores were
+    closed: the repeated handover closes them, and so does the retired
+    lead's next start. A move back then copies the gap from the probe."""
+    from fakeinflux import FakeInflux
+    apaths, active, spaths, result, resp, clock = fleet2
+    old_influx = FakeInflux()  # the old lead's own InfluxDB, kept through the moves
+    store = attach_store(active, old_influx)
+    store.ensure_bucket(NODE)
+    store.issue(NODE, "enroll")
+    real_close = registry.Registry.close_all_stores
+    calls = []
+
+    def stopped(self):
+        calls.append(1)
+        raise RuntimeError("power cut")
+    monkeypatch.setattr(registry.Registry, "close_all_stores", stopped)
+    status, _out = _handover(active, spaths, result["lead_id"])
+    assert status == 500 and not active.lead.serving  # retired, stores still open
+    assert registry.Registry(apaths.registry).node_store(NODE)["closed_at"] is None
+    monkeypatch.setattr(registry.Registry, "close_all_stores", real_close)
+    # The standby asks again: the repeated answer closes them.
+    status, out = _handover(active, spaths, result["lead_id"])
+    assert status == 200 and out["handover"]["epoch"] == 3
+    row = registry.Registry(apaths.registry).node_store(NODE)
+    assert row["closed_at"] is not None and row["auth_id"] is None
+    # And a retired lead's start closes what is still open, idempotently.
+    reg = registry.Registry(apaths.registry)
+    with reg._db(write=True, retired_ok=True) as conn:
+        conn.execute("UPDATE node_stores SET closed_at = NULL")
+    service, *_ = lead.build(cfg(), apaths)
+    assert registry.Registry(apaths.registry).node_store(NODE)["closed_at"] is not None
+    closed_at = registry.Registry(apaths.registry).node_store(NODE)["closed_at"]
+    # The move back: the reopened bucket copies the gap since then.
+    promote.promote(standby_cfg(), spaths, Wsgi(**{LEAD_URL: service}), lambda s: None)
+    new = _serving(spaths, clock)
+    back = promote.promote(standby_cfg((LEAD_URL,)), apaths, Wsgi(**{STANDBY_URL: new}),
+                           lambda s: None)
+    assert back["promoted"]
+    old = _serving(apaths, clock, urls=(LEAD_URL,))
+    st = attach_store(old, old_influx)
+    row = st.ensure_bucket(NODE)
+    assert row["closed_at"] is None and row["seed_wanted"] == 1
+    assert row["seed_since"] == closed_at - 3600
+
+
+def test_a_write_in_flight_after_the_final_copy_is_refused_never_lost(fleet2):
+    """S3: the final copy is read in the same transaction that marks the
+    registry retired. An enrollment or renewal that committed before is in
+    the copy; one past the dispatch that would commit after it is refused
+    (421), never committed to a registry nobody reads again."""
+    from leadkit import enroll_body, new_join
+    apaths, active, spaths, result, resp, clock = fleet2
+    js = new_join(apaths)  # made while the lead serves
+    _key, body = enroll_body(js, node_id="7a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d")
+    status, out = _handover(active, spaths, result["lead_id"])
+    assert status == 200
+    copied = {n["node_id"] for n in out["registry"]["nodes"]}
+    # A handler that got past the dispatch before the role moved: here, the
+    # role is forced back for the dispatch only.
+    active.lead.role = "active"
+    status, refused = call(active, "POST", "/fleet/enroll", body)
+    active.lead.role = "retired"
+    assert status == 421 and refused["code"] == "not_current_lead"
+    assert "7a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d" not in copied
+    reg = registry.Registry(apaths.registry)
+    assert reg.node("7a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d") is None
+    with pytest.raises(registry.RegistryRetired):
+        reg.set_state(NODE, "revoked", "operator")
+    with pytest.raises(admin.Refusal):  # and the admin says why, naming no change
+        admin.revoke(apaths, NODE, cfg())
+
+
+def test_a_probe_certificate_or_another_leads_id_cannot_ask_for_the_role(fleet2):
+    apaths, active, spaths, result, resp, clock = fleet2
+    status, out = _handover(active, spaths, result["lead_id"], cert_pem=resp.cert_chain[0])
+    assert status == 401 and out["code"] == "unauthenticated"
+    status, out = _handover(active, spaths, "9e8d7c6b-5a49-4382-a716-151413121110")
+    assert status == 401
+    assert active.lead.serving  # nothing moved
+
+
+def test_admin_writes_only_on_the_active_lead(fleet2, monkeypatch):
+    """S2: token, revoke, label (and the lead commands) refuse anywhere but
+    the active lead; nodes and lead list read anywhere; delete-data on a
+    retired lead deletes its frozen copy, with its confirmation."""
+    from fakeinflux import FakeInflux
+    apaths, active, spaths, result, resp, clock = fleet2
+    store = attach_store(active, FakeInflux())
+    store.ensure_bucket(NODE)
+    # On the standby: no registry change at all.
+    for fn in (lambda: admin.token(spaths, standby_cfg(), 900, None, None),
+               lambda: admin.revoke(spaths, NODE, standby_cfg()),
+               lambda: admin.label(spaths, NODE, "X", None, False, standby_cfg()),
+               lambda: admin.delete_data(spaths, standby_cfg(), NODE, None)):
+        with pytest.raises(admin.Refusal) as err:
+            fn()
+        assert "not the fleet's active lead" in str(err.value)
+    _promote(spaths, (LEAD_URL, active))
+    # On the retired lead: the same, naming where the lead is.
+    with pytest.raises(admin.Refusal) as err:
+        admin.revoke(apaths, NODE, cfg())
+    assert STANDBY_URL in str(err.value)
+    assert admin.nodes(apaths, cfg())  # reads
+    assert admin.lead_list(apaths)["leads"]
+    monkeypatch.setattr(admin, "make_store", lambda *_a, **_k: store)
+    about = admin.delete_data(apaths, cfg(), NODE, None)
+    assert about["frozen"] is True and about["deleted"] is False
+    assert admin.delete_data(apaths, cfg(), NODE, NODE)["deleted"] is True
+
+
+def test_a_seed_hint_left_by_a_stop_is_harmless_and_cleaned(fleet2, monkeypatch):
+    from fakeinflux import FakeInflux
+    apaths, active, spaths, result, resp, clock = fleet2
+    _promote(spaths, (LEAD_URL, active))
+    new = _serving(spaths, clock)
+    store = attach_store(new, FakeInflux())
+    real = registry.Registry.drop_seed_hint
+    monkeypatch.setattr(registry.Registry, "drop_seed_hint", lambda *a: None)
+    first = store.ensure_bucket(NODE)  # stopped before dropping the hint
+    monkeypatch.setattr(registry.Registry, "drop_seed_hint", real)
+    again = store.ensure_bucket(NODE)  # the row exists: the hint changes nothing
+    assert again["seed_since"] == first["seed_since"]
+    assert registry.Registry(spaths.registry).seed_hint(NODE) is None

@@ -37,7 +37,7 @@ from .influx import InfluxError
 from .layout import LeadPaths, lead_paths
 from .lead import make_store, open_state, read_fleet
 from .registry import (LEAD_PICKUP_SECONDS, LEAD_TOKEN_TTL_DEFAULT, TOKEN_TTL_DEFAULT,
-                       TOKEN_TTL_MAX, Registry)
+                       TOKEN_TTL_MAX, Registry, RegistryRetired)
 from .statefile import ABSENT, CORRUPT
 
 
@@ -178,6 +178,7 @@ def token(paths: LeadPaths, cfg: settings.Settings, ttl: int, name: str | None,
         if value is not None and not protocol.valid_name(value):
             raise Refusal(f"{label}: 1 to 64 letters, digits, spaces and . _ - ' ( )")
     fleet, ca, registry = _loaded(paths)
+    _serving_roster(fleet)  # a node joins the active lead only
     if not cfg.lead_urls:
         raise Refusal("FLEET_LEAD_URLS is empty: a join string must say where the lead is.")
     secret, record = registry.add_token(ttl, name, site)
@@ -404,7 +405,8 @@ def _one(registry, ref: str) -> dict:
 
 
 def revoke(paths: LeadPaths, ref: str, cfg: settings.Settings | None = None) -> str:
-    _fleet, ca, registry = _loaded(paths)
+    fleet, ca, registry = _loaded(paths)
+    _serving_roster(fleet)  # only the active lead revokes: the others' records go nowhere
     node = _one(registry, ref)
     store = make_store(cfg or settings.load(), ca, registry)
     if node["state"] == "revoked":
@@ -438,7 +440,8 @@ def label(paths: LeadPaths, ref: str, name: str | None, site: str | None,
             raise Refusal(f"{flag}: 1 to 64 letters, digits, spaces and . _ - ' ( )")
     if name is None and site is None and not reset:
         raise Refusal("Say what to set: --name NAME, --site SITE, or --reset.")
-    _fleet, _ca, registry = _loaded(paths)
+    fleet, _ca, registry = _loaded(paths)
+    _serving_roster(fleet)
     cfg = cfg or settings.load()
     if not registry.find(ref) and _is_own_installation(ref, cfg):
         # The lead's own row, when its agent never joined, is in no registry:
@@ -520,10 +523,18 @@ def catch_up(paths: LeadPaths, cfg: settings.Settings, confirm: str | None = Non
 def delete_data(paths: LeadPaths, cfg: settings.Settings, ref: str,
                 confirm: str | None) -> dict:
     """Without ``confirm``: what would be deleted (nothing is). With
-    ``confirm`` equal to the node's id: its bucket is deleted."""
-    _fleet, ca, registry = _loaded(paths)
+    ``confirm`` equal to the node's id: its bucket is deleted.
+
+    On the active lead: only a node that is not active. On a retired lead
+    (the role moved): its buckets are the copy frozen at the move, kept
+    until a person deletes them; any node whose store here is closed, with
+    the same confirmation. Refused on a standby (it holds no node data)."""
+    fleet, ca, registry = _loaded(paths)
+    frozen = lead_self(paths).get("role") == "retired"
+    if not frozen:
+        _serving_roster(fleet)
     node = _one(registry, ref)
-    if node["state"] == "active":
+    if not frozen and node["state"] == "active":
         raise Refusal(f"Node {node['node_id']} ({node['node_name']}) is active: its data "
                       "keeps arriving. Revoke it first (smoking-pi fleet revoke), or keep "
                       "its data.")
@@ -533,7 +544,7 @@ def delete_data(paths: LeadPaths, cfg: settings.Settings, ref: str,
                       "lead's store.")
     about = {"node_id": node["node_id"], "node_name": node["node_name"],
              "bucket_name": row["bucket_name"], "bucket_id": row["bucket_id"],
-             "deleted": False}
+             "deleted": False, "frozen": frozen}
     if confirm is None:
         return about
     if confirm != node["node_id"]:
@@ -543,7 +554,7 @@ def delete_data(paths: LeadPaths, cfg: settings.Settings, ref: str,
         raise Refusal("This lead's InfluxDB does not answer (" + store.detail
                       + "); nothing was deleted.")
     try:
-        outcome = store.delete_data(node["node_id"])
+        outcome = store.delete_data(node["node_id"], frozen)
     except InfluxError:
         raise Refusal("InfluxDB refused to delete the bucket; nothing was forgotten, try "
                       "again.") from None
@@ -619,14 +630,24 @@ def restore_root_key(paths: LeadPaths, offered: bytes) -> str:
 def _serving_roster(fleet: dict) -> list[dict]:
     """The roster of a lead that publishes; Refusal on any other."""
     try:
-        leads = roster.roster_of(fleet) or []
+        leads = roster.roster_of(fleet)
     except roster.RosterError:
         raise Refusal("This lead's fleet.json has an unusable lead roster; nothing is "
                       "changed (docs/fleet.md).") from None
+    if leads is None and not fleet.get("superseded"):
+        return []  # before the roster (an older release made it): an active lead
+    leads = leads or []
     me = next((e for e in leads if e["lead_id"] == fleet.get("lead_id")), None)
     if me is None or me["role"] != "active" or fleet.get("superseded"):
-        raise Refusal("This is not the fleet's active lead: run this on the active lead "
-                      "(smoking-pi fleet lead list says which it is).")
+        try:
+            held = roster._held_list(fleet)
+        except roster.RosterError:
+            held = None
+        where = (f" (the lead this one knows of is at {held.current})"
+                 if held is not None and me is not None and me["role"] != "active" else "")
+        raise Refusal("This is not the fleet's active lead: run this on the active lead"
+                      f"{where}; 'smoking-pi fleet lead list' says which it is. Nothing was "
+                      "changed.")
     return leads
 
 
@@ -938,6 +959,10 @@ def main(argv: list[str] | None = None) -> int:
             print(restore_root_key(paths, _read_key_from_stdin()))
     except Refusal as refusal:
         _err(str(refusal))
+        return 1
+    except RegistryRetired:
+        _err("This lead handed its role over to another: its records take no change any "
+             "more. Run this on the active lead ('smoking-pi fleet lead list' says which).")
         return 1
     return 0
 

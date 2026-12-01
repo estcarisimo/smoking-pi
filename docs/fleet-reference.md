@@ -504,7 +504,14 @@ the active lead:
   retired lead still deletes them, and its buckets and data stay.
 - **The answer** is the final registry copy (the snapshot's JSON, [A
   standby lead](#a-standby-lead)) with the new list and `handover: {epoch,
-  from_lead_id, retired_at}`.
+  from_lead_id, retired_at}`. It is read **in the same SQLite write
+  transaction that marks the registry retired** (`Registry.retire_and_snapshot`):
+  an enrollment, renewal, revocation or leave that committed before is in
+  the copy; one already past the dispatch that would commit after is
+  refused by the registry (`RegistryRetired`, answered `not_current_lead`),
+  never committed where nobody reads it. Closing the stores is idempotent
+  and runs on every handover answer and at a retired lead's start, so a
+  lead stopped between retiring and closing still closes.
 - **Asked again by the same lead** after it handed over (an answer lost on
   the way), it answers the same way, with no new epoch. That is what makes
   `fleet lead promote` safe to run again. Anything else on a retired lead
@@ -564,6 +571,19 @@ the active lead:
 - The retired lead's directory stops writing; its Fleet views stay as they
   were. Its `fleet nodes` opens with "This lead was retired at …", and its
   stores read `closed (kept)`.
+
+**Admin commands on a lead that does not serve.** `fleet token`, `fleet
+revoke`, `fleet label`, `fleet lead token|approve|remove` and `fleet lead
+catch-up` act only on the active lead, read positively from its own roster
+(a `fleet.json` from before the roster counts as active); elsewhere they
+refuse, naming the lead the list points at. `fleet nodes`, `fleet lead
+list`, `fleet ca …` (and the module's `lead-self`) work anywhere. `fleet delete-data`
+on a retired lead deletes the copy it kept at the move (its store there is
+closed; the typed confirmation stays); on a standby it refuses.
+
+**A retired lead can become the lead again** (`fleet lead promote` there):
+its client certificate is accepted by the handover route as long as its
+roster entry exists. `fleet lead remove` on the active lead takes that away.
 
 **Moving back** is the same handover in the other direction: the retired
 lead (its intermediate kept, now in the roster) asks the active one, and
@@ -1768,7 +1788,10 @@ The guide's [Planned, not built](fleet.md#planned-not-built) is the short list. 
 - **Taking the role over from a lead that is lost** (no handover is
   possible): promoting a standby from its last registry copy, with the
   certificates renewed since that copy, and a retired lead that comes back
-  online after it. The planned move is built ([Moving the lead
+  online after it. That includes the case a planned move can leave: the
+  old lead retired and the new one lost before it finished, with no backup
+  of it; a guarded `fleet lead promote --old-lead-gone` on the retired lead
+  is planned for exactly that. The planned move is built ([Moving the lead
   role](#moving-the-lead-role)).
 - **Renewing the intermediate**: it lasts five years, and there is no
   command to renew it, nor to replace one that expired; with the root key

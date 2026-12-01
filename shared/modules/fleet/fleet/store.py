@@ -497,7 +497,7 @@ class Store:
                      else "forever")
         return changed
 
-    def delete_data(self, node_id: str) -> str:
+    def delete_data(self, node_id: str, frozen: bool = False) -> str:
         """Delete the node's bucket and everything in it, and forget it:
         ``deleted``, ``active`` (it is active again: nothing deleted) or
         ``none``. Only ever a ``node-<node_id>`` bucket: a row naming
@@ -510,7 +510,7 @@ class Store:
             self.influx.delete_bucket(row["bucket_id"])
 
         try:
-            outcome = self.registry.forget_store_if_inactive(node_id, drop)
+            outcome = self.registry.forget_store_if_inactive(node_id, drop, frozen)
         except InfluxError as err:
             self._failed(err)
             raise

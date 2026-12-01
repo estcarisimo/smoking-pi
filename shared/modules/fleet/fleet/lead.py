@@ -291,6 +291,13 @@ def build(cfg: settings.Settings, paths: LeadPaths):
     hosts = pki.url_hosts(mine or cfg.lead_urls)
     if pki.ensure_server_cert(paths, ca, fleet.lead_id, hosts):
         log.info("issued this lead's server certificate for %s", ", ".join(hosts))
+    if lead_state.role == "retired":
+        # Idempotent: a lead stopped between its retirement and closing its
+        # stores (or marking its registry) finishes both here.
+        closed = registry.close_all_stores()
+        registry.retire_and_snapshot()
+        if closed:
+            log.warning("retired: %d probe store(s) closed at start", closed)
     if not lead_state.serving:
         log.warning("this lead does not serve probes (%s): it answers where the lead is, "
                     "and nothing else", "superseded" if lead_state.superseded

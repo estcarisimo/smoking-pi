@@ -232,6 +232,12 @@ class LeadService:
         except Refused as r:
             version = r.extra.pop("_version", version)
             status, body = self._refuse(route, r, version)
+        except registry_mod.RegistryRetired:
+            # A request already past the dispatch when this lead handed its
+            # role over: refused like every other now.
+            status, body = self._refuse(route, Refused(
+                "not_current_lead", "this lead handed its role over during the request",
+                lead_endpoints=self.endpoints), version)
         except Exception:
             error_id = protocol.new_error_id()
             # The traceback goes to the lead's log only; the answer is the
@@ -516,13 +522,13 @@ class LeadService:
                           "intermediate, or expired")
         return str(lead_id), entry
 
-    def _snapshot_body(self, extra: dict | None = None) -> dict:
+    def _snapshot_body(self, extra: dict | None = None, reg: dict | None = None) -> dict:
         body = {
             "snapshot": SNAPSHOT_VERSION, "fleet_id": self.fleet.fleet_id,
             "fleet_name": self.fleet.name, "taken_at": self._server_time(),
             "lead_list": protocol.encode(self.endpoints),
             "leads": [dict(e) for e in self.lead.roster],
-            "registry": self.registry.snapshot(),
+            "registry": reg if reg is not None else self.registry.snapshot(),
         }
         body.update(extra or {})
         size = len(json.dumps(body, separators=(",", ":")))
@@ -556,7 +562,6 @@ class LeadService:
         if lead_id != req.lead_id:
             raise Refused("unauthenticated", "handover: the certificate names another lead",
                           _version=version)
-        was_serving = self.lead.serving
         endpoints = roster.handover(self.paths, self.lead, self.registry, lead_id,
                                     pki.cert_pem(self.ca.intermediate), self._server_time())
         if endpoints is None:
@@ -566,13 +571,18 @@ class LeadService:
             raise Refused("lead_exists", f"handover to lead {lead_id}: not a standby or "
                           "retired lead of this roster, or fleet.json could not be written",
                           _version=version)
-        if was_serving:
-            closed = self.registry.close_all_stores()
+        # On every answer, the first or a repeated one: closing is idempotent,
+        # so a lead stopped between its retirement and this still closes.
+        closed = self.registry.close_all_stores()
+        if closed:
             log.warning("retired: %d probe store(s) closed here (their data stays; the write "
                         "tokens are deleted)", closed)
+        # The final copy, in the same transaction that marks the registry
+        # retired: what an enrollment, renewal or revocation in flight
+        # committed is in it; anything later is refused (RegistryRetired).
         return 200, self._snapshot_body({"handover": {
             "epoch": endpoints.epoch, "from_lead_id": self.lead.lead_id,
-            "retired_at": self._server_time()}})
+            "retired_at": self._server_time()}}, self.registry.retire_and_snapshot())
 
     def _invalid_token(self, source: str, version: int, detail: str):
         """Refuse an invalid token: token_invalid, or rate_limited once this
