@@ -203,15 +203,31 @@ def _report(text) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _replicates(node: dict) -> bool:
+    """Whether the node's last heartbeat here said it can replicate (True
+    when this lead has none from it yet: it is given the benefit)."""
+    last = _report(node.get("last_heartbeat"))
+    caps = ((last or {}).get("inventory") or {}).get("capabilities")
+    return not isinstance(caps, list) or "replication" in caps
+
+
 def data_state(node: dict, row: dict | None, store_id: str | None,
-               serving: bool = False) -> str:
+               serving: bool = False, store_ready: bool = True) -> str:
     """Where the node's data stands on this lead, one word (docs/fleet-reference.md,
     "Data: what the lead stores"). ``serving``: this lead is the fleet's
-    active one with a store, where an active node without an open store is
-    a fault (``no_store``), never "closed (kept)" or "-"."""
-    if serving and node["state"] == "active" and (row is None
-                                                  or row.get("closed_at") is not None):
-        return "no_store"
+    active one with a store. There, an active node without an open store
+    (none, closed, or no token) is said for what it is: ``no_replication``
+    (it sends no data by design:
+    an older agent, a ClickHouse probe), ``store_unavailable`` (this lead's
+    InfluxDB is not available now: no store can be given), or ``no_store``
+    (one could be given and is not yet: its next heartbeat does it; a fault
+    if it lasts)."""
+    if serving and node["state"] == "active":
+        no_token = row is None or row.get("closed_at") is not None or not row.get("auth_id")
+        if no_token and not _replicates(node):
+            return "no_replication"
+        if no_token:
+            return "no_store" if store_ready else "store_unavailable"
     if row is None:
         return "none"
     if row.get("closed_at") is not None or node["state"] in ("revoked", "left"):
@@ -225,14 +241,15 @@ def data_state(node: dict, row: dict | None, store_id: str | None,
 
 def node_view(node: dict, now: float, row: dict | None = None,
               store_id: str | None = None, silent: dict | None = None,
-              checked: bool = True, serving: bool = False) -> dict:
+              checked: bool = True, serving: bool = False,
+              store_ready: bool = True) -> dict:
     last = _report(node.get("last_heartbeat"))
     state = node["state"]
     stale = (state == "active" and node.get("last_seen") is not None
              and now - node["last_seen"] > 5 * protocol.HEARTBEAT_DEFAULT)
     replication = _report(node.get("replication"))
     seed = _report(node.get("seed_report"))
-    data = data_state(node, row, store_id, serving)
+    data = data_state(node, row, store_id, serving, store_ready)
     stalled_since = (replication or {}).get("stalled_since")
     nothing = (silent or {}).get(node["node_id"])
     if data in ("replicating", "token_sent"):
@@ -318,6 +335,16 @@ def _silent_from_status(paths: LeadPaths) -> dict | None:
             if isinstance(e, dict)}
 
 
+def _store_state_from_status(paths: LeadPaths) -> str | None:
+    """The serving lead's store state (``ready``, ``unreachable``...) from
+    its status file, None when the lead is not running."""
+    read = statefile.read_object(paths.status)
+    if not isinstance(read, dict) or time.time() - float(read.get("at") or 0) > 300:
+        return None
+    state = ((read.get("lead") or {}).get("store") or {}).get("state")
+    return state if isinstance(state, str) else None
+
+
 def _retired_note(paths: LeadPaths) -> str | None:
     """On a lead that handed the role over: say so before its (frozen) list."""
     me = lead_self(paths)
@@ -342,18 +369,21 @@ def nodes(paths: LeadPaths, cfg: settings.Settings,
     me = lead_self(paths)
     return node_views(registry, cfg, store, silent if silent is not None else {},
                       checked=silent is not None,
-                      serving=me.get("role") == "active" and not me.get("superseded"))
+                      serving=me.get("role") == "active" and not me.get("superseded"),
+                      store_ready=_store_state_from_status(paths) == "ready")
 
 
 def node_views(registry: Registry, cfg: settings.Settings,
                store: store_mod.Store, silent: dict | None = None,
-               checked: bool = True, serving: bool = False) -> list[dict]:
+               checked: bool = True, serving: bool = False,
+               store_ready: bool | None = None) -> list[dict]:
     """Every node as `fleet nodes --json` shows it, this lead first when it
     measures (also what the lead's node directory writes: fleet/directory.py).
     ``silent``: the nodes that report in and send nothing (the directory's
     facts; in the serving lead, read from its store). ``serving``: this is
     the fleet's active lead (an active node with no open store here is then
-    ``no_store``)."""
+    said for what it is: data_state). ``store_ready``: whether its store can
+    give one now (by default, this process's store state)."""
     now = time.time()
     rows = registry.node_stores()
     store_id = registry.store_id()
@@ -362,8 +392,10 @@ def node_views(registry: Registry, cfg: settings.Settings,
         silent = {str(e.get("node_id")): e for e in facts.get("no_new_data") or []
                   if isinstance(e, dict)}
     serving = serving and store.configured
+    if store_ready is None:
+        store_ready = store.state == "ready"
     views = [node_view(n, now, rows.get(n["node_id"]), store_id, silent, checked,
-                       serving and n["node_id"] != store.lead_node_id)
+                       serving and n["node_id"] != store.lead_node_id, store_ready)
              for n in registry.nodes()]
     since = getattr(store, "active_since", None)
     if since:

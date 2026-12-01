@@ -96,7 +96,9 @@ def _start(world, url):
     service, *_ = lead.build(standby_cfg((url,)), paths)
     service.clock = service.registry.clock = world["clock"]
     since = getattr(service.store, "active_since", None)  # set by build from promoted_at
-    attach_store(service, world["fakes"][url], clock=world["clock"]).active_since = since
+    store = attach_store(service, world["fakes"][url], clock=world["clock"])
+    store.active_since = since
+    store.check(force=True)  # as the started lead does: its InfluxDB answers
     world["leads"][url] = service
     return service
 
@@ -195,3 +197,172 @@ def test_an_active_probe_without_a_store_on_the_active_lead_is_a_fault(world):
     # The same lead's view when it does not serve: the frozen word.
     frozen = admin.node_views(service.registry, standby_cfg((LEAD_URL,)), service.store)
     assert next(v for v in frozen if not v["is_lead"])["data"]["state"] == "closed"
+
+
+# -- the third pass on #499 --------------------------------------------------------
+
+
+def test_a_probe_that_missed_two_moves_reports_the_old_id_and_is_still_served(world):
+    """T1: P sends nothing while the role goes A -> B -> A, so it never
+    learns of B and comes back reporting A's store id of the first term.
+    A took the role again with a new store id (the import drops the old
+    one), so the ids differ; and the repoint does not depend on that: a node
+    holding no token that writes here gets one whatever id it reports."""
+    clock, probe = world["clock"], world["probe"]
+    probe.settle(world["leads"])
+    first_term_id = probe.store_id
+    assert first_term_id == world["leads"][LEAD_URL].registry.store_id()
+    clock.advance(120)
+    _move(world, STANDBY_URL)
+    _start(world, STANDBY_URL)  # P does not report to B at all
+    clock.advance(120)
+    _move(world, LEAD_URL)
+    a = _start(world, LEAD_URL)
+    assert a.registry.store_id() != first_term_id
+    closed_at = a.registry.node_store(next(iter(a.registry.node_stores())))["closed_at"]
+    assert probe.current == LEAD_URL and probe.store_id == first_term_id
+    _assert_served(world, LEAD_URL, closed_at - store_mod.SEED_OVERLAP_SECONDS)
+
+
+def test_a_closed_row_is_repointed_even_when_the_node_reports_this_store(world):
+    """T1, the condition on its own: the same store id reported, the row
+    closed: a repoint, at once."""
+    probe, l1 = world["probe"], world["leads"][LEAD_URL]
+    probe.settle(world["leads"])
+    l1.registry.close_all_stores()  # closed as a retirement closes it: token queued
+    assert probe.beat(world["leads"]) == ["repoint_store"]
+    assert probe.write(world["leads"]) == 204
+
+
+def test_two_heartbeats_at_once_issue_one_token(world, monkeypatch):
+    """T3: the repoint is decided on a row read under the store's lock."""
+    import threading
+    probe, l1, fake = world["probe"], world["leads"][LEAD_URL], world["fakes"][LEAD_URL]
+    probe.settle(world["leads"])
+    l1.registry.close_all_stores()  # closed as a retirement closes it: token queued
+    inside, go = threading.Event(), threading.Event()
+    real = l1.store.influx.create_write_token
+    made = []
+
+    def slow(*a, **k):
+        made.append(1)
+        inside.set()
+        go.wait(5)
+        return real(*a, **k)
+    monkeypatch.setattr(l1.store.influx, "create_write_token", slow)
+
+    class Watched:
+        """The store's lock, saying when a second heartbeat waits on it."""
+
+        def __init__(self):
+            self.lock, self.entries, self.second = threading.Lock(), 0, threading.Event()
+
+        def __enter__(self):
+            self.entries += 1
+            if self.entries == 2:
+                self.second.set()
+            self.lock.acquire()
+
+        def __exit__(self, *exc):
+            self.lock.release()
+    watched = Watched()
+    monkeypatch.setattr(l1.store, "_lock", watched)
+    req = protocol.decode(protocol.HeartbeatRequest, dict(
+        heartbeat_body(capabilities=["influxdb", "replication", "seed"]),
+        store_id=probe.store_id))
+    ids = iter(f"d-{i:012x}" for i in range(10))
+    out = []
+    t1 = threading.Thread(target=lambda: out.append(
+        l1.store.on_heartbeat(req.node_id, req, lambda: next(ids))))
+    t1.start()
+    assert inside.wait(5)
+    t2 = threading.Thread(target=lambda: out.append(
+        l1.store.on_heartbeat(req.node_id, req, lambda: next(ids))))
+    t2.start()
+    assert watched.second.wait(5)  # the second heartbeat is at the lock
+    go.set()
+    t1.join(5)
+    t2.join(5)
+    kinds = sorted(type(d).__name__ for o in out for d in o)
+    assert len(made) == 1 and kinds.count("RepointStore") == 1
+    assert len(fake.tokens()) == 1
+
+
+@pytest.mark.parametrize("delete_works", [True, False])
+def test_a_token_made_as_the_lead_retires_is_never_left_live(world, monkeypatch,
+                                                             delete_works):
+    """T4: the token is made, then the registry refuses its record (the
+    lead retired meanwhile): it is deleted at once, or queued for deletion
+    when InfluxDB does not answer."""
+    l1, fake = world["leads"][LEAD_URL], world["fakes"][LEAD_URL]
+    node = next(iter(l1.registry.node_stores()))
+    before = set(fake.tokens())
+
+    def retired(*a, **k):
+        raise registry.RegistryRetired()
+    monkeypatch.setattr(l1.registry, "set_token", retired)
+    if not delete_works:
+        monkeypatch.setattr(l1.store, "_delete_token", lambda auth_id: False)
+    with pytest.raises(registry.RegistryRetired):
+        l1.store.issue(node, "repoint", "d-000000000001")
+    made = set(fake.auths) - {a for a, v in fake.auths.items() if v["token"] in before}
+    if delete_works:
+        assert fake.tokens() == before
+    else:
+        assert made and made <= set(l1.registry.token_deletions())
+
+
+def _view(service, node_id, **kw):
+    views = admin.node_views(service.registry, standby_cfg((LEAD_URL,)), service.store,
+                             serving=True, **kw)
+    return next(v for v in views if v["node_id"] == node_id)
+
+
+def test_no_store_is_a_fault_only_where_a_store_could_be_given(world):
+    """T2, on a lead that never moved: an active probe with no open store
+    reads why. Its InfluxDB away: `store_unavailable`, not a fault. A probe
+    that cannot replicate (an older agent, ClickHouse): `no_replication`,
+    not a fault. A store that could be given and is not: `no_store`, a
+    fault only once 30 minutes pass."""
+    from leadkit import INSTANCE2, NODE2
+
+    from fleet import directory
+    l1, fake = world["leads"][LEAD_URL], world["fakes"][LEAD_URL]
+    fake.down = True
+    l1.store._failed(store_mod.InfluxUnreachable())
+    _key, resp2 = enroll(l1, world["paths"][LEAD_URL], node_id=NODE2, instance=INSTANCE2)
+    assert resp2.store is None and l1.registry.node_store(NODE2) is None
+    status, _ = call(l1, "POST", "/fleet/heartbeat",
+                     dict(heartbeat_body(NODE2, INSTANCE2,
+                                         capabilities=["influxdb", "replication"]),
+                          store_id=None), cert_pem=resp2.cert_chain[0])
+    assert status == 200
+    view = _view(l1, NODE2)
+    assert view["data"]["state"] == "store_unavailable"
+    late = protocol.parse_time(view["enrolled_at"]).timestamp() + 3 * 3600
+    assert not directory.sends_nothing(view, None, late)
+    # The InfluxDB back but the probe cannot replicate: no data by design.
+    fake.down = False
+    l1.store.check(force=True)
+    status, _ = call(l1, "POST", "/fleet/heartbeat",
+                     dict(heartbeat_body(NODE2, INSTANCE2), store_id=None),
+                     cert_pem=resp2.cert_chain[0])
+    assert status == 200
+    view = _view(l1, NODE2)
+    assert view["data"]["state"] == "no_replication"
+    assert not directory.sends_nothing(view, None, late)
+    # Capable, the store ready, not given yet: a fault only after 30 minutes.
+    with l1.registry._db(write=True) as conn:
+        conn.execute("UPDATE nodes SET last_heartbeat = NULL WHERE node_id = ?", (NODE2,))
+    view = _view(l1, NODE2)
+    assert view["data"]["state"] == "no_store"
+    joined = protocol.parse_time(view["enrolled_at"]).timestamp()
+    assert not directory.sends_nothing(view, None, joined + 60)
+    assert directory.sends_nothing(view, None, joined + directory.DATA_SILENT_SECONDS + 1)
+    # And its next heartbeat, capable, gives it one.
+    status, out = call(l1, "POST", "/fleet/heartbeat",
+                       dict(heartbeat_body(NODE2, INSTANCE2,
+                                           capabilities=["influxdb", "replication"]),
+                            store_id=None), cert_pem=resp2.cert_chain[0])
+    assert "repoint_store" in [d["type"] for d in out["directives"]]
+    assert _view(l1, NODE2)["data"]["state"] == "token_sent"

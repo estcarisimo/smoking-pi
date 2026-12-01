@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from . import protocol
+from .registry import RegistryRetired
 from .influx import (Influx, InfluxError, InfluxUnreachable, connector, http_sender,
                      split_url)
 from .protocol import Secret
@@ -317,24 +318,77 @@ class Store:
         None when the node was revoked meanwhile (the token just made is
         deleted again). Raises InfluxError when InfluxDB fails."""
         with self._lock:
-            row = self.ensure_bucket(node_id)
-            try:
-                auth_id, token = self.influx.create_write_token(
-                    row["org_id"], row["bucket_id"],
-                    TOKEN_DESCRIPTION.format(store_id=self.store_id(), node_id=node_id))
-            except InfluxError as err:
-                self._failed(err)
-                raise
-            if not self.registry.set_token(node_id, auth_id, via, directive):
-                self._delete_token(auth_id)
-                return None
-            log.info("issued a write token for node %s (bucket %s, via %s)", node_id,
-                     row["bucket_name"], via)
+            issued = self._issue_locked(node_id, via, directive)
+        if issued is None:
+            return None
+        row, token = issued
         self.flush_deletions()
         return protocol.StoreDescriptor(
             store_id=self.store_id(), url=self.url, org_id=row["org_id"],
             bucket_id=row["bucket_id"], bucket_name=row["bucket_name"], write_token=token,
             ca_pem=self.root_pem, max_queue_bytes=self.cfg.queue_bytes)
+
+    def _issue_locked(self, node_id: str, via: str,
+                      directive: str | None) -> tuple[dict, str] | None:
+        """issue()'s work, with ``self._lock`` held by the caller."""
+        row = self.ensure_bucket(node_id)
+        try:
+            auth_id, token = self.influx.create_write_token(
+                row["org_id"], row["bucket_id"],
+                TOKEN_DESCRIPTION.format(store_id=self.store_id(), node_id=node_id))
+        except InfluxError as err:
+            self._failed(err)
+            raise
+        try:
+            recorded = self.registry.set_token(node_id, auth_id, via, directive)
+        except RegistryRetired:
+            # This lead handed the role over between the bucket and the
+            # record: the token just made is nobody's; never leave it live.
+            if not self._delete_token(auth_id):
+                self.registry.queue_token_deletion(auth_id, node_id)
+            raise
+        if not recorded:
+            self._delete_token(auth_id)
+            return None
+        log.info("issued a write token for node %s (bucket %s, via %s)", node_id,
+                 row["bucket_name"], via)
+        return row, token
+
+    def _repoint(self, node_id: str, reported: str | None, capable: bool,
+                 new_id: Callable[[], str]) -> list:
+        """A ``repoint_store`` when the node needs one and it is due: the
+        decision and the token under one lock, on a row read inside it, so
+        two heartbeats of one node at once issue one token."""
+        if not capable:
+            return []
+        now = int(self.clock())
+        with self._lock:
+            row = self.registry.node_store(node_id)
+            if row is not None and not self._needs_repoint(row, reported, now):
+                return []
+            directive = new_id()
+            issued = self._issue_locked(node_id, "repoint", directive)
+        if issued is None:
+            return []
+        row, token = issued
+        self.flush_deletions()
+        return [protocol.RepointStore(id=directive, store=protocol.StoreDescriptor(
+            store_id=self.store_id(), url=self.url, org_id=row["org_id"],
+            bucket_id=row["bucket_id"], bucket_name=row["bucket_name"], write_token=token,
+            ca_pem=self.root_pem, max_queue_bytes=self.cfg.queue_bytes))]
+
+    def _needs_repoint(self, row: dict, reported: str | None, now: int) -> bool:
+        """Whether a node needs a new token for this store now. It does when
+        it holds none that writes here (its row closed, as after a move back,
+        or no token): at once, whatever store id it reports, since the row's
+        token time may be from an earlier term. It does when it reports
+        another store: at most every REISSUE_SECONDS."""
+        if row["closed_at"] is not None or row["auth_id"] is None:
+            return True
+        if reported == self.store_id():
+            return False
+        return (row["token_issued_at"] is None
+                or now - int(row["token_issued_at"]) >= REISSUE_SECONDS)
 
     def for_enroll(self, node_id: str) -> protocol.StoreDescriptor | None:
         """``EnrollResponse.store``: None for the lead itself, without a
@@ -370,23 +424,12 @@ class Store:
                 # Enrolled before this lead had a store (or InfluxDB failed
                 # then): the bucket now; the token below.
                 row = self.ensure_bucket(node_id)
-            if req.store_id != store_id:
-                capable = "replication" in req.inventory.capabilities
-                # A token at most every REISSUE_SECONDS, unless this node
-                # holds none that writes here: its store row is closed (a
-                # lead that retired and took the role back, or a second move
-                # to a lead that led before) or has no token. That row's
-                # token_issued_at is from an earlier term: never a reason to
-                # wait.
-                due = (row["closed_at"] is not None or row["auth_id"] is None
-                       or row["token_issued_at"] is None
-                       or now - int(row["token_issued_at"]) >= REISSUE_SECONDS)
-                if capable and due:
-                    directive = new_id()
-                    store = self.issue(node_id, "repoint", directive)
-                    return [] if store is None else [
-                        protocol.RepointStore(id=directive, store=store)]
-                return []
+            holds_one = row["closed_at"] is None and row["auth_id"] is not None
+            if req.store_id != store_id or not holds_one:
+                # Not replicating here, or holding no token that writes here
+                # (whatever store id it reports): a repoint, when due.
+                return self._repoint(node_id, req.store_id,
+                                     "replication" in req.inventory.capabilities, new_id)
         except InfluxError as err:
             log.warning("store for node %s not ready: InfluxDB failed (%s); retried at its "
                         "next heartbeat", node_id, type(err).__name__)

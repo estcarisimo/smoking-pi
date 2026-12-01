@@ -93,9 +93,14 @@ QUALITY_WINDOW = "30m"
 DATA_TEXT = {"local": "local bucket", "unknown": "local (unconfirmed)",
              "replicating": "replicating", "token_sent": "token sent", "pending": "pending",
              "closed": "closed (kept)", "none": "-",
-             # An active node on the active lead with no open store here
-             # (fleet lead promote): given one at its next heartbeat.
+             # On the active lead, an active node with no open store here:
+             # one can be given and is not yet (its next heartbeat does it;
+             # a fault once it lasts: sends_nothing).
              "no_store": "NO STORE here yet",
+             # ...and none can be given now: this lead's InfluxDB is away.
+             "store_unavailable": "no store: the lead's InfluxDB is not available",
+             # ...and it sends no data by design (no replication capability).
+             "no_replication": "- (sends no data: no replication)",
              # The probe itself reports its queue does not move.
              "stalled": "STALLED: its queue does not move",
              # This lead sees nothing new from a probe that reports in: it

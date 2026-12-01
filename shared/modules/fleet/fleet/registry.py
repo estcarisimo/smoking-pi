@@ -736,6 +736,13 @@ class Registry:
             rows = conn.execute("SELECT auth_id FROM token_deletions ORDER BY since").fetchall()
         return [r["auth_id"] for r in rows]
 
+    def queue_token_deletion(self, auth_id: str, node_id: str) -> None:
+        """A token to delete once InfluxDB answers (also on a retired lead:
+        it still deletes the tokens it made)."""
+        with self._db(write=True, retired_ok=True) as conn:
+            conn.execute("INSERT OR IGNORE INTO token_deletions VALUES (?, ?, ?)",
+                         (auth_id, node_id, self.now()))
+
     def token_deleted(self, auth_id: str) -> None:
         with self._db(write=True, retired_ok=True) as conn:
             conn.execute("DELETE FROM token_deletions WHERE auth_id = ?", (auth_id,))

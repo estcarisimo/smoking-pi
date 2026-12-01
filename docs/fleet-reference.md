@@ -1064,7 +1064,9 @@ The **DATA** column:
 | `token sent` | the node has its bucket and token, and does not replicate yet (an older node, or one still setting up). A node that says it can replicate but does not report this store gets a fresh token, at most every 15 minutes; at once when it holds none that writes here (its row closed, or no token). |
 | `pending` | the bucket exists, no token yet (the lead's InfluxDB was away when the node joined; the next heartbeat brings it) |
 | `closed (kept)` | revoked or left (or, on a retired lead, every probe): no token, writes refused, data kept |
-| `no_store` (`NO STORE here yet`) | on the active lead, an active node with no open store here (its row closed by an earlier move, or none): its next heartbeat reopens it, repoints the node and asks for the gap. Still so 30 minutes after the move, it is listed under `no_new_data` like any silent probe (`fleet status`, the doctor). |
+| `no_store` (`NO STORE here yet`) | on the active lead, an active node that can replicate, with no token that writes here (its row closed by an earlier move, none, or no token), while this lead's store is ready: its next heartbeat gives it one (reopening a closed row and asking for the gap). Still so 30 minutes after it joined or this lead took the role, it is listed under `no_new_data` like any silent probe (`fleet status`, the doctor). |
+| `store_unavailable` (`no store: the lead's InfluxDB is not available`) | the same node while this lead's InfluxDB does not answer: no store can be given now; not counted as a silent probe (the store's own state says what is wrong) |
+| `no_replication` (`- (sends no data: no replication)`) | an active node whose last heartbeat says it cannot replicate (an older agent, a ClickHouse probe): it sends no data by design; never a fault |
 | `stalled` (`STALLED: its queue does not move`) | the node reports that its queued data has not moved for 10 minutes (`stalled_since`) ([A probe sends nothing](fleet.md#a-probe-sends-nothing)) |
 | `no_new_data` (`no new data`) | the node reports in, but this lead has had no new point from it for 30 minutes: its data does not arrive, or it measures nothing |
 | `unchecked` (`replicating (not checked)`) | `fleet nodes` while the lead's service is not running: its view of the data is not available |
@@ -1084,7 +1086,7 @@ joined its fleet, which is listed all the same), `last_seen`, `version`,
 
 | Field | What |
 | --- | --- |
-| `data` | `location` (`bucket`, `local` or null), `state` (the DATA column: `local`, `unknown`, `replicating`, `stalled`, `no_new_data`, `unchecked`, `token_sent`, `pending`, `closed`, `no_store`, `none`), `stalled_since` (as the node reported it), `newest_point` (when this lead sees nothing new from it), `bucket_name`, `bucket_id`, `token_issued_at`, `closed_at` |
+| `data` | `location` (`bucket`, `local` or null), `state` (the DATA column: `local`, `unknown`, `replicating`, `stalled`, `no_new_data`, `unchecked`, `token_sent`, `pending`, `closed`, `no_store`, `store_unavailable`, `no_replication`, `none`), `stalled_since` (as the node reported it), `newest_point` (when this lead sees nothing new from it), `bucket_name`, `bucket_id`, `token_issued_at`, `closed_at` |
 | `replication` | the replication state the node last reported (bytes queued, last response code and error, whether its queue overflowed) with `reported_at` |
 | `seed` | the history copy's progress as the node last reported it, with `reported_at` |
 | `seed_requested` | what the lead asked for: `since`, `until`, `sent_at`, and the node's `result` |

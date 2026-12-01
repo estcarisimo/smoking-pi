@@ -37,7 +37,9 @@ version gets a matching GitHub release and git tag.
   15-minute limit on new tokens counted from the old term's token, so the
   probe's data stayed queued); an active probe with no open store on the
   active lead now reads `NO STORE here yet` and, after 30 minutes, counts
-  as a probe that sends nothing.
+  as a probe that sends nothing, but only where the lead could give it a
+  store: while the lead's InfluxDB is away it reads so, and a probe that
+  cannot replicate reads that it sends no data by design.
 
 ## [2.59.0] — 2026-11-30
 
