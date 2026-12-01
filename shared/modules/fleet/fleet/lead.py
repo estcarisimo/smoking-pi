@@ -356,7 +356,8 @@ def main() -> int:
                                  "copy": copy}).start()
         if service.lead.serving:
             # The node directory the Fleet views read: a serving lead's only.
-            directory = Directory(store, views=lambda: node_views(registry, cfg, store))
+            directory = Directory(store, views=lambda: node_views(
+                registry, cfg, store, serving=service.lead.serving))
             threading.Thread(target=directory_loop, name="fleet-directory", daemon=True,
                              args=(directory, store, threading.Event()),
                              kwargs={"serving": lambda: service.lead.serving}).start()

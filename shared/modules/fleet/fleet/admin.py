@@ -203,9 +203,15 @@ def _report(text) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def data_state(node: dict, row: dict | None, store_id: str | None) -> str:
+def data_state(node: dict, row: dict | None, store_id: str | None,
+               serving: bool = False) -> str:
     """Where the node's data stands on this lead, one word (docs/fleet-reference.md,
-    "Data: what the lead stores")."""
+    "Data: what the lead stores"). ``serving``: this lead is the fleet's
+    active one with a store, where an active node without an open store is
+    a fault (``no_store``), never "closed (kept)" or "-"."""
+    if serving and node["state"] == "active" and (row is None
+                                                  or row.get("closed_at") is not None):
+        return "no_store"
     if row is None:
         return "none"
     if row.get("closed_at") is not None or node["state"] in ("revoked", "left"):
@@ -219,14 +225,14 @@ def data_state(node: dict, row: dict | None, store_id: str | None) -> str:
 
 def node_view(node: dict, now: float, row: dict | None = None,
               store_id: str | None = None, silent: dict | None = None,
-              checked: bool = True) -> dict:
+              checked: bool = True, serving: bool = False) -> dict:
     last = _report(node.get("last_heartbeat"))
     state = node["state"]
     stale = (state == "active" and node.get("last_seen") is not None
              and now - node["last_seen"] > 5 * protocol.HEARTBEAT_DEFAULT)
     replication = _report(node.get("replication"))
     seed = _report(node.get("seed_report"))
-    data = data_state(node, row, store_id)
+    data = data_state(node, row, store_id, serving)
     stalled_since = (replication or {}).get("stalled_since")
     nothing = (silent or {}).get(node["node_id"])
     if data in ("replicating", "token_sent"):
@@ -333,17 +339,21 @@ def nodes(paths: LeadPaths, cfg: settings.Settings,
     _fleet, ca, registry = _loaded(paths)
     store = store or make_store(cfg, ca, registry)
     silent = _silent_from_status(paths)
+    me = lead_self(paths)
     return node_views(registry, cfg, store, silent if silent is not None else {},
-                      checked=silent is not None)
+                      checked=silent is not None,
+                      serving=me.get("role") == "active" and not me.get("superseded"))
 
 
 def node_views(registry: Registry, cfg: settings.Settings,
                store: store_mod.Store, silent: dict | None = None,
-               checked: bool = True) -> list[dict]:
+               checked: bool = True, serving: bool = False) -> list[dict]:
     """Every node as `fleet nodes --json` shows it, this lead first when it
     measures (also what the lead's node directory writes: fleet/directory.py).
     ``silent``: the nodes that report in and send nothing (the directory's
-    facts; in the serving lead, read from its store)."""
+    facts; in the serving lead, read from its store). ``serving``: this is
+    the fleet's active lead (an active node with no open store here is then
+    ``no_store``)."""
     now = time.time()
     rows = registry.node_stores()
     store_id = registry.store_id()
@@ -351,7 +361,9 @@ def node_views(registry: Registry, cfg: settings.Settings,
         facts = getattr(store, "directory_facts", None) or {}
         silent = {str(e.get("node_id")): e for e in facts.get("no_new_data") or []
                   if isinstance(e, dict)}
-    views = [node_view(n, now, rows.get(n["node_id"]), store_id, silent, checked)
+    serving = serving and store.configured
+    views = [node_view(n, now, rows.get(n["node_id"]), store_id, silent, checked,
+                       serving and n["node_id"] != store.lead_node_id)
              for n in registry.nodes()]
     since = getattr(store, "active_since", None)
     if since:

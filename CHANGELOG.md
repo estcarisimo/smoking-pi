@@ -31,7 +31,13 @@ version gets a matching GitHub release and git tag.
   says so and changes nothing on the new one (run the command again); the
   lead commands on a lead an older release made ask to start it once
   first; and the root key stays where it was, with `fleet ca restore-root`
-  refused on a standby (docs/fleet.md, "The root key").
+  refused on a standby (docs/fleet.md, "The root key"). Moving the role
+  back to a lead that led before reopens each probe's store there at the
+  probe's first heartbeat (a candidate of this change left it closed: the
+  15-minute limit on new tokens counted from the old term's token, so the
+  probe's data stayed queued); an active probe with no open store on the
+  active lead now reads `NO STORE here yet` and, after 30 minutes, counts
+  as a probe that sends nothing.
 
 ## [2.59.0] — 2026-11-30
 

@@ -472,7 +472,7 @@ own row says "this lead" and its data is its "local bucket"; Cabin is
 | **State** | `active`; **`silent`** (no report for 5 minutes: the probe is off, or cannot reach the lead); `revoked`; `left`; `conflict` ([Two installations, one node id](#two-installations-one-node-id)); **this lead** for the lead's own row |
 | **Last heartbeat** | how long ago the probe last reported |
 | **Version** | the Smoking Pi release the probe runs |
-| **Data** | where its measurements stand on the lead: `replicating`, `seeding 42 %` (the history copy, with its progress), `seed paused`, `replicating, seed failed`, **`queue full`** (the lead's copy has a gap: [When a probe or the lead is offline](#when-a-probe-or-the-lead-is-offline)), `token sent`, `pending`, `closed (kept)`, `local bucket` for the lead itself |
+| **Data** | where its measurements stand on the lead: `replicating`, `seeding 42 %` (the history copy, with its progress), `seed paused`, `replicating, seed failed`, **`queue full`** (the lead's copy has a gap: [When a probe or the lead is offline](#when-a-probe-or-the-lead-is-offline)), `token sent`, `pending`, `closed (kept)`, **`NO STORE here yet`** (on the active lead, a probe not yet given a store here after a move: its next heartbeat does it; still so after 30 minutes is a fault, listed as no new data), `local bucket` for the lead itself |
 | **Queue on the node** | how much is waiting on the probe for the lead |
 | **Newest point** | how fresh the lead's copy is: orange past 15 minutes, red past an hour |
 | **Median latency**, **Loss** | the probe's headline over the selected range: the median across its ICMP targets, and their mean loss |

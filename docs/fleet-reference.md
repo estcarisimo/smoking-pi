@@ -548,8 +548,17 @@ the active lead:
   to renew from its own intermediate (`renew_now`), gives it a store
   (`repoint_store`, in place: the queue built during the handover drains
   here), and asks for its history (`start_seed`, from the hint).
+- On a lead that led before (a move back, or a third move), the probe's
+  store row is there but closed since that lead retired. Its first
+  heartbeat reopens it at once (the 15-minute limit on new tokens does not
+  apply to a node holding none that writes here), repoints the probe and
+  asks for the gap (`closed_at` − 1 h). Until then `fleet nodes` reads
+  `NO STORE here yet`, never `closed (kept)`.
 - A probe offline during the move does the same when it is back: the
   retired lead's 421 carries the list.
+- Tested through the service loop alone (heartbeats, directives, store
+  writes; `tests/test_move_loop.py`): a move, the move back, the move back
+  with the probe offline, and a third move.
 
 **The two leads' own agents:**
 - On the new lead, `fleet lead promote` stops its agent and drops its
@@ -1052,9 +1061,10 @@ The **DATA** column:
 | `local bucket` | this lead itself: its data is its own bucket (`INFLUX_BUCKET`), not a copy |
 | `local (unconfirmed)` | this lead itself, but its InfluxDB did not answer, or has no bucket by that name |
 | `replicating` | the node's last heartbeat says it replicates to this lead |
-| `token sent` | the node has its bucket and token, and does not replicate yet (an older node, or one still setting up). A node that says it can replicate but does not report this store gets a fresh token, at most every 15 minutes. |
+| `token sent` | the node has its bucket and token, and does not replicate yet (an older node, or one still setting up). A node that says it can replicate but does not report this store gets a fresh token, at most every 15 minutes; at once when it holds none that writes here (its row closed, or no token). |
 | `pending` | the bucket exists, no token yet (the lead's InfluxDB was away when the node joined; the next heartbeat brings it) |
-| `closed (kept)` | revoked or left: no token, writes refused, data kept |
+| `closed (kept)` | revoked or left (or, on a retired lead, every probe): no token, writes refused, data kept |
+| `no_store` (`NO STORE here yet`) | on the active lead, an active node with no open store here (its row closed by an earlier move, or none): its next heartbeat reopens it, repoints the node and asks for the gap. Still so 30 minutes after the move, it is listed under `no_new_data` like any silent probe (`fleet status`, the doctor). |
 | `stalled` (`STALLED: its queue does not move`) | the node reports that its queued data has not moved for 10 minutes (`stalled_since`) ([A probe sends nothing](fleet.md#a-probe-sends-nothing)) |
 | `no_new_data` (`no new data`) | the node reports in, but this lead has had no new point from it for 30 minutes: its data does not arrive, or it measures nothing |
 | `unchecked` (`replicating (not checked)`) | `fleet nodes` while the lead's service is not running: its view of the data is not available |
@@ -1074,7 +1084,7 @@ joined its fleet, which is listed all the same), `last_seen`, `version`,
 
 | Field | What |
 | --- | --- |
-| `data` | `location` (`bucket`, `local` or null), `state` (the DATA column: `local`, `unknown`, `replicating`, `stalled`, `no_new_data`, `unchecked`, `token_sent`, `pending`, `closed`, `none`), `stalled_since` (as the node reported it), `newest_point` (when this lead sees nothing new from it), `bucket_name`, `bucket_id`, `token_issued_at`, `closed_at` |
+| `data` | `location` (`bucket`, `local` or null), `state` (the DATA column: `local`, `unknown`, `replicating`, `stalled`, `no_new_data`, `unchecked`, `token_sent`, `pending`, `closed`, `no_store`, `none`), `stalled_since` (as the node reported it), `newest_point` (when this lead sees nothing new from it), `bucket_name`, `bucket_id`, `token_issued_at`, `closed_at` |
 | `replication` | the replication state the node last reported (bytes queued, last response code and error, whether its queue overflowed) with `reported_at` |
 | `seed` | the history copy's progress as the node last reported it, with `reported_at` |
 | `seed_requested` | what the lead asked for: `since`, `until`, `sent_at`, and the node's `result` |

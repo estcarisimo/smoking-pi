@@ -372,7 +372,14 @@ class Store:
                 row = self.ensure_bucket(node_id)
             if req.store_id != store_id:
                 capable = "replication" in req.inventory.capabilities
-                due = (row["token_issued_at"] is None
+                # A token at most every REISSUE_SECONDS, unless this node
+                # holds none that writes here: its store row is closed (a
+                # lead that retired and took the role back, or a second move
+                # to a lead that led before) or has no token. That row's
+                # token_issued_at is from an earlier term: never a reason to
+                # wait.
+                due = (row["closed_at"] is not None or row["auth_id"] is None
+                       or row["token_issued_at"] is None
                        or now - int(row["token_issued_at"]) >= REISSUE_SECONDS)
                 if capable and due:
                     directive = new_id()

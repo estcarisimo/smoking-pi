@@ -93,6 +93,9 @@ QUALITY_WINDOW = "30m"
 DATA_TEXT = {"local": "local bucket", "unknown": "local (unconfirmed)",
              "replicating": "replicating", "token_sent": "token sent", "pending": "pending",
              "closed": "closed (kept)", "none": "-",
+             # An active node on the active lead with no open store here
+             # (fleet lead promote): given one at its next heartbeat.
+             "no_store": "NO STORE here yet",
              # The probe itself reports its queue does not move.
              "stalled": "STALLED: its queue does not move",
              # This lead sees nothing new from a probe that reports in: it
@@ -304,7 +307,7 @@ def sends_nothing(view: dict, newest: int | None, now: float) -> bool:
     if view.get("is_lead") or view.get("state") != "active" or view.get("stale"):
         return False
     if (view.get("data") or {}).get("state") not in ("replicating", "stalled", "no_new_data",
-                                                      "token_sent", "unchecked"):
+                                                      "token_sent", "unchecked", "no_store"):
         return False
     # Silence is counted from the latest of: its newest point here, when it
     # joined, and when this lead took the role (``data_since``: a lead that
