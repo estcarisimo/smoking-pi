@@ -784,3 +784,68 @@ def test_adoption_refuses_another_nodes_id_and_an_expired_certificate(world):
     l2.clock = real
     p.settle(w["leads"])
     assert N_RENEWED in l2.registry.adopted()
+
+
+def test_a_lead_that_stepped_down_while_running_is_made_a_standby_without_a_restart(world):
+    """The staging run of 140282c: L1 stepped down while its service ran,
+    then `fleet lead standby` on L2. (a) L2 publishes a new epoch whose
+    list names L1 as a standby, pinned; (b) L1's running process, whose
+    copy loop runs on every lead, takes the roster within one copy and reads
+    `standby` on disk (it keeps `joined_as` absent: it was the fleet's
+    first lead, so `fleet lead leave` still refuses to delete its state);
+    (c) probes take the new list."""
+    import threading
+
+    from fleet import layout
+    w = world
+    _copy(w)
+    _die(w, LEAD_URL)
+    name = _gone_promote(w, STANDBY_URL, None)["fleet_name"]
+    _gone_promote(w, STANDBY_URL, name)
+    l2 = _start(w, STANDBY_URL)
+    l1 = _start(w, LEAD_URL)  # comes back as active ...
+    started = []
+
+    class Recorder:
+        def __init__(self, target, name, daemon, args, kwargs):
+            started.append(name)
+
+        def start(self):
+            pass
+    names = lead.start_workers(l1, w["paths"][LEAD_URL], standby_cfg((LEAD_URL,)),
+                               l1.fleet, l1.ca, l1.registry, [], {}, thread=Recorder)
+    # ... and its copy loop runs from the start, though it is active then.
+    assert "fleet-standby-copy" in names and "fleet-stepdown" in names
+    stepdown.check_once(w["paths"][LEAD_URL], l1.lead, l1.ca, l1.registry,
+                        Wsgi(**{STANDBY_URL: l2}), (LEAD_URL,), l1.store)
+    assert l1.lead.role == "retired"  # stepped down at runtime
+    epoch = l2.endpoints.epoch
+    # On L2, with its service stopped (the command does that), then started.
+    admin.lead_standby(w["paths"][STANDBY_URL], l1.lead.lead_id, l1.lead.lead_id)
+    l2 = _start(w, STANDBY_URL)
+    # (a) a new epoch, L1 a standby in it, its URL and pin listed.
+    assert l2.endpoints.epoch == epoch + 1
+    roles = {e["lead_id"]: e["role"] for e in l2.lead.roster}
+    assert roles[l1.lead.lead_id] == "standby"
+    assert LEAD_URL in l2.endpoints.urls
+    assert pki_fp(l1.ca.intermediate) in l2.endpoints.lead_intermediates
+    # (b) L1's running copy loop: one pass (as every SNAPSHOT_SECONDS).
+    stop = threading.Event()
+    stop.set()
+    copy = standby.CopyState()
+    standby.copy_loop(w["paths"][LEAD_URL], l1.lead, l1.fleet.fleet_id, l1.ca, copy,
+                      (LEAD_URL,), stop, transport=Wsgi(**{STANDBY_URL: l2}))
+    assert copy.state == "ok" and l1.lead.role == "standby"
+    me = admin.lead_self(w["paths"][LEAD_URL])
+    assert me["role"] == "standby" and me["joined_as"] is None
+    assert layout.lead_paths(w["paths"][LEAD_URL].root).snapshot.exists()
+    # (c) probes take the new list at their next report.
+    probe = w["probes"][NODE]
+    probe.settle(w["leads"])
+    assert probe.epoch == epoch + 1 and probe.served_by == STANDBY_URL
+    assert LEAD_URL in probe.list["urls"]
+
+
+def pki_fp(cert):
+    from fleet import pki
+    return pki.fingerprint(cert)

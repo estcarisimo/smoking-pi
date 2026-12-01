@@ -769,10 +769,24 @@ lead after the copy) makes this lead publish its own list above it
 **A standby again** (`fleet lead standby NAME`, `roster.make_standby`):
 - On the active lead, with its service stopped, a `retired` entry whose
   intermediate it holds becomes `standby`.
-- The list's content does not change (retired and standby leads are listed
-  and pinned alike), so there is no new epoch. The retired lead's copy loop
-  (it now runs on retired leads too, refused until then) takes the roster
-  at the same epoch when a role differs (`roster.adopt`).
+- `fleet.json`'s lead list goes to the next epoch with it, even when its
+  URLs and pins are the same (a retired lead is already listed and pinned
+  last, after the standbys; as a standby it moves up with them). The
+  active lead publishes that list at its start, and probes take it at their
+  next report.
+- The registry copy's loop runs in **every** lead's process
+  (`lead.start_workers`) and acts only while the role is `standby` or
+  `retired`. So a lead that stepped down while it ran, or a retired lead,
+  asks every `SNAPSHOT_SECONDS` without a restart. It is refused until then;
+  once it is a standby it gets a copy and takes the roster (`roster.adopt`:
+  a newer epoch, or the same epoch with a role changed), and reads `role:
+  standby` on disk.
+- Its `joined_as` stays absent: it was the fleet's first lead, not made by
+  `fleet lead join`. `fleet lead leave` deletes a lead's state only when
+  `joined_as` is `standby` and the role is `standby` or `removed`. On a
+  former first lead it refuses: its state holds the fleet's root
+  certificate, its records of every probe and perhaps the root key.
+  `disable fleet-lead` turns it off and keeps everything.
 
 **A removed lead is told so:** `roster.remove_lead` keeps the removed id in
 `fleet.json` `removed_leads` (the last 64). A lead route asked by a

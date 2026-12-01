@@ -5729,7 +5729,7 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.20:8443\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
     # Anything but a positive "standby that fleet lead join made": refused,
     # nothing stopped, nothing deleted.
-    for case in fail empty nostate active retired unlisted standby-not-joined partial corrupt; do
+    for case in fail empty nostate active retired unlisted standby-not-joined removed-first partial corrupt; do
         export STUB_FLEET_ADMIN_RC=0 STUB_FLEET_ADMIN_ERR=''
         case "$case" in
             fail) export STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_OUT='' STUB_FLEET_ADMIN_ERR='database is locked\n' ;;
@@ -5739,6 +5739,7 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
             retired) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "retired", "joined_as": "standby"}\n' ;;
             unlisted) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "unlisted", "joined_as": "standby"}\n' ;;
             standby-not-joined) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "joined_as": null}\n' ;;
+            removed-first) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "removed", "joined_as": null}\n' ;;
             partial) export STUB_FLEET_ADMIN_OUT='{"state": "partial"}\n' ;;
             corrupt) export STUB_FLEET_ADMIN_OUT='{"state": "corrupt"}\n' ;;
         esac
@@ -5748,7 +5749,17 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
         [[ "$output" == *"Nothing was deleted"* ]] || { echo "case $case: $output"; false; }
         if grep -q 'volume rm\|stop fleet-lead\|rm -f' "$DOCKER_LOG"; then echo "case $case acted"; false; fi
         grep -q '^COMPOSE_PROFILES=.*fleet-lead' "$SMOKING_PI_ENV_FILE"
+        case "$case" in standby-not-joined|removed-first)
+            [[ "$output" == *"it was the fleet's first lead"* ]] || { echo "case $case: $output"; false; } ;;
+        esac
     done
+    # A standby the active lead removed (it joined as a standby): deleted.
+    export STUB_FLEET_ADMIN_RC=0 STUB_FLEET_ADMIN_ERR='' STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "removed", "joined_as": "standby", "name": "Staging"}\n'
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead leave --yes
+    [ "$status" -eq 0 ]
+    grep -q 'volume rm pro_fleet-lead-state' "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.20:8443\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
     export STUB_FLEET_ADMIN_RC=0 STUB_FLEET_ADMIN_ERR='' STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "joined_as": "standby", "name": "Staging"}\n'
     : > "$DOCKER_LOG"
     run bash -c "'$CLI' fleet lead leave < /dev/null"

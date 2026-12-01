@@ -1794,8 +1794,13 @@ fleet_lead_leave() {
     self="$(fleet_lead_self)"
     read -r state role joined <<< "$self"
     case "$state:$role:$joined" in
-        lead:standby:standby) ;;
+        # Only a lead that `fleet lead join` made (joined_as standby) and is a
+        # standby, or that the active lead said it removed, is deleted here.
+        lead:standby:standby|lead:removed:standby) ;;
         none:*) ;;
+        lead:standby:*|lead:removed:*)
+            echo "This Pi is a $role lead now, but it was not made by '$(cli_name) fleet lead join': it was the fleet's first lead, and its lead state holds the fleet's root certificate, its records of every probe and perhaps the root key. Leaving would delete them. Nothing was deleted. To stop it, '$(cli_name) disable fleet-lead' (it keeps everything); on the active lead, '$(cli_name) fleet lead remove NAME' takes it out of the fleet." >&2
+            return 1 ;;
         lead:active:*|lead:retired:*)
             echo "This Pi leads its fleet (role $role): leaving would delete the fleet's certificate authority and its records of every probe. Nothing was deleted. To stop serving, '$(cli_name) disable fleet-lead' (it keeps everything)." >&2
             return 1 ;;

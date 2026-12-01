@@ -486,8 +486,17 @@ def make_standby(paths, lead_id: str) -> dict:
     entry = next((e for e in current if e["lead_id"] == lead_id), None)
     if entry is None or entry["role"] != "retired" or not entry.get("intermediate_pem"):
         raise RosterError()
-    _write(paths, dict(read, leads=[dict(e, role="standby") if e["lead_id"] == lead_id
-                                    else e for e in current]))
+    new_roster = [dict(e, role="standby") if e["lead_id"] == lead_id else e for e in current]
+    held = _held_list(read)
+    out = dict(read, leads=new_roster)
+    if held is not None:
+        # A new epoch even though the list's URLs and pins may be the same
+        # (a retired lead is listed and pinned last already): probes and the
+        # lead itself see the change at once, as for any roster change.
+        fresh = list_for(new_roster, held.lead_mode, held.epoch + 1)
+        if fresh is not None and held.epoch + 1 <= EPOCH_LIMIT:
+            out["lead_list"] = protocol.encode(fresh)
+    _write(paths, out)
     return entry
 
 

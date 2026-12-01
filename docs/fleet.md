@@ -1191,9 +1191,17 @@ sudo smoking-pi fleet lead standby Home    # it copies the records again and can
 sudo smoking-pi fleet lead remove Home     # out of the fleet for good
 ```
 
-A retired lead made a standby again takes the new roster with its next copy
-(within 10 minutes). To move the role back to it, use the planned move
-([Moving back](#moving-back)).
+`fleet lead standby` publishes a new lead list, with the old lead in it as
+a standby; probes take it at their next report. The old lead, running all
+along (no restart needed), takes the new roster with its next copy, within
+10 minutes: `fleet lead list` there then says `standby`. To move the role
+back to it, use the planned move ([Moving back](#moving-back)).
+
+`fleet lead leave` does **not** delete such a lead's state. It was the
+fleet's first lead, not made by `fleet lead join`, and its state holds the
+fleet's root certificate, its records and perhaps the root key. `leave`
+deletes only what `fleet lead join` made. To stop it, use `sudo smoking-pi
+disable fleet-lead`, which keeps everything.
 
 ### The doctor's part
 
