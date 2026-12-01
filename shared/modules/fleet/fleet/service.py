@@ -150,6 +150,21 @@ class Fleet:
     name: str
 
 
+#: How often a standby asks again while its request waits for a person.
+LEAD_POLL_SECONDS = 10
+#: The registry copy's format (docs/fleet-reference.md, "A standby lead"),
+#: and the most the active lead sends (the standby takes no more).
+SNAPSHOT_VERSION = 1
+SNAPSHOT_MAX_BYTES = 16 * 1024 * 1024
+
+
+def roster_entry(e: dict) -> protocol.RosterEntry:
+    return protocol.RosterEntry(
+        lead_id=e["lead_id"], role=e["role"], urls=tuple(e["urls"]),
+        intermediate_sha256=e["intermediate_sha256"],
+        intermediate_pem=e.get("intermediate_pem"), name=e.get("name"))
+
+
 class LeadService:
     """The WSGI application. Built once per process from the loaded CA, the
     registry and this lead's place in its fleet (:class:`roster.LeadState`:
@@ -192,6 +207,8 @@ class LeadService:
             ("POST", "/fleet/heartbeat"): self.heartbeat,
             ("POST", "/fleet/renew"): self.renew,
             ("POST", "/fleet/leave"): self.leave,
+            ("POST", protocol.LEAD_ENROLL_PATH): self.lead_enroll,
+            ("GET", protocol.LEAD_SNAPSHOT_PATH): self.lead_snapshot,
         }
 
     # -- WSGI ---------------------------------------------------------------
@@ -219,7 +236,8 @@ class LeadService:
             # fixed "internal" sentence with the id to find it.
             log.exception("%s: internal error (error_id %s)", route, error_id)
             status, body = protocol.error("internal", error_id=error_id)
-        payload = protocol.encode_json(body).encode()
+        payload = (json.dumps(body, separators=(",", ":"), sort_keys=True)
+                   if isinstance(body, dict) else protocol.encode_json(body)).encode()
         start_response(f"{status} {_REASONS.get(status, 'Error')}", [
             ("Content-Type", "application/json"),
             ("Content-Length", str(len(payload))),
@@ -401,6 +419,115 @@ class LeadService:
             # a lead without a store, or when InfluxDB fails right now (a
             # heartbeat brings it later).
             store=self.store.for_enroll(req.node_id) if self.store else None)
+
+    # -- a second lead (docs/fleet-reference.md, "A standby lead") -------------
+
+    def lead_enroll(self, environ: dict):
+        """A host becoming a standby asks, with a lead join token, for its
+        intermediate. ``pending`` until a person approved it on this lead
+        (`smoking-pi fleet lead approve`, where the root key signs it);
+        then this lead adds it to the roster, publishes the list at the next
+        epoch, spends the token and answers ``approved``."""
+        source = str(environ.get("REMOTE_ADDR") or "unknown")
+        req, version = self._request(environ, protocol.LeadEnrollRequest)
+        if req.fleet_id != self.fleet.fleet_id:
+            self._invalid_token(source, version, "lead join string for another fleet")
+        # The token first: nothing the caller sent is parsed further, and
+        # nothing about the roster is said, without a valid one (an invalid
+        # one counts against its address like a node's).
+        if not self.registry.lead_token_usable(req.join_token.reveal()):
+            self._invalid_token(source, version, "unknown, used or expired lead join token")
+        try:
+            pki.load_intermediate_csr(req.csr_pem, self.fleet.fleet_id, req.lead_id)
+        except pki.CsrRejected as err:
+            raise Refused("bad_request", "intermediate request refused",
+                          reasons=tuple(f"csr_pem: {r}" for r in err.reasons),
+                          _version=version) from None
+        code, row = self.registry.lead_request(req.join_token.reveal(), req.lead_id,
+                                               req.lead_name, list(req.urls), req.csr_pem)
+        if code != "ok":
+            self._invalid_token(source, version, "unknown, used or expired lead join token")
+        known = next((e for e in self.lead.roster if e["lead_id"] == req.lead_id), None)
+        if known is None and roster._urls_taken(self.lead.roster, req.urls):
+            raise Refused("lead_exists", "a lead of the roster already has one of these URLs",
+                          _version=version)
+        if row["state"] not in ("approved", "done"):
+            if known is not None:
+                raise Refused("lead_exists", f"lead {req.lead_id} is already in the roster",
+                              _version=version)
+            log.info("lead %s (%s) asks to join as a standby; waiting for a person: "
+                     "smoking-pi fleet lead approve", req.lead_id, req.lead_name)
+            return 200, protocol.LeadEnrollResponse(
+                protocol=version, fleet_id=self.fleet.fleet_id, lead_id=req.lead_id,
+                state="pending", retry_after=LEAD_POLL_SECONDS)
+        inter = pki.load_cert(row["cert_pem"])
+        sha = pki.fingerprint(inter)
+        if not pki.verify_issued_by(inter, self.ca.root):
+            raise Refused("internal", "approved intermediate not signed by this root")
+        if known is not None and known["intermediate_sha256"] != sha:
+            raise Refused("lead_exists", f"lead {req.lead_id} is in the roster with another "
+                          "intermediate", _version=version)
+        if known is None and row["state"] == "done":
+            # Fetched before, and no longer in the roster: removed since. A
+            # replayed request never brings a removed lead back.
+            self._invalid_token(source, version, "lead join token of a removed lead")
+        if known is None:
+            entry = {"lead_id": req.lead_id, "urls": list(req.urls),
+                     "intermediate_sha256": sha, "intermediate_pem": row["cert_pem"],
+                     "name": req.lead_name}
+            if roster.add_standby(self.paths, self.lead, self.registry, entry,
+                                  self.lead_urls, self.endpoints.lead_mode) is None:
+                raise Refused("unavailable", "the roster could not take the new lead now",
+                              retry_after=LEAD_POLL_SECONDS, _version=version)
+        self.registry.finish_lead(req.join_token.reveal(), req.lead_id)
+        return 200, protocol.LeadEnrollResponse(
+            protocol=version, fleet_id=self.fleet.fleet_id, lead_id=req.lead_id,
+            state="approved", fleet_name=self.fleet.name or None,
+            intermediate_pem=row["cert_pem"],
+            leads=tuple(roster_entry(e) for e in self.lead.roster),
+            lead_endpoints=self.endpoints)
+
+    def lead_snapshot(self, environ: dict):
+        """A standby's copy of the registry, over mTLS with its lead client
+        certificate: only a lead of the roster in role ``standby``, only a
+        certificate its own intermediate issued, unexpired. What is in it:
+        Registry.snapshot (no token, no store facts), the roster and the
+        lead list. Never a key."""
+        der = peer_cert_der(environ)
+        if der is None:
+            raise Refused("unauthenticated", "registry copy without a client certificate")
+        try:
+            cert = x509.load_der_x509_certificate(der)
+        except ValueError:
+            raise Refused("unauthenticated", "client certificate unreadable") from None
+        lead_id = pki.lead_id_of(cert)
+        entry = next((e for e in self.lead.roster if lead_id and e["lead_id"] == lead_id
+                      and e["role"] == "standby" and e.get("intermediate_pem")), None)
+        if entry is None:
+            raise Refused("unauthenticated", "registry copy for a lead that is not a standby "
+                          "of this roster")
+        try:
+            inter = pki.load_cert(entry["intermediate_pem"])
+        except ValueError:
+            raise Refused("unauthenticated", "the roster's intermediate is unreadable") from None
+        if (not pki.verify_issued_by(cert, inter)
+                or pki.not_after(cert).timestamp() <= self.clock()):
+            raise Refused("unauthenticated", f"lead {lead_id}: certificate not issued by its "
+                          "intermediate, or expired")
+        self.registry.lead_snapshot_taken(lead_id)
+        body = {
+            "snapshot": SNAPSHOT_VERSION, "fleet_id": self.fleet.fleet_id,
+            "fleet_name": self.fleet.name, "taken_at": self._server_time(),
+            "lead_list": protocol.encode(self.endpoints),
+            "leads": [dict(e) for e in self.lead.roster],
+            "registry": self.registry.snapshot(),
+        }
+        size = len(json.dumps(body, separators=(",", ":")))
+        if size > SNAPSHOT_MAX_BYTES:
+            # Never sent cut: the standby says why it has no copy.
+            raise Refused("too_large", f"registry copy of {size} bytes, over the "
+                          f"{SNAPSHOT_MAX_BYTES} a standby takes")
+        return 200, body
 
     def _invalid_token(self, source: str, version: int, detail: str):
         """Refuse an invalid token: token_invalid, or rate_limited once this

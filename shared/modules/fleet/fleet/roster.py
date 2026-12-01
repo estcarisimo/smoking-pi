@@ -137,6 +137,8 @@ class LeadState:
     superseded: dict | None = None
     #: Every lead id of the roster (this one included).
     roster_ids: frozenset = frozenset()
+    #: The roster itself (fleet.json's ``leads``), as of the last change.
+    roster: list = field(default_factory=list)
     #: Catch-ups refused since start (catch_up), and the last one: when
     #: (RFC 3339), which node, which epoch it claimed. The doctor warns
     #: while the last one is recent.
@@ -225,7 +227,99 @@ def ensure(paths, fleet: dict, registry, lead_id: str, urls: tuple[str, ...],
                  "lead now publishes %d)", migrated_from, endpoints.epoch)
     return LeadState(lead_id=lead_id, role=role, endpoints=endpoints,
                      superseded=superseded, migrated_from=migrated_from,
-                     roster_ids=frozenset(e["lead_id"] for e in roster))
+                     roster_ids=frozenset(e["lead_id"] for e in roster), roster=roster)
+
+
+def _urls_taken(roster: list[dict], urls) -> bool:
+    have = {u.rstrip("/") for e in roster for u in e["urls"]}
+    return any(u.rstrip("/") in have for u in urls)
+
+
+def add_standby(paths, state: LeadState, registry, entry: dict, urls: tuple[str, ...],
+                lead_mode: str) -> protocol.LeadEndpoints | None:
+    """The active lead adds a standby to its roster (its intermediate was
+    signed by the root and the standby fetched it) and publishes the list
+    at the next epoch: the active lead's URLs first, then the standby's,
+    both intermediates pinned. Written to fleet.json before anything
+    changes in memory. None when this lead does not publish, the lead id
+    or one of its URLs is already in the roster, or the write failed."""
+    with state._lock:
+        if not state.serving:
+            return None
+        read = statefile.read_object(paths.fleet)
+        if not isinstance(read, dict):
+            return None
+        try:
+            current = roster_of(read) or []
+        except RosterError:
+            return None
+        if any(e["lead_id"] == entry["lead_id"] for e in current) or _urls_taken(
+                current, entry["urls"]):
+            return None
+        new_roster = [*current, dict(entry, role="standby")]
+        epoch = max(state.endpoints.epoch, registry.legacy_epoch()) + 1
+        endpoints = list_for(new_roster, lead_mode, epoch)
+        if endpoints is None or epoch > EPOCH_LIMIT:
+            return None
+        try:
+            _write(paths, dict(read, leads=new_roster, lead_list=protocol.encode(endpoints)))
+        except OSError as err:
+            log.error("could not write fleet.json to add lead %s (%s); nothing changed",
+                      entry["lead_id"], type(err).__name__)
+            return None
+        state.endpoints, state.roster = endpoints, new_roster
+        state.roster_ids = frozenset(e["lead_id"] for e in new_roster)
+        registry.mirror_epoch(epoch, urls, lead_mode)
+        log.warning("added lead %s (%s) to the fleet as a standby; lead list epoch %d now "
+                    "names its URLs after this lead's", entry["lead_id"],
+                    ", ".join(entry["urls"]), epoch)
+        return endpoints
+
+
+def remove_lead(paths, lead_id: str) -> dict:
+    """`smoking-pi fleet lead remove`, with the active lead stopped: take a
+    standby or retired lead out of the roster. The active lead publishes
+    the list without it at its next start (a new epoch: fleet/roster.py's
+    ensure). Returns the entry removed; raises RosterError (nothing
+    written) for an unknown lead or the active one."""
+    read = statefile.read_object(paths.fleet)
+    if not isinstance(read, dict):
+        raise RosterError()
+    current = roster_of(read) or []
+    gone = next((e for e in current if e["lead_id"] == lead_id), None)
+    if gone is None or gone["role"] == "active":
+        raise RosterError()
+    _write(paths, dict(read, leads=[e for e in current if e["lead_id"] != lead_id]))
+    return gone
+
+
+def adopt(paths, state: LeadState, leads: list, lead_list: dict) -> bool:
+    """A standby takes the roster and lead list of its registry copy when
+    the list is newer than the one it holds, so it points probes at the
+    current lead, and learns whether it was removed (its role is then
+    ``unlisted``). Never on a lead that publishes. True when it changed."""
+    with state._lock:
+        if state.serving:
+            return False
+        try:
+            new_list = protocol.decode(protocol.LeadEndpoints, lead_list)
+            fresh = roster_of({"leads": leads}) or []
+        except (protocol.ValidationError, RosterError):
+            return False
+        if new_list.epoch <= state.endpoints.epoch:
+            return False
+        read = statefile.read_object(paths.fleet)
+        if not isinstance(read, dict):
+            return False
+        try:
+            _write(paths, dict(read, leads=fresh, lead_list=protocol.encode(new_list)))
+        except OSError:
+            return False
+        me = next((e for e in fresh if e["lead_id"] == state.lead_id), None)
+        state.role = me["role"] if me else "unlisted"
+        state.endpoints, state.roster = new_list, fresh
+        state.roster_ids = frozenset(e["lead_id"] for e in fresh)
+        return True
 
 
 def _with_epoch(e: protocol.LeadEndpoints, epoch: int) -> protocol.LeadEndpoints:

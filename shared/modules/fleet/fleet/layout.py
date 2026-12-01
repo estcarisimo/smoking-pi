@@ -131,6 +131,19 @@ class LeadPaths:
         gunicorn's certfile and keyfile. 0600."""
         return self.root / "lead" / "tls" / "server-key.pem"
 
+    @property
+    def lead_client(self) -> Path:
+        """A standby's client key, certificate and intermediate in one file
+        (pki.ensure_lead_client): how it fetches the registry copy from the
+        active lead. 0600."""
+        return self.root / "lead" / "tls" / "lead-client.pem"
+
+    @property
+    def snapshot(self) -> Path:
+        """A standby's copy of the active lead's registry (fleet/standby.py):
+        nodes, certificates, revocations; no key, no token. 0600."""
+        return self.root / "lead" / "snapshot.json"
+
 
 def node_paths(root: Path | None = None) -> NodePaths:
     return NodePaths(root or state_dir())
@@ -146,6 +159,7 @@ def _props(cls: type) -> list[str]:
 
 #: Files that hold a secret: mode 0600, never read into a status or a log.
 NODE_SECRETS = ("key", "store_token")
-LEAD_SECRETS = ("root_key", "intermediate_key", "registry", "server_key")
+LEAD_SECRETS = ("root_key", "intermediate_key", "registry", "server_key", "lead_client",
+                "snapshot")
 assert set(NODE_SECRETS) <= set(_props(NodePaths))
 assert set(LEAD_SECRETS) <= set(_props(LeadPaths))

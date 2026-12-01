@@ -90,6 +90,24 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
   fleet ca status | offline-root FILE | restore-root FILE
                      On the lead: the fleet CA; move the root key to FILE (0600)
                      and off the lead once the copy is checked, or put it back.
+  fleet lead token [--name NAME] [--ttl MINUTES]
+                     On the active lead: a lead join string for a host that
+                     becomes a standby lead (single use, an hour by default).
+  fleet lead join --url URL [--url URL] [--name NAME] [--wait SECONDS]
+                     On that host: paste the lead join string; it waits until
+                     the request is approved on the active lead.
+  fleet lead approve NAME [--root-key FILE] [--yes]
+                     On the active lead: sign the waiting standby's certificate
+                     with the root key (FILE when it is offline: read, used,
+                     never written to the lead).
+  fleet lead remove NAME [--yes]
+                     On the active lead: take a standby out of the fleet.
+  fleet lead list [--json]
+                     On any lead: the fleet's leads, requests waiting, and how
+                     many probes hold the current lead list.
+  fleet lead leave [--yes]
+                     On a standby: turn its lead service off and delete its
+                     lead state; its measurements and agent are untouched.
   fleet lead catch-up [--yes]
                      On a lead restored from an older backup whose probes hold a
                      newer lead list: publish one above it (asks first; the

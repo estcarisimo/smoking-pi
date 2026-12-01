@@ -174,6 +174,10 @@ if "lead" in role:
         # Its place in the fleet's lead roster and the lead list it
         # publishes (fleet/roster.py; absent from a lead of v2.58 or older).
         "role": facts.get("role"),
+        # A standby's copy of the active lead's registry (fleet/standby.py),
+        # and on the active lead its standbys.
+        "copy": facts.get("copy") if isinstance(facts.get("copy"), dict) else None,
+        "standbys": facts.get("standbys") if isinstance(facts.get("standbys"), list) else None,
         "epoch": facts.get("epoch"),
         "superseded": facts.get("superseded") if isinstance(facts.get("superseded"), dict)
         else None,
@@ -230,6 +234,14 @@ print("Fleet (docs/fleet.md)")
 print(f"  node id:    {out['node_id']}")
 print(f"  node name:  {out['node_name']}")
 print(f"  site:       {out['site_name']}")
+lead_facts = out.get("lead") or {}
+if lead_facts.get("role") == "standby":
+    # A standby lead: say both roles plainly (docs/fleet.md, "A second lead").
+    roles[role] = ("probe and standby lead: its agent reports and sends its data to the "
+                   "active lead like any probe; its lead service serves no probe, and keeps a "
+                   "copy of the active lead's registry" if role == "node+lead" else
+                   "standby lead: its lead service serves no probe, and keeps a copy of the "
+                   "active lead's registry")
 print(f"  role:       {roles[role]}")
 if not urls:
     print("  leads:      none set")
@@ -358,7 +370,10 @@ elif "lead" not in role and agent_state in ("off", "not_running", "not_enrolled"
 lead = out["lead"]
 if lead is not None:
     state = lead["state"]
-    if state == "serving":
+    if state == "serving" and lead["role"] == "standby":
+        text = (f"standby of fleet {lead['fleet_id']} ({lead['fleet_name'] or 'unnamed'}) "
+                f"on port {lead['port']}: it tells probes where the active lead is")
+    elif state == "serving":
         nodes = lead["nodes"] or {}
         counted = ", ".join(f"{n} {k}" for k, n in sorted(nodes.items())) or "no nodes yet"
         text = (f"serving fleet {lead['fleet_id']} ({lead['fleet_name'] or 'unnamed'}) "
@@ -380,8 +395,24 @@ if lead is not None:
     elif state == "serving" and lead["role"] and lead["role"] != "active":
         print(f"  lead list:  epoch {lead['epoch']}; this lead is {lead['role']}: it serves no "
               "probe, and tells each where the lead is")
+        copy = lead["copy"] or {}
+        if copy.get("state") == "ok":
+            print(f"  copy:       the active lead's registry ({copy.get('nodes')} node(s)), taken "
+                  f"{copy.get('taken_at')} from {copy.get('from')}; again every 10 minutes")
+        elif copy.get("state") == "refused":
+            print(f"  copy:       REFUSED: {copy.get('last_error')}. If this Pi was removed from "
+                  f"the fleet's leads: {cli} fleet lead leave")
+        elif copy.get("state") == "failing":
+            print(f"  copy:       failing ({copy.get('failures')} attempt(s)): "
+                  f"{copy.get('last_error')}; it keeps trying every 10 minutes")
+        elif copy:
+            print("  copy:       starting (the first one within a minute of the start)")
     elif state == "serving" and lead["epoch"]:
         ahead = lead["nodes_ahead"] or 0
+        for sb in lead["standbys"] or []:
+            print(f"  standby:    {sb.get('name') or sb.get('lead_id', '?')[:8]} "
+                  f"({', '.join(sb.get('urls') or [])}): registry copied "
+                  f"{sb.get('copied_at') or 'not yet'}")
         print(f"  lead list:  epoch {lead['epoch']}"
               + (f"; {ahead} probe(s) hold a newer one ({cli} doctor --live)" if ahead else ""))
     store = lead["store"]
@@ -995,6 +1026,32 @@ fleet_lead_port() {
     echo "${port:-8443}"
 }
 
+# fleet_urls_checked URLS WHERE: the comma-separated addresses a person gave
+# for a lead, in the forms install's --fleet-url and the prompt take (a
+# name, an IPv4 or IPv6 address, or host:port, as https on FLEET_LEAD_PORT;
+# a URL as it is), checked before anything is pulled or created; prints
+# them as URLs, or says why not (WHERE names where they came from).
+fleet_urls_checked() {
+    local urls="$1" url_from="$2"
+    case "$urls" in
+        *"'"*|*" "*) echo "A lead URL holds no spaces or quotes." >&2; return 2 ;;
+    esac
+    local u v why us=() out=""
+    IFS=, read -ra us <<< "$urls"
+    for u in "${us[@]}"; do
+        [ -n "$u" ] || continue
+        v="$(fleet_url_from "$u")"
+        if [ -z "$v" ] || ! fleet_valid url "$v"; then
+            echo "$url_from $(fleet_url_shown "$u"): not an address other probes can use: a name or an IP address (not link-local fe80::), host:port, or https://HOST:PORT, without a path or credentials." >&2
+            return 2
+        fi
+        if why="$(fleet_lead_url_problem "$v")"; then echo "Warning: $v: $why" >&2; fi
+        out="${out:+$out,}$v"
+    done
+    [ -n "$out" ] || { echo "No lead URL given." >&2; return 2; }
+    printf '%s\n' "$out"
+}
+
 fleet_init() {
     local name="" urls="" url yes=0
     while [ $# -gt 0 ]; do
@@ -1022,26 +1079,7 @@ fleet_init() {
         echo "(--url again for each further address; the lead's TLS certificate names them all.)" >&2
         return 2
     fi
-    case "$urls" in
-        *"'"*|*" "*) echo "A lead URL holds no spaces or quotes." >&2; return 2 ;;
-    esac
-    # The forms install's --fleet-url and the prompt take: a name, an IPv4
-    # or IPv6 address, or host:port, as https on FLEET_LEAD_PORT; a URL as
-    # it is. Checked here, before an image is pulled or anything created.
-    local u v why us=() given="$urls"
-    IFS=, read -ra us <<< "$given"
-    urls=""
-    for u in "${us[@]}"; do
-        [ -n "$u" ] || continue
-        v="$(fleet_url_from "$u")"
-        if [ -z "$v" ] || ! fleet_valid url "$v"; then
-            echo "$url_from $(fleet_url_shown "$u"): not an address other probes can use: a name or an IP address (not link-local fe80::), host:port, or https://HOST:PORT, without a path or credentials." >&2
-            return 2
-        fi
-        if why="$(fleet_lead_url_problem "$v")"; then echo "Warning: $v: $why" >&2; fi
-        urls="${urls:+$urls,}$v"
-    done
-    [ -n "$urls" ] || { echo "No lead URL given." >&2; return 2; }
+    urls="$(fleet_urls_checked "$urls" "$url_from")" || return 2
     # This Pi measures too (FLEET_LEAD_MODE=node): its names, as the lead
     # shows it, asked on a terminal when not set yet.
     local node_name="" site=""
@@ -1179,10 +1217,391 @@ PY
 fleet_lead() {
     local action="${1:-}"; shift || true
     case "$action" in
+        token) fleet_lead_token "$@" ;;
+        join) fleet_lead_join "$@" ;;
+        approve) fleet_lead_approve "$@" ;;
+        remove) fleet_lead_remove "$@" ;;
+        list) fleet_lead_list "$@" ;;
+        leave) fleet_lead_leave "$@" ;;
         catch-up) fleet_lead_catch_up "$@" ;;
         ""|-h|--help) command_help fleet ;;
-        *) echo "unknown fleet lead command: $action (one of: catch-up)" >&2; return 2 ;;
+        *) echo "unknown fleet lead command: $action (one of: token, join, approve, remove, list, leave, catch-up)" >&2; return 2 ;;
     esac
+}
+
+# --- a second lead (docs/fleet.md, "A second lead") ---------------------------
+
+# The lead's state volume by its Docker name, as fleet_agent_volume.
+fleet_lead_volume() {
+    local proj
+    proj="$(project 2>/dev/null)" || proj=""
+    [ -n "$proj" ] || return 0
+    docker volume ls -q --filter "label=com.docker.compose.project=$proj" \
+        --filter "label=com.docker.compose.volume=fleet-lead-state" 2>/dev/null | head -1 || true
+}
+
+# fleet_confirm_typed WORD WHAT: on a terminal, the person types WORD to go
+# ahead; without one, refused unless the caller had --yes.
+fleet_confirm_typed() {
+    local word="$1" what="$2" answer
+    if [ ! -t 0 ]; then
+        echo "Not on a terminal: run it again with --yes." >&2
+        return 1
+    fi
+    printf 'Type %s (%s) to go ahead: ' "$what" "$word"
+    IFS= read -r answer || answer=""
+    if [ "$answer" != "$word" ]; then
+        echo "Nothing changed." >&2
+        return 1
+    fi
+}
+
+# fleet_json_get JSON KEY...: one value of a JSON object (nested keys), or
+# nothing. Read with python3, never interpolated.
+fleet_json_get() {
+    local data="$1"; shift
+    FLEET_DATA="$data" python3 -c '
+import json, os, sys
+v = json.loads(os.environ["FLEET_DATA"])
+for k in sys.argv[1:]:
+    v = v.get(k) if isinstance(v, dict) else None
+print("" if v is None else (",".join(v) if isinstance(v, list) else v))
+' "$@" 2>/dev/null || true
+}
+
+# fleet_lead_self: this host's lead state as fleet.admin lead-self reads it
+# from fleet.json alone, as "STATE ROLE JOINED_AS" (each "-" when unknown),
+# or "unknown - -" when it could not be read at all. Every command that
+# deletes lead state acts only on what this positively says.
+fleet_lead_self() {
+    local out
+    out="$(fleet_admin lead-self </dev/null 2>/dev/null)" || out=""
+    printf '%s' "$out" | python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read())
+except ValueError:
+    d = None
+if not isinstance(d, dict) or d.get("state") not in ("none", "partial", "corrupt", "lead"):
+    print("unknown - -")
+else:
+    print(d["state"], d.get("role") or "-", d.get("joined_as") or "-")
+' 2>/dev/null || echo "unknown - -"
+}
+
+# On the active lead: a lead join string for the host that becomes a standby.
+fleet_lead_token() {
+    local args=() tmp join expires
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --name|--ttl)
+                [ $# -ge 2 ] || { echo "$1 needs a value" >&2; return 2; }
+                args+=("$1" "$2"); shift 2 ;;
+            -h|--help) command_help fleet; return 0 ;;
+            *) echo "unknown option $1" >&2; return 2 ;;
+        esac
+    done
+    tmp="$(mktemp)"
+    if ! join="$(fleet_admin lead-token ${args[@]+"${args[@]}"} 2>"$tmp")"; then
+        cat "$tmp" >&2; rm -f "$tmp"; return 1
+    fi
+    expires="$(sed -n 's/.*"expires_at": "\([0-9TZ:-]*\)".*/\1/p' "$tmp" | tail -1)"
+    rm -f "$tmp"
+    echo "Lead join string (single use, expires ${expires:-soon}; shown once, never stored):" >&2
+    printf '%s\n' "$join"
+    echo "On the host that becomes a standby lead: '$(cli_name) fleet lead join --url ITS-ADDRESS'," >&2
+    echo "and paste it when asked. Then approve it here: '$(cli_name) fleet lead approve NAME'." >&2
+}
+
+# On the new host: become a standby lead of the fleet the string names.
+fleet_lead_join() {
+    local urls="" url name="" wait="" yes=0 js out rc=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --url) url="${2:-}"; shift 2 || { echo "--url needs a value" >&2; return 2; }
+                   urls="${urls:+$urls,}$url" ;;
+            --name) name="${2:-}"; shift 2 || { echo "--name needs a value" >&2; return 2; } ;;
+            --wait) wait="${2:-}"; shift 2 || { echo "--wait needs a value" >&2; return 2; } ;;
+            --yes|-y) yes=1; shift ;;
+            -h|--help) command_help fleet; return 0 ;;
+            spfleet*)
+                echo "Not as an argument: the lead join string holds a token, and arguments show in 'ps' and the shell's history." >&2
+                echo "Run '$(cli_name) fleet lead join --url ...' and paste it when asked, or pipe it in." >&2
+                return 2 ;;
+            *) echo "unknown option $1" >&2; return 2 ;;
+        esac
+    done
+    if [ "$(env_get TSDB_TYPE)" = clickhouse ]; then
+        echo "This Pi runs ClickHouse; a lead keeps the fleet's data in InfluxDB, so it cannot be a standby lead (docs/fleet.md, \"Known limits\")." >&2
+        return 2
+    fi
+    if profile_on fleet-lead || [ -n "$(fleet_lead_volume)" ]; then
+        echo "This Pi already has a lead's state (it leads a fleet, or is a standby, or one was left): '$(cli_name) fleet lead list' says which. A standby that should start over leaves first: '$(cli_name) fleet lead leave'." >&2
+        return 1
+    fi
+    # Its own addresses, never the env file's: on a Pi that is a probe,
+    # FLEET_LEAD_URLS holds the active lead's.
+    if [ -z "$urls" ] && [ -t 0 ] && [ "$yes" = 0 ]; then
+        urls="$(fleet_ask_lead_url)" || return 2
+    fi
+    if [ -z "$urls" ]; then
+        echo "Where would probes reach this Pi as a lead? An address or a name every probe can reach:" >&2
+        echo "  $(cli_name) fleet lead join --url https://$(host_address):$(fleet_lead_port)" >&2
+        return 2
+    fi
+    urls="$(fleet_urls_checked "$urls" --url)" || return 2
+    case "$wait" in ""|[0-9]*) ;; *) echo "--wait takes seconds" >&2; return 2 ;; esac
+    fleet_ensure_node_id >&2 || return 1
+    if [ -t 0 ]; then
+        printf 'Paste the lead join string (from %s fleet lead token on the active lead; it is not shown): ' "$(cli_name)" >&2
+        IFS= read -rs js || true
+        echo >&2
+    else
+        IFS= read -r js || true
+    fi
+    js="${js//[[:space:]]/}"
+    case "$js" in
+        spfleetlead1_*) ;;
+        "") echo "No lead join string given." >&2; return 2 ;;
+        *) echo "That is not a lead join string (it starts with spfleetlead1_). Copy it again from '$(cli_name) fleet lead token' on the active lead." >&2; return 2 ;;
+    esac
+    # The fleet it names (a public field) against this Pi's own enrollment:
+    # a probe of another fleet is not made a lead of this one.
+    local their mine=""
+    # On stdin, never in an environment: the string holds a token.
+    their="$(printf '%s\n' "$js" | python3 -c '
+import base64, json, sys
+b = sys.stdin.readline().strip()[len("spfleetlead1_"):]
+print(json.loads(base64.urlsafe_b64decode(b + "=" * (-len(b) % 4)))["fleet_id"])
+' 2>/dev/null)" || their=""
+    if [ -n "$(fleet_agent_volume)" ]; then
+        mine="$(compose run --rm --no-deps -T fleet-agent python -c \
+            'import json; from fleet.layout import node_paths; p = node_paths().enrollment; print(json.loads(p.read_text()).get("fleet_id", "") if p.exists() else "")' \
+            </dev/null 2>/dev/null)" || mine=""
+        fleet_valid_id "$mine" || mine=""
+    fi
+    if [ -n "$mine" ] && [ -n "$their" ] && [ "$mine" != "$their" ]; then
+        js=""
+        echo "This Pi is a probe of fleet $mine; the lead join string is for fleet $their. A Pi can be a lead only of the fleet it reports to. Nothing was changed." >&2
+        return 1
+    fi
+    echo "Joining as a standby lead: the active lead's root is checked against the string, then this Pi asks for its own signing certificate (its key is made here and never leaves it)."
+    local args=(--name "${name:-$(env_get FLEET_NODE_NAME)}")
+    [ -n "${name:-$(env_get FLEET_NODE_NAME)}" ] || args=()
+    [ -z "$wait" ] || args+=(--wait "$wait")
+    out="$(printf '%s\n' "$js" | compose run --rm --no-deps -T -e "FLEET_LEAD_URLS=$urls" \
+        fleet-lead python -m fleet.standby join ${args[@]+"${args[@]}"})" || rc=$?
+    js=""
+    if [ "$rc" -ne 0 ]; then
+        # Nothing of a join that did not finish is kept: the volume the
+        # one-off container created goes too, but only when it positively
+        # holds no lead state (never on a guess).
+        local vol self
+        vol="$(fleet_lead_volume)"
+        if [ -n "$vol" ]; then
+            self="$(fleet_lead_self)"
+            if [ "${self%% *}" = none ]; then
+                docker volume rm "$vol" >/dev/null 2>&1 || true
+            else
+                echo "Note: the volume $vol is kept: it could not be confirmed empty ($self)." >&2
+            fi
+        fi
+        [[ "$out" == *'"joined"'* ]] || echo "The lead join could not run (see above). Nothing was changed." >&2
+        return 1
+    fi
+    local lead_id epoch active
+    lead_id="$(fleet_json_get "$out" lead_id)"
+    epoch="$(fleet_json_get "$out" epoch)"
+    active="$(fleet_json_get "$out" active)"
+    echo "Joined as a standby lead (lead id $lead_id). The active lead, $active, now hands its probes lead list epoch $epoch, with this Pi's address after its own."
+    local before
+    before="$(env_get FLEET_LEAD_URLS)"
+    if ! env_set FLEET_LEAD_URLS "$urls"; then
+        echo "Joined, but FLEET_LEAD_URLS could not be written: $(cli_name) config set FLEET_LEAD_URLS $urls, then $(cli_name) enable fleet-lead" >&2
+        return 3
+    fi
+    [ -z "$before" ] || [ "$before" = "$urls" ] || echo "FLEET_LEAD_URLS was $before (the active lead's, for this Pi's agent); it is now this Pi's own lead address, and 'fleet lead leave' puts the agent's list back. The agent keeps using the list the active lead gave it."
+    if ! cmd_services enable fleet-lead; then
+        echo "Joined, but the lead's service did not start (see above): $(cli_name) up" >&2
+        return 3
+    fi
+    echo "This Pi keeps measuring, and, if it is a probe of this fleet, keeps reporting to the active lead as before."
+    echo "Its lead service serves no probe: it answers where the lead is, and copies the active lead's registry every 10 minutes ('$(cli_name) fleet status')."
+}
+
+# On the active lead: a person approves a waiting standby (the root signs it).
+fleet_lead_approve() {
+    local ref="" key="" yes=0 about lead_id lname online
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --root-key) key="${2:-}"; shift 2 || { echo "--root-key needs a FILE" >&2; return 2; } ;;
+            --yes) yes=1; shift ;;
+            -h|--help) command_help fleet; return 0 ;;
+            -*) echo "unknown option $1" >&2; return 2 ;;
+            *) [ -z "$ref" ] || { echo "one NAME only" >&2; return 2; }; ref="$1"; shift ;;
+        esac
+    done
+    [ -n "$ref" ] || { echo "Usage: $(cli_name) fleet lead approve NAME [--root-key FILE] [--yes]" >&2; return 2; }
+    if [ -n "$key" ] && [ ! -r "$key" ]; then echo "Cannot read $key." >&2; return 1; fi
+    about="$(fleet_admin lead-approve "$ref")" || return 1
+    lead_id="$(fleet_json_get "$about" lead_id)"
+    lname="$(fleet_json_get "$about" lead_name)"
+    online="$(fleet_json_get "$about" root_key_online)"
+    fleet_valid_id "$lead_id" || { echo "The lead did not say which request this is; nothing signed." >&2; return 1; }
+    echo "Lead $lname ($lead_id) asks to become a standby lead of this fleet:"
+    echo "  its addresses:   $(fleet_json_get "$about" urls | sed 's/,/, /g')"
+    echo "  asked at:        $(fleet_json_get "$about" requested_at)"
+    echo "  its key SHA-256: $(fleet_json_get "$about" key_sha256)"
+    echo "Compare the id and the key SHA-256 with what 'fleet lead join' shows on the new lead."
+    echo "Approving signs its certificate with the fleet's root key: it can then lead this fleet's probes."
+    if [ -z "$key" ] && [ "$online" != True ]; then
+        echo "The root key is offline: run it again with --root-key FILE (the key is read from the file, used, and never written to this lead)." >&2
+        return 1
+    fi
+    if [ "$yes" -ne 1 ]; then fleet_confirm_typed "$lname" "the new lead's name" || return 1; fi
+    # What was shown is what gets signed: the lead id and its key's hash.
+    local shown="$lead_id:$(fleet_json_get "$about" key_sha256)"
+    if [ -n "$key" ]; then
+        fleet_admin lead-approve "$ref" --confirm "$shown" --root-key-stdin < "$key" > /dev/null || return 1
+    else
+        fleet_admin lead-approve "$ref" --confirm "$shown" < /dev/null > /dev/null || return 1
+    fi
+    echo "Approved. The new lead fetches its certificate within seconds; this lead then lists it as a standby and hands its probes a new lead list ('$(cli_name) fleet lead list')."
+}
+
+# On the active lead: take a standby out of the fleet.
+fleet_lead_remove() {
+    local ref="" yes=0 about lead_id lname was_on=0 rc=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --yes) yes=1; shift ;;
+            -h|--help) command_help fleet; return 0 ;;
+            -*) echo "unknown option $1" >&2; return 2 ;;
+            *) [ -z "$ref" ] || { echo "one NAME only" >&2; return 2; }; ref="$1"; shift ;;
+        esac
+    done
+    [ -n "$ref" ] || { echo "Usage: $(cli_name) fleet lead remove NAME [--yes]" >&2; return 2; }
+    about="$(fleet_admin lead-remove "$ref")" || return 1
+    lead_id="$(fleet_json_get "$about" lead_id)"
+    lname="$(fleet_json_get "$about" name)"; lname="${lname:-$lead_id}"
+    fleet_valid_id "$lead_id" || { echo "The lead did not say which lead this is; nothing removed." >&2; return 1; }
+    echo "This takes lead $lname ($lead_id, $(fleet_json_get "$about" urls | sed 's/,/, /g')) out of the fleet: probes are handed a lead list without it, and it can no longer copy the registry. Its own measurements are not touched. This lead's Fleet service restarts (probes keep their data queued)."
+    if [ "$yes" -ne 1 ]; then fleet_confirm_typed "$lname" "the lead's name" || return 1; fi
+    if [ -n "$(compose ps -q --status running fleet-lead 2>/dev/null)" ]; then
+        was_on=1
+        compose stop fleet-lead >/dev/null 2>&1 || true
+    fi
+    fleet_admin lead-remove "$lead_id" --confirm "$lead_id" > /dev/null || rc=1
+    if [ "$was_on" = 1 ] && ! compose up -d --no-deps fleet-lead >/dev/null 2>&1; then
+        echo "The lead's Fleet service did not start again: $(cli_name) up" >&2
+        rc=1
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "Removed. On $lname itself, '$(cli_name) fleet lead leave' turns its lead service off and deletes its lead state."
+}
+
+# On any lead: the fleet's leads, what is waiting, and the probes' lists.
+fleet_lead_list() {
+    local json=0 out
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --json) json=1; shift ;;
+            -h|--help) command_help fleet; return 0 ;;
+            *) echo "unknown option $1" >&2; return 2 ;;
+        esac
+    done
+    out="$(fleet_admin lead-list)" || return 1
+    if [ "$json" = 1 ]; then printf '%s\n' "$out"; return 0; fi
+    FLEET_OUT="$out" FLEET_CLI="$(cli_name)" python3 - <<'PY'
+import json, os
+d = json.loads(os.environ["FLEET_OUT"])
+cli = os.environ["FLEET_CLI"]
+print(f"Fleet {d['fleet_id']}: lead list epoch {d['epoch']}")
+if d.get("superseded"):
+    print("  THIS LEAD WAS REPLACED: it serves no probe (docs/fleet.md, \"The doctor's Fleet warnings\")")
+for e in d["leads"]:
+    here = " (this Pi)" if e["this_lead"] else ""
+    name = e["name"] or e["lead_id"][:8]
+    extra = ""
+    if e["role"] == "standby" and not e["this_lead"]:
+        extra = f"; registry copied {e['snapshot_at'] or 'not yet'}"
+    print(f"  {e['role']:<8} {name}{here}: {', '.join(e['urls'])}; signs until "
+          f"{e['intermediate_not_after'] or '?'}{extra}")
+for w in d["waiting"]:
+    what = {"pending": f"waiting for approval: {cli} fleet lead approve {w['lead_name']}",
+            "approved": "approved, waiting for it to fetch its certificate"}.get(
+                w["state"], f"lead join string not used yet (expires {w['expires_at']})")
+    print(f"  request  {w['lead_name'] or w['token_id']}: {what}")
+p = d["probes"]
+if p["active"]:
+    print(f"  probes:  {p['on_epoch']} of {p['active']} hold the current lead list")
+PY
+}
+
+# On a standby: stop being one, and delete its lead state. It deletes ONLY
+# a lead state it positively reads as a standby that `fleet lead join`
+# made (or a volume positively holding no lead state); anything it cannot
+# read, or any other role, is refused: the volume of an active lead holds
+# the fleet's CA and registry.
+fleet_lead_leave() {
+    local yes=0 self state role joined vol agent_urls="" kept_urls
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --yes) yes=1; shift ;;
+            -h|--help) command_help fleet; return 0 ;;
+            *) echo "unknown option $1" >&2; return 2 ;;
+        esac
+    done
+    vol="$(fleet_lead_volume)"
+    if ! profile_on fleet-lead && [ -z "$vol" ]; then
+        echo "This Pi is not a lead: nothing to leave." >&2
+        return 1
+    fi
+    self="$(fleet_lead_self)"
+    read -r state role joined <<< "$self"
+    case "$state:$role:$joined" in
+        lead:standby:standby) ;;
+        none:*) ;;
+        lead:active:*|lead:retired:*)
+            echo "This Pi leads its fleet (role $role): leaving would delete the fleet's certificate authority and its records of every probe. Nothing was deleted. To stop serving, '$(cli_name) disable fleet-lead' (it keeps everything)." >&2
+            return 1 ;;
+        *)
+            echo "Cannot tell that this Pi is only a standby lead (its lead state reads: $self). Nothing was deleted. '$(cli_name) fleet lead list' and '$(cli_name) logs fleet-lead' say more." >&2
+            return 1 ;;
+    esac
+    if [ "$state" = none ]; then
+        echo "This Pi's lead volume holds no lead state; it is removed, and the lead service turned off."
+    else
+        echo "This turns this Pi's lead service off and deletes its lead state (volume ${vol:-fleet-lead-state}: its signing key and certificates, and its copy of the registry). Its own measurements, and its fleet agent if it is a probe, are not touched."
+        echo "On the active lead, '$(cli_name) fleet lead remove NAME' takes it out of the fleet's lead list (before or after this)."
+    fi
+    if [ "$yes" -ne 1 ]; then fleet_confirm_typed "leave" "the word" || return 1; fi
+    if profile_on fleet-lead; then
+        cmd_services disable fleet-lead || { echo "The lead service did not stop; nothing deleted." >&2; return 1; }
+    fi
+    vol="$(fleet_lead_volume)"
+    if [ -n "$vol" ] && ! docker volume rm "$vol" >/dev/null 2>&1; then
+        echo "The volume $vol could not be removed (is a container still using it?): docker volume rm $vol" >&2
+        return 1
+    fi
+    # FLEET_LEAD_URLS held this Pi's own lead addresses. As a probe it
+    # holds the active lead's again: its agent's list. When that list
+    # cannot be read, the setting is left as it is and the command says
+    # what to set, never emptied on a guess.
+    kept_urls="$(env_get FLEET_LEAD_URLS)"
+    if profile_on fleet && [ -n "$(fleet_agent_volume)" ]; then
+        agent_urls="$(compose run --rm --no-deps -T fleet-agent python -c \
+            'import json; from fleet.layout import node_paths; p = node_paths().enrollment; print(",".join(json.loads(p.read_text())["lead_endpoints"]["urls"]) if p.exists() else "")' \
+            </dev/null 2>/dev/null)" || agent_urls=""
+        case "$agent_urls" in
+            https://*) env_set FLEET_LEAD_URLS "$agent_urls" || true
+                       config_apply FLEET_LEAD_URLS >/dev/null 2>&1 || true ;;
+            *) echo "Note: this Pi's agent list could not be read, so FLEET_LEAD_URLS keeps $kept_urls. Set the active lead's addresses: $(cli_name) config set FLEET_LEAD_URLS https://ACTIVE:PORT" >&2 ;;
+        esac
+    elif ! profile_on fleet; then
+        env_set FLEET_LEAD_URLS "" || true
+    fi
+    echo "This Pi is no longer a lead${agent_urls:+; as a probe it reports to $agent_urls}."
 }
 
 fleet_lead_catch_up() {

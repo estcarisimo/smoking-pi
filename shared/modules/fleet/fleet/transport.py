@@ -121,8 +121,11 @@ def check_pins(sock, tls: Tls) -> None:
 
 
 class HttpsTransport:
-    def __init__(self, timeout: float = 20.0):
+    def __init__(self, timeout: float = 20.0, max_body: int = protocol.MAX_BODY_BYTES):
         self.timeout = timeout
+        #: The most of an answer read (one byte more, so a caller sees it is
+        #: over): protocol messages; a standby's registry copy is larger.
+        self.max_body = max_body
 
     def request(self, method: str, url: str, body: bytes | None,
                 tls: Tls) -> tuple[int, bytes]:
@@ -141,7 +144,7 @@ class HttpsTransport:
             check_pins(conn.sock, tls)
             conn.request(method, parts.path or "/", body=body, headers=headers)
             resp = conn.getresponse()
-            return resp.status, resp.read(protocol.MAX_BODY_BYTES + 1)
+            return resp.status, resp.read(self.max_body + 1)
         except (OSError, ssl.SSLError, http.client.HTTPException) as err:
             raise TransportError(failure_kind(err)) from None
         finally:

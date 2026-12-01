@@ -1403,6 +1403,44 @@ def test_an_unreadable_status_warns():
     assert live_checks.check_fleet_lead_role(_lead(None, rc=1)).status == Status.WARN
 
 
+def _standby(copy, until="2031-01-01T00:00:00Z"):
+    return _lead({"role": "standby", "epoch": 3, "superseded": None,
+                  "intermediate_not_after": until, "copy": copy})
+
+
+def test_a_standby_with_a_fresh_copy_is_ok():
+    at = live_checks._epoch("2027-01-15T08:00:00Z")
+    res = live_checks.check_fleet_lead_role(
+        _standby({"state": "ok", "taken_at": "2027-01-15T08:00:00Z"}), now=lambda: at + 600)
+    assert res.status == Status.OK and "standby lead" in res.summary
+
+
+def test_a_standby_with_a_stale_or_no_copy_warns():
+    at = live_checks._epoch("2027-01-15T08:00:00Z")
+    res = live_checks.check_fleet_lead_role(
+        _standby({"state": "failing", "taken_at": "2027-01-15T08:00:00Z",
+                  "last_error": "https://lead.example: refused"}), now=lambda: at + 7200)
+    assert res.status == Status.WARN and "last taken at" in res.findings[0].message
+    res = live_checks.check_fleet_lead_role(_standby({"state": "starting"}),
+                                            now=lambda: at)
+    assert res.status == Status.WARN and "never taken" in res.findings[0].message
+
+
+def test_a_removed_standby_warns_with_the_way_out():
+    res = live_checks.check_fleet_lead_role(
+        _standby({"state": "refused", "last_error": "not a standby"}))
+    assert res.status == Status.WARN and "fleet lead leave" in res.findings[0].message
+
+
+def test_a_signing_certificate_near_its_end_warns():
+    at = live_checks._epoch("2027-01-15T08:00:00Z")
+    res = live_checks.check_fleet_lead_role(
+        _lead({"role": "active", "epoch": 2, "superseded": None,
+               "intermediate_not_after": "2027-03-01T00:00:00Z"}), now=lambda: at)
+    assert res.status == Status.WARN and "signing certificate expires" in \
+        res.findings[0].message
+
+
 # -- a probe that sends nothing (2026-11-30) ---------------------------------------
 
 PS_AGENT = "ps --filter label=com.docker.compose.service=fleet-agent --format {{.Names}}"

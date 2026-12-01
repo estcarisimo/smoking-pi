@@ -478,7 +478,12 @@ line says when, which probe, and which epoch):
           - 1 probe(s) hold a lead list newer than this lead's (epoch 3): this lead may have been restored from an older backup, or replaced; smoking-pi fleet nodes --json shows each probe's lead_epoch, and sudo smoking-pi fleet lead catch-up brings a restored lead above them (docs/fleet.md, "The doctor's Fleet warnings")
 ```
 
-A lead of v2.58.0 or older reports no role, and the check skips. What to do
+On a standby lead ([A second lead](fleet.md#a-second-lead)) it warns
+when its copy of the active lead's registry is more than an hour old (or
+was never taken), and when the active lead refuses it (the standby was
+removed). On any lead it warns when the lead's signing certificate has
+less than 90 days left. A lead of v2.58.0 or older reports no role, and
+the check skips. What to do
 for each result: [The doctor's Fleet warnings](fleet.md#the-doctors-fleet-warnings).
 
 ### `fleet-probe-sending`

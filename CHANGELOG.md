@@ -44,6 +44,30 @@ version gets a matching GitHub release and git tag.
 
 ### Added
 
+- **A fleet can have a second lead, as a standby, added and removed by
+  command.** Until now a fleet had exactly one lead and nothing prepared
+  for losing or replacing it: its signing certificate, its record of the
+  probes and its address were in one place, and no probe knew of any other.
+  `smoking-pi fleet lead token` on the active lead prints a lead join
+  string; `smoking-pi fleet lead join --url ADDRESS` on another Pro Pi
+  (any of the fleet's own probes too) asks, and waits; `smoking-pi fleet
+  lead approve NAME` on the active lead signs its certificate with the root
+  key, from the lead or streamed from `--root-key FILE` (never written to
+  the lead). The active lead then hands every probe a lead list naming the
+  standby after itself, pinning both signing certificates, and the standby
+  copies the active lead's registry every ten minutes (no key, no token,
+  no store facts; 0600 in its own volume). A standby serves no probe and
+  keeps no data: it tells a probe where the active lead is. `fleet lead
+  list` shows the leads and how many probes hold the current list; `fleet
+  lead remove` (on the active lead) and `fleet lead leave` (on the standby,
+  deleting its lead state) undo it. `fleet status` explains a Pi that is a
+  probe and a standby at once, and the doctor warns when a standby's copy
+  is over an hour old or a lead's signing certificate has under 90 days.
+  Moving the lead role to a standby is not built yet (docs/fleet.md, "A
+  second lead").
+
+### Added
+
 - **A fleet has one version of its lead list, a roster of its leads, and
   probes that insist on the leads' signing certificates: the groundwork
   for moving the lead role and adding a second lead.** Until now each lead
