@@ -631,19 +631,33 @@ this lead's service stopped. In order, each refusal changing nothing:
    roster's active lead, 5 s each.
    - **The lead answers** (refused, "use the planned move", naming the URL
      and how): any HTTP status (the check is TLS against the fleet root
-     only, so the peer's chain reached it), or `certificate` (a fleet
-     certificate out of date: verify codes other than the ones below),
-     `hostname`, `not_pinned`.
+     only, so the peer's chain reached it).
+   - **When that check fails for any other reason**, the kind alone decides
+     nothing (except `dns`, and the gone kinds below):
+     - `HttpsTransport.peer` connects again with
+       `transport.unverified_context()` (no verification, any TLS version)
+       and reads the presented chain (`get_unverified_chain`), never sending
+       data over it. Failing TLS, it sends one plain `HEAD / HTTP/1.0`.
+     - `promote.peer_category` then decides. A presented certificate that
+       is a roster lead's intermediate (by SHA-256), or that one issued
+       (checked with the intermediate the roster or copy holds, itself
+       issued by the root), is **the lead**, "though the TLS check failed
+       (kind)". That covers an expired server certificate, a chain without
+       its intermediate, and a version or cipher mismatch.
+     - A chain under no lead whose certificate this Pi holds, or a plain
+       HTTP answer, is **not this fleet's lead**.
+     - No chain (EOF, reset, alert), or no signing certificate here to
+       check the old lead's, is **cannot tell**.
+     - Tested with real in-memory handshakes: a valid chain, an expired
+       leaf, a leaf only, a foreign CA, an EOF, and plain HTTP.
    - **Gone:** every other URL fails with a kind of `NO_ANSWER_KINDS`:
      `refused`, `timeout`, `no_route` (`EHOSTUNREACH`, `ENETUNREACH`,
      `EHOSTDOWN`, `ENETDOWN`).
-   - **Not this fleet's lead** (`NOT_A_LEAD_KINDS`, a risk): `tls` (no TLS
-     at all: plain HTTP, a captive portal) and `foreign` (verify codes 2,
-     18, 19, 20, 21: the chain does not reach the fleet root).
-   - **Cannot tell** (`UNSURE_KINDS`, a risk): `dns` (the name does not
-     resolve from this Pi, whose own resolver may be what is broken),
-     `reset` (a connection reset or abort after it was accepted), `network`
-     (any other socket error).
+   - **Cannot tell** (a risk): `dns` (the name does not resolve from this
+     Pi, whose own resolver may be what is broken).
+   - Both risks end with `promote.TWO_LEADS`: if the lead is in fact alive,
+     the fleet will have two leads, and its probes will be split between
+     them until one steps down.
    - The lead that answered is then asked `POST /fleet/lead/state`, and the
      refusal names the lead list's current lead as it says. A retired lead
      whose successor handed over again is told the real lead this way. There is no flag for a lead that
@@ -704,7 +718,12 @@ with no registry record is taken in only when all of these hold:
   made after it is lost);
 - it was issued by the `intermediate_pem` of a `retired` roster lead, itself
   issued by the fleet's root;
-- **bounded, since whoever holds that key chooses a certificate's dates:**
+- **bounded, since whoever holds that key chooses a certificate's dates**
+  (the issuing-time rule does not stop such a holder, who can backdate:
+  the window, once per node, known-and-active nodes and `fleet lead remove`
+  are the bounds that matter; it also refuses a certificate the old lead
+  made with its clock more than 5 minutes ahead, whose probe then joins
+  again):
   - its issuing time (`not_before` + `pki.BACKDATE`) is not after this
     lead took the role (`promoted_at`);
   - its span is at most `CERT_SPAN_MAX` (the 90-day lifetime and a day);
@@ -751,7 +770,11 @@ lead after the copy) makes this lead publish its own list above it
     `unplanned.unconfirmed` (`roster.confirm_stepped_down`). The `fleet
     nodes` header, `fleet status` (`revocations_pending`, those still active)
     and the doctor (a warning) list the exact `smoking-pi fleet revoke NODE`
-    lines; the operator runs them.
+    lines; the operator runs them. The first `PENDING_MAX` (256) are kept
+    in the old lead's order and the rest counted (`revocations_not_listed`,
+    "N more reported, not shown", and logged). An entry goes once its node
+    is revoked here; `fleet lead remove` of the old lead dismisses the list
+    (it is shown only while that lead is in the roster).
   - It steps down when the answer's list is newer, or when the answer's
     roster names it `retired`, whatever the epochs (it was restored from an
     older backup, or a probe made it catch up above the new lead). A lead

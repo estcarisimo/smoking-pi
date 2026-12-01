@@ -466,10 +466,16 @@ def test_a_retired_lead_takes_the_role_back_when_the_new_lead_is_lost(world):
 
 class FailingAt:
     """The transport, with one lead URL failing the given way (a
-    TransportError kind) or answering an HTTP status."""
+    TransportError kind) or answering an HTTP status; ``peer`` is what
+    transport.peer reads there (None: nothing)."""
 
-    def __init__(self, inner, url, kind=None, status=None):
+    def __init__(self, inner, url, kind=None, status=None, peer=None):
         self.inner, self.url, self.kind, self.status = inner, url, kind, status
+        self._peer = peer
+
+    def peer(self, url):
+        from fleet.transport import Peer
+        return self._peer if self._peer is not None else Peer("none", detail="reset")
 
     def request(self, method, url, body, tls):
         from fleet.transport import TransportError
@@ -480,46 +486,183 @@ class FailingAt:
         return self.inner.request(method, url, body, tls)
 
 
+def _server_chain(paths):
+    """The DER chain a lead's TLS server presents (leaf, intermediate)."""
+    from fleet import pki
+    from cryptography.hazmat.primitives import serialization
+    _key, leaf, inter = pki.read_server_pair(paths.server_key)
+    return tuple(c.public_bytes(serialization.Encoding.DER) for c in (leaf, inter))
+
+
+def _attempt(w, transport, confirm=None, accept=False):
+    return promote.promote_unplanned(standby_cfg(), w["paths"][STANDBY_URL], transport,
+                                     lambda s: None, confirm, now=w["clock"],
+                                     accept_risk=accept)
+
+
 @pytest.mark.parametrize("kind,outcome", [
-    # Nothing there: gone.
-    ("refused", "gone"), ("timeout", "gone"), ("no_route", "gone"),
-    # A lead of this fleet answers (a fleet certificate for another host or
-    # intermediate, or out of date: a live lead with a wrong clock): refused.
-    ("certificate", "lead"), ("hostname", "lead"), ("not_pinned", "lead"),
-    # Provably not this fleet's lead (no TLS; a certificate outside the
-    # fleet's root): allowed, with the risk accepted.
-    ("tls", "risk"), ("foreign", "risk"),
-    # Nothing can be told (the name does not resolve here; cut after it was
-    # accepted; another socket error): allowed, with the risk accepted.
-    ("dns", "risk"), ("reset", "risk"), ("network", "risk")])
-def test_what_answers_at_the_old_leads_address_decides(world, kind, outcome):
-    """S1, M3, M4: only a lead of this fleet answering refuses; something
-    else, or nothing to tell, is a risk the person accepts by name."""
+    ("refused", "gone"), ("timeout", "gone"), ("no_route", "gone"), ("dns", "risk")])
+def test_no_answer_is_gone_and_an_unresolvable_name_is_a_risk(world, kind, outcome):
+    """M4: refused, no answer in time, no route: gone. A name that does not
+    resolve from here: this Pi cannot tell (its resolver may be broken)."""
     w = world
     _copy(w)
     _die(w, LEAD_URL)
-    transport = FailingAt(Wsgi(), LEAD_URL, kind=kind)
+    about = _attempt(w, FailingAt(Wsgi(), LEAD_URL, kind=kind))
+    assert about["needs_ack"] is (outcome == "risk")
 
-    def attempt(confirm=None, accept=False):
-        return promote.promote_unplanned(
-            standby_cfg(), w["paths"][STANDBY_URL], transport, lambda s: None, confirm,
-            now=w["clock"], accept_risk=accept)
+
+@pytest.mark.parametrize("presented,outcome", [
+    ("lead_chain", "lead"), ("lead_leaf_only", "lead"), ("foreign", "not_lead"),
+    ("http", "not_lead"), ("nothing", "unsure")])
+@pytest.mark.parametrize("kind", ["tls", "certificate", "foreign", "reset", "network"])
+def test_whether_it_is_the_lead_is_decided_from_what_it_presents(world, tmp_path, kind,
+                                                                  presented, outcome):
+    """P1: whatever the TLS check's failure kind, a peer presenting the old
+    lead's certificates is the lead (refused); a chain under no lead of the
+    fleet, or plain HTTP, is not this fleet's lead (a risk); nothing read is
+    unsure (a risk). Both risks say the fleet would have two leads."""
+    from fleet.transport import Peer
+    w = world
+    _copy(w)
+    chain = _server_chain(w["paths"][LEAD_URL])
+    _die(w, LEAD_URL)
+    other_paths, _other = make_lead(tmp_path / "other")
+    peers = {"lead_chain": Peer("chain", chain), "lead_leaf_only": Peer("chain", chain[:1]),
+             "foreign": Peer("chain", _server_chain(other_paths)), "http": Peer("http"),
+             "nothing": Peer("none", detail="reset")}
+    transport = FailingAt(Wsgi(), LEAD_URL, kind=kind, peer=peers[presented])
     if outcome == "lead":
         with pytest.raises(StandbyFailed) as err:
-            attempt()
-        assert err.value.code == "old_lead_answers" and kind in err.value.message
-        assert LEAD_URL in err.value.message
+            _attempt(w, transport)
+        assert err.value.code == "old_lead_answers" and LEAD_URL in err.value.message
+        assert f"the TLS check failed ({kind})" in err.value.message
         return
-    about = attempt()
-    assert about["needs_ack"] is (outcome == "risk")
-    if outcome == "risk":
-        assert LEAD_URL in about["risks"][0]
-        assert ("not this fleet's lead" in about["risks"][0]) is (kind in ("tls", "foreign"))
-        with pytest.raises(StandbyFailed) as err:
-            attempt(about["fleet_name"])
-        assert err.value.code == "risk_not_accepted"
-        assert "promoted_at" not in fleet_json(w["paths"][STANDBY_URL])
-    assert attempt(about["fleet_name"], accept=True)["promoted"]
+    about = _attempt(w, transport)
+    assert about["needs_ack"]
+    risk = about["risks"][0]
+    assert ("not this fleet's lead" in risk) is (outcome == "not_lead")
+    assert "the fleet will have two leads" in risk
+    with pytest.raises(StandbyFailed) as err:
+        _attempt(w, transport, about["fleet_name"])
+    assert err.value.code == "risk_not_accepted"
+    assert "promoted_at" not in fleet_json(w["paths"][STANDBY_URL])
+    assert _attempt(w, transport, about["fleet_name"], accept=True)["promoted"]
+
+
+# -- P1 with real TLS: an in-memory handshake reading what a server presents -----
+
+
+def _read_peer(server_ctx, feed=None):
+    """The Peer transport.peer would make of this server: a handshake with
+    transport.unverified_context() over memory BIOs. ``feed``: bytes the
+    "server" sends instead of TLS (then it is not a TLS server at all), or
+    b"" for an EOF in the middle of the handshake."""
+    import ssl
+
+    from fleet import transport
+    c_in, c_out, s_in, s_out = (ssl.MemoryBIO() for _ in range(4))
+    client = transport.unverified_context().wrap_bio(c_in, c_out,
+                                                     server_hostname="lead.example")
+    server = (server_ctx.wrap_bio(s_in, s_out, server_side=True)
+              if server_ctx is not None else None)
+    for _ in range(50):
+        try:
+            client.do_handshake()
+            return transport.Peer("chain", transport.chain_of(client))
+        except ssl.SSLWantReadError:
+            pass
+        except ssl.SSLError as err:
+            return transport.Peer("none", detail=transport.failure_kind(err))
+        if feed is not None:
+            c_out.read()
+            if feed:
+                c_in.write(feed)
+            else:
+                c_in.write_eof()
+            feed = b"\0" if feed == b"" else feed
+            continue
+        if c_out.pending:
+            s_in.write(c_out.read())
+        try:
+            server.do_handshake()
+        except ssl.SSLWantReadError:
+            pass
+        if s_out.pending:
+            c_in.write(s_out.read())
+    raise AssertionError("handshake did not finish")
+
+
+def _server_ctx(tmp_path, pem_parts):
+    import ssl
+    f = tmp_path / "srv-chain.pem"
+    f.write_bytes(b"".join(pem_parts))
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(f)
+    return ctx
+
+
+def _pem_parts(path):
+    import re
+    return re.findall(rb"-----BEGIN [A-Z ]+-----.+?-----END [A-Z ]+-----\n?", path.read_bytes(),
+                      re.S)
+
+
+def _category(w, peer):
+    gone = next(e for e in fleet_json(w["paths"][STANDBY_URL])["leads"]
+                if e["role"] == "active")
+    snap = json.loads(w["paths"][STANDBY_URL].snapshot.read_text())
+    leads = [dict(e, intermediate_pem=next(
+        (x.get("intermediate_pem") for x in snap["leads"] if x["lead_id"] == e["lead_id"]),
+        None)) for e in fleet_json(w["paths"][STANDBY_URL])["leads"]]
+    return promote.peer_category(peer, gone, leads, w["leads"][STANDBY_URL].ca.root)[0]
+
+
+def test_real_tls_the_lead_with_a_valid_chain_an_expired_one_or_only_its_leaf(world, tmp_path):
+    import datetime as dt
+
+    from fleet import pki
+    w = world
+    _copy(w)
+    l1 = w["leads"][LEAD_URL]
+    key_file = w["paths"][LEAD_URL].server_key
+    # Valid: key, leaf and intermediate, as the lead serves them.
+    assert _category(w, _read_peer(_server_ctx(tmp_path, _pem_parts(key_file)))) == "lead"
+    # Only its leaf (the chain file lacks the intermediate).
+    parts = _pem_parts(key_file)
+    leaf_only = [p for p in parts if b"PRIVATE KEY" in p] + [
+        p for p in parts if b"CERTIFICATE" in p][:1]
+    assert _category(w, _read_peer(_server_ctx(tmp_path, leaf_only))) == "lead"
+    # Expired: issued by the lead's intermediate long ago.
+    real_now = pki._now
+    pki._now = lambda: real_now() - dt.timedelta(days=pki.SERVER_LIFETIME_DAYS + 30)
+    try:
+        key = pki.new_key()
+        old = pki.issue_server_cert(["lead.example"], l1.lead.lead_id, key,
+                                    l1.ca.intermediate, l1.ca.intermediate_key)
+    finally:
+        pki._now = real_now
+    assert pki.not_after(old) < real_now()
+    peer = _read_peer(_server_ctx(tmp_path, [pki.key_pem(key), pki.cert_pem(old).encode(),
+                                             pki.cert_pem(l1.ca.intermediate).encode()]))
+    assert peer.kind == "chain" and _category(w, peer) == "lead"
+
+
+def test_real_tls_a_foreign_ca_an_eof_and_plain_http(world, tmp_path):
+    from fleet.transport import Peer
+    w = world
+    _copy(w)
+    other_paths, _other = make_lead(tmp_path / "other")
+    foreign = _read_peer(_server_ctx(tmp_path, _pem_parts(other_paths.server_key)))
+    assert foreign.kind == "chain" and _category(w, foreign) == "not_lead"
+    # An EOF in the middle of the handshake (a lead restarting): unsure.
+    eof = _read_peer(None, feed=b"")
+    assert eof.kind == "none" and _category(w, eof) == "unsure"
+    # Plain HTTP where TLS was expected: no chain over TLS; transport.peer
+    # then asks in plain HTTP, and an HTTP answer is not this fleet's lead.
+    http = _read_peer(None, feed=b"HTTP/1.1 400 Bad Request\r\n\r\n")
+    assert http.kind == "none"
+    assert _category(w, Peer("http")) == "not_lead"
 
 
 def test_any_http_status_is_an_answer(world):
@@ -849,3 +992,80 @@ def test_a_lead_that_stepped_down_while_running_is_made_a_standby_without_a_rest
 def pki_fp(cert):
     from fleet import pki
     return pki.fingerprint(cert)
+
+
+# -- the third pass on #501 ----------------------------------------------------------
+
+
+def test_a_renewal_here_within_minutes_of_the_takeover_counts_once_per_node(world):
+    """P2: a probe renewed by this lead right after the takeover (within the
+    5 minutes certificates are backdated) holds a certificate from it: no
+    further certificate of the old lead is adopted for it. The registry
+    records this lead's own issuing time, not notBefore."""
+    w = world
+    _copy(w)
+    w["clock"].advance(60)
+    p = w["probes"][N_RENEWED]
+    _renew_on(w, LEAD_URL, N_RENEWED)
+    other_cert = p.cert  # a second certificate of the old lead, never presented
+    _renew_on(w, LEAD_URL, N_RENEWED)
+    _die(w, LEAD_URL)
+    name = _gone_promote(w, STANDBY_URL, None)["fleet_name"]
+    _gone_promote(w, STANDBY_URL, name)
+    l2 = _start(w, STANDBY_URL)
+    p.settle(w["leads"])  # adopted, then renewed here at once
+    assert N_RENEWED in l2.registry.adopted()
+    assert l2.registry.has_cert_from(N_RENEWED, l2.intermediate_sha256, l2.lead.promoted_at)
+    # Leave only the renewal-here rule standing: the adoption record goes.
+    with l2.registry._db(write=True) as conn:
+        conn.execute("DELETE FROM adopted")
+    body = heartbeat_body(N_RENEWED, _instance(N_RENEWED), epoch=p.epoch)
+    assert call(l2, "POST", "/fleet/heartbeat", body, cert_pem=other_cert)[0] == 401
+    assert l2.registry.adopted() == {}
+
+
+def test_pending_revocations_say_how_many_are_not_shown_and_go_with_the_old_lead(world,
+                                                                                monkeypatch):
+    """P4: more than 256 reported: the rest counted and said; the list is
+    dismissed by `fleet lead remove` of the old lead."""
+    from fleet import roster as roster_mod
+    w = world
+    _copy(w)
+    _die(w, LEAD_URL)
+    name = _gone_promote(w, STANDBY_URL, None)["fleet_name"]
+    _gone_promote(w, STANDBY_URL, name)
+    l2 = _start(w, STANDBY_URL)
+    w["clock"].advance(60)
+    at = roster_mod._rfc(w["clock"]())
+    claims = tuple(protocol.RevokedNode(node_id=NODE, revoked_at=at) for _ in range(300))
+    monkeypatch.setattr(stepdown, "_revoked_here", lambda _r: claims)
+    l1 = _start(w, LEAD_URL)
+    stepdown.check_once(w["paths"][LEAD_URL], l1.lead, l1.ca, l1.registry,
+                        Wsgi(**{STANDBY_URL: l2}), (LEAD_URL,), l1.store)
+    rec = fleet_json(w["paths"][STANDBY_URL])["unplanned"]
+    assert len(rec["revocations_pending"]) == 256 and rec["revocations_not_listed"] == 44
+    note = admin._unplanned_note(w["paths"][STANDBY_URL])
+    assert "44 more reported, not shown" in note and "dismisses the whole list" in note
+    admin.lead_remove(w["paths"][STANDBY_URL], l1.lead.lead_id, l1.lead.lead_id)
+    assert admin.pending_revocations(w["paths"][STANDBY_URL]) == []
+
+
+def test_a_removed_lead_cannot_run_the_unplanned_promote(world):
+    """P5: the active lead said this standby was removed; the unplanned
+    promote refuses it, without asking anyone, and changes nothing."""
+    w = world
+    _copy(w)
+    admin.lead_remove(w["paths"][LEAD_URL], w["standby_id"], w["standby_id"])
+    l1 = _start(w, LEAD_URL)
+    sb = w["leads"][STANDBY_URL]
+    copy = standby.CopyState()
+    standby.copy_once(w["paths"][STANDBY_URL], sb.lead, sb.fleet.fleet_id, sb.ca,
+                      Wsgi(**{LEAD_URL: l1}), copy, (STANDBY_URL,))
+    assert copy.state == "removed"
+    _die(w, LEAD_URL)
+    before = fleet_json(w["paths"][STANDBY_URL])
+    with pytest.raises(StandbyFailed) as err:
+        promote.promote_unplanned(standby_cfg(), w["paths"][STANDBY_URL], Wsgi(),
+                                  lambda s: None, "x", now=w["clock"], accept_risk=True)
+    assert err.value.code == "removed"
+    assert fleet_json(w["paths"][STANDBY_URL]) == before

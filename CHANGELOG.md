@@ -35,9 +35,12 @@ version gets a matching GitHub release and git tag.
     ordinary lifetime, once per probe, within 90 days. `fleet lead remove`
     the old lead if it is not coming back.
   - "Gone" means nothing answers at any of the old lead's addresses, and a
-    lead of this fleet answering refuses. Something that is not this fleet's
-    lead at the address, an unresolvable name, or records over an hour old
-    are risks the person accepts by typing it. The prompt shows the copy's
+    lead of this fleet answering refuses: decided from the certificates the
+    peer actually presents, so a live lead with a TLS problem (an expired
+    certificate, a missing intermediate, a version mismatch) still refuses.
+    Something that is not this fleet's lead at the address, nothing
+    readable, an unresolvable name, or records over an hour old are risks
+    the person accepts by typing it. The prompt shows the copy's
     real age and how the copies were going, and warns that "no answer from
     here" can be a broken path.
   - A standby removed from the roster is told so when it next reaches the

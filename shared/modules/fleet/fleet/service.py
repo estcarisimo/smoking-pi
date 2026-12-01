@@ -140,6 +140,9 @@ class _Inflation:
             self.valid = False
 
 
+#: The revocations a returning old lead reports that are listed (fleet.json
+#: ``unplanned.revocations_pending``); the count of any beyond is kept.
+PENDING_MAX = 256
 #: How long after a takeover a certificate the old lead issued may be adopted:
 #: the longest life of a node certificate (CERT_LIFETIME_DAYS). One issued
 #: before the takeover has expired by then, and every probe that reported
@@ -775,7 +778,11 @@ class LeadService:
                         "this lead took the role from; it is still active here: smoking-pi "
                         "fleet revoke %s applies it", lead_id, r.node_id, node["node_name"],
                         r.revoked_at, r.node_id)
-        return applied[:256]
+        if len(applied) > PENDING_MAX:
+            log.warning("lead %s reports %d revocation(s) made after the copy; the first %d "
+                        "are listed, %d more are not", lead_id, len(applied), PENDING_MAX,
+                        len(applied) - PENDING_MAX)
+        return applied
 
     def _invalid_token(self, source: str, version: int, detail: str):
         """Refuse an invalid token: token_invalid, or rate_limited once this

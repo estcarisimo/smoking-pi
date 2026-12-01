@@ -39,13 +39,14 @@ import sys
 import time
 from typing import Any, Callable
 
+from cryptography import x509
+
 from . import pki, protocol, roster, settings, statefile
 from . import store as store_mod
 from .layout import LeadPaths, lead_paths
 from .lead import open_state, read_fleet
 from .standby import SNAPSHOT_MAX_BYTES, StandbyFailed, _valid_snapshot
-from .transport import (NO_ANSWER_KINDS, NOT_A_LEAD_KINDS, HttpsTransport, Tls, Transport,
-                        TransportError)
+from .transport import NO_ANSWER_KINDS, HttpsTransport, Tls, Transport, TransportError
 
 
 def _answer(paths, fleet: dict, me: str, held: protocol.LeadEndpoints, transport: Transport,
@@ -185,21 +186,70 @@ GONE_TIMEOUT_SECONDS = 5
 OLD_RECORDS_SECONDS = 3600
 
 
-def _answers(transport: Transport, paths, url: str) -> tuple[str, str] | None:
+#: Said with every risk of the kind: why accepting it is serious.
+TWO_LEADS = ("If the lead is in fact alive, the fleet will have two leads, and its probes "
+             "will be split between them until one steps down.")
+
+
+def peer_category(peer, gone: dict, leads: list[dict], root) -> tuple[str, str]:
+    """Decide from the certificates a peer actually presented (a
+    transport.Peer read without trusting it) whether it is a lead of this
+    fleet. ``lead``: a presented certificate is a roster lead's signing
+    certificate, or was issued by one (checked with that certificate, itself
+    issued by the fleet's root). ``not_lead``: a chain was read and none of
+    it is under any lead of the roster (whose signing certificate this Pi
+    holds for the lead in question), or a plain HTTP server answers instead
+    of TLS. ``unsure``: nothing could be read (an EOF, a reset, an alert: a
+    lead restarting or overloaded looks like this), or this Pi cannot check
+    the old lead's signing certificate."""
+    if peer is None or peer.kind == "none":
+        return ("unsure", "nothing of its certificates could be read"
+                + (f" ({peer.detail})" if peer is not None and peer.detail else ""))
+    if peer.kind == "http":
+        return ("not_lead", "a plain HTTP server answers there, not TLS")
+    certs = []
+    for der in peer.certs:
+        try:
+            certs.append(x509.load_der_x509_certificate(der))
+        except ValueError:
+            continue
+    known_sha = {e["intermediate_sha256"]: e["lead_id"] for e in leads}
+    inters: dict[str, Any] = {}
+    for e in leads:
+        try:
+            inter = pki.load_cert(e.get("intermediate_pem") or "")
+        except ValueError:
+            continue
+        if pki.verify_issued_by(inter, root):
+            inters[e["lead_id"]] = inter
+    for cert in certs:
+        sha = pki.fingerprint(cert)
+        if sha in known_sha:
+            return ("lead", f"it presents lead {known_sha[sha]}'s signing certificate")
+        for lead_id, inter in inters.items():
+            if pki.verify_issued_by(cert, inter):
+                return ("lead", f"its certificate was issued by lead {lead_id}'s signing "
+                        "certificate")
+    if gone["lead_id"] not in inters:
+        return ("unsure", "its certificates do not include the old lead's signing "
+                "certificate, and this Pi does not hold that certificate to check them")
+    return ("not_lead", "its certificate was not issued by any lead of this fleet")
+
+
+def _answers(transport: Transport, paths, url: str, gone: dict, leads: list[dict],
+             root) -> tuple[str, str] | None:
     """What is at this lead URL: None when nothing answers (refused, timed
     out, no route: transport.NO_ANSWER_KINDS); otherwise (category, how):
-    - ``lead``: a lead of this fleet answers. The check is TLS against the
-      fleet root only, so an HTTP status of any kind means the peer's
-      certificate chains to this fleet's root; so does a fleet certificate
-      for another host or intermediate, or one out of date (a live lead with
-      a wrong clock). Refused: the lead is alive.
-    - ``not_lead``: something answers that is provably not a lead of this
-      fleet: no TLS at all (plain HTTP, a captive portal), or a certificate
-      that does not lead to the fleet root (the address went to another
-      device). A risk to accept.
-    - ``unsure``: nothing can be told from here (the name does not resolve,
-      the connection was cut after it was accepted, another socket error).
-      A risk to accept."""
+    ``lead`` (refused: the lead is alive), ``not_lead`` or ``unsure`` (risks).
+
+    First the ordinary check, TLS against the fleet root: an HTTP answer
+    means the peer's chain reached that root, a lead of this fleet. When it
+    fails for any other reason (a certificate out of date, a chain without
+    its intermediate, a TLS version or cipher it refuses, an EOF), the
+    decision is made from what the peer actually presents (peer_category,
+    over transport.peer), never from the failure's kind alone: a live lead
+    with a TLS problem is still the lead. An unresolvable name is ``unsure``
+    (this Pi's own resolver may be what is broken)."""
     try:
         status, _data = transport.request("GET", url.rstrip("/") + "/fleet/root", None,
                                           Tls(root=paths.root_cert))
@@ -210,17 +260,14 @@ def _answers(transport: Transport, paths, url: str) -> tuple[str, str] | None:
             raise StandbyFailed("local_credentials", "This Pi's own lead certificates could "
                                 "not be read, so it cannot tell whether the active lead "
                                 "answers. Nothing changed.") from None
-        if err.reason in NOT_A_LEAD_KINDS:
-            return ("not_lead", "no TLS at all" if err.reason == "tls" else
-                    "a certificate that does not lead to this fleet's root")
-        if err.reason in ("hostname", "certificate", "not_pinned"):
-            return ("lead", f"a certificate of this fleet that failed the check "
-                    f"({err.reason}: another host name, an unexpected intermediate, or out "
-                    "of date, as on a lead with a wrong clock)")
-        return ("unsure", {"dns": "its name does not resolve from this Pi (this Pi's own "
-                                  "resolver may be what is broken)",
-                           "reset": "the connection was cut after it was accepted"}.get(
-                                      err.reason, f"a network error ({err.reason})"))
+        if err.reason == "dns":
+            return ("unsure", "its name does not resolve from this Pi (this Pi's own "
+                              "resolver may be what is broken)")
+        peer = transport.peer(url) if hasattr(transport, "peer") else None
+        kind, how = peer_category(peer, gone, leads, root)
+        if kind == "lead":
+            how = f"{how}, though the TLS check failed ({err.reason})"
+        return (kind, how)
     return ("lead", f"HTTP {status} over TLS with this fleet's certificates")
 
 
@@ -350,20 +397,24 @@ def promote_unplanned(cfg: settings.Settings, paths: LeadPaths, transport: Trans
                             "Nothing changed.")
     ca, registry = pki_ok[0], pki_ok[1]
     pki.ensure_lead_client(paths, ca, me)
+    # The roster with every signing certificate this Pi holds (a standby's
+    # copy carries the active lead's).
+    known = [dict(e, intermediate_pem=e.get("intermediate_pem")
+                  or (their.get(e["lead_id"]) or {}).get("intermediate_pem")) for e in leads]
     risks: list[str] = []
     for url in gone["urls"]:
-        answer = _answers(transport, paths, url)
+        answer = _answers(transport, paths, url, gone, known, ca.root)
         if answer is None:
             continue
         kind, how = answer
         if kind == "not_lead":
             risks.append(f"something answers at {url}, but it is not this fleet's lead "
                          f"({how}): the address may have gone to another device, or a proxy "
-                         "answers for it. If the old lead is in fact behind it, this makes "
-                         "a second lead.")
+                         f"answers for it. {TWO_LEADS}")
             continue
         if kind == "unsure":
-            risks.append(f"this Pi cannot tell whether the lead at {url} is alive: {how}.")
+            risks.append(f"this Pi cannot tell whether the lead at {url} is alive: {how}. "
+                         f"{TWO_LEADS}")
             continue
         real = _who_leads_per(transport, paths, me, leads, url, held.epoch)
         if real is not None and entry["role"] == "retired":

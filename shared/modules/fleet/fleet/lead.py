@@ -141,11 +141,15 @@ def lead_facts(paths: LeadPaths, ca: pki.CA | None, registry: Registry | None,
                 # Revocations a returning old lead reported, not applied:
                 # still active here (the operator runs fleet revoke).
                 try:
+                    old_listed = any(e["lead_id"] == lead_state.unplanned.get("from_lead_id")
+                                     for e in lead_state.roster)
                     out["revocations_pending"] = [
                         a for a in lead_state.unplanned.get("revocations_pending") or []
-                        if isinstance(a, dict)
+                        if old_listed and isinstance(a, dict)
                         and (registry.node(str(a.get("node_id"))) or {}).get("state")
                         == "active"]
+                    out["revocations_not_listed"] = int(
+                        lead_state.unplanned.get("revocations_not_listed") or 0)
                 except Exception:  # a locked registry must not stop the status
                     out["revocations_pending"] = None
                 # Probes taken in after the unplanned promotion (their

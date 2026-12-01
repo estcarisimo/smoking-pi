@@ -458,8 +458,10 @@ def confirm_stepped_down(paths, state: LeadState, lead_id: str,
         left = [i for i in state.unplanned.get("unconfirmed") or [] if i != lead_id]
         record = dict(read["unplanned"], unconfirmed=left)
         if pending:
-            record["revocations_pending"] = (list(record.get("revocations_pending") or [])
-                                             + list(pending))[-256:]
+            listed = list(record.get("revocations_pending") or []) + list(pending)
+            record["revocations_pending"] = listed[:256]
+            record["revocations_not_listed"] = (int(record.get("revocations_not_listed") or 0)
+                                                + max(len(listed) - 256, 0))
         try:
             _write(paths, dict(read, unplanned=record))
         except OSError:

@@ -383,16 +383,26 @@ def _unplanned_note(paths: LeadPaths) -> str | None:
                      "to apply them:")
         lines += [f"  smoking-pi fleet revoke {a['node_id']}    # {a.get('node_name')}, "
                   f"revoked there at {a.get('revoked_at')}" for a in pending]
+        more = int(rec.get("revocations_not_listed") or 0)
+        if more:
+            lines.append(f"  ({more} more reported, not shown: the list keeps "
+                         "the first 256)")
+        lines.append("  (An entry goes once its probe is revoked here; 'smoking-pi fleet "
+                     "lead remove' of the old lead dismisses the whole list.)")
     return "\n".join(lines) or None
 
 
 def pending_revocations(paths: LeadPaths, rec: dict | None = None) -> list[dict]:
     """The revocations a returning old lead reported (unplanned
-    ``revocations_pending``) whose node is still active here."""
+    ``revocations_pending``) whose node is still active here. An entry goes
+    once its node is revoked here (or left); the whole list goes when the
+    old lead is taken out of the roster (`fleet lead remove`): that is how
+    to dismiss it."""
+    me = lead_self(paths) if rec is None else None
     if rec is None:
-        rec = lead_self(paths).get("unplanned")
+        rec = (me or {}).get("unplanned")
     listed = (rec or {}).get("revocations_pending") or []
-    if not listed:
+    if not listed or not _old_lead_listed(paths, rec):
         return []
     try:
         _fleet, _ca, registry = _loaded(paths)
@@ -400,6 +410,18 @@ def pending_revocations(paths: LeadPaths, rec: dict | None = None) -> list[dict]
         return []
     return [a for a in listed if isinstance(a, dict)
             and (registry.node(str(a.get("node_id"))) or {}).get("state") == "active"]
+
+
+def _old_lead_listed(paths: LeadPaths, rec: dict | None) -> bool:
+    """Whether the lead this one took the role from is still in the roster."""
+    fleet = read_fleet(paths)
+    if not isinstance(fleet, dict):
+        return False
+    try:
+        leads = roster.roster_of(fleet) or []
+    except roster.RosterError:
+        return False
+    return any(e["lead_id"] == (rec or {}).get("from_lead_id") for e in leads)
 
 
 def _retired_note(paths: LeadPaths) -> str | None:

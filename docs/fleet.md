@@ -1083,12 +1083,20 @@ sudo smoking-pi fleet lead promote --old-lead-gone
 It first knocks on **every address of the active lead** (5 seconds each),
 over TLS against the fleet's root, and sorts what it finds:
 
+When that check fails, it does not guess from the error. It connects
+again without checking anything, reads the certificates the peer actually
+presents, and looks whether they are a lead's of this fleet:
+
 | At the address | It counts as | What happens |
 | --- | --- | --- |
-| a lead of this fleet: any HTTP reply over the fleet's TLS, or a fleet certificate for another host, from another of its leads, or out of date (a live lead with a wrong clock) | **the lead answers** | refused, "use the planned move", naming the address and how it answered |
+| a lead of this fleet: it answers over the fleet's TLS, or it presents a lead's signing certificate or a certificate one issued, even when the check failed (an out-of-date certificate, a chain without its intermediate, a TLS version it refuses) | **the lead answers** | refused, "use the planned move", naming the address and how it answered |
 | nothing: refused, no answer in time, no route | **gone** | goes on |
-| something that is provably **not this fleet's lead**: no TLS at all (plain HTTP, a captive portal), or a certificate that does not lead to the fleet's root (the address went to another device) | a **risk** | goes on only if you accept it (below) |
-| nothing can be told: the name does not resolve from this Pi (its own resolver may be what is broken), the connection is cut after it is accepted, another network error | a **risk** | goes on only if you accept it |
+| something that is provably **not this fleet's lead**: a plain HTTP server (no TLS), or certificates that no lead of this fleet issued (the address went to another device) | a **risk** | goes on only if you accept it (below) |
+| nothing can be told: no certificates could be read (an EOF, a reset, a refused handshake: a lead restarting or overloaded looks like this), the name does not resolve from this Pi (its own resolver may be what is broken), or this Pi does not hold the old lead's signing certificate to check them | a **risk** | goes on only if you accept it |
+
+Each risk says it plainly: if the lead is in fact alive, the fleet will
+have two leads, and its probes will be split between them until one steps
+down.
 
 It also asks the other leads of the roster, and stops if one of them
 already took the role. Then it says what it would lead from, how old that
@@ -1152,6 +1160,19 @@ trusted, for adoption during the 90 days, and by probes that list it.
 Whoever holds that Pi or its disk holds the key: a stolen or discarded
 lead could present probes' certificates it made, or claim revocations.
 Removing it ends all of that.
+
+The bounds on adoption that matter are the 90-day window, once per probe,
+probes known and active in the records, and `fleet lead remove`. The
+"issued before the takeover" rule does **not** stop a holder of the old
+lead's key, who can backdate what it makes. It only refuses a certificate
+that says it was made later. One honest side effect: a certificate the old
+lead made while its clock ran more than 5 minutes ahead is refused too,
+and that probe needs a new join.
+
+Revocations the old lead reports (below) stay listed until each probe is
+revoked here, or until `fleet lead remove` of the old lead dismisses the
+whole list. Only the first 256 are listed, and the rest are counted ("N
+more reported, not shown").
 
 ### If the old lead comes back
 

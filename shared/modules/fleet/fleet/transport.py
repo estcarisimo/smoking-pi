@@ -52,15 +52,9 @@ FAILURE_KINDS = ("hostname", "certificate", "foreign", "tls", "timeout", "refuse
 #: Nothing answered at the address: no listener, no route, no answer in
 #: time (`fleet lead promote --old-lead-gone`: gone).
 NO_ANSWER_KINDS = ("timeout", "refused", "no_route")
-#: Something answered that is provably not a lead of this fleet: no TLS at
-#: all (plain HTTP, a captive portal), or a certificate outside its root.
-NOT_A_LEAD_KINDS = ("tls", "foreign")
-#: Nothing can be told from here: the name does not resolve (this Pi's
-#: resolver may be the one broken), the connection was cut after it was
-#: accepted, any other socket error. Every other kind is a lead of this
-#: fleet answering (an HTTP status; a fleet certificate for another host,
-#: another intermediate, or out of date).
-UNSURE_KINDS = ("dns", "reset", "network")
+#: Any other failure does not say by itself whether a lead answered:
+#: `fleet lead promote --old-lead-gone` then reads what the peer presents
+#: (HttpsTransport.peer) and decides from that (promote.peer_category).
 
 #: OpenSSL's X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT, SELF_SIGNED_CERT_IN_CHAIN,
 #: UNABLE_TO_GET_ISSUER_CERT_LOCALLY, UNABLE_TO_VERIFY_LEAF_SIGNATURE and
@@ -116,7 +110,8 @@ def context(tls: Tls) -> ssl.SSLContext:
     """The TLS client context. With a root: CERT_REQUIRED, hostname checked,
     that root the only CA (a missing or unreadable root file raises; there
     is no fallback to any other store). ``root=None`` (the join's root fetch
-    alone) is the one way to an unverified context."""
+    alone) is the one way to an unverified context that is then trusted;
+    :func:`unverified_context` only ever reads what a peer presents."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # CERT_REQUIRED + hostname check
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     if tls.root is None:
@@ -129,6 +124,38 @@ def context(tls: Tls) -> ssl.SSLContext:
     if tls.chain is not None:
         ctx.load_cert_chain(certfile=str(tls.chain), keyfile=str(tls.key))
     return ctx
+
+
+def unverified_context() -> ssl.SSLContext:
+    """A client context that verifies nothing and accepts any TLS version
+    the library still speaks: to READ the certificates a peer presents
+    (Peer), never to trust what it answers. Nothing is sent over it."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
+    return ctx
+
+
+def chain_of(tls_end) -> tuple[bytes, ...]:
+    """The certificates a peer presented (DER, leaf first), after a
+    handshake with :func:`unverified_context` (an SSLSocket or SSLObject)."""
+    try:
+        return tuple(bytes(c) for c in tls_end.get_unverified_chain() or ())
+    except (AttributeError, ValueError, ssl.SSLError):
+        return ()
+
+
+@dataclass(frozen=True)
+class Peer:
+    """What is at an address, read without trusting it (HttpsTransport.peer):
+    ``chain`` (a TLS handshake completed; ``certs`` its certificates, DER),
+    ``http`` (no TLS, but a plain HTTP server answered), or ``none``
+    (nothing could be read: ``detail`` is the failure kind)."""
+
+    kind: str
+    certs: tuple = ()
+    detail: str = ""
 
 
 def chain_pinned(der_chain, pins) -> bool:
@@ -159,6 +186,31 @@ class HttpsTransport:
         #: The most of an answer read (one byte more, so a caller sees it is
         #: over): protocol messages; a standby's registry copy is larger.
         self.max_body = max_body
+
+    def peer(self, url: str) -> Peer:
+        """Read what is at ``url`` without trusting it: a TLS handshake that
+        verifies nothing, for the certificates presented; failing that, a
+        plain HTTP request on a new connection. Sends no data over TLS."""
+        parts = urlsplit(url)
+        host, port = parts.hostname or "", parts.port or 443
+        try:
+            raw = socket.create_connection((host, port), timeout=self.timeout)
+        except OSError as err:
+            return Peer("none", detail=failure_kind(err))
+        try:
+            with unverified_context().wrap_socket(raw, server_hostname=host) as tls:
+                return Peer("chain", chain_of(tls))
+        except (OSError, ssl.SSLError) as err:
+            kind = failure_kind(err)
+            raw.close()
+        try:
+            with socket.create_connection((host, port), timeout=self.timeout) as plain:
+                plain.sendall(b"HEAD / HTTP/1.0\r\nHost: " + host.encode("ascii", "ignore")
+                              + b"\r\n\r\n")
+                head = plain.recv(16)
+        except OSError:
+            return Peer("none", detail=kind)
+        return Peer("http") if head.startswith(b"HTTP/") else Peer("none", detail=kind)
 
     def request(self, method: str, url: str, body: bytes | None,
                 tls: Tls) -> tuple[int, bytes]:
