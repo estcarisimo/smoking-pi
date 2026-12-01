@@ -1422,6 +1422,7 @@ def test_a_probe_whose_queue_does_not_move_warns():
     assert res.status == Status.WARN
     msg = res.findings[0].message
     assert "2026-11-30T21:20:00Z" in msg and "712105" in msg and "EOF" in msg
+    assert msg.startswith("the lead answers this node's reports, but the queue does not move")
 
 
 def test_a_probe_whose_queue_moves_is_ok_and_others_skip():
@@ -1448,3 +1449,4 @@ def test_the_lead_warns_about_probes_that_report_in_and_send_nothing():
     res = live_checks.check_fleet_lead_role(_lead(lead), now=lambda: at)
     assert res.status == Status.WARN
     assert "Staging (newest point 180 min old)" in res.findings[0].message
+    assert "cannot tell why" in res.findings[0].message

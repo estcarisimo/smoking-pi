@@ -493,9 +493,12 @@ ten minutes, with what InfluxDB last answered:
           - nothing has reached the lead since 2026-11-30T21:20:00Z while 712105 bytes wait in the replication queue (InfluxDB's last answer 0: Post "http://fleet-agent:8186/api/v2/write?…": EOF). This node's own data is complete; the lead's copy is behind (docs/fleet.md, "A probe sends nothing")
 ```
 
-An agent of v2.58.0 or older does not report it, and the check skips. On
-the lead, `fleet-lead-role` warns about the same from the other side: a
-probe that reports in while its newest point there is 30 minutes old.
+The line says whether the lead does not answer, or answers while the
+queue does not move. An agent of v2.58.0 or older does not report it, and
+the check skips. On the lead, `fleet-lead-role` warns from the other side,
+for probes of any release: a probe that reports in while nothing new has
+arrived from it for 30 minutes (the lead cannot tell why: its data does
+not move, or it measures nothing).
 
 ### What each live check covers, by edition and backend
 

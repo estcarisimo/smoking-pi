@@ -297,10 +297,13 @@ if enrolled:
             if rep.get("latest_error") and code != 204:
                 print(f"  last error: {rep['latest_error']}")
             if rep.get("stalled_since"):
+                why = ("the lead does not answer this node (see failing: below)"
+                       if link.get("lead_link") == "failing" else
+                       "the lead answers this node's reports, but the queue does not move")
                 print(f"  STALLED:    nothing has reached the lead since {rep['stalled_since']}, "
-                      f"while {size(rep.get('remaining_bytes'))} wait here: the lead's copy is "
-                      "behind (this node's own data is complete). docs/fleet.md, \"A probe "
-                      "sends nothing\"")
+                      f"while {size(rep.get('remaining_bytes'))} wait here: {why}. The lead's "
+                      "copy is behind; this node's own data is complete (docs/fleet.md, \"A "
+                      "probe sends nothing\")")
         fwd = data.get("forwarder") if isinstance(data.get("forwarder"), dict) else {}
         if data.get("token_refused"):
             print(f"  token:      the lead's InfluxDB refused this node's token or bucket "
@@ -395,8 +398,9 @@ if lead is not None:
                 when = (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(newest))
                         if isinstance(newest, int) else "never")
                 print(f"  no data:    {gone.get('node_name') or gone.get('node_id')} reports in, "
-                      f"but its newest point here is from {when}: nothing new arrives "
-                      "(docs/fleet.md, \"A probe sends nothing\")")
+                      f"but nothing new from it here since {when}; this lead cannot tell why: "
+                      "'fleet status' on it says whether it sends or measures (docs/fleet.md, "
+                      "\"A probe sends nothing\")")
             if directory.get("state") == "failing":
                 ids = ", ".join(directory.get("error_ids") or []) or "see its log"
                 nodes = directory.get("nodes_failing") or 0

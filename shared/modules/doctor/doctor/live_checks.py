@@ -985,8 +985,9 @@ FLEET_AGENT_STATUS = "/var/lib/fleet/status.json"
 def check_fleet_probe_sending(docker: Docker | None = None) -> CheckResult:
     """A fleet probe's data reaches its lead.
 
-    On 2026-11-30 a probe sent nothing for hours while its heartbeats, its
-    own measurements and every status looked fine: the replication queue on
+    From 2026-11-30 21:15 UTC (found 2026-12-01 about 00:10 UTC) a probe
+    sent nothing while its heartbeats, its own measurements and every status
+    looked fine: the replication queue on
     the probe grew, and only InfluxDB's log said why. The agent now marks
     queued data that has not moved for ten minutes as stalled
     (``stalled_since``); this check reads it.
@@ -1012,8 +1013,10 @@ def check_fleet_probe_sending(docker: Docker | None = None) -> CheckResult:
     if not isinstance(rep, dict):
         return skipped(name, "this node does not replicate (no store yet, or not InfluxDB)")
     if rep.get("stalled_since"):
+        why = ("the lead does not answer this node" if report.get("lead_link") == "failing"
+               else "the lead answers this node's reports, but the queue does not move")
         return result(name, [Finding(
-            f"nothing has reached the lead since {rep.get('stalled_since')} while "
+            f"{why}: nothing has reached the lead since {rep.get('stalled_since')} while "
             f"{rep.get('remaining_bytes')} bytes wait in the replication queue (InfluxDB's "
             f"last answer {rep.get('latest_response_code')}: "
             f"{(rep.get('latest_error') or 'none')[:160]}). This node's own data is complete; "
@@ -1093,10 +1096,10 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
                    if isinstance(newest, (int, float)) else "no point at all")
             names.append(f"{gone.get('node_name') or gone.get('node_id')} ({age})")
         return result(name, [Finding(
-            f"{len(silent)} probe(s) report in but send no data: {', '.join(names)}. "
-            "Their heartbeats arrive, so their data plane is stuck; on each, smoking-pi "
-            "fleet status (docs/fleet.md, \"A probe sends nothing\")")], "",
-            status=Status.WARN)
+            f"{len(silent)} probe(s) report in, but no new data arrives from them: "
+            f"{', '.join(names)}. This lead cannot tell why (their data does not move, or "
+            "they measure nothing); on each, smoking-pi fleet status says which "
+            "(docs/fleet.md, \"A probe sends nothing\")")], "", status=Status.WARN)
     if role == "active" and ahead:
         return result(name, [Finding(
             f"{ahead} probe(s) hold a lead list newer than this lead's (epoch {epoch}): this "

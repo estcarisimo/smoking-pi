@@ -1119,13 +1119,20 @@ It is said everywhere it can be seen:
 
 - on the probe, `smoking-pi fleet status` shows `STALLED: nothing has
   reached the lead since …, while … wait here` once queued data has not
-  moved for 10 minutes, and `smoking-pi doctor --live` warns
-  (`fleet-probe-sending`);
-- on the lead, `smoking-pi fleet nodes` shows `STALLED: no new data` in the
-  DATA column (so does **Fleet – Nodes**), `fleet status` shows `no data:
-  Staging reports in, but its newest point here is from …` once its newest
-  point is 30 minutes old, and `smoking-pi doctor --live` warns
-  (`fleet-lead-role`). This side works with probes of any release.
+  moved for 10 minutes, saying whether the lead does not answer or answers
+  while the queue does not move, and `smoking-pi doctor --live` warns
+  (`fleet-probe-sending`). The probe reports it to the lead too: DATA
+  `STALLED: its queue does not move`;
+- on the lead, whatever the probe's release: when a probe reports in but
+  nothing new has arrived from it for 30 minutes, `smoking-pi fleet nodes`
+  and **Fleet – Nodes** show `no new data` in the DATA column, `fleet status`
+  shows `no data: Staging reports in, but nothing new from it here since …`,
+  and `smoking-pi doctor --live` warns (`fleet-lead-role`). The lead cannot
+  tell why: the probe's data does not move, or the probe measures nothing
+  (SmokePing stopped, no targets). `fleet status` on the probe says which.
+- `fleet nodes` run while the lead's service is not running shows
+  `replicating (not checked)`: without the lead's own view it does not
+  claim more.
 
 What to do, on the probe:
 
@@ -1139,7 +1146,8 @@ What to do, on the probe:
    a few minutes) InfluxDB sends its whole queue, oldest first, and the
    `STALLED` line goes; the lead's copy fills in from where it stopped.
 
-**What happened on 2026-11-30.** After an upgrade left a probe with more
+**What happened on 2026-11-30.** From 21:15 UTC (found on 2026-12-01 at
+about 00:10 UTC), after an upgrade left a probe with more
 than 16 measurements queued, its Fleet service took 16 of them, then closed
 the next connection unanswered, because each of the 16 connections stayed
 open after its answer; InfluxDB, which retries its whole queue when any
@@ -1161,7 +1169,7 @@ queue that does not move.
 | `data error: … refused INFLUX_TOKEN (401)` | the env file's `INFLUX_TOKEN` is not this probe's InfluxDB token | `smoking-pi doctor` |
 | `queue:` growing, last answer `none (the store cannot be reached)` | the probe cannot reach the lead's port | [Reaching the lead](#reaching-the-lead); the lead's firewall |
 | `unreachable:` line | no lead could take a write | as above |
-| `STALLED: nothing has reached the lead since …` | queued data has not moved for 10 minutes | [A probe sends nothing](#a-probe-sends-nothing) |
+| `STALLED: nothing has reached the lead since …` | queued data has not moved for 10 minutes; the line says whether the lead answers | [A probe sends nothing](#a-probe-sends-nothing) |
 | `saturated:` line | the Fleet service had too many connections open at once and closed some unanswered; InfluxDB retries them | a few after a long outage are harmless; steadily rising, `smoking-pi logs fleet-agent` and report it |
 | `failing: … presented a certificate the lead list does not name` | something answers at a lead's address with a certificate of this fleet that is not a current lead's: a former lead, or another machine given that address. The probe does not use it, sends nothing there, and keeps trying the other leads | find what answers at that address (`smoking-pi fleet status` on it); give the lead back its address, or, if the lead itself was restored from a backup older than its last address change, see [A lead restored from an older backup](#a-lead-restored-from-an-older-backup) |
 | `refused:` line | the lead refuses this probe's writes (the code is in quotes: `revoked`, `unauthenticated`, `bad_request`, `too_large`) | `smoking-pi fleet status` on both ends; a revoked probe leaves and joins again. A `bad_request` that keeps showing is a bug: report it |
@@ -1189,7 +1197,8 @@ explains every answer a write can get and what happens to it.
 | The **Fleet** folder stays after `smoking-pi disable fleet-lead` | it holds dashboards of yours (the command keeps it and says so), or Grafana did not answer in time | move or delete yours, then delete the folder in Grafana |
 | `lead list:  REPLACED: a probe reported epoch …` | another lead of the fleet published a newer list; this lead serves no probe | see [The doctor's Fleet warnings](#the-doctors-fleet-warnings) |
 | `lead list:  epoch 3; 2 probe(s) hold a newer one` | probes hold a list this lead never published (an older backup restored here?) | see [A lead restored from an older backup](#a-lead-restored-from-an-older-backup) |
-| `no data:    NAME reports in, but its newest point here is from …` (or `STALLED: no new data` in `fleet nodes`) | that probe's measurements stay in its queue | [A probe sends nothing](#a-probe-sends-nothing), on that probe |
+| `no data:    NAME reports in, but nothing new from it here since …` (or DATA `no new data` in `fleet nodes`) | that probe's data does not arrive, or it measures nothing | [A probe sends nothing](#a-probe-sends-nothing), on that probe |
+| DATA `STALLED: its queue does not move` | the probe itself reports that its queued data does not move | the same |
 | `fleet label` on the lead's own row: `That is this lead's own installation` | its name and site are the lead's settings, not a label | `smoking-pi config set FLEET_NODE_NAME "NAME"` (and `FLEET_SITE_NAME`) on the lead |
 
 ## Settings

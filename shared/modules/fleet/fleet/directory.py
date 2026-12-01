@@ -92,12 +92,20 @@ QUALITY_WINDOW = "30m"
 #: Shown in the DATA column (docs/fleet-reference.md, "Seeing where each node stands").
 DATA_TEXT = {"local": "local bucket", "unknown": "local (unconfirmed)",
              "replicating": "replicating", "token_sent": "token sent", "pending": "pending",
-             "closed": "closed (kept)", "none": "-", "stalled": "STALLED: no new data"}
+             "closed": "closed (kept)", "none": "-",
+             # The probe itself reports its queue does not move.
+             "stalled": "STALLED: its queue does not move",
+             # This lead sees nothing new from a probe that reports in: it
+             # cannot tell why (a stuck data plane, or nothing measured).
+             "no_new_data": "no new data",
+             # `fleet nodes` while the lead's own view is not available.
+             "unchecked": "replicating (not checked)"}
 
 #: A node that reports in (its heartbeats arrive) while its newest point on
-#: this lead is older than this is listed in the directory's facts as
-#: sending nothing (``no_new_data``): `fleet nodes` shows it STALLED, `fleet
-#: status` and the doctor say so. Three exporter cycles: a healthy node's
+#: this lead is older than this is listed in the directory's facts
+#: (``no_new_data``): `fleet nodes` shows "no new data", `fleet status` and
+#: the doctor say so. The lead cannot tell why (a stuck data plane, or a
+#: probe that measures nothing); only the probe's own report is a stall. Three exporter cycles: a healthy node's
 #: newest point is at most about 15 minutes old (QUALITY_WINDOW's note), so
 #: twice that.
 DATA_SILENT_SECONDS = 1800
@@ -295,7 +303,8 @@ def sends_nothing(view: dict, newest: int | None, now: float) -> bool:
     itself, and not a node that joined less than that long ago."""
     if view.get("is_lead") or view.get("state") != "active" or view.get("stale"):
         return False
-    if (view.get("data") or {}).get("state") not in ("replicating", "stalled", "token_sent"):
+    if (view.get("data") or {}).get("state") not in ("replicating", "stalled", "no_new_data",
+                                                      "token_sent", "unchecked"):
         return False
     enrolled = _rfc_epoch(view.get("enrolled_at"))
     if newest is None:

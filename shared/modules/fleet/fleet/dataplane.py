@@ -60,6 +60,9 @@ MAX_ERROR_CHARS = 512
 #: checked by the doctor. Ten minutes: two exporter cycles, longer than any
 #: drain of a healthy queue, shorter than anyone would want to not know.
 STALL_SECONDS = 600
+#: A stall is reported only from a recent look: when InfluxDB has not
+#: answered the agent for this long, nothing is said about its queue.
+LOOK_FRESH_SECONDS = 180
 
 
 @dataclass(frozen=True)
@@ -103,6 +106,7 @@ class DataPlane:
         self.progress_at: float | None = None
         self._last_remaining: int | None = None
         self._stall_said = False
+        self.looked_at: float | None = None
         # A full queue stays reported until a heartbeat carrying it is
         # answered: heartbeats fail exactly when the queue fills.
         self._full_gen = 0
@@ -176,6 +180,7 @@ class DataPlane:
         rep = self.influx.find_replication()
         self.last = rep
         now = self.clock()
+        self.looked_at = now
         if rep is None or not rep.remaining_known:
             self.progress_at, self._last_remaining = None, None
         else:
@@ -207,9 +212,12 @@ class DataPlane:
     def stalled_since(self) -> float | None:
         """When the queue stopped moving, if data has waited without moving
         for STALL_SECONDS; else None."""
+        now = self.clock()
         if (self.progress_at is None or not self._last_remaining
-                or self.clock() - self.progress_at < STALL_SECONDS):
+                or now - self.progress_at < STALL_SECONDS):
             return None
+        if self.looked_at is None or now - self.looked_at > LOOK_FRESH_SECONDS:
+            return None  # not observed lately (InfluxDB away): nothing to say
         return self.progress_at
 
     def acknowledged(self) -> None:

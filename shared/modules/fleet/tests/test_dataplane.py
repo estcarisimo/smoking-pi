@@ -601,7 +601,7 @@ def test_a_replication_that_has_sent_nothing_has_no_response_fields():
     assert not unknown.remaining_known and unknown.max_queue_bytes == 0
 
 
-# -- a queue that does not move (the stalled probe, 2026-11-30) --------------------
+# -- a queue that does not move (the stalled probe, 2026-11-30 21:15 UTC on) -------
 
 
 def test_queued_data_that_does_not_move_for_ten_minutes_is_a_stall(caplog):
@@ -645,3 +645,23 @@ def test_an_empty_queue_or_one_that_drains_is_never_a_stall():
         p.look()
         t[0] += 300
         assert p.stalled_since() is None
+
+
+def test_no_stall_is_reported_from_a_look_that_is_not_recent():
+    db = FakeInflux()
+    t = [1000.0]
+    data = settings.load_data(dict(ENV))
+    p = dataplane.DataPlane(data, nodeinflux.Influx(data.influx_url, data.token, data.org,
+                                                    data.bucket, db), lambda: t[0])
+    p.apply(store_dict(store()), protocol.Secret(WRITE_TOKEN))
+    db.the_replication()["remainingBytesToBeSynced"] = 5000
+    p.look()
+    t[0] += 120
+    p.look()
+    # Then InfluxDB does not answer the agent: its last values grow old, and
+    # nothing is said from them.
+    t[0] = 1900.0
+    assert p.stalled_since() is None
+    # It answers again, the queue as it was: now the stall is seen.
+    p.look()
+    assert p.stalled_since() == 1000.0

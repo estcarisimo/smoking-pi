@@ -83,6 +83,7 @@ import http.client
 import json
 import logging
 import os
+import socket
 import ssl
 import threading
 import time
@@ -137,6 +138,12 @@ MAX_CHUNKED_BYTES = 16 << 20
 #: most this many lines.
 CHUNKED_DEADLINE = 120.0
 MAX_TRAILER_LINES = 16
+#: A body the forwarder refuses is still read to its end, so the refusal is
+#: not lost to a reset (a socket closed over unread bytes sends RST): at
+#: most this many bytes, within CHUNKED_DEADLINE (the listener's own timer
+#: enforces it across every read). A larger body is closed unanswered,
+#: counted as cut.
+DRAIN_MAX_BYTES = 64 << 20
 #: A chunk-size line longer than this is not HTTP.
 _CHUNK_LINE = 1024
 #: Seconds InfluxDB is asked to wait when there is nowhere to send.
@@ -170,11 +177,12 @@ CONNECT_BUDGET = 20.0
 #: (``Connection: close``): InfluxDB 2.9's replication opens a new
 #: connection for each queued write and leaves it open after the answer,
 #: and a kept-alive connection would hold a thread here for CLIENT_TIMEOUT.
-#: That is what stalled a probe for hours (docs/fleet-reference.md, "The
-#: forwarder's connections"): with more than this many writes queued, each
-#: drain got this many through, the next was closed unanswered, and
-#: InfluxDB, which rewinds its queue when any write of a drain fails, sent
-#: the same writes again, forever.
+#: That is what stalled a probe for hours from 2026-11-30 21:15 UTC
+#: (docs/fleet-reference.md, "The forwarder's connections"): with the cap
+#: at 16 and kept-alive connections, more than 16 queued writes meant each
+#: drain got 16 through, the next was closed unanswered, and InfluxDB, which
+#: rewinds its queue when any write of a drain fails, sent the same writes
+#: again, forever.
 MAX_CONNECTIONS = 64
 #: InfluxDB's own answers (no X-Fleet-Refused) that say this node's token
 #: or bucket is gone on the lead: held (429, 60 s) like the lead's refusals,
@@ -467,9 +475,10 @@ class Forwarder:
                   MAX_CONNECTIONS)
 
     def drain(self, readline, read, chunked: bool, length: int | None) -> bool:
-        """Read and discard a request body the answer did not need, so the
-        answer is not lost to a reset: a chunked one up to MAX_CHUNKED_BYTES
-        within CHUNKED_DEADLINE, a sized one up to MAX_BODY_BYTES. False
+        """Read and discard a request body the answer did not need (it was
+        not read at all: a refusal before any of it), so the answer is not
+        lost to a reset: at most DRAIN_MAX_BYTES, within CHUNKED_DEADLINE
+        (the listener's timer enforces it, whatever each read does). False
         when it could not be (too large, cut, too slow)."""
         try:
             if chunked:
@@ -496,7 +505,7 @@ class Forwarder:
                                 return False
                         return False
                     total += size
-                    if total > MAX_CHUNKED_BYTES:
+                    if total > DRAIN_MAX_BYTES:
                         return False
                     left = size + 2  # the chunk and its CRLF
                     while left:
@@ -506,7 +515,7 @@ class Forwarder:
                         if not piece:
                             return False
                         left -= len(piece)
-            if length is None or length > MAX_BODY_BYTES:
+            if length is None or length > DRAIN_MAX_BYTES:
                 return False
             left = length
             while left:
@@ -595,13 +604,17 @@ class Forwarder:
             try:
                 held = self._dechunk(readline, read, pieces)
             except _Busy as busy:
+                # The rest of the body was read and discarded (_dechunk).
                 held = busy.held
                 self._count(busy=1)
-                return _json_reply(HOLD, "fleet agent: busy, retry shortly", RETRY_AFTER_BUSY)
+                return dataclasses.replace(
+                    _json_reply(HOLD, "fleet agent: busy, retry shortly", RETRY_AFTER_BUSY),
+                    consumed=True)
             except _TooLarge as big:
                 held = big.held
-                return self._local(413, f"a chunked write above {MAX_CHUNKED_BYTES} bytes "
-                                   "is not forwarded")
+                return dataclasses.replace(
+                    self._local(413, f"a chunked write above {MAX_CHUNKED_BYTES} bytes is "
+                                "not forwarded"), consumed=True)
             except _BodyCut as cut:
                 held = cut.held
                 self._count(cut_by_influxdb=1, last_cut_at=self.clock())
@@ -620,13 +633,29 @@ class Forwarder:
     def _dechunk(self, readline, read, pieces: list[bytes]) -> int:
         """Read a chunked body whole into ``pieces`` (each at most
         CHUNK_BYTES), charged to the spool budget as the bytes arrive, within
-        CHUNKED_DEADLINE; its size."""
+        CHUNKED_DEADLINE; its size.
+
+        When it has to be refused on the way (the spool budget is spent, or
+        it is above MAX_CHUNKED_BYTES), what was kept is given back and the
+        rest is still read, and discarded, to the body's end (at most
+        DRAIN_MAX_BYTES): then _Busy or _TooLarge, and the refusal goes out
+        over a fully read request. _BodyCut: it could not be read to its
+        end (cut, malformed, too slow, or beyond DRAIN_MAX_BYTES)."""
         total = 0
+        seen = 0
+        refusal: type[_BodyCut] | None = None
         deadline = self.monotonic() + CHUNKED_DEADLINE
 
         def in_time():
             if self.monotonic() > deadline:
                 raise _BodyCut(total)
+
+        def refuse(kind: type[_BodyCut]) -> None:
+            nonlocal total, refusal
+            refusal = kind
+            pieces.clear()
+            self._give(total)
+            total = 0
         try:
             while True:
                 in_time()
@@ -643,23 +672,29 @@ class Forwarder:
                         in_time()
                         t = readline(_CHUNK_LINE + 1)
                         if t in (b"\r\n", b"\n"):
+                            if refusal is not None:
+                                raise refusal(total)
                             return total
                         if not t.endswith(b"\n"):
                             raise _BodyCut(total)
                     raise _BodyCut(total)
-                if total + size > MAX_CHUNKED_BYTES:
-                    raise _TooLarge(total)
+                if refusal is None and total + size > MAX_CHUNKED_BYTES:
+                    refuse(_TooLarge)
                 left = size
                 while left:
                     in_time()
                     piece = read(min(CHUNK_BYTES, left))
                     if not piece:
                         raise _BodyCut(total)
-                    if not self._take(len(piece)):
-                        raise _Busy(total)
-                    total += len(piece)
-                    pieces.append(piece)
+                    seen += len(piece)
+                    if seen > DRAIN_MAX_BYTES:
+                        raise _BodyCut(total)
                     left -= len(piece)
+                    if refusal is None and not self._take(len(piece)):
+                        refuse(_Busy)
+                    if refusal is None:
+                        total += len(piece)
+                        pieces.append(piece)
                 if read(2) != b"\r\n":
                     raise _BodyCut(total)
         except OSError:
@@ -771,17 +806,48 @@ class Handler(BaseHTTPRequestHandler):
 
     def _any(self) -> None:
         got = [0]
+        # The body (and any drain of it) has CHUNKED_DEADLINE in all, enforced
+        # here whatever each read does: the socket's own timeout restarts at
+        # every byte, so a peer trickling one byte under it could otherwise
+        # hold this thread for as long as it likes. Past the deadline a read
+        # in progress is cut (the read side shut) and any later one refused.
+        deadline = time.monotonic() + CHUNKED_DEADLINE
+        reading = [False]
+
+        def expire() -> None:
+            if reading[0]:
+                try:
+                    self.connection.shutdown(socket.SHUT_RD)
+                except OSError:
+                    pass
+
+        timer = threading.Timer(CHUNKED_DEADLINE, expire)
+        timer.daemon = True
+        timer.start()
+
+        def guarded(fn, n: int) -> bytes:
+            reading[0] = True  # before the check: a timer firing now cuts it
+            try:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("request body deadline")
+                data = fn(n)
+            finally:
+                reading[0] = False
+            got[0] += len(data)
+            return data
 
         def read(n: int) -> bytes:
-            data = self.rfile.read(n)
-            got[0] += len(data)
-            return data
+            return guarded(self.rfile.read, n)
 
         def readline(n: int) -> bytes:
-            data = self.rfile.readline(n)
-            got[0] += len(data)
-            return data
+            return guarded(self.rfile.readline, n)
 
+        try:
+            self._answer(read, readline, got)
+        finally:
+            timer.cancel()
+
+    def _answer(self, read, readline, got) -> None:
         reader = type("Body", (), {"read": staticmethod(read),
                                    "readline": staticmethod(readline)})()
         reply = self.forwarder.handle(self.command, self.path, self.headers, reader)
@@ -823,6 +889,8 @@ class _Server(ThreadingHTTPServer):
 
     def __init__(self, *args, **kwargs):
         self._conns = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        self._errors, self._errors_said = 0, -60.0
+        self._errors_lock = threading.Lock()
         super().__init__(*args, **kwargs)
 
     def process_request(self, request, client_address):
@@ -847,7 +915,16 @@ class _Server(ThreadingHTTPServer):
             self._conns.release()
 
     def handle_error(self, request, client_address):
-        log.warning("forwarder: a request failed (%s)", "connection error")
+        # Counted, and said at most once a minute (64 connections at once
+        # could otherwise flood the log).
+        now = time.monotonic()
+        with self._errors_lock:
+            self._errors += 1
+            if now - self._errors_said < 60:
+                return
+            count, self._errors, self._errors_said = self._errors, 0, now
+        log.warning("forwarder: %d request(s) failed on their connection (connection "
+                    "errors; InfluxDB retries them)", count)
 
 
 def serve(forwarder: Forwarder, host: str = "0.0.0.0", port: int = 8186,

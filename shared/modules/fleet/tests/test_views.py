@@ -562,7 +562,7 @@ def test_the_flux_check_deletes_the_buckets_it_made_when_loading_fails():
     assert fake.made == 1 and fake.deleted == ["b1"]
 
 
-# -- a probe that reports in and sends nothing (2026-11-30) ------------------------
+# -- a probe that reports in and sends nothing (2026-11-30 21:15 UTC on) ------------
 
 
 def test_a_probe_that_reports_in_without_new_data_is_named():
@@ -581,7 +581,8 @@ def test_a_probe_that_reports_in_without_new_data_is_named():
                                        directory._rfc_epoch("2027-01-15T08:00:00Z"))
     assert directory.sends_nothing(dict(view, enrolled_at="2027-01-15T07:00:00Z"), None,
                                    directory._rfc_epoch("2027-01-15T08:00:00Z"))
-    assert directory.DATA_TEXT["stalled"] == "STALLED: no new data"
+    assert directory.DATA_TEXT["stalled"] == "STALLED: its queue does not move"
+    assert directory.DATA_TEXT["no_new_data"] == "no new data"
 
 
 def test_a_replicating_node_is_shown_stalled_from_either_side():
@@ -598,7 +599,42 @@ def test_a_replicating_node_is_shown_stalled_from_either_side():
     v = admin.node_view(told, 1_800_000_000, row, "store")
     assert v["data"]["state"] == "stalled"
     assert v["data"]["stalled_since"] == "2027-01-15T08:00:00Z"
-    # The lead sees nothing new from it (an agent too old to say).
+    # The lead sees nothing new from it (an agent too old to say): it cannot
+    # tell why, so it says only that.
     v = admin.node_view(node, 1_800_000_000, row, "store",
                         {"n1": {"node_name": "Staging", "newest_point": 1_799_989_200}})
-    assert v["data"]["state"] == "stalled" and v["data"]["newest_point"]
+    assert v["data"]["state"] == "no_new_data" and v["data"]["newest_point"]
+    # A node given its token but not replicating yet: the same, in every view.
+    sent = dict(node, reported_store_id=None)
+    assert admin.node_view(sent, 1_800_000_000, row, "store")["data"]["state"] == "token_sent"
+    v = admin.node_view(sent, 1_800_000_000, row, "store",
+                        {"n1": {"node_name": "Staging", "newest_point": None}})
+    assert v["data"]["state"] == "no_new_data"
+    # Without the lead's own view (`fleet nodes` while it is not running).
+    assert admin.node_view(node, 1_800_000_000, row, "store",
+                           checked=False)["data"]["state"] == "unchecked"
+
+
+def test_who_is_never_listed_as_sending_nothing():
+    from fleet import directory
+    now = directory._rfc_epoch("2027-01-15T08:00:00Z")
+    old = int(now) - 3 * 3600
+    base = {"node_id": "n1", "node_name": "P", "state": "active", "stale": False,
+            "is_lead": False, "enrolled_at": "2027-01-01T00:00:00Z",
+            "data": {"state": "replicating"}}
+    # A probe that joined minutes ago and is still copying its history: no
+    # point yet, joined less than 30 minutes ago.
+    assert not directory.sends_nothing(dict(base, enrolled_at="2027-01-15T07:45:00Z"),
+                                       None, now)
+    # A ClickHouse probe: given no store, it sends nothing by design.
+    assert not directory.sends_nothing(dict(base, data={"state": "none"}), old, now)
+    # The lead's own row (lead mode node): its data is its own bucket.
+    assert not directory.sends_nothing(dict(base, is_lead=True,
+                                            data={"state": "local"}), old, now)
+    # A silent probe (no heartbeats): already "silent", not this.
+    assert not directory.sends_nothing(dict(base, stale=True), old, now)
+    # A dedicated lead has no row of its own at all (admin.node_views adds
+    # one only in lead mode node), so there is nothing to list.
+    # Each of the data states a probe sending here can have, is listed.
+    for state in ("replicating", "stalled", "no_new_data", "token_sent", "unchecked"):
+        assert directory.sends_nothing(dict(base, data={"state": state}), old, now)

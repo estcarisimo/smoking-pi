@@ -5359,12 +5359,12 @@ assert d["fleet_id"] == "0b1e2f3a-0000-4000-8000-000000000001", d
     export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-11-30T21:48:50Z", "local": false, "replication": {"remaining_bytes": 712105, "max_queue_bytes": 268435456, "latest_response_code": 0, "latest_error": "Post: EOF", "queue_full": false, "stalled_since": "2026-11-30T21:20:00Z", "as_of": "2026-12-01T00:20:00Z"}, "forwarder": {"saturated": 9, "last_saturated_at": "2026-12-01T00:19:00Z"}}}'
     run "$CLI" fleet status
     [ "$status" -eq 0 ]
-    [[ "$output" == *"STALLED:    nothing has reached the lead since 2026-11-30T21:20:00Z, while 695.4 KiB wait here"* ]]
+    [[ "$output" == *"STALLED:    nothing has reached the lead since 2026-11-30T21:20:00Z, while 695.4 KiB wait here: the lead answers this node's reports, but the queue does not move"* ]]
     [[ "$output" == *"saturated:  9 connection(s) from this node's InfluxDB closed unanswered (too many open at once), last at 2026-12-01T00:19:00Z"* ]]
     printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
     export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {"active": 1}, "store": {"state": "ready", "retention_days": 0, "directory": {"state": "ok", "no_new_data": [{"node_id": "971408b3", "node_name": "Staging", "newest_point": 1796246100}]}}}}'
     run "$CLI" fleet status
-    [[ "$output" == *"no data:    Staging reports in, but its newest point here is from 2026-12-02T21:15:00Z: nothing new arrives"* ]]
+    [[ "$output" == *"no data:    Staging reports in, but nothing new from it here since 2026-12-02T21:15:00Z; this lead cannot tell why"* ]]
 }
 
 @test "fleet status: what leaves the node, the queue and the seed" {
