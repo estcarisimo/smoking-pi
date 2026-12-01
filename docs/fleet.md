@@ -1033,9 +1033,10 @@ Fleet folder from Grafana when empty; its state stays in its volume, and
 `fleet lead leave` refuses on a retired lead: its data is not deleted by
 any Fleet command.
 
-**Do not take a retired lead back to a release before this one** with its
-Fleet service on: an older release does not know it retired. Stop its
-Fleet service first (`smoking-pi disable fleet-lead`).
+**Do not take a retired lead back to v2.59.0 or older** with its Fleet
+service on: those releases do not know a lead can retire (v2.59.0 has the
+standby, not the move). Stop its Fleet service first (`smoking-pi disable
+fleet-lead`).
 
 ## Leaving, revoking and deleting
 
