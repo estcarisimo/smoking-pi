@@ -635,7 +635,7 @@ this lead's service stopped. In order, each refusal changing nothing:
    - **When that check fails for any other reason**, the kind alone decides
      nothing (except `dns`, and the gone kinds below):
      - `HttpsTransport.peer` connects again with
-       `transport.unverified_context()` (no verification, any TLS version)
+       `transport.unverified_context()` (no verification, TLS 1.2 and up)
        and reads the presented chain (`get_unverified_chain`), never sending
        data over it. Failing TLS, it sends one plain `HEAD / HTTP/1.0`.
      - `promote.peer_category` then decides. A presented certificate that

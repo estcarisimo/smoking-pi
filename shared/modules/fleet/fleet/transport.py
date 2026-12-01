@@ -127,13 +127,14 @@ def context(tls: Tls) -> ssl.SSLContext:
 
 
 def unverified_context() -> ssl.SSLContext:
-    """A client context that verifies nothing and accepts any TLS version
-    the library still speaks: to READ the certificates a peer presents
-    (Peer), never to trust what it answers. Nothing is sent over it."""
+    """A client context that verifies nothing (TLS 1.2 and up, as every
+    lead speaks): to READ the certificates a peer presents (Peer), never to
+    trust what it answers. Nothing is sent over it. A peer that only speaks
+    an older version yields no chain: "cannot tell"."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-    ctx.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     return ctx
 
 
