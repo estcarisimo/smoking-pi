@@ -508,3 +508,19 @@ def test_the_person_catch_up_through_the_admin_entry_point(joined, monkeypatch, 
     assert json.loads(capsys.readouterr().out)["target"] == 71
     assert admin.main(["catch-up", "--confirm", "71"]) == 0
     assert fleet_file(paths)["lead_list"]["epoch"] == 71
+
+
+def test_a_lead_is_named_by_its_name_or_its_short_id_and_its_first_url():
+    lead_id = "0ca55c2b-1111-4222-8333-444455556666"
+    two = ["https://192.0.2.27:8443", "https://100.64.0.77:8443"]
+    unnamed = {"lead_id": lead_id, "urls": two}
+    assert roster.lead_label(unnamed) == "lead 0ca55c2b"
+    assert roster.lead_described(unnamed) == (
+        "lead 0ca55c2b at https://192.0.2.27:8443 (also https://100.64.0.77:8443)")
+    named = dict(unnamed, name="Kitchen", urls=two[:1])
+    assert roster.lead_described(named) == "Kitchen at https://192.0.2.27:8443"
+    assert roster.lead_label(dict(unnamed, name="  ")) == "lead 0ca55c2b"
+    about = roster.lead_about(unnamed)
+    assert about["name"] is None and about["urls"] == two and about["label"] == "lead 0ca55c2b"
+    # The short id is what every command that takes a lead accepts.
+    assert admin._roster_match([dict(unnamed, role="retired")], "0ca55c2b")["lead_id"] == lead_id

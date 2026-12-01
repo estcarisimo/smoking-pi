@@ -169,8 +169,7 @@ def promote(cfg: settings.Settings, paths: LeadPaths, transport: Transport,
     registry.mirror_epoch(new_list.epoch, tuple(mine_now["urls"]), new_list.lead_mode)
     return {"promoted": True, "already": False, "epoch": new_list.epoch, "lead_id": me,
             "urls": list(mine_now["urls"]), "nodes": count,
-            "old_lead": {"lead_id": old_id, "name": old.get("name"),
-                         "urls": list(old.get("urls") or [])}}
+            "old_lead": roster.lead_about(dict(old, lead_id=old_id))}
 
 
 # ---------------------------------------------------------------------------
@@ -469,8 +468,7 @@ def promote_unplanned(cfg: settings.Settings, paths: LeadPaths, transport: Trans
              "nodes": nodes, "known_epoch": held.epoch, "risks": risks, "notes": notes,
              "needs_ack": bool(risks),
              "copy": _copy_facts(paths) if entry["role"] == "standby" else None,
-             "old_lead": {"lead_id": gone["lead_id"], "name": gone.get("name"),
-                          "urls": list(gone["urls"])}}
+             "old_lead": roster.lead_about(gone)}
     if confirm is None:
         return dict(about, preview=True, promoted=False)
     if confirm != about["fleet_name"]:

@@ -917,8 +917,7 @@ def lead_remove(paths: LeadPaths, ref: str, confirm: str | None) -> dict:
     entry = _roster_match(_serving_roster(fleet, need_roster=True), ref)
     if entry["role"] == "active":
         raise Refusal("That is the active lead (this one); it cannot be removed.")
-    about = {"lead_id": entry["lead_id"], "name": entry.get("name"),
-             "role": entry["role"], "urls": entry["urls"], "removed": False}
+    about = dict(roster.lead_about(entry), role=entry["role"], removed=False)
     if confirm is None:
         return about
     if confirm != entry["lead_id"]:
@@ -947,8 +946,7 @@ def lead_standby(paths: LeadPaths, ref: str, confirm: str | None) -> dict:
                       "not check its copies. Let it step down first (start it: it asks this "
                       "lead, and says so), or remove it and join it again: 'smoking-pi fleet "
                       "lead remove', then 'smoking-pi fleet lead join' there.")
-    about = {"lead_id": entry["lead_id"], "name": entry.get("name"),
-             "urls": entry["urls"], "standby": False}
+    about = dict(roster.lead_about(entry), standby=False)
     if confirm is None:
         return about
     if confirm != entry["lead_id"]:
@@ -1039,8 +1037,8 @@ def lead_list(paths: LeadPaths) -> dict:
                 until = pki.rfc3339(pki.not_after(pki.load_cert(pem)))
             except ValueError:
                 until = None
-        out_leads.append({"lead_id": e["lead_id"], "name": e.get("name"), "role": e["role"],
-                          "urls": e["urls"], "this_lead": e["lead_id"] == me,
+        out_leads.append({**roster.lead_about(e), "role": e["role"],
+                          "this_lead": e["lead_id"] == me,
                           "intermediate_not_after": until,
                           "snapshot_at": _rfc(seen.get(e["lead_id"]))})
     epoch = held.epoch if held is not None else None

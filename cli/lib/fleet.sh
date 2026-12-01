@@ -181,6 +181,8 @@ if "lead" in role:
         "epoch": facts.get("epoch"),
         "superseded": facts.get("superseded") if isinstance(facts.get("superseded"), dict)
         else None,
+        # The active lead said this lead was removed (fleet/roster.py mark_removed).
+        "removed": facts.get("removed") if isinstance(facts.get("removed"), dict) else None,
         "nodes_ahead": facts.get("nodes_ahead"),
         # The store nodes replicate to (fleet/store.py facts; no secret).
         "store": facts.get("store") if isinstance(facts.get("store"), dict) else None,
@@ -235,13 +237,30 @@ print(f"  node id:    {out['node_id']}")
 print(f"  node name:  {out['node_name']}")
 print(f"  site:       {out['site_name']}")
 lead_facts = out.get("lead") or {}
-if lead_facts.get("role") == "standby":
+# What the lead is now, from the facts its lead service reports (the same
+# source as the "lead:" and "lead list:" lines below): a lead that stepped
+# down, or was removed, is not called a lead by the first line.
+probe = ("probe and " if role == "node+lead" else "")
+agent_too = ("its agent reports and sends its data to the active lead like any probe; "
+             if role == "node+lead" else "")
+if lead_facts.get("removed"):
+    roles[role] = (f"{probe}removed lead: {agent_too}the active lead removed it from the "
+                   f"fleet's leads, so it takes no role ({cli} fleet lead leave turns it off)")
+elif lead_facts.get("role") == "standby":
     # A standby lead: say both roles plainly (docs/fleet.md, "A second lead").
-    roles[role] = ("probe and standby lead: its agent reports and sends its data to the "
-                   "active lead like any probe; its lead service serves no probe, and keeps a "
-                   "copy of the active lead's registry" if role == "node+lead" else
-                   "standby lead: its lead service serves no probe, and keeps a copy of the "
-                   "active lead's registry")
+    roles[role] = (f"{probe}standby lead: {agent_too}its lead service serves no probe, and "
+                   "keeps a copy of the active lead's registry")
+elif lead_facts.get("role") == "retired":
+    roles[role] = (f"{probe}retired lead: {agent_too}the role moved to another Pi; its lead "
+                   "service serves no probe, and tells each where the active lead is")
+elif lead_facts.get("role") == "unlisted":
+    roles[role] = (f"{probe}lead no longer in its fleet's leads: {agent_too}its lead service "
+                   "serves no probe")
+elif lead_facts.get("role") == "active" and lead_facts.get("superseded"):
+    roles[role] = roles[role].replace("lead, lead mode", "replaced lead (it serves no probe: "
+                                      "see lead list below), lead mode", 1)
+elif lead_facts.get("role") == "active":
+    roles[role] = roles[role].replace("lead, lead mode", "active lead, lead mode", 1)
 print(f"  role:       {roles[role]}")
 if not urls:
     print("  leads:      none set")
@@ -346,9 +365,18 @@ if enrolled:
                   f"{fwd.get('last_saturated_at') or '?'}; InfluxDB retries them "
                   "(smoking-pi logs fleet-agent)")
         if fwd.get("last_refused"):
-            print(f"  refused:    the lead last refused this node's writes "
-                  f"('{fwd['last_refused']}') at {fwd.get('last_refused_at') or '?'}; "
-                  "they stay queued here")
+            # A refusal older than the lead's last accepted write is past:
+            # shown with its time, never as the current state. Both times
+            # are the agent's own RFC 3339 UTC strings, so they compare as text.
+            accepted, refused_at = fwd.get("last_accepted_at"), fwd.get("last_refused_at")
+            if accepted and refused_at and accepted > refused_at:
+                print(f"  refused:    last at {refused_at} ('{fwd['last_refused']}'), "
+                      f"recovered: the lead takes this node's writes again (last at "
+                      f"{accepted})")
+            else:
+                print(f"  refused:    the lead last refused this node's writes "
+                      f"('{fwd['last_refused']}') at {refused_at or '?'}; "
+                      "they stay queued here")
         if seed:
             state = seed.get("state")
             text = (f"{state} (as of {seed.get('as_of') or '?'}), {seed.get('since')} to "
@@ -414,8 +442,8 @@ if lead is not None:
     elif state == "serving" and lead["epoch"]:
         ahead = lead["nodes_ahead"] or 0
         for sb in lead["standbys"] or []:
-            print(f"  standby:    {sb.get('name') or sb.get('lead_id', '?')[:8]} "
-                  f"({', '.join(sb.get('urls') or [])}): registry copied "
+            print(f"  standby:    {sb.get('described') or sb.get('name') or sb.get('lead_id', '?')[:8]}"
+                  ": registry copied "
                   f"{sb.get('copied_at') or 'not yet'}")
         print(f"  lead list:  epoch {lead['epoch']}"
               + (f"; {ahead} probe(s) hold a newer one ({cli} doctor --live)" if ahead else ""))
@@ -1275,6 +1303,17 @@ print("" if v is None else (",".join(v) if isinstance(v, list) else v))
 ' "$@" 2>/dev/null || true
 }
 
+# fleet_lead_ref JSON [KEY]: what a person types to name the lead an admin
+# output describes (under KEY, e.g. old_lead; at the top without one): its
+# name, or the first 8 characters of its id for a lead without a name
+# (every command that takes a lead accepts both).
+fleet_lead_ref() {
+    local name id
+    name="$(fleet_json_get "$1" ${2:+"$2"} name)"
+    id="$(fleet_json_get "$1" ${2:+"$2"} lead_id)"
+    printf '%s' "${name:-${id:0:8}}"
+}
+
 # fleet_lead_self: this host's lead state as fleet.admin lead-self reads it
 # from fleet.json alone, as "STATE ROLE JOINED_AS LED" (each "-" when
 # unknown; LED is "led" when it ever held the lead role), or "unknown - - -"
@@ -1313,7 +1352,7 @@ else:
 #      store at the old lead (fleet.dropstore: its data is this lead's own
 #      bucket now); the lead service (and the agent) started.
 fleet_lead_promote() {
-    local yes=0 gone=0 typed="" accept=0 self state role name out rc=0 was_on=0 urls epoch old_urls old_name
+    local yes=0 gone=0 typed="" accept=0 self state role name out rc=0 was_on=0 urls epoch old_desc old_ref
     while [ $# -gt 0 ]; do
         case "$1" in
             --yes) yes=1; shift ;;
@@ -1367,8 +1406,8 @@ fleet_lead_promote() {
             fi
             urls="$(fleet_json_get "$out" urls)"
             epoch="$(fleet_json_get "$out" epoch)"
-            old_urls="$(fleet_json_get "$out" old_lead urls)"
-            old_name="$(fleet_json_get "$out" old_lead name)" ;;
+            old_desc="$(fleet_json_get "$out" old_lead described)"
+            old_ref="$(fleet_lead_ref "$out" old_lead)" ;;
         *)
             echo "This Pi's lead role is ${role:-unknown}: only a standby, or a retired lead moving back, takes the role. Nothing changed." >&2
             return 1 ;;
@@ -1403,11 +1442,11 @@ fleet_lead_promote() {
     if [ "$gone" = 1 ]; then
         echo "REVOKE AGAIN, here, any probe you revoked on the old lead after ${FLEET_AS_OF:-the copy}: it is active here ('$(cli_name) fleet revoke NAME'). If the old lead comes back, it reports the revocations made on it; this lead lists them with the lines to run, and never applies them by itself."
         echo "This Pi is the fleet's lead (lead list epoch $epoch), without the old lead. Each probe that cannot reach the old lead tries this Pi (it is in its lead list), takes the new list, and copies its history here at most 64 KiB/s; a probe the old lead renewed after the copy is adopted ('$(cli_name) fleet nodes' says 'adopted'). A probe that joined after the copy is refused: on it, '$(cli_name) fleet leave', then join again with '$(cli_name) fleet token' here."
-        echo "If the old lead${old_name:+ ($old_name)} is ever started again, it asks this lead, steps down by itself and keeps what it received meanwhile; until then '$(cli_name) doctor' here warns about it. Then: '$(cli_name) fleet lead standby ${old_name:-NAME}' here makes it a standby again, or '$(cli_name) fleet lead remove ${old_name:-NAME}' takes it out of the fleet for good."
+        echo "If the old lead${old_desc:+, $old_desc,} is ever started again, it asks this lead, steps down by itself and keeps what it received meanwhile; until then '$(cli_name) doctor' here warns about it. Then: '$(cli_name) fleet lead standby ${old_ref:-NAME}' here makes it a standby again, or '$(cli_name) fleet lead remove ${old_ref:-NAME}' takes it out of the fleet for good."
         return 0
     fi
     echo "This Pi is the fleet's lead (lead list epoch $epoch). Each probe takes the new list at its next report, renews its certificate from this lead, sends its new data here, and copies its history here at most 64 KiB/s ('$(cli_name) fleet nodes', 'seeding NN %')."
-    echo "The old lead${old_name:+ ($old_name)}${old_urls:+, $old_urls} is retired: keep its Fleet service running until '$(cli_name) fleet lead list' here shows every probe on the new list (it tells late probes where to go). Its data and keys stay there."
+    echo "The old lead${old_desc:+, $old_desc,} is retired: keep its Fleet service running until '$(cli_name) fleet lead list' here shows every probe on the new list (it tells late probes where to go). Its data and keys stay there."
     echo "If the old lead measures and its own agent is not in the fleet: here '$(cli_name) fleet token --name NAME', there '$(cli_name) fleet join'. To move back: '$(cli_name) fleet lead promote' on the old lead."
 }
 
@@ -1417,7 +1456,7 @@ fleet_lead_promote() {
 # without it (docs/fleet.md, "When the lead is lost"). Refused while the old
 # lead answers at any of its addresses. Deletes nothing. Sets FLEET_PROMOTED.
 fleet_lead_promote_gone() {
-    local typed="$1" accept="$2" preview fleet_name as_of age_text nodes role old_name old_urls epoch
+    local typed="$1" accept="$2" preview fleet_name as_of age_text nodes role old_desc epoch
     local needs_ack cstate ctaken cfails cerr ack rc=0 extra=()
     FLEET_PROMOTED=""
     echo "Checking that the active lead is gone (each of its addresses, 5 s each)..."
@@ -1432,9 +1471,10 @@ fleet_lead_promote_gone() {
     role="$(fleet_json_get "$preview" role)"
     epoch="$(fleet_json_get "$preview" known_epoch)"
     needs_ack="$(fleet_json_get "$preview" needs_ack)"
-    old_name="$(fleet_json_get "$preview" old_lead name)"
-    old_urls="$(fleet_json_get "$preview" old_lead urls)"
-    echo "No lead of this fleet answers, from this Pi, at the active lead's address(es)${old_name:+ ($old_name)}: ${old_urls//,/, }."
+    old_desc="$(fleet_json_get "$preview" old_lead described)"
+    # A lead image older than this command says no "described": its URLs.
+    [ -n "$old_desc" ] || { old_desc="$(fleet_json_get "$preview" old_lead urls)"; old_desc="${old_desc//,/, }"; }
+    echo "No lead of this fleet answers, from this Pi, at the address(es) of the active lead, ${old_desc:-?}."
     if [ "$role" = retired ]; then
         echo "This Pi last knew the fleet at lead list epoch ${epoch:-?}, when it handed the lead role over at ${as_of:-?} ($age_text). It takes the role back from its own records as they were then ($nodes probe(s))."
         echo "LOST: everything only the lead it handed over to knew since (and any lead after it, which this Pi never heard of): probes that joined there must join again; probes revoked there are active here again: REVOKE THEM AGAIN; labels changed there are as they were. Probes it renewed are adopted."
@@ -1507,7 +1547,7 @@ fleet_lead_stop() {
 # that handed over, or stepped down after an unplanned promotion) becomes a
 # standby again: it copies the registry again and can take the role.
 fleet_lead_standby() {
-    local ref="" yes=0 about lead_id lname was_on=0 rc=0
+    local ref="" yes=0 about lead_id lname ldesc was_on=0 rc=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --yes) yes=1; shift ;;
@@ -1519,10 +1559,11 @@ fleet_lead_standby() {
     [ -n "$ref" ] || { echo "Usage: $(cli_name) fleet lead standby NAME [--yes]" >&2; return 2; }
     about="$(fleet_admin lead-standby "$ref")" || return 1
     lead_id="$(fleet_json_get "$about" lead_id)"
-    lname="$(fleet_json_get "$about" name)"; lname="${lname:-$lead_id}"
+    lname="$(fleet_lead_ref "$about")"
+    ldesc="$(fleet_json_get "$about" described)"; ldesc="${ldesc:-$lname}"
     fleet_valid_id "$lead_id" || { echo "The lead did not say which lead this is; nothing changed." >&2; return 1; }
-    echo "This makes the retired lead $lname ($lead_id) a standby again: it copies this lead's records every 10 minutes (within 10 minutes of this) and can take the role. This lead's Fleet service restarts (probes keep their data queued)."
-    if [ "$yes" -ne 1 ]; then fleet_confirm_typed "$lname" "the lead's name" || return 1; fi
+    echo "This makes $ldesc (a retired lead; id $lead_id) a standby again: it copies this lead's records every 10 minutes (within 10 minutes of this) and can take the role. This lead's Fleet service restarts (probes keep their data queued)."
+    if [ "$yes" -ne 1 ]; then fleet_confirm_typed "$lname" "the lead's $([ "$lname" = "${lead_id:0:8}" ] && echo "short id" || echo name)" || return 1; fi
     if [ -n "$(compose ps -q --status running fleet-lead 2>/dev/null)" ]; then
         was_on=1
         fleet_lead_stop || return 1
@@ -1533,7 +1574,7 @@ fleet_lead_standby() {
         rc=1
     fi
     [ "$rc" -eq 0 ] || return 1
-    echo "Done. '$(cli_name) fleet lead list' on $lname shows it as a standby once it took its next copy."
+    echo "Done. '$(cli_name) fleet lead list' on $ldesc shows it as a standby once it took its next copy."
 }
 
 # On the active lead: a lead join string for the host that becomes a standby.
@@ -1718,7 +1759,7 @@ fleet_lead_approve() {
 
 # On the active lead: take a standby out of the fleet.
 fleet_lead_remove() {
-    local ref="" yes=0 about lead_id lname was_on=0 rc=0
+    local ref="" yes=0 about lead_id lname ldesc was_on=0 rc=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --yes) yes=1; shift ;;
@@ -1730,10 +1771,11 @@ fleet_lead_remove() {
     [ -n "$ref" ] || { echo "Usage: $(cli_name) fleet lead remove NAME [--yes]" >&2; return 2; }
     about="$(fleet_admin lead-remove "$ref")" || return 1
     lead_id="$(fleet_json_get "$about" lead_id)"
-    lname="$(fleet_json_get "$about" name)"; lname="${lname:-$lead_id}"
+    lname="$(fleet_lead_ref "$about")"
+    ldesc="$(fleet_json_get "$about" described)"; ldesc="${ldesc:-$lname}"
     fleet_valid_id "$lead_id" || { echo "The lead did not say which lead this is; nothing removed." >&2; return 1; }
-    echo "This takes lead $lname ($lead_id, $(fleet_json_get "$about" urls | sed 's/,/, /g')) out of the fleet: probes are handed a lead list without it, and it can no longer copy the registry. Its own measurements are not touched. This lead's Fleet service restarts (probes keep their data queued)."
-    if [ "$yes" -ne 1 ]; then fleet_confirm_typed "$lname" "the lead's name" || return 1; fi
+    echo "This takes $ldesc (id $lead_id) out of the fleet: probes are handed a lead list without it, and it can no longer copy the registry. Its own measurements are not touched. This lead's Fleet service restarts (probes keep their data queued)."
+    if [ "$yes" -ne 1 ]; then fleet_confirm_typed "$lname" "the lead's $([ "$lname" = "${lead_id:0:8}" ] && echo "short id" || echo name)" || return 1; fi
     if [ -n "$(compose ps -q --status running fleet-lead 2>/dev/null)" ]; then
         was_on=1
         fleet_lead_stop || return 1
@@ -1744,7 +1786,7 @@ fleet_lead_remove() {
         rc=1
     fi
     [ "$rc" -eq 0 ] || return 1
-    echo "Removed. On $lname itself, '$(cli_name) fleet lead leave' turns its lead service off and deletes its lead state."
+    echo "Removed. On $ldesc itself, '$(cli_name) fleet lead leave' turns its lead service off and deletes its lead state."
     echo "Wipe that Pi's lead state that way: until then it keeps its signing key and an old copy of this lead's records, and it can still claim the fleet from probes that have not taken the new lead list (they still trust it). When it next reaches this lead, it is told it was removed and refuses to take any role."
 }
 
@@ -1769,7 +1811,7 @@ if d.get("superseded"):
     print("  THIS LEAD WAS REPLACED: it serves no probe (docs/fleet.md, \"The doctor's Fleet warnings\")")
 for e in d["leads"]:
     here = " (this Pi)" if e["this_lead"] else ""
-    name = e["name"] or e["lead_id"][:8]
+    name = e.get("label") or e["name"] or f"lead {e['lead_id'][:8]}"
     extra = ""
     if e["role"] == "standby" and not e["this_lead"]:
         extra = f"; registry copied {e['snapshot_at'] or 'not yet'}"

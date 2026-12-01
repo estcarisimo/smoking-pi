@@ -58,6 +58,33 @@ ROLES = ("active", "standby", "retired")
 EPOCH_MAX = 2**53
 
 
+def lead_label(entry: dict) -> str:
+    """How a lead is named to a person: its name, or, for a lead without
+    one (every fleet's first lead: `fleet init` names the fleet, not its
+    lead), ``lead`` and the first 8 characters of its id, which every
+    command that takes a lead also accepts."""
+    name = str(entry.get("name") or "").strip()
+    return name or f"lead {str(entry.get('lead_id') or '?')[:8]}"
+
+
+def lead_described(entry: dict) -> str:
+    """A lead named to a person with where it is: its label, its first URL,
+    and the others in parentheses; never a raw joined list."""
+    urls = [str(u) for u in entry.get("urls") or []]
+    if not urls:
+        return lead_label(entry)
+    return (f"{lead_label(entry)} at {urls[0]}"
+            + (f" (also {', '.join(urls[1:])})" if urls[1:] else ""))
+
+
+def lead_about(entry: dict) -> dict:
+    """The fields every command's output carries about a lead: its id, its
+    name (None when it has none), its URLs, and the two texts above."""
+    return {"lead_id": entry.get("lead_id"), "name": entry.get("name"),
+            "urls": list(entry.get("urls") or []), "label": lead_label(entry),
+            "described": lead_described(entry)}
+
+
 class RosterError(ValueError):
     """fleet.json's roster or lead list cannot be used. No message: the
     sentence a person reads is :data:`ROSTER_PROBLEM`."""

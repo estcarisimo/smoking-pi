@@ -649,12 +649,12 @@ The status is a snapshot the Fleet service writes about once a minute, so
 right after a change it can lag by that much. Every other line it can show,
 and what it means, is under [Troubleshooting](#troubleshooting).
 
-On the lead, the role line says what the lead mode means, no join is
-suggested (a lead does not join), and `fleet status` adds what the lead
-serves:
+On the lead, the role line says what the lead is now and what the lead
+mode means, no join is suggested (a lead does not join), and `fleet status`
+adds what the lead serves:
 
 ```text
-  role:       lead, lead mode node (its own measurements are in the Fleet views)
+  role:       active lead, lead mode node (its own measurements are in the Fleet views)
   leads:      https://192.168.1.10:8443
   enrolled:   not needed (this host is the lead)
   lead:       serving fleet 0b1e2f3a-5c6d-4e7f-8a9b-0c1d2e3f4a5b (Home fleet) on port 8443: 2 active
@@ -663,6 +663,12 @@ serves:
   directory:  written every minute for the Fleet views (Grafana, folder Fleet)
   root key:   on this lead; take it offline: smoking-pi fleet ca offline-root FILE
 ```
+
+A lead that is not the fleet's active one says so on that first line,
+from the same facts as the `lead:` line below it: `standby lead`,
+`retired lead` (the role moved to another Pi: it serves no probe, and tells
+each where the active lead is), or `removed lead` (the active lead took it
+out of the fleet's leads: `smoking-pi fleet lead leave` turns it off).
 
 `lead list` is the version of the list of lead addresses the lead hands
 its probes (its **epoch**): it goes up by one whenever the lead's addresses
@@ -829,6 +835,15 @@ Fleet 0b1e2f3a-…: lead list epoch 4
   probes:  2 of 2 hold the current lead list
 ```
 
+A lead joined with `fleet lead join` has the name it was given. A fleet's
+first lead has none (`fleet init` names the fleet, not its lead), so
+every message names it `lead` and the first 8 characters of its id, with
+its first address and the others in parentheses, for example `lead
+0ca55c2b at https://192.168.1.10:8443 (also https://100.64.0.10:8443)`.
+Every command that takes a lead (`fleet lead standby`, `fleet lead
+remove`) accepts those 8 characters. No command gives an existing lead a
+name yet.
+
 `smoking-pi fleet status` on the standby says what it is. On a Pi that is
 also a probe of the fleet, both roles:
 
@@ -946,7 +961,7 @@ For a few seconds no lead serves: probes keep their data queued. If this stops h
 Type the word (promote) to go ahead: promote
 The lead at https://192.168.1.10:8443 handed over: it is retired now, and serves no probe until this Pi finishes. If anything below fails, run 'smoking-pi fleet lead promote' again.
 This Pi is the fleet's lead (lead list epoch 9). Each probe takes the new list at its next report, renews its certificate from this lead, sends its new data here, and copies its history here at most 64 KiB/s ('smoking-pi fleet nodes', 'seeding NN %').
-The old lead (Home), https://192.168.1.10:8443 is retired: keep its Fleet service running until 'smoking-pi fleet lead list' here shows every probe on the new list (it tells late probes where to go). Its data and keys stay there.
+The old lead, Home at https://192.168.1.10:8443, is retired: keep its Fleet service running until 'smoking-pi fleet lead list' here shows every probe on the new list (it tells late probes where to go). Its data and keys stay there.
 If the old lead measures and its own agent is not in the fleet: here 'smoking-pi fleet token --name NAME', there 'smoking-pi fleet join'. To move back: 'smoking-pi fleet lead promote' on the old lead.
 ```
 
@@ -1103,7 +1118,7 @@ already took the role. Then it says what it would lead from, how old that
 is, how its copies were going, and what is lost:
 
 ```
-No lead of this fleet answers, from this Pi, at the active lead's address(es) (Home): https://192.168.1.10:8443.
+No lead of this fleet answers, from this Pi, at the address(es) of the active lead, Home at https://192.168.1.10:8443.
 This standby's last copy of the lead's records was taken at 2027-01-15T08:50:00Z: it is 12 min old (6 probe(s)). Enrollments, labels and REVOCATIONS made on the old lead since then are not on this Pi.
 Its copy loop: failing, last success 2027-01-15T08:50:00Z, 1 failure(s) in a row, last error: https://192.168.1.10:8443: timeout.
 A copy that worked minutes ago, and a lead that does not answer from here, can be a broken path between these two Pis rather than a dead lead. Check first: on a probe, 'smoking-pi fleet status' (its lead now, its last heartbeat): if probes still reach the old lead, it is alive; from another machine, whether the old lead's port answers.
@@ -1751,7 +1766,7 @@ queue that does not move.
 | `STALLED: nothing has reached the lead since …` | queued data has not moved for 10 minutes; the line says whether the lead answers | [A probe sends nothing](#a-probe-sends-nothing) |
 | `saturated:` line | the Fleet service had too many connections open at once and closed some unanswered; InfluxDB retries them | a few after a long outage are harmless; steadily rising, `smoking-pi logs fleet-agent` and report it |
 | `failing: … presented a certificate the lead list does not name` | something answers at a lead's address with a certificate of this fleet that is not a current lead's: a former lead, or another machine given that address. The probe does not use it, sends nothing there, and keeps trying the other leads | find what answers at that address (`smoking-pi fleet status` on it); give the lead back its address, or, if the lead itself was restored from a backup older than its last address change, see [A lead restored from an older backup](#a-lead-restored-from-an-older-backup) |
-| `refused:` line | the lead refuses this probe's writes (the code is in quotes: `revoked`, `unauthenticated`, `bad_request`, `too_large`) | `smoking-pi fleet status` on both ends; a revoked probe leaves and joins again. A `bad_request` that keeps showing is a bug: report it |
+| `refused:` line | the lead refuses this probe's writes (the code is in quotes: `revoked`, `unauthenticated`, `bad_request`, `too_large`, `unavailable`). Once the lead takes a write again (after a restart, or a lead move), the line says `recovered`, with the time of the refusal and of the last write taken: that is history, nothing to do | `smoking-pi fleet status` on both ends; a revoked probe leaves and joins again. A `bad_request` that keeps showing is a bug: report it |
 | `token:` line | the lead's InfluxDB refused this probe's write key | usually nothing: the lead sends a new one within 15 minutes and the queue drains. If it stays: `smoking-pi fleet nodes` on the lead; as a last resort `smoking-pi fleet leave` on the probe, then a new join |
 | `rejected:` line | the lead's InfluxDB refused some data as invalid; it is missing from the lead's copy only | report it, with the error id from `smoking-pi logs fleet-agent` |
 | `turned away:` line | Fleet's service refused what this probe's InfluxDB sent; the status says why (`413` a write over 16 MiB, `411`/`501` a body it cannot read, `415` an unknown encoding) | `smoking-pi logs fleet-agent`, and report it. Until it is fixed, InfluxDB retries that write and it blocks the queue behind it, so the `queue:` line grows |

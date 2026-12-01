@@ -274,6 +274,24 @@ def test_each_answer_is_handled_as_the_table_says(status, hdrs, expect_status, r
         assert fw.stats.as_dict()["last_refused"] in (hdrs["X-Fleet-Refused"], "internal")
 
 
+def test_a_refusal_is_past_once_the_lead_takes_a_write_again():
+    # `fleet status` shows a refusal older than the last accepted write as
+    # recovered, with its time, never as the current state.
+    t = [1000.0]
+    store = FakeStore(status=503, headers={"X-Fleet-Refused": "unavailable",
+                                           "Retry-After": "5"})
+    fw = Forwarder(lambda: ROUTE, store, clock=lambda: t[0])
+    write(fw, gzip.compress(LP))
+    d = fw.stats.as_dict()
+    assert d["last_refused"] == "unavailable" and d["last_refused_at"] == 1000.0
+    assert d["last_accepted_at"] is None
+    t[0] = 1060.0
+    store.status, store.headers = 204, {}
+    write(fw, gzip.compress(LP))
+    d = fw.stats.as_dict()
+    assert d["last_accepted_at"] == 1060.0 > d["last_refused_at"]
+
+
 def test_a_transfer_cut_is_retried_never_a_refusal():
     # Cut on the way to the lead: InfluxDB sees a network failure (code 0)
     # and sends the whole write again; nothing is counted as refused.
