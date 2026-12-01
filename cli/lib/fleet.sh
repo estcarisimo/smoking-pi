@@ -1228,9 +1228,10 @@ fleet_lead() {
         list) fleet_lead_list "$@" ;;
         leave) fleet_lead_leave "$@" ;;
         promote) fleet_lead_promote "$@" ;;
+        standby) fleet_lead_standby "$@" ;;
         catch-up) fleet_lead_catch_up "$@" ;;
         ""|-h|--help) command_help fleet ;;
-        *) echo "unknown fleet lead command: $action (one of: token, join, approve, remove, list, leave, promote, catch-up)" >&2; return 2 ;;
+        *) echo "unknown fleet lead command: $action (one of: token, join, approve, remove, standby, list, leave, promote, catch-up)" >&2; return 2 ;;
     esac
 }
 
@@ -1310,10 +1311,14 @@ else:
 #      store at the old lead (fleet.dropstore: its data is this lead's own
 #      bucket now); the lead service (and the agent) started.
 fleet_lead_promote() {
-    local yes=0 self state role name out rc=0 was_on=0 urls epoch old_urls old_name
+    local yes=0 gone=0 typed="" self state role name out rc=0 was_on=0 urls epoch old_urls old_name
     while [ $# -gt 0 ]; do
         case "$1" in
             --yes) yes=1; shift ;;
+            --old-lead-gone) gone=1; shift ;;
+            --fleet-name)
+                [ $# -ge 2 ] || { echo "--fleet-name needs the fleet's name" >&2; return 2; }
+                typed="$2"; shift 2 ;;
             -h|--help) command_help fleet; return 0 ;;
             *) echo "unknown option $1" >&2; return 2 ;;
         esac
@@ -1326,11 +1331,19 @@ fleet_lead_promote() {
         echo "This Pi is not a lead of a fleet (its lead state reads: ${state:-unreadable}). A Pi becomes a standby first: '$(cli_name) fleet lead join'." >&2
         return 1
     fi
+    if [ "$gone" = 1 ] && [ "$role" = active ] && [ -z "$(fleet_json_get "$self" unplanned at)" ]; then
+        echo "This Pi is the fleet's active lead: there is no lead to replace. Nothing changed." >&2
+        return 1
+    fi
     case "$role" in
         active)
             echo "This Pi is already the fleet's lead; finishing its own steps."
             urls="$(fleet_json_get "$self" urls)" ;;
         standby|retired)
+            if [ "$gone" = 1 ]; then
+                fleet_lead_promote_gone "$typed" || return 1
+                out="$FLEET_PROMOTED"
+            else
             echo "This makes this Pi${name:+ ($name)} the fleet's lead. The active lead is asked to hand over: it retires (it keeps its data, its keys and its Fleet views as they are), and every probe is handed a lead list naming this Pi, at its next report."
             echo "For a few seconds no lead serves: probes keep their data queued. If this stops half-way, run it again."
             if [ "$yes" -ne 1 ]; then fleet_confirm_typed "promote" "the word" || return 1; fi
@@ -1343,6 +1356,7 @@ fleet_lead_promote() {
                 [ "$was_on" = 0 ] || compose up -d --no-deps fleet-lead >/dev/null 2>&1 || true
                 echo "Not promoted (see above). This Pi's lead service is as it was." >&2
                 return 1
+            fi
             fi
             urls="$(fleet_json_get "$out" urls)"
             epoch="$(fleet_json_get "$out" epoch)"
@@ -1379,9 +1393,100 @@ fleet_lead_promote() {
         return 3
     fi
     [ "$role" = active ] && { echo "Done."; return 0; }
+    if [ "$gone" = 1 ]; then
+        echo "This Pi is the fleet's lead (lead list epoch $epoch), without the old lead. Each probe that cannot reach the old lead tries this Pi (it is in its lead list), takes the new list, and copies its history here at most 64 KiB/s; a probe the old lead renewed after the copy is adopted ('$(cli_name) fleet nodes' says 'adopted'). A probe that joined after the copy is refused: on it, '$(cli_name) fleet leave', then join again with '$(cli_name) fleet token' here."
+        echo "If the old lead${old_name:+ ($old_name)} is ever started again, it asks this lead, steps down by itself and keeps what it received meanwhile; until then '$(cli_name) doctor' here warns about it. Then: '$(cli_name) fleet lead standby ${old_name:-NAME}' here makes it a standby again, or '$(cli_name) fleet lead remove ${old_name:-NAME}' takes it out of the fleet for good."
+        return 0
+    fi
     echo "This Pi is the fleet's lead (lead list epoch $epoch). Each probe takes the new list at its next report, renews its certificate from this lead, sends its new data here, and copies its history here at most 64 KiB/s ('$(cli_name) fleet nodes', 'seeding NN %')."
     echo "The old lead${old_name:+ ($old_name)}${old_urls:+, $old_urls} is retired: keep its Fleet service running until '$(cli_name) fleet lead list' here shows every probe on the new list (it tells late probes where to go). Its data and keys stay there."
     echo "If the old lead measures and its own agent is not in the fleet: here '$(cli_name) fleet token --name NAME', there '$(cli_name) fleet join'. To move back: '$(cli_name) fleet lead promote' on the old lead."
+}
+
+# fleet lead promote --old-lead-gone: the active lead is gone for good (dead
+# SD card, stolen, burned). Shows what this Pi would lead from and what is
+# lost, asks to type the fleet's name (or --fleet-name), then takes the role
+# without it (docs/fleet.md, "When the lead is lost"). Refused while the old
+# lead answers at any of its addresses. Deletes nothing. Sets FLEET_PROMOTED.
+fleet_lead_promote_gone() {
+    local typed="$1" preview fleet_name as_of age nodes role old_name old_urls rc=0
+    FLEET_PROMOTED=""
+    echo "Checking that the active lead is gone (each of its addresses, 5 s each)..."
+    preview="$(compose run --rm --no-deps -T fleet-lead python -m fleet.promote --old-lead-gone </dev/null)" || {
+        echo "Not promoted (see above). Nothing changed." >&2
+        return 1
+    }
+    fleet_name="$(fleet_json_get "$preview" fleet_name)"
+    as_of="$(fleet_json_get "$preview" as_of)"
+    age="$(fleet_json_get "$preview" age_seconds)"
+    nodes="$(fleet_json_get "$preview" nodes)"
+    role="$(fleet_json_get "$preview" role)"
+    old_name="$(fleet_json_get "$preview" old_lead name)"
+    old_urls="$(fleet_json_get "$preview" old_lead urls)"
+    echo "The active lead${old_name:+ ($old_name)} does not answer at ${old_urls//,/, }."
+    if [ "$role" = retired ]; then
+        echo "This Pi handed the lead role over at ${as_of:-?}; it takes it back from its own records as they were then ($nodes probe(s))."
+        echo "LOST: everything only that lead knew since: probes that joined there must join again; probes revoked there are active here again (revoke them again); settings and labels changed there are as they were. Probes it renewed are adopted."
+    else
+        echo "This standby's last copy of the lead's records was taken at ${as_of:-?}$([ -n "$age" ] && echo " ($((age / 60)) minutes ago)") ($nodes probe(s)); it leads from that copy."
+        echo "LOST: what the old lead did after the copy (at most 10 minutes of it while copies were working): probes that joined after it must join again; probes revoked after it are active here again (revoke them again); labels changed after it are as they were. Probes it renewed after the copy are adopted."
+    fi
+    echo "Nothing is deleted, here or anywhere. Probes' data since then comes back from the probes."
+    echo "Do this only if the old lead is gone for good, not restarting or cut off for a while: if it is ever started again it steps down by itself, and what it received meanwhile stays there."
+    if [ -z "$typed" ]; then
+        if [ ! -t 0 ]; then
+            echo "Not on a terminal: run it again with --fleet-name NAME (the fleet's name)." >&2
+            return 1
+        fi
+        printf "Type the fleet's name (%s) to go ahead: " "$fleet_name"
+        IFS= read -r typed || typed=""
+    fi
+    if [ "$typed" != "$fleet_name" ]; then
+        echo "That is not the fleet's name. Nothing changed." >&2
+        return 1
+    fi
+    if [ -n "$(compose ps -q --status running fleet-lead 2>/dev/null)" ]; then
+        compose stop fleet-lead >/dev/null 2>&1 || true
+    fi
+    FLEET_PROMOTED="$(compose run --rm --no-deps -T fleet-lead python -m fleet.promote --old-lead-gone --confirm "$typed" </dev/null)" || rc=$?
+    if [ "$rc" -ne 0 ] || [ "$(fleet_json_get "$FLEET_PROMOTED" promoted)" != True ]; then
+        compose up -d --no-deps fleet-lead >/dev/null 2>&1 || true
+        echo "Not promoted (see above). This Pi's lead service is as it was." >&2
+        return 1
+    fi
+}
+
+# fleet lead standby NAME [--yes]: on the active lead, a retired lead (one
+# that handed over, or stepped down after an unplanned promotion) becomes a
+# standby again: it copies the registry again and can take the role.
+fleet_lead_standby() {
+    local ref="" yes=0 about lead_id lname was_on=0 rc=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --yes) yes=1; shift ;;
+            -h|--help) command_help fleet; return 0 ;;
+            -*) echo "unknown option $1" >&2; return 2 ;;
+            *) [ -z "$ref" ] || { echo "one NAME only" >&2; return 2; }; ref="$1"; shift ;;
+        esac
+    done
+    [ -n "$ref" ] || { echo "Usage: $(cli_name) fleet lead standby NAME [--yes]" >&2; return 2; }
+    about="$(fleet_admin lead-standby "$ref")" || return 1
+    lead_id="$(fleet_json_get "$about" lead_id)"
+    lname="$(fleet_json_get "$about" name)"; lname="${lname:-$lead_id}"
+    fleet_valid_id "$lead_id" || { echo "The lead did not say which lead this is; nothing changed." >&2; return 1; }
+    echo "This makes the retired lead $lname ($lead_id) a standby again: it copies this lead's records every 10 minutes (within 10 minutes of this) and can take the role. This lead's Fleet service restarts (probes keep their data queued)."
+    if [ "$yes" -ne 1 ]; then fleet_confirm_typed "$lname" "the lead's name" || return 1; fi
+    if [ -n "$(compose ps -q --status running fleet-lead 2>/dev/null)" ]; then
+        was_on=1
+        compose stop fleet-lead >/dev/null 2>&1 || true
+    fi
+    fleet_admin lead-standby "$lead_id" --confirm "$lead_id" > /dev/null || rc=1
+    if [ "$was_on" = 1 ] && ! compose up -d --no-deps fleet-lead >/dev/null 2>&1; then
+        echo "The lead's Fleet service did not start again: $(cli_name) up" >&2
+        rc=1
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "Done. '$(cli_name) fleet lead list' on $lname shows it as a standby once it took its next copy."
 }
 
 # On the active lead: a lead join string for the host that becomes a standby.

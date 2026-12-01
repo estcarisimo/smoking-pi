@@ -126,6 +126,16 @@ def lead_facts(paths: LeadPaths, ca: pki.CA | None, registry: Registry | None,
                     and (n.get("lead_epoch") or 0) > lead_state.endpoints.epoch)
             except Exception:  # a locked registry must not stop the status
                 out["nodes_ahead"] = None
+            if lead_state.unplanned:
+                # Probes taken in after the unplanned promotion (their
+                # certificate came from the old lead after the copy).
+                try:
+                    adopted = registry.adopted()
+                    names = {n["node_id"]: n.get("node_name") for n in registry.nodes()}
+                    out["adopted"] = [{"node_id": k, "node_name": names.get(k)}
+                                      for k in sorted(adopted)]
+                except Exception:  # a locked registry must not stop the status
+                    out["adopted"] = None
     if ca is not None:
         out.update(root_sha256=ca.root_sha256, root_key_online=paths.root_key.exists(),
                    intermediate_not_after=pki.rfc3339(pki.not_after(ca.intermediate)))
@@ -338,12 +348,15 @@ def main() -> int:
     from .admin import node_views
 
     def worker_started(_worker) -> None:
-        from . import standby
+        from . import standby, stepdown
 
         store = service.store
         copy = None
-        if service.lead.role == "standby" and service.lead.superseded is None:
-            # A standby: it keeps a copy of the active lead's registry.
+        if service.lead.role in ("standby", "retired") and service.lead.superseded is None:
+            # A standby keeps a copy of the active lead's registry. A
+            # retired lead asks too: the active lead answers it once it is
+            # made a standby again (`fleet lead standby`), and it then takes
+            # the new roster.
             copy = standby.CopyState()
             threading.Thread(target=standby.copy_loop, name="fleet-standby-copy",
                              daemon=True,
@@ -354,6 +367,15 @@ def main() -> int:
                                threading.Event()),
                          kwargs={"store": store, "lead_state": service.lead,
                                  "copy": copy}).start()
+        if service.lead.role == "active":
+            # It asks the other leads who leads, at start and every minute:
+            # a lead that comes back after another took the role without it
+            # steps down by itself (fleet/stepdown.py); so does one a probe
+            # already superseded.
+            threading.Thread(target=stepdown.check_loop, name="fleet-stepdown", daemon=True,
+                             args=(paths, service.lead, ca, registry, threading.Event()),
+                             kwargs={"own_urls": tuple(cfg.lead_urls),
+                                     "store": store}).start()
         if service.lead.serving:
             # The node directory the Fleet views read: a serving lead's only.
             directory = Directory(store, views=lambda: node_views(

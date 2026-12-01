@@ -356,7 +356,9 @@ def copy_loop(paths: LeadPaths, state: roster.LeadState, fleet_id: str, ca: pki.
     said = None
     while True:
         try:
-            if state.role == "standby" and state.superseded is None:
+            # A retired lead asks too (refused until `fleet lead standby`
+            # makes it a standby again on the active lead).
+            if state.role in ("standby", "retired") and state.superseded is None:
                 copy_once(paths, state, fleet_id, ca, transport, copy, own_urls)
                 if copy.state != said:
                     said = copy.state

@@ -1,0 +1,461 @@
+"""Taking the lead role without the old lead (`fleet lead promote
+--old-lead-gone`), driven through the real service loop: probes that
+heartbeat in the agent's lead order (the held list's current lead, the
+rest of the list; a lead that does not answer is skipped), follow 421s and
+`set_lead_endpoints`, renew when asked, take store directives and write
+through the store route. A dead lead is one the transport cannot reach.
+
+The cases: a dead lead and a standby that takes over (with a certificate
+renewed after the copy, a node revoked before it, one revoked after it, a
+node unknown to the copy); the old lead coming back, serving a late probe
+for a moment, stepping down by itself, made a standby again, and the
+planned move back; and a retired lead taking the role back when the lead
+it handed over to is lost."""
+
+import gzip
+import json
+
+import pytest
+from fakeinflux import ORG_ID, FakeInflux
+from leadkit import (LEAD_URL, NODE, Clock, attach_store, call, cfg, csr_pem, enroll,
+                     heartbeat_body, make_lead, store_write)
+from test_standby import STANDBY_URL, Wsgi, fleet_json, run_join, standby_cfg, token
+
+from fleet import admin, lead, promote, protocol, registry, standby, stepdown
+from fleet import store as store_mod
+from fleet.standby import StandbyFailed
+
+LINES = b"latency,host=www.google.com median=0.0123,loss=0 1795799595000000000\n"
+N_RENEWED = "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e"
+N_REVOKED_BEFORE = "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f"
+N_REVOKED_AFTER = "4d5e6f7a-8b9c-4d0e-9f1a-2b3c4d5e6f7a"
+N_UNKNOWN = "5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b"
+N_LATE = "6f7a8b9c-0d1e-4f2a-9b3c-4d5e6f7a8b9c"
+
+
+def _instance(node_id):
+    return node_id[:24] + "aaaaaaaaaaaa"
+
+
+class Probe:
+    """What a probe's agent does with the leads' answers (fleet/agent.py:
+    lead_order, exchange, apply), nothing more."""
+
+    def __init__(self, node_id, resp):
+        self.node_id, self.instance = node_id, _instance(node_id)
+        self.cert = resp.cert_chain[0]
+        self.list = protocol.encode(resp.lead_endpoints)
+        self.store = protocol.encode(resp.store) if resp.store else None
+        self.seeds: list[dict] = []
+        self.results: list[dict] = []
+        self.refused: str | None = None
+        self.served_by: str | None = None
+
+    @property
+    def epoch(self):
+        return self.list["epoch"]
+
+    def order(self):
+        out = []
+        for u in [self.list["current"], *self.list["urls"]]:
+            if u not in out:
+                out.append(u)
+        return out
+
+    def beat(self, leads: dict) -> list[str]:
+        restarts, order, i = 0, self.order(), 0
+        while i < len(order):
+            service = leads.get(order[i])
+            if service is None:  # does not answer
+                i += 1
+                continue
+            body = heartbeat_body(self.node_id, self.instance, epoch=self.epoch,
+                                  capabilities=["influxdb", "replication", "seed"])
+            body["lead_id"] = self.list.get("lead_id")
+            body["store_id"] = self.store["store_id"] if self.store else None
+            if self.results:
+                body["directive_results"], self.results = self.results, []
+            status, out = call(service, "POST", "/fleet/heartbeat", body, cert_pem=self.cert)
+            if status == 421:
+                new = out.get("lead_endpoints")
+                if new and new["epoch"] > self.epoch and restarts < 3:
+                    self.list, restarts, order, i = new, restarts + 1, None, 0
+                    order = self.order()
+                    continue
+                i += 1
+                continue
+            if status != 200:
+                self.refused = out.get("code")
+                return [out.get("code")]
+            self.refused, self.served_by = None, order[i]
+            kinds = []
+            for d in out.get("directives", []):
+                kinds.append(d["type"])
+                if d["type"] == "lead_endpoints" and d["lead_endpoints"]["epoch"] > \
+                        self.epoch:
+                    self.list = d["lead_endpoints"]
+                elif d["type"] == "repoint_store":
+                    self.store = d["store"]
+                elif d["type"] == "start_seed":
+                    self.seeds.append(d)
+                elif d["type"] == "renew_now":
+                    self.renew(service)
+                self.results.append({"id": d["id"], "status": "done"})
+            return kinds
+        return ["unreachable"]
+
+    def renew(self, service) -> None:
+        _k, csr = csr_pem()
+        status, out = call(service, "POST", "/fleet/renew",
+                           {"protocol": 1, "protocol_min": 1, "node_id": self.node_id,
+                            "instance_id": self.instance, "csr_pem": csr}, cert_pem=self.cert)
+        assert status == 200, out
+        self.cert = out["cert_chain"][0]
+
+    def settle(self, leads, beats=3):
+        for _ in range(beats):
+            self.beat(leads)
+
+    def write(self, leads) -> int:
+        service = leads[self.served_by]
+        status, *_ = store_write(service, self.cert, gzip.compress(LINES),
+                                 f"bucket={self.store['bucket_id']}&org={ORG_ID}",
+                                 token=self.store["write_token"])
+        return status
+
+
+@pytest.fixture
+def world(tmp_path):
+    """L1 active with a store and five probes; L2 a standby with a copy."""
+    clock = Clock()
+    apaths, l1 = make_lead(tmp_path / "l1", clock=clock)
+    fakes = {LEAD_URL: FakeInflux(), STANDBY_URL: FakeInflux()}
+    attach_store(l1, fakes[LEAD_URL])
+    spaths, result, *_ = run_join(tmp_path, apaths, l1, token(apaths))
+    probes = {}
+    for node in (NODE, N_RENEWED, N_REVOKED_BEFORE, N_REVOKED_AFTER, N_LATE):
+        _key, resp = enroll(l1, apaths, node_id=node, instance=_instance(node))
+        probes[node] = Probe(node, resp)
+    w = {"clock": clock, "paths": {LEAD_URL: apaths, STANDBY_URL: spaths}, "fakes": fakes,
+         "leads": {LEAD_URL: l1}, "probes": probes, "standby_id": result["lead_id"]}
+    for p in probes.values():
+        p.settle(w["leads"])
+    admin.revoke(apaths, N_REVOKED_BEFORE[:8], cfg())
+    return w
+
+
+def _start(w, url, urls=None):
+    paths = w["paths"][url]
+    service, *_ = lead.build(standby_cfg(urls or (url,)), paths)
+    service.clock = service.registry.clock = w["clock"]
+    since = getattr(service.store, "active_since", None)
+    store = attach_store(service, w["fakes"][url], clock=w["clock"])
+    store.active_since = since
+    store.check(force=True)
+    w["leads"][url] = service
+    return service
+
+
+def _copy(w):
+    """The standby's registry copy, as its copy loop takes it."""
+    sb = _start(w, STANDBY_URL)
+    copy = standby.CopyState()
+    standby.copy_once(w["paths"][STANDBY_URL], sb.lead, sb.fleet.fleet_id, sb.ca,
+                      Wsgi(**{LEAD_URL: w["leads"][LEAD_URL]}), copy, (STANDBY_URL,))
+    assert copy.state == "ok", copy.last_error
+    return copy
+
+
+def _die(w, url):
+    """The lead is gone: nothing answers at its URL."""
+    return w["leads"].pop(url)
+
+
+def _gone_promote(w, url, confirm, alive=()):
+    other = {u: s for u, s in w["leads"].items() if u in alive}
+    return promote.promote_unplanned(standby_cfg((url,)), w["paths"][url], Wsgi(**other),
+                                     lambda s: None, confirm, now=w["clock"])
+
+
+def _view(service, node_id):
+    views = admin.node_views(service.registry, standby_cfg(), service.store, serving=True)
+    return next(v for v in views if v["node_id"] == node_id)
+
+
+def _renew_on(w, url, node):
+    """The probe renews on that lead now (as at 2/3 of its life)."""
+    w["probes"][node].renew(w["leads"][url])
+
+
+# -- a dead lead, a standby takes over ---------------------------------------------
+
+
+def test_a_standby_takes_over_from_a_dead_lead_and_every_probe_finds_its_place(world):
+    w, clock = world, world["clock"]
+    _copy(w)
+    copied_epoch = fleet_json(w["paths"][STANDBY_URL])["lead_list"]["epoch"]
+    # After the copy: one probe renews on the old lead, one is revoked there,
+    # one joins there. Then the old lead dies.
+    clock.advance(300)
+    _renew_on(w, LEAD_URL, N_RENEWED)
+    admin.revoke(w["paths"][LEAD_URL], N_REVOKED_AFTER[:8], cfg())
+    _k, resp = enroll(w["leads"][LEAD_URL], w["paths"][LEAD_URL], node_id=N_UNKNOWN,
+                      instance=_instance(N_UNKNOWN))
+    w["probes"][N_UNKNOWN] = Probe(N_UNKNOWN, resp)
+    marker_before = int(clock())
+    _die(w, LEAD_URL)
+    clock.advance(1800)
+    # Preview: what it would do; then the fleet's name typed.
+    about = _gone_promote(w, STANDBY_URL, None)
+    assert about["preview"] and not about["promoted"]
+    assert about["old_lead"]["urls"] == [LEAD_URL] and about["nodes"] == 5
+    assert about["fleet_name"] and 1800 <= about["age_seconds"] <= 2200
+    with pytest.raises(StandbyFailed) as err:
+        _gone_promote(w, STANDBY_URL, "not the name")
+    assert err.value.code == "not_confirmed"
+    out = _gone_promote(w, STANDBY_URL, about["fleet_name"])
+    assert out["promoted"] and out["unplanned"] and out["epoch"] == copied_epoch + 1
+    f = fleet_json(w["paths"][STANDBY_URL])
+    roles = {e["lead_id"]: e["role"] for e in f["leads"]}
+    l1_id = about["old_lead"]["lead_id"]
+    assert roles[l1_id] == "retired" and roles[w["standby_id"]] == "active"
+    assert f["unplanned"]["unconfirmed"] == [l1_id] and f["unplanned"]["as_of"]
+    # Running it again finishes nothing more.
+    assert _gone_promote(w, STANDBY_URL, about["fleet_name"])["already"]
+    l2 = _start(w, STANDBY_URL)
+    assert l2.lead.serving and l2.lead.unplanned["unconfirmed"] == [l1_id]
+    # The probes: each tries the dead lead, then the standby's URL in its list.
+    p = w["probes"]
+    p[NODE].settle(w["leads"])
+    assert p[NODE].served_by == STANDBY_URL and p[NODE].epoch == out["epoch"]
+    assert p[NODE].write(w["leads"]) == 204
+    since = protocol.parse_time(p[NODE].seeds[-1]["since"]).timestamp()
+    assert since <= marker_before  # its history comes back from the probe
+    # Renewed after the copy: adopted, then renewed here.
+    p[N_RENEWED].settle(w["leads"])
+    assert p[N_RENEWED].served_by == STANDBY_URL
+    assert _view(l2, N_RENEWED)["adopted_at"] and _view(l2, NODE)["adopted_at"] is None
+    assert l2.registry.cert(protocol_fp(p[N_RENEWED].cert)).issuer == l2.intermediate_sha256
+    assert "adopted" in admin.nodes_text([_view(l2, N_RENEWED)], clock())
+    # Revoked before the copy: told to stop. Revoked after: the revocation is lost.
+    assert p[N_REVOKED_BEFORE].beat(w["leads"]) == ["revoked"]
+    p[N_REVOKED_AFTER].settle(w["leads"])
+    assert p[N_REVOKED_AFTER].served_by == STANDBY_URL
+    assert _view(l2, N_REVOKED_AFTER)["state"] == "active"
+    # Joined after the copy: unknown here, refused; it joins again.
+    assert p[N_UNKNOWN].beat(w["leads"]) == ["unauthenticated"]
+    assert l2.registry.node(N_UNKNOWN) is None
+    # The status facts: unconfirmed old lead, adopted probes.
+    facts = lead.lead_facts(w["paths"][STANDBY_URL], l2.ca, l2.registry, l2.store, l2.lead)
+    assert facts["unplanned"]["unconfirmed"] == [l1_id]
+    assert [a["node_id"] for a in facts["adopted"]] == [N_RENEWED]
+
+
+def protocol_fp(pem: str) -> str:
+    from fleet import pki
+    return pki.fingerprint(pki.load_cert(pem))
+
+
+def test_the_old_lead_comes_back_steps_down_and_returns_by_the_planned_move(world):
+    """The old lead restarts at its old epoch. A probe that was off too still
+    holds its list and is served there for a moment; the old lead asks the
+    others, steps down, and that probe follows to the new lead, whose copy
+    of its history covers what the old lead took meanwhile. Then the new
+    lead makes it a standby again, and the planned move brings it back."""
+    w, clock = world, world["clock"]
+    _copy(w)
+    l1_dead = _die(w, LEAD_URL)
+    name = _gone_promote(w, STANDBY_URL, None)["fleet_name"]
+    _gone_promote(w, STANDBY_URL, name)
+    l2 = _start(w, STANDBY_URL)
+    for node in (NODE, N_RENEWED):
+        w["probes"][node].settle(w["leads"])
+    l1_id = l1_dead.lead.lead_id
+    # The old lead comes back, believing it leads; the late probe reaches it.
+    clock.advance(3600)
+    l1 = _start(w, LEAD_URL)
+    assert l1.lead.serving and l1.lead.role == "active"
+    late = w["probes"][N_LATE]
+    late.settle(w["leads"], beats=1)
+    assert late.served_by == LEAD_URL
+    assert late.write(w["leads"]) == 204
+    written_on_l1 = int(clock())
+    # Its check, at start and every minute: it steps down.
+    transport = Wsgi(**{STANDBY_URL: l2})
+    assert stepdown.check_once(w["paths"][LEAD_URL], l1.lead, l1.ca, l1.registry, transport,
+                               (LEAD_URL,), l1.store) == l2.lead.lead_id
+    assert not l1.lead.serving and l1.lead.role == "retired"
+    f1 = fleet_json(w["paths"][LEAD_URL])
+    assert f1["stepped_down"]["lead_id"] == l2.lead.lead_id
+    assert f1["lead_list"]["current"] == STANDBY_URL
+    assert registry.Registry(w["paths"][LEAD_URL].registry).retired()
+    assert registry.Registry(w["paths"][LEAD_URL].registry).node_store(N_LATE)["closed_at"]
+    assert not l2.lead.unplanned["unconfirmed"]  # it said so
+    # The late probe now follows to the new lead, which copies its history,
+    # what it sent the old lead meanwhile included.
+    clock.advance(60)
+    late.settle(w["leads"])
+    assert late.served_by == STANDBY_URL and late.write(w["leads"]) == 204
+    seed = late.seeds[-1]
+    assert protocol.parse_time(seed["since"]).timestamp() <= written_on_l1
+    assert protocol.parse_time(seed["until"]).timestamp() >= written_on_l1
+    # A restart of the old lead does not serve again.
+    l1 = _start(w, LEAD_URL)
+    assert not l1.lead.serving and l1.lead.role == "retired"
+    # Made a standby again, on the new lead (its service stopped), then it
+    # takes the new roster with its next copy.
+    l1_name = next(e for e in fleet_json(w["paths"][STANDBY_URL])["leads"]
+                   if e["lead_id"] == l1_id)
+    assert l1_name["intermediate_pem"]
+    admin.lead_standby(w["paths"][STANDBY_URL], l1_id, l1_id)
+    l2 = _start(w, STANDBY_URL)
+    copy = standby.CopyState()
+    standby.copy_once(w["paths"][LEAD_URL], l1.lead, l1.fleet.fleet_id, l1.ca,
+                      Wsgi(**{STANDBY_URL: l2}), copy, (LEAD_URL,))
+    assert copy.state == "ok", copy.last_error
+    assert l1.lead.role == "standby"
+    # The planned move back.
+    out = promote.promote(standby_cfg((LEAD_URL,)), w["paths"][LEAD_URL],
+                          Wsgi(**{STANDBY_URL: l2}), lambda s: None)
+    assert out["promoted"] and not out["already"]
+    _start(w, LEAD_URL)
+    _start(w, STANDBY_URL)
+    probe = w["probes"][NODE]
+    probe.settle(w["leads"])
+    assert probe.served_by == LEAD_URL and probe.write(w["leads"]) == 204
+
+
+def test_a_probe_holding_the_new_list_also_makes_the_old_lead_stop(world):
+    """When the leads cannot reach each other: a probe with the new lead's
+    list that reaches the old lead supersedes it (#495's mechanism)."""
+    w = world
+    _copy(w)
+    _die(w, LEAD_URL)
+    name = _gone_promote(w, STANDBY_URL, None)["fleet_name"]
+    _gone_promote(w, STANDBY_URL, name)
+    _start(w, STANDBY_URL)
+    probe = w["probes"][NODE]
+    probe.settle(w["leads"])
+    l1 = _start(w, LEAD_URL)
+    body = heartbeat_body(NODE, _instance(NODE), epoch=probe.epoch)
+    body["lead_id"] = probe.list["lead_id"]
+    status, out = call(l1, "POST", "/fleet/heartbeat", body, cert_pem=probe.cert)
+    assert status == 421 and l1.lead.superseded
+    # Restarted, it stays off; its check (run on a superseded lead too) then
+    # steps it down properly: retired, by whom, and the new lead told.
+    l1 = _start(w, LEAD_URL)
+    assert not l1.lead.serving and l1.lead.superseded
+    l2 = w["leads"][STANDBY_URL]
+    assert stepdown.check_once(w["paths"][LEAD_URL], l1.lead, l1.ca, l1.registry,
+                               Wsgi(**{STANDBY_URL: l2}), (LEAD_URL,)) == l2.lead.lead_id
+    assert l1.lead.role == "retired" and l1.lead.superseded is None
+    f1 = fleet_json(w["paths"][LEAD_URL])
+    assert "superseded" not in f1 and f1["stepped_down"]["lead_id"] == l2.lead.lead_id
+    assert not l2.lead.unplanned["unconfirmed"]
+
+
+# -- the refusals ----------------------------------------------------------------
+
+
+def test_it_refuses_while_the_old_lead_answers_and_changes_nothing(world):
+    w = world
+    _copy(w)
+    before = fleet_json(w["paths"][STANDBY_URL])
+    with pytest.raises(StandbyFailed) as err:
+        _gone_promote(w, STANDBY_URL, "x", alive=(LEAD_URL,))
+    assert err.value.code == "old_lead_answers" and "planned move" in err.value.message
+    assert fleet_json(w["paths"][STANDBY_URL]) == before
+
+
+def test_it_refuses_without_a_copy_on_the_active_lead_and_on_a_probe(world, tmp_path):
+    from fleet import layout
+    w = world
+    _start(w, STANDBY_URL)  # no copy taken
+    _die(w, LEAD_URL)
+    with pytest.raises(StandbyFailed) as err:
+        _gone_promote(w, STANDBY_URL, None)
+    assert err.value.code == "no_copy" and "backup" in err.value.message
+    with pytest.raises(StandbyFailed) as err:
+        promote.promote_unplanned(cfg(), w["paths"][LEAD_URL], Wsgi(), lambda s: None, None)
+    assert err.value.code == "is_active"
+    with pytest.raises(StandbyFailed) as err:
+        promote.promote_unplanned(cfg(), layout.lead_paths(tmp_path / "probe"), Wsgi(),
+                                  lambda s: None, None)
+    assert err.value.code == "no_lead_state"
+
+
+def test_it_refuses_when_another_lead_already_took_the_role(world, monkeypatch):
+    w = world
+    _copy(w)
+    _die(w, LEAD_URL)
+    monkeypatch.setattr(promote, "_someone_leads", lambda *a: {
+        "lead_id": "9e8d7c6b-5a49-4382-a716-151413121110", "url": "https://third.example",
+        "epoch": 9})
+    with pytest.raises(StandbyFailed) as err:
+        _gone_promote(w, STANDBY_URL, None)
+    assert err.value.code == "another_leads"
+
+
+def test_the_entry_point_previews_then_takes_the_typed_name(world, monkeypatch, capsys):
+    import io
+    w = world
+    _copy(w)
+    _die(w, LEAD_URL)
+    loaded = standby_cfg()
+    monkeypatch.setattr(promote.settings, "load", lambda: loaded)
+    out = io.StringIO()
+    err = io.StringIO()
+    rc = promote.main(["--old-lead-gone"], stdout=out, stderr=err,
+                        transport=Wsgi(), paths=w["paths"][STANDBY_URL])
+    assert rc == 0, err.getvalue()
+    about = json.loads(out.getvalue())
+    assert about["preview"] and "token" not in out.getvalue()
+    out = io.StringIO()
+    assert promote.main(["--old-lead-gone", "--confirm", about["fleet_name"]], stdout=out,
+                        stderr=io.StringIO(), transport=Wsgi(),
+                        paths=w["paths"][STANDBY_URL]) == 0
+    assert json.loads(out.getvalue())["promoted"]
+
+
+# -- a retired lead takes the role back when its successor is lost ---------------
+
+
+def test_a_retired_lead_takes_the_role_back_when_the_new_lead_is_lost(world):
+    """A handed over to B (planned); B is lost. A takes the role back from
+    its own registry as it handed it over: what only B knew is lost (a node
+    that joined on B must join again); a probe B renewed is adopted (A holds
+    B's signing certificate from the roster)."""
+    w, clock = world, world["clock"]
+    l1 = w["leads"][LEAD_URL]
+    promote.promote(standby_cfg(), w["paths"][STANDBY_URL], Wsgi(**{LEAD_URL: l1}),
+                    lambda s: None)
+    l2 = _start(w, STANDBY_URL)
+    l1 = _start(w, LEAD_URL)
+    assert l1.lead.role == "retired"
+    for node in (NODE, N_RENEWED):
+        w["probes"][node].settle(w["leads"])  # renewed by B (RenewNow at the move)
+    assert w["probes"][NODE].served_by == STANDBY_URL
+    _k, resp = enroll(l2, w["paths"][STANDBY_URL], node_id=N_UNKNOWN,
+                      instance=_instance(N_UNKNOWN))
+    w["probes"][N_UNKNOWN] = Probe(N_UNKNOWN, resp)
+    # B answers: refused.
+    with pytest.raises(StandbyFailed) as err:
+        _gone_promote(w, LEAD_URL, None, alive=(STANDBY_URL,))
+    assert err.value.code == "old_lead_answers"
+    _die(w, STANDBY_URL)
+    clock.advance(600)
+    about = _gone_promote(w, LEAD_URL, None)
+    assert about["role"] == "retired" and about["as_of"]
+    out = _gone_promote(w, LEAD_URL, about["fleet_name"])
+    assert out["promoted"] and out["unplanned"]
+    a = _start(w, LEAD_URL)
+    assert a.lead.serving and not a.registry.retired()
+    # The probes hold B's list: B is dead, A is listed last and pinned.
+    probe = w["probes"][NODE]
+    assert probe.list["urls"][-1] == LEAD_URL
+    probe.settle(w["leads"])
+    assert probe.served_by == LEAD_URL and probe.epoch == out["epoch"]
+    assert _view(a, NODE)["adopted_at"]  # its certificate was B's
+    assert probe.write(w["leads"]) == 204
+    # Joined on B only: unknown here.
+    assert w["probes"][N_UNKNOWN].beat(w["leads"]) == ["unauthenticated"]

@@ -483,8 +483,14 @@ On a retired lead ([Moving the lead](fleet.md#moving-the-lead)) it says so
 keep running for late probes. On a standby lead ([A second lead](fleet.md#a-second-lead)) it warns
 when its copy of the active lead's registry is more than an hour old (or
 was never taken), and when the active lead refuses it (the standby was
-removed). On any lead it warns when the lead's signing certificate has
-less than 90 days left. A lead of v2.58.0 or older reports no role, and
+removed). On a standby whose active lead has not answered for over an
+hour, with six copies in a row failed, the warning names `fleet lead
+promote --old-lead-gone` ([When the lead is lost](fleet.md#when-the-lead-is-lost));
+a restart or an upgrade of the lead stays well under both. After that
+command, the new lead warns until the old lead has said it stepped down (or
+was removed), and lists the probes it adopted; a lead that stepped down
+says so, and what to run on the active lead. On any lead it warns when the
+lead's signing certificate has less than 90 days left. A lead of v2.58.0 or older reports no role, and
 the check skips. What to do
 for each result: [The doctor's Fleet warnings](fleet.md#the-doctors-fleet-warnings).
 

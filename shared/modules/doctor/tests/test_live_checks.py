@@ -1390,6 +1390,50 @@ def test_probes_ahead_of_the_lead_warn():
     assert res.status == Status.WARN and "2 probe(s)" in res.findings[0].message
 
 
+def test_a_standby_names_old_lead_gone_only_after_an_hour_of_failed_copies():
+    at = live_checks._epoch("2027-01-15T08:00:00Z")
+
+    def standby(failures, age):
+        return live_checks.check_fleet_lead_role(_lead({
+            "role": "standby", "epoch": 3, "superseded": None,
+            "copy": {"state": "failing", "taken_at": "2027-01-15T08:00:00Z",
+                     "failures": failures, "last_error": "https://lead:8443: timed out"}}),
+            now=lambda: at + age)
+    # A blip (a restart, an upgrade): no word of it.
+    assert standby(2, 20 * 60).status == Status.OK
+    # Long but few failures (copies were not even tried): the stale copy only.
+    res = standby(2, 2 * 3600)
+    assert res.status == Status.WARN and "old-lead-gone" not in res.findings[0].message
+    # Over an hour AND six failed copies in a row: the command, with its guard.
+    res = standby(6, 61 * 60)
+    msg = res.findings[0].message
+    assert res.status == Status.WARN and "fleet lead promote --old-lead-gone" in msg
+    assert "refused while the old lead answers" in msg and "timed out" in msg
+
+
+def test_after_an_unplanned_promotion_the_lead_warns_until_the_old_lead_stepped_down():
+    lead = {"role": "active", "epoch": 5, "superseded": None, "nodes_ahead": 0,
+            "unplanned": {"at": "2027-01-15T09:00:00Z", "as_of": "2027-01-15T08:50:00Z",
+                          "from_lead_id": "x", "unconfirmed": ["x-lead"]},
+            "adopted": [{"node_id": "n1", "node_name": "Kitchen Pi"}]}
+    res = live_checks.check_fleet_lead_role(_lead(lead))
+    msg = res.findings[0].message
+    assert res.status == Status.WARN and "x-lead" in msg and "Kitchen Pi" in msg
+    assert "fleet lead remove" in msg
+    lead["unplanned"]["unconfirmed"] = []
+    res = live_checks.check_fleet_lead_role(_lead(lead))
+    assert res.status == Status.OK and "Kitchen Pi" in res.summary
+
+
+def test_a_lead_that_stepped_down_says_what_to_do_with_it():
+    res = live_checks.check_fleet_lead_role(_lead({
+        "role": "retired", "epoch": 5, "superseded": None,
+        "stepped_down": {"at": "2027-01-15T10:00:00Z", "lead_id": "new-lead", "epoch": 5}}))
+    msg = res.findings[0].message
+    assert res.status == Status.WARN and "new-lead" in msg
+    assert "fleet lead standby" in msg and "fleet lead remove" in msg
+
+
 def test_no_lead_a_lead_not_serving_or_an_older_lead_skips():
     assert live_checks.check_fleet_lead_role(FakeDocker({PS_LEAD: (0, "")})).status == Status.SKIP
     assert live_checks.check_fleet_lead_role(

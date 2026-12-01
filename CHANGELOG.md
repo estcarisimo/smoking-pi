@@ -11,6 +11,31 @@ version gets a matching GitHub release and git tag.
 
 ### Added
 
+- **A standby takes the lead role when the lead is gone for good.** Until
+  now a fleet whose lead died (a dead SD card, a stolen Pi) waited for it:
+  the standby held a copy of its records but no command used it, and the
+  only way back was the lead's backup. `smoking-pi fleet lead promote
+  --old-lead-gone` on the standby takes the role from its last copy (at
+  most 10 minutes old while copies worked). It is refused while the old
+  lead answers at any of its addresses, and when another lead already took
+  the role. It says what is lost, asks for the fleet's name, and deletes
+  nothing. After it:
+  - Probes find the new lead by themselves.
+  - A probe the old lead renewed after the copy is adopted (`fleet nodes`:
+    `adopted`).
+  - A probe that joined after the copy must join again; a revocation made
+    after it must be made again.
+  - If the old lead is ever started again, it steps down by itself and keeps
+    what it received meanwhile; the new lead copies that from the probes.
+    `fleet lead standby NAME` then makes it a standby again.
+  - The same command on a retired lead takes the role back when the lead it
+    handed over to is lost.
+  - The doctor names the command on a standby only after an hour without the
+    lead and six failed copies in a row, and warns on the new lead until the
+    old one has stepped down.
+  - Retired leads are now listed and pinned last in the probes' lead list,
+    so a probe can still reach them (docs/fleet.md, "When the lead is lost").
+
 - **The lead role moves to a standby by one command, and back.** Until now
   a fleet could add a standby lead but never make it the lead: replacing
   the lead meant re-joining every probe. `smoking-pi fleet lead promote` on

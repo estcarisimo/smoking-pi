@@ -11,9 +11,9 @@ and the epoch"):
 * ``leads``: the roster, a list of ``{"lead_id", "role", "urls",
   "intermediate_sha256"}``. ``role`` is ``active`` (the one lead probes
   report to), ``standby`` (listed after it, serves nothing but the root and
-  where the lead is) or ``retired`` (a former lead: redirects only, and its
-  intermediate is no longer pinned). A fleet that never adds a lead has one
-  entry, itself, ``active``.
+  where the lead is) or ``retired`` (a former lead: redirects only; listed
+  and pinned last, so it can take the role back if its successor is lost).
+  A fleet that never adds a lead has one entry, itself, ``active``.
 * ``lead_list``: the lead list as last published (``LeadEndpoints``, its
   epoch included). A new epoch is published only when the list's content
   changes: the active lead's URLs, the lead mode, the roster.
@@ -103,14 +103,21 @@ def _epoch_of(fleet: dict) -> int:
 
 def list_for(roster: list[dict], lead_mode: str, epoch: int) -> protocol.LeadEndpoints | None:
     """The lead list the roster gives: the active lead's URLs first, then
-    each standby's; the active and standby intermediates pinned. None when
-    the roster has no active lead."""
+    each standby's, then each retired lead's; all their intermediates
+    pinned. None when the roster has no active lead.
+
+    A retired lead is listed last so that a probe can still reach it when
+    every other lead is gone: it answers where the lead is, and it is the
+    one lead that can take the role back without the others (`fleet lead
+    promote --old-lead-gone`). It keeps that power until `fleet lead
+    remove`, which also takes it off the list."""
     active = next((e for e in roster if e["role"] == "active"), None)
     if active is None or not active["urls"]:
         return None
     urls: list[str] = []
     pins: list[str] = []
-    for e in [active, *(e for e in roster if e["role"] == "standby")]:
+    for e in [active, *(e for e in roster if e["role"] == "standby"),
+              *(e for e in roster if e["role"] == "retired")]:
         for u in e["urls"]:
             if u not in urls:
                 urls.append(u)
@@ -147,6 +154,13 @@ class LeadState:
     #: When this lead last caught up (time.time()): at most one per
     #: CATCH_UP_EVERY.
     last_catch_up_at: float | None = None
+    #: fleet.json's ``unplanned``: this lead took the role without the old
+    #: one (`fleet lead promote --old-lead-gone`): when, from which lead, the
+    #: copy's time, and the leads not yet confirmed stepped down.
+    unplanned: dict | None = None
+    #: fleet.json's ``stepped_down``: this lead came back after another took
+    #: the role without it, and stepped down by itself (step_down).
+    stepped_down: dict | None = None
     #: (node, claimed epoch) already logged: one line each, not one a minute.
     _logged: set = field(default_factory=set, repr=False)
     migrated_from: int | None = None  # the registry's epoch, when this start migrated it
@@ -165,6 +179,8 @@ class LeadState:
                 "catch_up_refused": self.catch_up_refused,
                 "catch_up_refused_last": dict(self.last_refused) if self.last_refused
                 else None,
+                "unplanned": dict(self.unplanned) if self.unplanned else None,
+                "stepped_down": dict(self.stepped_down) if self.stepped_down else None,
                 "pinned": bool(self.endpoints.lead_intermediates)}
 
 
@@ -225,9 +241,17 @@ def ensure(paths, fleet: dict, registry, lead_id: str, urls: tuple[str, ...],
     if migrated_from is not None:
         log.info("lead list epoch moved from the registry to fleet.json (it was %d; this "
                  "lead now publishes %d)", migrated_from, endpoints.epoch)
+    unplanned = fleet.get("unplanned") if isinstance(fleet.get("unplanned"), dict) else None
+    if unplanned is not None:
+        # A lead taken out of the roster needs no confirmation any more.
+        ids = {e["lead_id"] for e in roster}
+        unplanned = dict(unplanned, unconfirmed=[
+            i for i in unplanned.get("unconfirmed") or [] if i in ids])
+    stepped = fleet.get("stepped_down") if isinstance(fleet.get("stepped_down"), dict) else None
     return LeadState(lead_id=lead_id, role=role, endpoints=endpoints,
                      superseded=superseded, migrated_from=migrated_from,
-                     roster_ids=frozenset(e["lead_id"] for e in roster), roster=roster)
+                     roster_ids=frozenset(e["lead_id"] for e in roster), roster=roster,
+                     unplanned=unplanned, stepped_down=stepped)
 
 
 def _urls_taken(roster: list[dict], urls) -> bool:
@@ -282,8 +306,8 @@ def handover(paths, state: LeadState, registry, new_lead_id: str,
     retired lead moving back): in one write of fleet.json it becomes
     ``retired`` (keeping its intermediate, now in its roster entry so the
     new lead can check it later), the caller ``active``, and the list goes
-    to the next epoch with the caller's URLs as ``current``. A retired lead
-    is no longer pinned. From then on this lead serves no probe.
+    to the next epoch with the caller's URLs as ``current``, this lead
+    listed last. From then on this lead serves no probe.
 
     Idempotent: called again after it already handed over to that same
     lead (an answer lost on the way), it returns the list it published.
@@ -331,6 +355,98 @@ def handover(paths, state: LeadState, registry, new_lead_id: str,
         return endpoints
 
 
+def step_down(paths, state: LeadState, leads: list, lead_list: dict, by_lead: str,
+              at: str) -> bool:
+    """This lead serves, and another lead of its roster answers that it is
+    the active one with a newer list (it took the role while this one was
+    away: `fleet lead promote --old-lead-gone`). This lead takes that
+    roster and list, in which it is retired, and records ``stepped_down``:
+    from then on it serves no probe, like a lead that handed over. True
+    when it stepped down. Fails closed like supersede: it stops serving in
+    memory even when fleet.json cannot be written."""
+    with state._lock:
+        # An active lead, serving or superseded (a probe already said it was
+        # replaced: stepping down tells it by whom, and what it is now).
+        if state.role != "active":
+            return False
+        try:
+            new_list = protocol.decode(protocol.LeadEndpoints, lead_list)
+            fresh = roster_of({"leads": leads}) or []
+        except (protocol.ValidationError, RosterError):
+            return False
+        if (new_list.epoch <= state.endpoints.epoch or new_list.lead_id != by_lead
+                or by_lead not in state.roster_ids or by_lead == state.lead_id
+                or not any(e["lead_id"] == by_lead and e["role"] == "active" for e in fresh)):
+            return False
+        record = {"at": at, "epoch": new_list.epoch, "lead_id": by_lead}
+        me = next((e for e in fresh if e["lead_id"] == state.lead_id), None)
+        read = statefile.read_object(paths.fleet)
+        saved = False
+        if isinstance(read, dict):
+            try:
+                out = dict(read, leads=fresh, lead_list=protocol.encode(new_list),
+                           stepped_down=record, retired_at=at)
+                for gone in ("unplanned", "promoted_at", "handover_from", "superseded"):
+                    out.pop(gone, None)
+                _write(paths, out)
+                saved = True
+            except OSError as err:
+                log.critical("could not record in fleet.json that this lead stepped down "
+                             "(%s): it stops serving now", type(err).__name__)
+        # Not on disk: refuse probes all the same (a restart serves again
+        # until it asks the other leads, which it does at once).
+        state.superseded = None if saved else dict(record, saved=False)
+        state.role = me["role"] if me else "unlisted"
+        state.endpoints, state.roster = new_list, fresh
+        state.roster_ids = frozenset(e["lead_id"] for e in fresh)
+        state.stepped_down, state.unplanned = record, None
+        log.error("lead %s took the lead role while this lead was away (lead list epoch %d, "
+                  "above this lead's): this lead stepped down, serves no probe, and keeps "
+                  "what it received meanwhile (docs/fleet.md, \"When the lead is lost\")",
+                  by_lead, new_list.epoch)
+        return True
+
+
+def confirm_stepped_down(paths, state: LeadState, lead_id: str) -> bool:
+    """A lead this one took the role from without it says it stepped down:
+    it is no longer awaited (fleet.json ``unplanned.unconfirmed``)."""
+    with state._lock:
+        if not state.unplanned or lead_id not in (state.unplanned.get("unconfirmed") or []):
+            return False
+        read = statefile.read_object(paths.fleet)
+        if not isinstance(read, dict) or not isinstance(read.get("unplanned"), dict):
+            return False
+        left = [i for i in state.unplanned.get("unconfirmed") or [] if i != lead_id]
+        record = dict(read["unplanned"], unconfirmed=left)
+        try:
+            _write(paths, dict(read, unplanned=record))
+        except OSError:
+            return False
+        state.unplanned = dict(state.unplanned, unconfirmed=left)
+        log.warning("lead %s confirmed it stepped down", lead_id)
+        return True
+
+
+def make_standby(paths, lead_id: str) -> dict:
+    """`smoking-pi fleet lead standby`, with the active lead stopped: a
+    retired lead of the roster (one that handed over, or stepped down) is a
+    standby again. The active lead publishes the list with it at its next
+    start; the retired lead takes the new roster with its next registry
+    copy. Returns its entry; raises RosterError (nothing written) for an
+    unknown lead, one not retired, or one whose intermediate this lead does
+    not hold (it could not check that lead's certificate)."""
+    read = statefile.read_object(paths.fleet)
+    if not isinstance(read, dict):
+        raise RosterError()
+    current = roster_of(read) or []
+    entry = next((e for e in current if e["lead_id"] == lead_id), None)
+    if entry is None or entry["role"] != "retired" or not entry.get("intermediate_pem"):
+        raise RosterError()
+    _write(paths, dict(read, leads=[dict(e, role="standby") if e["lead_id"] == lead_id
+                                    else e for e in current]))
+    return entry
+
+
 def own_urls(fleet: dict, lead_id: str) -> list[str] | None:
     """This lead's URLs as its roster has them (None without a roster or an
     entry): what a lead that does not serve names in its certificate."""
@@ -363,7 +479,8 @@ def adopt(paths, state: LeadState, leads: list, lead_list: dict) -> bool:
     """A standby takes the roster and lead list of its registry copy when
     the list is newer than the one it holds, so it points probes at the
     current lead, and learns whether it was removed (its role is then
-    ``unlisted``). Never on a lead that publishes. True when it changed."""
+    ``unlisted``), or that its role changed at the same epoch. Never on a
+    lead that publishes. True when it changed."""
     with state._lock:
         if state.serving:
             return False
@@ -372,7 +489,14 @@ def adopt(paths, state: LeadState, leads: list, lead_list: dict) -> bool:
             fresh = roster_of({"leads": leads}) or []
         except (protocol.ValidationError, RosterError):
             return False
-        if new_list.epoch <= state.endpoints.epoch:
+        if new_list.epoch < state.endpoints.epoch:
+            return False
+        # The same epoch with another roster: a role changed and the list
+        # did not (a retired lead made a standby again: `fleet lead
+        # standby`; both are listed and pinned alike).
+        roles = [(e["lead_id"], e["role"]) for e in fresh]
+        if new_list.epoch == state.endpoints.epoch and roles == [
+                (e["lead_id"], e["role"]) for e in state.roster]:
             return False
         read = statefile.read_object(paths.fleet)
         if not isinstance(read, dict):

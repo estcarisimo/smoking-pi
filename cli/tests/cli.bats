@@ -5850,6 +5850,70 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     grep -qx 'FLEET_LEAD_URLS=https://192.0.2.20:8443' "$SMOKING_PI_ENV_FILE"
 }
 
+@test "fleet lead promote --old-lead-gone: says what is lost, needs the fleet's name, then takes the role" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.20:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_LEAD_ID=abc123
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "name": "Staging", "urls": ["https://192.0.2.20:8443"]}\n'
+    export STUB_PROMOTE='{"preview": true, "fleet_name": "Home fleet", "role": "standby", "as_of": "2027-01-15T08:00:00Z", "age_seconds": 2400, "nodes": 3, "old_lead": {"lead_id": "x", "name": "Home", "urls": ["https://192.0.2.10:8443"]}, "promoted": true, "unplanned": true, "epoch": 9, "urls": ["https://192.0.2.20:8443"]}'
+    # Not on a terminal, no name: what it would do, nothing changed.
+    run bash -c "'$CLI' fleet lead promote --old-lead-gone < /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"does not answer at https://192.0.2.10:8443"* ]]
+    [[ "$output" == *"taken at 2027-01-15T08:00:00Z (40 minutes ago) (3 probe(s))"* ]]
+    [[ "$output" == *"LOST: what the old lead did after the copy"* ]]
+    [[ "$output" == *"Nothing is deleted"* ]]
+    [[ "$output" == *"--fleet-name NAME"* ]]
+    if grep -q -- '--confirm\|stop fleet-lead' "$DOCKER_LOG"; then false; fi
+    # The wrong name: nothing changed.
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead promote --old-lead-gone --fleet-name "Home"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not the fleet's name"* ]]
+    if grep -q -- '--confirm\|stop fleet-lead' "$DOCKER_LOG"; then false; fi
+    # The name: stop, promote with it, own URLs, start.
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead promote --old-lead-gone --fleet-name "Home fleet"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"without the old lead"* ]]
+    [[ "$output" == *"adopted"* ]]
+    [[ "$output" == *"steps down by itself"* ]]
+    [[ "$output" == *"fleet lead standby Home"* ]]
+    compose_calls | grep -n 'stop fleet-lead\|fleet.promote --old-lead-gone --confirm Home fleet\|force-recreate fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
+    grep -c . "$BATS_TEST_TMPDIR/order" | grep -qx 3
+    head -1 "$BATS_TEST_TMPDIR/order" | grep -q 'stop fleet-lead'
+    tail -1 "$BATS_TEST_TMPDIR/order" | grep -q 'force-recreate fleet-lead'
+}
+
+@test "fleet lead promote --old-lead-gone: refused while the old lead answers, and on the active lead" {
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "urls": ["https://192.0.2.20:8443"]}\n'
+    export STUB_PROMOTE='{"promoted": false, "code": "old_lead_answers"}' STUB_PROMOTE_RC=1
+    run "$CLI" fleet lead promote --old-lead-gone --fleet-name "Home fleet"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Not promoted"* ]]
+    if grep -q -- '--confirm\|stop fleet-lead' "$DOCKER_LOG"; then false; fi
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "active", "urls": ["https://192.0.2.20:8443"]}\n'
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead promote --old-lead-gone --fleet-name "Home fleet"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no lead to replace"* ]]
+    if grep -q 'fleet.promote' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet lead standby asks, and restarts the lead around the change" {
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Home", "urls": ["https://192.0.2.10:8443"], "standby": false}\n'
+    run bash -c "'$CLI' fleet lead standby Home < /dev/null"
+    [ "$status" -eq 1 ]
+    if grep -q -- '--confirm' "$DOCKER_LOG"; then false; fi
+    export STUB_FLEET_LEAD_ID=abc123
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead standby Home --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"a standby again"* ]]
+    compose_calls | grep -n 'stop fleet-lead\|fleet.admin lead-standby 1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a --confirm\|up -d --no-deps fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
+    grep -c . "$BATS_TEST_TMPDIR/order" | grep -qx 3
+    head -1 "$BATS_TEST_TMPDIR/order" | grep -q 'stop fleet-lead'
+}
+
 @test "fleet lead catch-up shows the probes, asks, and restarts the lead around the change" {
     export STUB_FLEET_ADMIN_OUT='{"epoch": 1, "target": 201, "done": false, "nodes": [{"node_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "node_name": "Kitchen Pi", "lead_epoch": 200}]}\n'
     # Not on a terminal and no --yes: told what would happen, nothing changed.

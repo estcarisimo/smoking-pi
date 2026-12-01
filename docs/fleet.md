@@ -722,10 +722,10 @@ minutes it also takes a copy of the active lead's records of the probes
 
 What a standby does **not** do, today:
 
-- **It does not take over by itself.** The lead role moves to it by command,
-  while the active lead is up ([Moving the lead](#moving-the-lead)). If the
-  active lead is lost, nothing replaces it yet
-  ([Planned, not built](#planned-not-built)).
+- **It does not take over by itself.** The lead role moves to it by command:
+  while the active lead is up ([Moving the lead](#moving-the-lead)), or,
+  when the active lead is gone for good, from its last copy ([When the lead
+  is lost](#when-the-lead-is-lost)).
 - **It does not serve probes.** A probe that reaches it (when the active
   lead does not answer) is told where the active lead is, and tries again
   later; its data stays queued on the probe, as when the lead is away.
@@ -985,7 +985,7 @@ queue does not move says so itself (`STALLED`), on any lead.
 | It stopped | What is true | What to do |
 | --- | --- | --- |
 | before the old lead answered (the old lead unreachable, a refusal) | nothing changed | fix what it says; run it again |
-| after the old lead handed over, before this Pi finished | the old lead is retired, this Pi is not yet the lead: **no lead serves**, probes queue their data | run `sudo smoking-pi fleet lead promote` again on this Pi: the old lead answers the same handover again, and this Pi finishes. **If this Pi (or its disk) is lost at that moment**: restore its backup taken while it was a standby (`sudo smoking-pi restore`, on this Pi or a replacement at the same address), then run `fleet lead promote` there; the old lead answers it the same. Without such a backup, **no command brings a lead back today**: the retired lead waits for this one and cannot take the role back by itself (taking over from a lead that is gone is planned) |
+| after the old lead handed over, before this Pi finished | the old lead is retired, this Pi is not yet the lead: **no lead serves**, probes queue their data | run `sudo smoking-pi fleet lead promote` again on this Pi: the old lead answers the same handover again, and this Pi finishes. **If this Pi (or its disk) is lost at that moment**: restore its backup taken while it was a standby (`sudo smoking-pi restore`, on this Pi or a replacement at the same address), then run `fleet lead promote` there; the old lead answers it the same. Without such a backup: on the retired lead, `sudo smoking-pi fleet lead promote --old-lead-gone` takes the role back from its own records ([When the lead is lost](#when-the-lead-is-lost)) |
 | after this Pi became the lead, before its service started | this Pi's records say it leads; its service is stopped | run it again: it only starts the service and finishes its own steps |
 
 Running it again on a Pi that already leads says so and changes nothing.
@@ -1052,6 +1052,124 @@ move, after you type the probe's name; nothing else of the fleet is touched.
 service on: those releases do not know a lead can retire (v2.59.0 has the
 standby, not the move). Stop its Fleet service first (`smoking-pi disable
 fleet-lead`).
+
+## When the lead is lost
+
+"Lost" means **gone for good**: its SD card died with no backup, it was
+stolen, it burned, it was given away wiped. A lead that is restarting,
+being upgraded, unplugged for an afternoon or cut off by its network is
+**not** lost: wait for it. Probes keep measuring and queue what the lead
+has not received (about two weeks of it, [When a probe or the lead is
+offline](#when-a-probe-or-the-lead-is-offline)), and nothing is lost when it
+answers again.
+
+| Does the active lead answer (any of its addresses)? | Is there another lead? | Its records | What to do |
+| --- | --- | --- | --- |
+| yes | – | – | nothing to recover. If it answers but misbehaves, fix it, or move the role while it is up ([Moving the lead](#moving-the-lead)) |
+| no, for less than an hour (a restart, an upgrade, a network cut) | – | – | wait. The doctor on a standby says nothing about it before an hour and six failed copies in a row |
+| no, gone for good | a standby | its copy is minutes old (`fleet status` there: `copy: ok … taken …`) | on the standby: `sudo smoking-pi fleet lead promote --old-lead-gone`. Lost: at most the last 10 minutes of the old lead's changes |
+| no, gone for good | a standby | its copy is older (copies failed for a while before the lead died) | the same command; lost: every change after that copy (it says how old) |
+| no, gone for good | a **retired** lead (the lost lead is the one it handed the role to) | its own records, as they were at that move | on the retired lead: `sudo smoking-pi fleet lead promote --old-lead-gone`. Lost: everything only the lost lead knew since the move |
+| no, gone for good | none | – | **without a standby, restore the lead's backup: there is no command.** `sudo smoking-pi restore` on a Pi at the same address ([A lead restored from an older backup](#a-lead-restored-from-an-older-backup)) |
+
+### Taking the role without the old lead
+
+On the standby (or the retired lead):
+
+```bash
+sudo smoking-pi fleet lead promote --old-lead-gone
+```
+
+It first knocks on **every address of the active lead** (5 seconds each).
+If any answers, it stops: "use the planned move". It also asks the other
+leads of the roster, and stops if one of them already took the role. Then
+it says what it would lead from and what is lost:
+
+```
+The active lead (Home) does not answer at https://192.168.1.10:8443.
+This standby's last copy of the lead's records was taken at 2027-01-15T08:50:00Z (12 minutes ago) (6 probe(s)); it leads from that copy.
+LOST: what the old lead did after the copy (at most 10 minutes of it while copies were working): probes that joined after it must join again; probes revoked after it are active here again (revoke them again); labels changed after it are as they were. Probes it renewed after the copy are adopted.
+Nothing is deleted, here or anywhere. Probes' data since then comes back from the probes.
+Do this only if the old lead is gone for good, not restarting or cut off for a while: if it is ever started again it steps down by itself, and what it received meanwhile stays there.
+Type the fleet's name (Home fleet) to go ahead:
+```
+
+Type the fleet's name. (In a script: `--fleet-name "Home fleet"`.) This Pi
+becomes the lead at a new lead list epoch. In its roster, the old lead is
+**retired**, and awaits its confirmation. No root key is needed, and nothing
+is deleted on any Pi. Each probe then finds the new lead by itself, from
+the lead list it already holds:
+- It cannot reach the old lead, so it tries the next address in its list,
+  this Pi's.
+- It takes the new list there.
+- It renews its certificate from this lead.
+- It sends what it queued.
+- It copies its history here (64 KiB/s, as after a planned move).
+
+### What is and is not recovered
+
+| | After `--old-lead-gone` |
+| --- | --- |
+| every probe that was in the copy | follows by itself; its data since the copy arrives from its queue, its history from its own disk |
+| a probe the old lead **renewed** after the copy | **adopted**: its new certificate chains to the fleet's root through the old lead's signing certificate (which the copy carries), it names a probe the copy knows and does not show revoked, and it has not expired. `fleet nodes` shows `active, adopted`; it renews from the new lead at once |
+| a probe that **joined** after the copy | refused (`unauthenticated`): the new lead never heard of it. On it, `sudo smoking-pi fleet leave --force`, then join again with a join string from the new lead |
+| a probe **revoked** after the copy | active again: the revocation is lost. Revoke it again on the new lead |
+| names, sites and labels changed after the copy | as they were in the copy |
+| a standby waiting for approval | its request is lost: ask it to join again |
+| the old lead's **own** measurements (when it measured) | on its disk, gone with it, unless its own agent was a probe of the fleet *and* its data had already reached the lead. Nothing brings back what only that disk held |
+
+The window is at most 10 minutes (the copy's period) while the standby's
+copies worked; the command says how old the copy is.
+
+### If the old lead comes back
+
+A lead that was only thought lost (a power supply replaced, a disk that
+came back) still believes it leads, at the older epoch. It **steps down by
+itself**:
+- At start, and every minute while it serves, it asks the other leads of
+  its roster who leads.
+- When one answers that it took the role, it takes that lead's roster, in
+  which it is retired.
+- It closes its probes' stores and serves no probe again, across restarts.
+- It tells the new lead it stepped down.
+
+A probe that holds the new list and reaches it also makes it stop, which
+covers leads that cannot reach each other. Its `fleet status` and the
+doctor say "stepped down".
+
+Between its start and its first check (seconds), it may serve a probe that
+was off too and still holds the old list. What that probe sends it then
+**stays there**. Nothing is lost:
+- once the old lead steps down, the probe follows to the new lead;
+- the new lead asks it for its history, which covers those points: they are
+  on the probe's own disk.
+
+Then, on the **active** lead, choose:
+
+```bash
+sudo smoking-pi fleet lead standby Home    # it copies the records again and can take the role
+```
+
+```bash
+sudo smoking-pi fleet lead remove Home     # out of the fleet for good
+```
+
+A retired lead made a standby again takes the new roster with its next copy
+(within 10 minutes). To move the role back to it, use the planned move
+([Moving back](#moving-back)).
+
+### The doctor's part
+
+- **On a standby**, when the active lead has not answered for **over an
+  hour** and **six copies in a row** failed, the doctor names `fleet lead
+  promote --old-lead-gone` and says it is refused while the old lead
+  answers. Shorter outages (restarts, upgrades) get no such suggestion; a
+  copy older than an hour for another reason is a plain warning.
+- **On a lead that took the role without the old one**, the doctor warns
+  until every old lead has confirmed it stepped down, or was removed. It
+  also lists the probes it adopted.
+- **On a lead that stepped down**, it says so and names `fleet lead
+  standby` and `fleet lead remove` (to run on the active lead).
 
 ## Leaving, revoking and deleting
 
@@ -1425,7 +1543,10 @@ The doctor also checks that the lead is the fleet's current one
 | `ok … active lead, lead list epoch 3` | this lead serves the fleet | nothing |
 | warning: `2 probe(s) hold a lead list newer than this lead's` | probes hold a list this lead never published: it was restored from an older backup, or another lead replaced it | `smoking-pi fleet nodes --json` shows each probe's `lead_epoch`. If this lead was restored from a backup: [A lead restored from an older backup](#a-lead-restored-from-an-older-backup) |
 | warning: `at …, probe … claimed this lead's own lead list at epoch …, far above` | within the last day, a probe reported this lead's list more than 64 versions ahead, which a restored backup rarely explains; the lead did not act on it | look at that probe (`smoking-pi fleet status` there; `smoking-pi logs fleet-lead` has every such report), and revoke it if you do not trust it. If this lead really was restored from a backup that old: [A lead restored from an older backup](#a-lead-restored-from-an-older-backup). The warning goes after a day without another such report |
-| failure: `this lead was replaced` | a probe reported a newer list from another lead of this fleet: this lead refuses every probe and collects no data | Today no fleet can have a second lead (there is no command to add one), so this needs a `fleet.json` edited by hand or restored from another lead. Stop it: `sudo smoking-pi disable fleet-lead` (probes keep measuring and queue their data). There is no command yet to make it serve again; restoring this lead's own backup from before the change (`smoking-pi restore`) brings back its `fleet.json`. The commands that add and move a lead, when they exist, will be the way back |
+| failure: `this lead was replaced` | a probe reported a newer list from another lead of this fleet: this lead refuses every probe and collects no data | another lead took the role while this one was away ([When the lead is lost](#when-the-lead-is-lost)). On the active lead, `sudo smoking-pi fleet lead remove NAME` takes this one out; then `sudo smoking-pi disable fleet-lead` here. To keep it, restart it once (`sudo smoking-pi up`): it asks the active lead, steps down (the warning below), and `fleet lead standby NAME` there makes it a standby |
+| warning: `this lead stepped down at …` | another lead took the role while this one was away; this one serves no probe and keeps what it received | on the active lead: `sudo smoking-pi fleet lead standby NAME` (a standby again) or `sudo smoking-pi fleet lead remove NAME` |
+| warning: `this lead took the role without the old lead … have not said they stepped down` | after `fleet lead promote --old-lead-gone`; lists the probes it adopted | nothing while the old lead is off. Started again, it steps down by itself and the warning goes; gone for good: `sudo smoking-pi fleet lead remove NAME` |
+| warning (on a standby): `the active lead has not answered this standby for over 60 minutes` | an hour without the active lead, and six copies in a row failed | if the active lead is gone for good: [When the lead is lost](#when-the-lead-is-lost). If it is only down, bring it back |
 | failure: `this lead is missing from its own fleet's lead roster` | its `fleet.json` was edited or restored from another lead | restore this lead's own backup |
 
 ### A lead restored from an older backup
@@ -1653,7 +1774,11 @@ with real data from both.
   the commands with a stubbed Docker), and approving one with the root key
   offline;
 - moving the lead role between two real Pis, and back (tested in-process
-  with two real leads and a probe, and the command with a stubbed Docker).
+  with two real leads and a probe, and the command with a stubbed Docker);
+- taking the role without the old lead, its return and step-down, and a
+  retired lead taking the role back (tested in-process with two real leads
+  and several probes through the service loop, and the commands with a
+  stubbed Docker).
 
 ## Planned, not built
 
@@ -1666,13 +1791,11 @@ Stated plainly, so nothing here is mistaken for a feature:
 - **Decoupled planes.** Grafana and the stored data on a separate machine
   (a rented server, say), with every Pi only measuring and sending. Today
   the lead is a Smoking Pi, and the views live on it.
-- **Taking the lead role over from a lead that is lost**, and **an elected
-  lead** chosen among several candidate probes. A standby can be added
-  ([A second lead](#a-second-lead)) and the role moved to it while the
-  active lead is up ([Moving the lead](#moving-the-lead)); if the active lead
-  is lost, nothing replaces it yet, and the fleet waits for it. Losing the
-  active lead today: restore its backup on the same address
-  ([A lead restored from an older backup](#a-lead-restored-from-an-older-backup)).
+- **An elected lead**: the lead role taken over automatically, by an
+  election among several candidates (etcd style), with no person running a
+  command. Today a standby takes the role by command: while the active lead
+  is up ([Moving the lead](#moving-the-lead)), or once a person decides it
+  is gone for good ([When the lead is lost](#when-the-lead-is-lost)).
 - **Fleet views for ClickHouse**, and sending data from a ClickHouse probe.
 - **A lead that does not measure at all**, and **remote access to the lead
   set up for you** (it is explained in [Reaching the lead](#reaching-the-lead),

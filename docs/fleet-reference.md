@@ -486,8 +486,9 @@ both intermediates. A lead of v2.58.0 or older has no standby routes: a
 ## Moving the lead role
 
 The guide's [Moving the lead](fleet.md#moving-the-lead) has the command.
-The move is planned: the active lead is up and answers. (Taking the role
-over from a lead that is gone is not built.)
+The move is planned: the active lead is up and answers. Taking the role
+from a lead that is gone: [Taking the role without the old
+lead](#taking-the-role-without-the-old-lead).
 
 **The handover** (`POST /fleet/lead/handover`, `LeadHandoverRequest`), on
 the active lead:
@@ -499,7 +500,8 @@ the active lead:
   intermediate certificate is added to its roster entry, so the new lead
   can check it later), the caller becomes `active`, and the lead list goes
   to the next epoch with the caller's URLs first (`current`), any standbys
-  after, and the retired lead neither listed nor pinned.
+  after, and the retired lead last (still pinned: it answers where the
+  lead is, and can take the role back if its successor is lost).
 - **Its stores close:** each probe's write token is queued for deletion, a
   retired lead still deletes them, and its buckets and data stay.
 - **The answer** is the final registry copy (the snapshot's JSON, [A
@@ -608,6 +610,120 @@ each probe's bucket is reopened and the gap since then is copied
 
 The registry gains a `seed_hints` table, added like `lead_requests`
 without changing the schema number.
+
+## Taking the role without the old lead
+
+The guide's [When the lead is lost](fleet.md#when-the-lead-is-lost) has
+the decision table and the command. This is how it works.
+
+**`python -m fleet.promote --old-lead-gone [--confirm FLEET-NAME]`**
+(`promote_unplanned`), run by `fleet lead promote --old-lead-gone` with
+this lead's service stopped. In order, each refusal changing nothing:
+1. **This Pi:** a `standby`, or a `retired` lead. Refused on the active
+   lead ("no lead to replace"), on a Pi with no lead state (a probe, or a
+   Pi on its own), and on a superseded or unlisted lead. An active lead
+   that already took the role this way answers `already` (the command
+   finishes its own steps).
+2. **What it leads from:** a standby, from its last registry copy
+   (`lead/snapshot.json`: refused without one); a retired lead, from its
+   own registry, frozen when it handed over (`retired_at`).
+3. **The old lead is gone:** `GET /fleet/root` at every URL of the
+   roster's active lead, 5 s each. Any HTTP answer, whatever the status,
+   refuses ("use the planned move"). There is no flag for a lead that
+   answers but is broken: such a lead can be stopped or fixed, and then
+   either this or the planned move works. A flag that skipped the check
+   would make two leads serving at once one typo away.
+4. **Nobody else took the role:** `POST /fleet/lead/state` to every other
+   lead of the roster. One that answers it serves as the active lead
+   refuses (another standby was promoted first).
+5. **Without `--confirm`:** a preview (`preview: true`): the fleet's name,
+   the role, the records' time (`as_of`) and age, the number of probes,
+   and the old lead. With it, the name must be the fleet's.
+6. **The change:**
+   - The registry: the copy imported (`Registry.import_snapshot`, as
+     after a planned move: a new store id, seed hints), or on a retired
+     lead `Registry.unretire` (the retired mark and the store id dropped).
+   - Then `fleet.json` in one atomic write, the commit point:
+     - the old lead `retired`, keeping its intermediate when the copy
+       carried it;
+     - this lead `active`;
+     - the list at one above every epoch this lead knows (its own, the
+       copy's, the registry's mirror);
+     - `promoted_at`, `handover_from`;
+     - `unplanned: {at, from_lead_id, as_of, unconfirmed: [old lead]}`.
+
+Deletes nothing anywhere. No root key.
+
+**What the copy carries for it** (since this release): the active lead's
+own roster entry carries its `intermediate_pem` in every registry copy and
+every `LeadStateResponse`. A copy taken by an older release lacks it. Then
+nothing renewed after that copy can be adopted, and the old lead cannot
+prove who it is to the state route. A probe still makes it stop (below).
+
+**The lead list** names retired leads last, after the standbys, and pins
+their intermediates too (`roster.list_for`). A probe whose list comes from
+the new lead can then still reach a retired lead when every other lead is
+gone. That is what lets a retired lead take the role back when the lead it
+handed over to is lost. `fleet lead remove` takes a retired lead off the
+list (and the power that goes with it).
+
+**Adoption** (`LeadService._adopt`, in `_client`): a client certificate
+with no registry record is taken in only when all of these hold:
+- this lead is active;
+- the certificate names the node asked for;
+- it has not expired;
+- the node is in the registry and `active` (as of the copy: a revocation
+  made after it is lost);
+- it was issued by the `intermediate_pem` of a `retired` roster lead, itself
+  issued by the fleet's root.
+
+It is then recorded (`Registry.adopt_cert`), the node is listed in the
+`adopted` table (added like `seed_hints`), and the heartbeat asks it to
+renew here (`renew_now`: the issuer is not this lead's intermediate). Any
+other unknown certificate is `unauthenticated`; for a node the copy does
+not know, the agent stops and the probe joins again.
+
+**Catching up instead of stepping down:** a probe that holds a newer list
+from a lead that is `retired` in this lead's roster (published by the old
+lead after the copy) makes this lead publish its own list above it
+(`roster.catch_up`), never supersede it.
+
+**The old lead comes back** (`fleet/stepdown.py`):
+- An active lead, serving or superseded, asks every other lead of its
+  roster `POST /fleet/lead/state` (`LeadStateRequest`), at start and every
+  60 s, 5 s each, pinned to the roster's intermediates.
+- When one answers `serving`, `role: active`, with a list naming itself at
+  a higher epoch, this lead steps down (`roster.step_down`):
+  - It takes that roster and list (it is `retired` in them) and records
+    `stepped_down: {at, epoch, lead_id}`; any `superseded` and `unplanned`
+    go.
+  - It marks its registry retired and closes its stores (as a handover
+    does).
+  - It asks once more with `stepped_down: true`, and the new lead drops it
+    from `unplanned.unconfirmed` (`roster.confirm_stepped_down`).
+- The other way, when the leads cannot reach each other: a probe holding
+  the new list supersedes it (fleet/service.py `_ahead`). That includes a
+  probe whose certificate the new lead renewed: an unknown certificate
+  issued by the intermediate of the lead whose newer list the probe claims
+  is enough to supersede (`_renewed_by_newer_lead`), and nothing else.
+- Data it accepted between its start and the step-down stays in its
+  buckets. The probe moves on, and the new lead's history copy for that
+  probe (`seed_hints`: from when it joined, minus `FLEET_STORE_SEED_DAYS`)
+  covers it from the probe's own disk (tested).
+
+**A standby again** (`fleet lead standby NAME`, `roster.make_standby`):
+- On the active lead, with its service stopped, a `retired` entry whose
+  intermediate it holds becomes `standby`.
+- The list's content does not change (retired and standby leads are listed
+  and pinned alike), so there is no new epoch. The retired lead's copy loop
+  (it now runs on retired leads too, refused until then) takes the roster
+  at the same epoch when a role differs (`roster.adopt`).
+
+**What the doctor reads** (`fleet status`, the lead's `lead` facts):
+`unplanned`, `stepped_down`, `adopted` (node ids and names), and on a
+standby the copy's `failures`. The thresholds: an hour without a copy AND
+six failed copies in a row (`FLEET_LEAD_GONE_AFTER`,
+`FLEET_LEAD_GONE_FAILURES`).
 
 ## Heartbeats and directives
 
@@ -1761,6 +1877,31 @@ One lead of the fleet's roster, as a standby receives it (enrollment, registry c
 | `lead_id` | UUID | yes | The caller's lead id (its certificate names it too). |
 | `held_epoch` | integer | yes | The epoch of the lead list the caller holds. (0..9007199254740992) |
 
+#### LeadStateRequest
+
+``POST /fleet/lead/state``, over mTLS with the caller's lead client certificate, to any lead of the roster: who leads, as that lead knows it. A lead that serves asks the others at start and every minute, so one that comes back after another took the role without it (`fleet lead promote --old-lead-gone`) steps down by itself; it then asks once more with ``stepped_down`` so the new lead stops warning about it.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `protocol` | integer | yes | Highest protocol version the sender speaks. (1..65535) |
+| `protocol_min` | integer | yes | Lowest protocol version the sender speaks. (1..65535) |
+| `lead_id` | UUID | yes | The caller's lead id (its certificate names it too). |
+| `held_epoch` | integer | yes | The epoch of the lead list the caller holds. (0..9007199254740992) |
+| `stepped_down` | boolean | yes | The caller has just stepped down (it was replaced while away). |
+
+#### LeadStateResponse
+
+What the answering lead knows: its role, whether it serves, the lead list it holds and its roster (intermediates included: no key).
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `protocol` | integer | yes | Version of this answer. (1..65535) |
+| `lead_id` | UUID | yes | The answering lead. |
+| `role` | token | yes | Its role (open). (known: `active`, `standby`, `retired`, `unlisted`) |
+| `serving` | boolean | yes | It serves probes now. |
+| `lead_endpoints` | `LeadEndpoints` | yes | The lead list it holds. |
+| `leads` | list of `RosterEntry` | yes | Its roster. (0..16 items) |
+
 #### ErrorResponse
 
 Every non-2xx body. ``message`` is a fixed sentence chosen by ``code``, never derived from an exception; ``error_id`` finds the detail in the sender's log. The optional fields belong to specific codes.
@@ -1803,14 +1944,11 @@ The guide's [Planned, not built](fleet.md#planned-not-built) is the short list. 
 
 - **On the node**: reporting the doctor's counts, measurement freshness
   and the uplink interface in heartbeats.
-- **Taking the role over from a lead that is lost** (no handover is
-  possible): promoting a standby from its last registry copy, with the
-  certificates renewed since that copy, and a retired lead that comes back
-  online after it. That includes the case a planned move can leave: the
-  old lead retired and the new one lost before it finished, with no backup
-  of it; a guarded `fleet lead promote --old-lead-gone` on the retired lead
-  is planned for exactly that. The planned move is built ([Moving the lead
-  role](#moving-the-lead-role)).
+- **An elected lead** (etcd style): the role taken over without a person,
+  by an election among candidates. The planned move ([Moving the lead
+  role](#moving-the-lead-role)) and taking the role without the old lead
+  ([Taking the role without the old lead](#taking-the-role-without-the-old-lead))
+  are built, both by command.
 - **Renewing the intermediate**: it lasts five years, and there is no
   command to renew it, nor to replace one that expired; with the root key
   offline that will mean restoring the root key first.

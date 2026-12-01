@@ -25,6 +25,11 @@ write fleet.json or the registry at once).
 Output: sentences on stderr, one JSON object on stdout (no secret). Exit 0
 promoted (or already), 1 refused or failed (the line says whether the old
 lead already handed over).
+
+``python -m fleet.promote --old-lead-gone [--confirm FLEET-NAME]`` takes
+the role WITHOUT the active lead, which must be gone (docs/fleet.md, "When
+the lead is lost"; promote_unplanned). Without ``--confirm`` it only says
+what it would do (``preview``); with it, the fleet's name typed by a person.
 """
 
 from __future__ import annotations
@@ -156,15 +161,201 @@ def promote(cfg: settings.Settings, paths: LeadPaths, transport: Transport,
                          "urls": list(old.get("urls") or [])}}
 
 
+# ---------------------------------------------------------------------------
+# Without the old lead (--old-lead-gone)
+# ---------------------------------------------------------------------------
+
+#: How long the old lead's addresses are given to answer before it counts as
+#: gone (each URL, once).
+GONE_TIMEOUT_SECONDS = 5
+
+
+def _answers(transport: Transport, paths, url: str) -> bool:
+    """Whether anything answers at this lead URL (any HTTP status)."""
+    try:
+        transport.request("GET", url.rstrip("/") + "/fleet/root", None,
+                          Tls(root=paths.root_cert))
+    except TransportError:
+        return False
+    return True
+
+
+def _someone_leads(transport: Transport, paths, me: str, leads: list[dict], skip: str,
+                   held_epoch: int) -> dict | None:
+    """Another lead of the roster (not ``skip``, the one gone) that answers
+    it already serves as the active lead: another standby took the role."""
+    from .stepdown import _ask, _request
+    tls = Tls(root=paths.root_cert, chain=paths.lead_client, key=paths.lead_client,
+              pins=tuple(e["intermediate_sha256"] for e in leads))
+    state = roster.LeadState(lead_id=me, role="standby", endpoints=protocol.LeadEndpoints(
+        epoch=held_epoch, current=leads[0]["urls"][0], urls=tuple(leads[0]["urls"]),
+        lead_mode="node"))
+    for e in leads:
+        if e["lead_id"] in (me, skip):
+            continue
+        for url in e["urls"]:
+            answer = _ask(transport, url, tls, _request(state))
+            if answer is not None and answer.serving and answer.role == "active":
+                return {"lead_id": answer.lead_id, "url": url,
+                        "epoch": answer.lead_endpoints.epoch}
+    return None
+
+
+def promote_unplanned(cfg: settings.Settings, paths: LeadPaths, transport: Transport,
+                      say: Callable[[str], None], confirm: str | None,
+                      now: Callable[[], float] = time.time) -> dict:
+    """Take the role without the active lead (docs/fleet.md, "When the lead
+    is lost"). On a standby: from its last registry copy. On a retired lead
+    whose successor is gone: from its own registry, as it was when it
+    handed over. Refused when the active lead answers at any of its URLs
+    (then the planned move is the way), when another lead already took the
+    role, on anything but a standby or retired lead, and without a copy.
+    Deletes nothing. Without ``confirm``: what it would do, nothing changed.
+    With it (the fleet's name): the old lead is retired in this lead's
+    roster (awaiting its confirmation), the epoch goes above every list
+    this lead knows, and fleet.json is written last (the commit point)."""
+    fleet = read_fleet(paths)
+    if not isinstance(fleet, dict):
+        raise StandbyFailed("no_lead_state", "This Pi has no usable lead state: it is not a "
+                            "standby of a fleet (a probe, or a Pi on its own, cannot take a "
+                            "lead role). Nothing changed.")
+    me = str(fleet.get("lead_id", ""))
+    try:
+        leads = roster.roster_of(fleet) or []
+        held = roster._held_list(fleet)
+    except roster.RosterError:
+        raise StandbyFailed("corrupt", "This Pi's fleet.json is unusable. Nothing "
+                            "changed.") from None
+    entry = next((e for e in leads if e["lead_id"] == me), None)
+    if entry is None or held is None:
+        raise StandbyFailed("not_standby", "This Pi is not in its fleet's roster: a lead on "
+                            "its own has no other lead to take the role from. Nothing "
+                            "changed.")
+    if entry["role"] == "active" and not fleet.get("superseded"):
+        if isinstance(fleet.get("unplanned"), dict):
+            return {"promoted": True, "already": True, "unplanned": True,
+                    "epoch": held.epoch, "urls": list(entry["urls"]), "lead_id": me}
+        raise StandbyFailed("is_active", "This Pi is the fleet's active lead: there is no "
+                            "lead to replace. Nothing changed.")
+    if entry["role"] not in ("standby", "retired") or fleet.get("superseded"):
+        raise StandbyFailed("not_standby", f"This Pi's role is {entry['role']}: only a "
+                            "standby, or a retired lead, takes the role. Nothing changed.")
+    gone = next((e for e in leads if e["role"] == "active"), None)
+    if gone is None or gone["lead_id"] == me:
+        raise StandbyFailed("no_active", "This Pi's roster names no other active lead. "
+                            "Nothing changed.")
+    # The registry this lead would serve from, and as of when.
+    if entry["role"] == "standby":
+        snap = statefile.read_object(paths.snapshot)
+        if not isinstance(snap, dict) or not _valid_snapshot(snap, str(fleet["fleet_id"])):
+            raise StandbyFailed(
+                "no_copy", "This standby holds no usable copy of the active lead's registry "
+                "(it never took one, or it is damaged): there is nothing to lead from. Restore "
+                "the old lead's backup instead (docs/fleet.md, \"When the lead is lost\"). "
+                "Nothing changed.")
+        as_of, nodes = str(snap.get("taken_at") or ""), len(snap["registry"]["nodes"])
+        their = {e.get("lead_id"): e for e in snap.get("leads") or [] if isinstance(e, dict)}
+    else:
+        snap = None
+        as_of, their = str(fleet.get("retired_at") or ""), {}
+    try:
+        age = int(now() - protocol.parse_time(as_of).timestamp()) if as_of else None
+    except ValueError:
+        age = None
+    for url in gone["urls"]:
+        if _answers(transport, paths, url):
+            raise StandbyFailed(
+                "old_lead_answers",
+                f"The active lead answers at {url}: it is not gone. Use the planned move, "
+                "'smoking-pi fleet lead promote' without --old-lead-gone (it hands over "
+                "everything; this would lose what it did since the copy). If it answers but "
+                "is broken, fix or stop it first: once it no longer answers, this works. "
+                "Nothing changed.")
+    pki_ok = open_state(paths)
+    if pki_ok[2] is not None:
+        raise StandbyFailed("ca_broken", f"This Pi's lead state is broken ({pki_ok[2]}). "
+                            "Nothing changed.")
+    ca, registry = pki_ok[0], pki_ok[1]
+    pki.ensure_lead_client(paths, ca, me)
+    other = _someone_leads(transport, paths, me, leads, gone["lead_id"], held.epoch)
+    if other is not None:
+        raise StandbyFailed(
+            "another_leads",
+            f"Lead {other['lead_id']} at {other['url']} already serves as the fleet's lead "
+            f"(lead list epoch {other['epoch']}): another Pi took the role. Nothing changed "
+            "here; this Pi follows it.")
+    if snap is not None:
+        nodes = len(snap["registry"]["nodes"])
+    else:
+        nodes = len(registry.nodes())
+    about = {"fleet_name": str(fleet.get("name") or ""), "role": entry["role"],
+             "as_of": as_of or None, "age_seconds": age, "nodes": nodes,
+             "old_lead": {"lead_id": gone["lead_id"], "name": gone.get("name"),
+                          "urls": list(gone["urls"])}}
+    if confirm is None:
+        return dict(about, preview=True, promoted=False)
+    if confirm != about["fleet_name"]:
+        raise StandbyFailed("not_confirmed", "That is not this fleet's name: nothing "
+                            "changed.")
+    new_roster = []
+    for e in leads:
+        if e["lead_id"] == gone["lead_id"]:
+            pem = e.get("intermediate_pem") or (their.get(e["lead_id"]) or {}).get(
+                "intermediate_pem")
+            e = dict(e, role="retired", **({"intermediate_pem": pem} if pem else {}))
+        elif e["lead_id"] == me:
+            e = dict(e, role="active")
+        new_roster.append(e)
+    epoch = max(held.epoch, registry.legacy_epoch(),
+                int((snap or {}).get("lead_list", {}).get("epoch") or 0)) + 1
+    new_list = roster.list_for(new_roster, held.lead_mode, epoch)
+    if new_list is None:
+        raise StandbyFailed("corrupt", "This Pi has no URL of its own in the roster. "
+                            "Nothing changed.")
+    if snap is not None:
+        registry.import_snapshot(snap["registry"], store_mod.load_config().seed_days,
+                                 int(now()), skip=cfg.node_id or None)
+    else:
+        registry.unretire()
+    at = protocol.now_rfc3339()
+    out = dict(fleet, leads=new_roster, lead_list=protocol.encode(new_list), promoted_at=at,
+               handover_from=gone["lead_id"],
+               unplanned={"at": at, "from_lead_id": gone["lead_id"], "as_of": as_of or None,
+                          "unconfirmed": [gone["lead_id"]]})
+    for drop in ("superseded", "retired_at", "stepped_down"):
+        out.pop(drop, None)
+    # The commit point: one atomic write. Before it this Pi is what it was.
+    statefile.write_bytes(paths.fleet, (json.dumps(out, indent=1) + "\n").encode(), 0o644)
+    registry.mirror_epoch(epoch, tuple(entry["urls"]), new_list.lead_mode)
+    say(f"This Pi took the lead role without the old lead (lead list epoch {epoch}).")
+    return dict(about, promoted=True, already=False, unplanned=True, epoch=epoch,
+                lead_id=me, urls=list(entry["urls"]))
+
+
 def main(argv: list[str] | None = None, *, stdout=None, stderr=None,
          transport: Transport | None = None, paths: LeadPaths | None = None) -> int:
     stdout, stderr = stdout or sys.stdout, stderr or sys.stderr
+    argv = sys.argv[1:] if argv is None else argv
 
     def say(text: str) -> None:
         print(text, file=stderr, flush=True)
 
     try:
-        result: dict[str, Any] = promote(
+        if "--old-lead-gone" in argv:
+            confirm = None
+            if "--confirm" in argv:
+                i = argv.index("--confirm")
+                if i + 1 >= len(argv):
+                    print("--confirm FLEET-NAME", file=stderr)
+                    return 2
+                confirm = argv[i + 1]
+            result: dict[str, Any] = promote_unplanned(
+                settings.load(), paths or lead_paths(),
+                transport or HttpsTransport(timeout=GONE_TIMEOUT_SECONDS,
+                                            max_body=SNAPSHOT_MAX_BYTES), say, confirm)
+            print(json.dumps(result), file=stdout)
+            return 0
+        result = promote(
             settings.load(), paths or lead_paths(),
             transport or HttpsTransport(max_body=SNAPSHOT_MAX_BYTES), say)
     except StandbyFailed as err:

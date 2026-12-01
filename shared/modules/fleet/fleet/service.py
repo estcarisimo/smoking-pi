@@ -211,6 +211,7 @@ class LeadService:
             ("POST", protocol.LEAD_ENROLL_PATH): self.lead_enroll,
             ("GET", protocol.LEAD_SNAPSHOT_PATH): self.lead_snapshot,
             ("POST", protocol.LEAD_HANDOVER_PATH): self.lead_handover,
+            ("POST", protocol.LEAD_STATE_PATH): self.lead_state_route,
         }
 
     # -- WSGI ---------------------------------------------------------------
@@ -222,7 +223,8 @@ class LeadService:
             return self.store_write(environ, start_response)
         handler = self.routes.get((method, path))
         route = path if handler else "?"
-        if (handler is not None and path not in ("/fleet/root", protocol.LEAD_HANDOVER_PATH)
+        if (handler is not None and path not in ("/fleet/root", protocol.LEAD_HANDOVER_PATH,
+                                                 protocol.LEAD_STATE_PATH)
                 and not self.lead.serving):
             handler = self.not_current
         version = protocol.PROTOCOL_MAX
@@ -316,20 +318,83 @@ class LeadService:
         if der is None:
             raise Refused("unauthenticated", "no client certificate", _version=version)
         record = self.registry.cert(pki.der_fingerprint(der))
-        if record is None:
-            raise Refused("unauthenticated", "client certificate not issued here",
-                          _version=version)
         try:
             cert = x509.load_der_x509_certificate(der)
         except ValueError:
             raise Refused("unauthenticated", "client certificate unreadable",
                           _version=version) from None
+        if record is None:
+            record = self._adopt(cert, node_id)
+        if record is None:
+            raise Refused("unauthenticated", "client certificate not issued here",
+                          _version=version)
         if record.node_id != node_id or pki.node_id_of(cert) != node_id:
             raise Refused("unauthenticated", "client certificate is another node's",
                           _version=version)
         if record.not_after <= self.clock():
             raise Refused("unauthenticated", "client certificate expired", _version=version)
         return record, cert
+
+    def _adopt(self, cert: x509.Certificate, node_id: str):
+        """A certificate this lead has no record of, issued by a retired lead
+        of the roster after the registry copy this lead took the role from
+        (`fleet lead promote --old-lead-gone`; or, after a planned move, a
+        renewal the old lead signed in its last seconds). Taken in, and its
+        node marked adopted, only when: its node id is the one asked for,
+        known here and active (not revoked or left, as of the copy); it was
+        issued by the intermediate the roster holds for a retired lead,
+        itself issued by this fleet's root; and it has not expired. The
+        heartbeat then asks the probe to renew from this lead. Anything
+        else: None (refused; an unknown probe joins again)."""
+        if self.lead.role != "active" or pki.node_id_of(cert) != node_id:
+            return None
+        if pki.not_after(cert).timestamp() <= self.clock():
+            return None
+        node = self.registry.node(node_id)
+        if node is None or node["state"] != "active":
+            return None
+        for e in self.lead.roster:
+            if e["role"] != "retired" or not e.get("intermediate_pem"):
+                continue
+            try:
+                inter = pki.load_cert(e["intermediate_pem"])
+            except ValueError:
+                continue
+            if not (pki.verify_issued_by(inter, self.ca.root)
+                    and pki.verify_issued_by(cert, inter)):
+                continue
+            fp = pki.fingerprint(cert)
+            if not self.registry.adopt_cert(
+                    node_id, fp, format(cert.serial_number, "x"), pki.fingerprint(inter),
+                    int(cert.not_valid_before_utc.timestamp()),
+                    int(pki.not_after(cert).timestamp())):
+                return None
+            log.warning("adopted node %s: its certificate was issued by lead %s after the "
+                        "registry copy this lead took the role from; asking it to renew "
+                        "here", node_id, e["lead_id"])
+            return self.registry.cert(fp)
+        return None
+
+    def _renewed_by_newer_lead(self, environ: dict, req: protocol.HeartbeatRequest) -> bool:
+        """A certificate this lead has no record of, issued by the
+        intermediate of the roster lead whose list (newer than this lead's)
+        the probe holds: that lead took the role and renewed it. Only then
+        does an unknown certificate's claim count (it supersedes)."""
+        if (req.lead_id is None or req.lead_id == self.lead.lead_id
+                or req.lead_epoch <= self.endpoints.epoch):
+            return False
+        entry = next((e for e in self.lead.roster if e["lead_id"] == req.lead_id
+                      and e.get("intermediate_pem")), None)
+        der = peer_cert_der(environ)
+        if entry is None or der is None:
+            return False
+        try:
+            cert = x509.load_der_x509_certificate(der)
+            inter = pki.load_cert(entry["intermediate_pem"])
+        except ValueError:
+            return False
+        return (pki.node_id_of(cert) == req.node_id and pki.verify_issued_by(inter, self.ca.root)
+                and pki.verify_issued_by(cert, inter))
 
     def _now(self) -> dt.datetime:
         return dt.datetime.fromtimestamp(int(self.clock()), dt.timezone.utc)
@@ -367,6 +432,15 @@ class LeadService:
                 roster.catch_up(self.paths, self.lead, self.registry, req.lead_epoch,
                                 self.lead_urls, req.node_id, self.clock())
                 return
+        elif (req.lead_id is not None and self.paths is not None
+              and any(e["lead_id"] == req.lead_id and e["role"] == "retired"
+                      for e in self.lead.roster)):
+            # A list a lead published before it was retired here (it lost
+            # the role without knowing: fleet lead promote --old-lead-gone),
+            # newer than this lead's: this lead publishes its own above it.
+            roster.catch_up(self.paths, self.lead, self.registry, req.lead_epoch,
+                            self.lead_urls, req.node_id, self.clock())
+            return
         elif (req.lead_id is not None and req.lead_id in self.lead.roster_ids
               and self.paths is not None):
             roster.supersede(self.paths, self.lead, req.lead_epoch, req.lead_id,
@@ -528,7 +602,7 @@ class LeadService:
             "snapshot": SNAPSHOT_VERSION, "fleet_id": self.fleet.fleet_id,
             "fleet_name": self.fleet.name, "taken_at": self._server_time(),
             "lead_list": protocol.encode(self.endpoints),
-            "leads": [dict(e) for e in self.lead.roster],
+            "leads": self._roster_out(),
             "registry": reg if reg is not None else self.registry.snapshot(),
         }
         body.update(extra or {})
@@ -538,6 +612,13 @@ class LeadService:
             raise Refused("too_large", f"registry copy of {size} bytes, over the "
                           f"{SNAPSHOT_MAX_BYTES} a standby takes")
         return body
+
+    def _roster_out(self) -> list[dict]:
+        """The roster as other leads receive it. This lead's own entry
+        carries its intermediate: a lead that takes the role without it can
+        then check the certificates it signed (LeadService._adopt)."""
+        return [dict(e, intermediate_pem=pki.cert_pem(self.ca.intermediate))
+                if e["lead_id"] == self.lead.lead_id else dict(e) for e in self.lead.roster]
 
     def lead_snapshot(self, environ: dict):
         """A standby's copy of the registry, over mTLS with its lead client
@@ -593,6 +674,23 @@ class LeadService:
             "epoch": endpoints.epoch, "from_lead_id": self.lead.lead_id,
             "retired_at": self._server_time()}}, final)
 
+    def lead_state_route(self, environ: dict):
+        """``POST /fleet/lead/state``: who leads, as this lead knows it, to a
+        lead of its roster (any role) over mTLS with that lead's client
+        certificate. A lead that took the role without the caller learns
+        here, when the caller says so, that it stepped down."""
+        req, version = self._request(environ, protocol.LeadStateRequest)
+        lead_id, _entry = self._lead_client(environ, ("active", "standby", "retired"))
+        if lead_id != req.lead_id:
+            raise Refused("unauthenticated", "state: the certificate names another lead",
+                          _version=version)
+        if req.stepped_down and self.paths is not None:
+            roster.confirm_stepped_down(self.paths, self.lead, lead_id)
+        return 200, protocol.LeadStateResponse(
+            protocol=version, lead_id=self.lead.lead_id, role=self.lead.role,
+            serving=self.lead.serving, lead_endpoints=self.endpoints,
+            leads=tuple(roster_entry(e) for e in self._roster_out()))
+
     def _invalid_token(self, source: str, version: int, detail: str):
         """Refuse an invalid token: token_invalid, or rate_limited once this
         source sent LOCKOUT_PER_SOURCE of them in the window. Only invalid
@@ -611,7 +709,14 @@ class LeadService:
 
     def heartbeat(self, environ: dict):
         req, version = self._request(environ, protocol.HeartbeatRequest)
-        record, cert = self._client(environ, req.node_id, version)
+        try:
+            record, cert = self._client(environ, req.node_id, version)
+        except Refused as r:
+            if r.code == "unauthenticated" and self._renewed_by_newer_lead(environ, req):
+                # A probe the lead that replaced this one renewed: it holds
+                # that lead's newer list. This lead stops serving (421).
+                self._ahead(req)
+            raise
         node = self.registry.node(req.node_id)
         if node is None:  # pragma: no cover - a cert row always has its node
             raise Refused("unauthenticated", "certificate for an unknown node", _version=version)

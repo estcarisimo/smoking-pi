@@ -397,6 +397,12 @@ def node_views(registry: Registry, cfg: settings.Settings,
     views = [node_view(n, now, rows.get(n["node_id"]), store_id, silent, checked,
                        serving and n["node_id"] != store.lead_node_id, store_ready)
              for n in registry.nodes()]
+    # Taken in after an unplanned promotion: their certificate came from the
+    # old lead after the copy (LeadService._adopt).
+    adopted = registry.adopted()
+    for view in views:
+        view["adopted_at"] = _rfc(adopted[view["node_id"]]) if view["node_id"] in adopted \
+            else None
     since = getattr(store, "active_since", None)
     if since:
         # This lead took the role over then (fleet lead promote): a probe's
@@ -419,7 +425,8 @@ def nodes_text(views: list[dict], now: float) -> str:
              "CERTIFICATE UNTIL")]
     labeled = False
     for v in views:
-        state = (v["state"] or "not joined") + (" (silent)" if v["stale"] else "")
+        state = ((v["state"] or "not joined") + (" (silent)" if v["stale"] else "")
+                 + (", adopted" if v.get("adopted_at") else ""))
         if v.get("is_lead"):
             # As the Fleet views say it (fleet/directory.py state_text).
             state = "this lead" if v["state"] is None else f"{state} (this lead)"
@@ -844,6 +851,36 @@ def lead_remove(paths: LeadPaths, ref: str, confirm: str | None) -> dict:
     return dict(about, removed=True)
 
 
+def lead_standby(paths: LeadPaths, ref: str, confirm: str | None) -> dict:
+    """Make a retired lead a standby again (after a planned move, or after
+    it stepped down: docs/fleet.md, "When the lead is lost"). Without
+    ``confirm``: what would change. With it (the lead id), with this lead's
+    service stopped by the command: written to fleet.json; the lead
+    publishes the list with it at its next start, and the retired lead takes
+    the new roster at its next registry copy (within 10 minutes)."""
+    fleet, _ca, _registry = _loaded(paths)
+    entry = _roster_match(_serving_roster(fleet, need_roster=True), ref)
+    if entry["role"] != "retired":
+        raise Refusal(f"That lead is {entry['role']}: only a retired lead becomes a standby "
+                      "again.")
+    if not entry.get("intermediate_pem"):
+        raise Refusal("This lead does not hold that lead's signing certificate, so it could "
+                      "not check its copies. Let it step down first (start it: it asks this "
+                      "lead, and says so), or remove it and join it again: 'smoking-pi fleet "
+                      "lead remove', then 'smoking-pi fleet lead join' there.")
+    about = {"lead_id": entry["lead_id"], "name": entry.get("name"),
+             "urls": entry["urls"], "standby": False}
+    if confirm is None:
+        return about
+    if confirm != entry["lead_id"]:
+        raise Refusal("That is not the lead's id; nothing was changed.")
+    try:
+        roster.make_standby(paths, entry["lead_id"])
+    except roster.RosterError:
+        raise Refusal("The roster changed; nothing was changed. Run it again.") from None
+    return dict(about, standby=True)
+
+
 def lead_self(paths: LeadPaths) -> dict:
     """What lead state this host's volume holds, read from fleet.json alone
     (no registry, no CA, no running service), for the commands that delete
@@ -869,7 +906,11 @@ def lead_self(paths: LeadPaths) -> dict:
             "joined_as": read.get("joined_as"), "name": (me or {}).get("name"),
             "superseded": bool(read.get("superseded")),
             "urls": list((me or {}).get("urls") or []),
-            "retired_at": read.get("retired_at"), "promoted_at": read.get("promoted_at")}
+            "retired_at": read.get("retired_at"), "promoted_at": read.get("promoted_at"),
+            "unplanned": read.get("unplanned") if isinstance(read.get("unplanned"), dict)
+            else None,
+            "stepped_down": read.get("stepped_down")
+            if isinstance(read.get("stepped_down"), dict) else None}
 
 
 def lead_list(paths: LeadPaths) -> dict:
@@ -954,6 +995,9 @@ def _parser() -> argparse.ArgumentParser:
     lr = sub.add_parser("lead-remove")
     lr.add_argument("ref")
     lr.add_argument("--confirm")
+    ls = sub.add_parser("lead-standby")
+    ls.add_argument("ref")
+    ls.add_argument("--confirm")
     sub.add_parser("lead-list")
     sub.add_parser("lead-self")
     cu = sub.add_parser("catch-up")
@@ -1004,6 +1048,8 @@ def main(argv: list[str] | None = None) -> int:
                 offered = None
         elif args.command == "lead-remove":
             print(json.dumps(lead_remove(paths, args.ref, args.confirm)))
+        elif args.command == "lead-standby":
+            print(json.dumps(lead_standby(paths, args.ref, args.confirm)))
         elif args.command == "lead-self":
             print(json.dumps(lead_self(paths)))
         elif args.command == "lead-list":

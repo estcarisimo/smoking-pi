@@ -979,6 +979,13 @@ FLEET_REFUSAL_RECENT = 24 * 3600
 #: A standby's copy of the active lead's registry is taken every 10 minutes;
 #: older than this, the doctor warns (docs/fleet.md, "A second lead").
 FLEET_COPY_STALE = 3600
+#: The active lead looks gone to a standby when its copy is older than this
+#: AND this many copies in a row failed (one every 10 minutes): only then
+#: does the doctor name `fleet lead promote --old-lead-gone`. A restart, an
+#: upgrade or a short outage stays well under both (docs/fleet.md, "When the
+#: lead is lost").
+FLEET_LEAD_GONE_AFTER = 3600
+FLEET_LEAD_GONE_FAILURES = 6
 #: A lead's signing certificate (its intermediate, five years) warns this
 #: long before it expires: renewing it needs the root key.
 FLEET_INTERMEDIATE_WARN = 90 * 86400
@@ -1099,6 +1106,19 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
                 f"({copy.get('last_error')}): it was removed from the fleet's leads. "
                 "sudo smoking-pi fleet lead leave turns it off (docs/fleet.md, \"A second "
                 "lead\")")], "", status=Status.WARN)
+        gone = (copy.get("state") == "failing"
+                and (copy.get("failures") or 0) >= FLEET_LEAD_GONE_FAILURES
+                and taken is not None and now() - taken > FLEET_LEAD_GONE_AFTER)
+        if gone:
+            return result(name, [Finding(
+                f"the active lead has not answered this standby for over "
+                f"{FLEET_LEAD_GONE_AFTER // 60} minutes ({copy.get('failures')} copies in a "
+                f"row failed: {copy.get('last_error')}); its last copy was taken at "
+                f"{copy.get('taken_at')}. If the active lead is gone for good (not restarting, "
+                "not cut off for a while), this standby can take the role from that copy: "
+                "sudo smoking-pi fleet lead promote --old-lead-gone. It is refused while the "
+                "old lead answers (docs/fleet.md, \"When the lead is lost\")")], "",
+                status=Status.WARN)
         if taken is None or now() - taken > FLEET_COPY_STALE:
             age = "never taken" if taken is None else f"last taken at {copy.get('taken_at')}"
             return result(name, [Finding(
@@ -1108,6 +1128,28 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
                 "", status=Status.WARN)
         return result(name, [], f"standby lead, lead list epoch {epoch}, registry copied "
                                 f"{copy.get('taken_at')}")
+    stepped = lead.get("stepped_down")
+    if isinstance(stepped, dict):
+        return result(name, [Finding(
+            f"this lead stepped down at {stepped.get('at')}: lead {stepped.get('lead_id')} "
+            "took the role while it was away (fleet lead promote --old-lead-gone). It serves "
+            "no probe and keeps what it received meanwhile. On the active lead: sudo "
+            "smoking-pi fleet lead standby NAME makes it a standby again, or sudo smoking-pi "
+            "fleet lead remove NAME takes it out (docs/fleet.md, \"When the lead is lost\")")],
+            "", status=Status.WARN)
+    unplanned = lead.get("unplanned")
+    adopted = [a.get("node_name") or a.get("node_id")
+               for a in lead.get("adopted") or [] if isinstance(a, dict)]
+    if role == "active" and isinstance(unplanned, dict) and unplanned.get("unconfirmed"):
+        return result(name, [Finding(
+            f"this lead took the role without the old lead at {unplanned.get('at')} (from "
+            f"records as of {unplanned.get('as_of')}); lead(s) "
+            f"{', '.join(unplanned['unconfirmed'])} have not said they stepped down. Started "
+            "again, such a lead steps down by itself; one gone for good: sudo smoking-pi "
+            "fleet lead remove NAME"
+            + (f". Probes adopted (renewed by the old lead after the copy): "
+               f"{', '.join(adopted[:8])}" if adopted else "")
+            + " (docs/fleet.md, \"When the lead is lost\")")], "", status=Status.WARN)
     ahead = lead.get("nodes_ahead") or 0
     last = lead.get("catch_up_refused_last")
     at = _epoch(last.get("at")) if isinstance(last, dict) and last.get("at") else None
@@ -1140,7 +1182,9 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
             "nodes --json shows each probe's lead_epoch, and sudo smoking-pi fleet lead "
             "catch-up brings a restored lead above them (docs/fleet.md, \"The doctor's Fleet "
             "warnings\")")], "", status=Status.WARN)
-    return result(name, [], f"{role} lead, lead list epoch {epoch}")
+    return result(name, [], f"{role} lead, lead list epoch {epoch}"
+                  + (f"; probes adopted after the unplanned promotion: {', '.join(adopted[:8])}"
+                     if adopted else ""))
 
 
 PROC_ROUTE = pathlib.Path("/proc/net/route")
