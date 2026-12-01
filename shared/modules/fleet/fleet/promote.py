@@ -44,7 +44,8 @@ from . import store as store_mod
 from .layout import LeadPaths, lead_paths
 from .lead import open_state, read_fleet
 from .standby import SNAPSHOT_MAX_BYTES, StandbyFailed, _valid_snapshot
-from .transport import NO_ANSWER_KINDS, HttpsTransport, Tls, Transport, TransportError
+from .transport import (NO_ANSWER_KINDS, NOT_A_LEAD_KINDS, HttpsTransport, Tls, Transport,
+                        TransportError)
 
 
 def _answer(paths, fleet: dict, me: str, held: protocol.LeadEndpoints, transport: Transport,
@@ -179,17 +180,26 @@ def promote(cfg: settings.Settings, paths: LeadPaths, transport: Transport,
 GONE_TIMEOUT_SECONDS = 5
 
 
-#: Records older than this need a second acknowledgement (`--accept-old-records`;
-#: the doctor's own threshold for "the lead looks gone", FLEET_LEAD_GONE_AFTER).
+#: Records older than this are a risk to accept (`--accept-risk`; the
+#: doctor's own threshold for "the lead looks gone", FLEET_LEAD_GONE_AFTER).
 OLD_RECORDS_SECONDS = 3600
 
 
-def _answers(transport: Transport, paths, url: str) -> str | None:
-    """How something answered at this lead URL, or None when nothing did.
-    Nothing: refused, timed out, no route, no such name (NO_ANSWER_KINDS).
-    Anything else is an answer, whatever it says: an HTTP status, and also a
-    TLS handshake or certificate that failed (a live lead with a wrong clock
-    or certificate), or a connection reset after it was accepted."""
+def _answers(transport: Transport, paths, url: str) -> tuple[str, str] | None:
+    """What is at this lead URL: None when nothing answers (refused, timed
+    out, no route: transport.NO_ANSWER_KINDS); otherwise (category, how):
+    - ``lead``: a lead of this fleet answers. The check is TLS against the
+      fleet root only, so an HTTP status of any kind means the peer's
+      certificate chains to this fleet's root; so does a fleet certificate
+      for another host or intermediate, or one out of date (a live lead with
+      a wrong clock). Refused: the lead is alive.
+    - ``not_lead``: something answers that is provably not a lead of this
+      fleet: no TLS at all (plain HTTP, a captive portal), or a certificate
+      that does not lead to the fleet root (the address went to another
+      device). A risk to accept.
+    - ``unsure``: nothing can be told from here (the name does not resolve,
+      the connection was cut after it was accepted, another socket error).
+      A risk to accept."""
     try:
         status, _data = transport.request("GET", url.rstrip("/") + "/fleet/root", None,
                                           Tls(root=paths.root_cert))
@@ -200,8 +210,18 @@ def _answers(transport: Transport, paths, url: str) -> str | None:
             raise StandbyFailed("local_credentials", "This Pi's own lead certificates could "
                                 "not be read, so it cannot tell whether the active lead "
                                 "answers. Nothing changed.") from None
-        return f"something there spoke TLS but the check failed ({err.reason})"
-    return f"HTTP {status}"
+        if err.reason in NOT_A_LEAD_KINDS:
+            return ("not_lead", "no TLS at all" if err.reason == "tls" else
+                    "a certificate that does not lead to this fleet's root")
+        if err.reason in ("hostname", "certificate", "not_pinned"):
+            return ("lead", f"a certificate of this fleet that failed the check "
+                    f"({err.reason}: another host name, an unexpected intermediate, or out "
+                    "of date, as on a lead with a wrong clock)")
+        return ("unsure", {"dns": "its name does not resolve from this Pi (this Pi's own "
+                                  "resolver may be what is broken)",
+                           "reset": "the connection was cut after it was accepted"}.get(
+                                      err.reason, f"a network error ({err.reason})"))
+    return ("lead", f"HTTP {status} over TLS with this fleet's certificates")
 
 
 def _who_leads_per(transport: Transport, paths, me: str, leads: list[dict], url: str,
@@ -261,7 +281,7 @@ def _someone_leads(transport: Transport, paths, me: str, leads: list[dict], skip
 def promote_unplanned(cfg: settings.Settings, paths: LeadPaths, transport: Transport,
                       say: Callable[[str], None], confirm: str | None,
                       now: Callable[[], float] = time.time,
-                      accept_old: bool = False) -> dict:
+                      accept_risk: bool = False) -> dict:
     """Take the role without the active lead (docs/fleet.md, "When the lead
     is lost"). On a standby: from its last registry copy. On a retired lead
     whose successor is gone: from its own registry, as it was when it
@@ -330,9 +350,20 @@ def promote_unplanned(cfg: settings.Settings, paths: LeadPaths, transport: Trans
                             "Nothing changed.")
     ca, registry = pki_ok[0], pki_ok[1]
     pki.ensure_lead_client(paths, ca, me)
+    risks: list[str] = []
     for url in gone["urls"]:
-        how = _answers(transport, paths, url)
-        if how is None:
+        answer = _answers(transport, paths, url)
+        if answer is None:
+            continue
+        kind, how = answer
+        if kind == "not_lead":
+            risks.append(f"something answers at {url}, but it is not this fleet's lead "
+                         f"({how}): the address may have gone to another device, or a proxy "
+                         "answers for it. If the old lead is in fact behind it, this makes "
+                         "a second lead.")
+            continue
+        if kind == "unsure":
+            risks.append(f"this Pi cannot tell whether the lead at {url} is alive: {how}.")
             continue
         real = _who_leads_per(transport, paths, me, leads, url, held.epoch)
         if real is not None and entry["role"] == "retired":
@@ -363,9 +394,14 @@ def promote_unplanned(cfg: settings.Settings, paths: LeadPaths, transport: Trans
     else:
         nodes = len(registry.nodes())
     old = age is None or age > OLD_RECORDS_SECONDS
+    if old:
+        risks.append(f"the records this Pi would lead from are {_age_text(age)} (more than "
+                     f"{OLD_RECORDS_SECONDS // 60} minutes): enrollments, labels and "
+                     "revocations made on the old lead since then are not on this Pi.")
     about = {"fleet_name": str(fleet.get("name") or ""), "role": entry["role"],
              "as_of": as_of or None, "age_seconds": age, "age_text": _age_text(age),
-             "nodes": nodes, "known_epoch": held.epoch, "needs_old_ack": old,
+             "nodes": nodes, "known_epoch": held.epoch, "risks": risks,
+             "needs_ack": bool(risks),
              "copy": _copy_facts(paths) if entry["role"] == "standby" else None,
              "old_lead": {"lead_id": gone["lead_id"], "name": gone.get("name"),
                           "urls": list(gone["urls"])}}
@@ -374,12 +410,10 @@ def promote_unplanned(cfg: settings.Settings, paths: LeadPaths, transport: Trans
     if confirm != about["fleet_name"]:
         raise StandbyFailed("not_confirmed", "That is not this fleet's name: nothing "
                             "changed.")
-    if old and not accept_old:
+    if risks and not accept_risk:
         raise StandbyFailed(
-            "old_records", f"The records this Pi would lead from are {_age_text(age)} "
-            f"(more than {OLD_RECORDS_SECONDS // 60} minutes): enrollments, labels and "
-            "revocations made on the old lead since then are not on this Pi. Accept that "
-            "explicitly (--accept-old-records). Nothing changed.")
+            "risk_not_accepted", "Accept these explicitly (--accept-risk), or nothing "
+            "changes: " + " ".join(risks) + " Nothing changed.")
     new_roster = []
     for e in leads:
         if e["lead_id"] == gone["lead_id"]:
@@ -400,7 +434,7 @@ def promote_unplanned(cfg: settings.Settings, paths: LeadPaths, transport: Trans
                                  int(now()), skip=cfg.node_id or None)
     else:
         registry.unretire()
-    at = protocol.now_rfc3339()
+    at = roster._rfc(now())
     out = dict(fleet, leads=new_roster, lead_list=protocol.encode(new_list), promoted_at=at,
                handover_from=gone["lead_id"],
                unplanned={"at": at, "from_lead_id": gone["lead_id"], "as_of": as_of or None,
@@ -436,7 +470,7 @@ def main(argv: list[str] | None = None, *, stdout=None, stderr=None,
                 settings.load(), paths or lead_paths(),
                 transport or HttpsTransport(timeout=GONE_TIMEOUT_SECONDS,
                                             max_body=SNAPSHOT_MAX_BYTES), say, confirm,
-                accept_old="--accept-old-records" in argv)
+                accept_risk="--accept-risk" in argv)
             print(json.dumps(result), file=stdout)
             return 0
         result = promote(

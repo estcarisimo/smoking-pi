@@ -1441,12 +1441,21 @@ def test_a_removed_lead_says_so_and_names_leave():
     assert res.status == Status.WARN and "fleet lead leave" in res.findings[0].message
 
 
-def test_the_revocations_taken_from_a_returning_old_lead_are_listed():
-    res = live_checks.check_fleet_lead_role(_lead({
-        "role": "active", "epoch": 6, "superseded": None, "nodes_ahead": 0,
-        "unplanned": {"at": "t", "as_of": "u", "unconfirmed": [],
-                      "revocations_applied": [{"node_id": "n", "node_name": "Cabin"}]}}))
-    assert res.status == Status.OK and "Cabin" in res.summary
+def test_revocations_a_returning_old_lead_reports_warn_with_the_commands():
+    lead = {"role": "active", "epoch": 6, "superseded": None, "nodes_ahead": 0,
+            "unplanned": {"at": "t", "as_of": "u", "unconfirmed": []},
+            "revocations_pending": [{"node_id": "4d5e6f7a-8b9c-4d0e-9f1a-2b3c4d5e6f7a",
+                                     "node_name": "Cabin", "revoked_at": "v"}],
+            "adoption": {"state": "open", "until": "w", "why": "1 active probe(s) not yet "
+                         "renewed here"}}
+    res = live_checks.check_fleet_lead_role(_lead(lead))
+    msg = res.findings[0].message
+    assert res.status == Status.WARN and "not applied by themselves" in msg
+    assert "sudo smoking-pi fleet revoke 4d5e6f7a-8b9c-4d0e-9f1a-2b3c4d5e6f7a (Cabin" in msg
+    lead["revocations_pending"] = []  # applied (or no longer active)
+    res = live_checks.check_fleet_lead_role(_lead(lead))
+    assert res.status == Status.OK and "adoption of the old lead's certificates open" in \
+        res.summary
 
 
 def test_no_lead_a_lead_not_serving_or_an_older_lead_skips():

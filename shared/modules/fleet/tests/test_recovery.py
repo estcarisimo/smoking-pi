@@ -480,27 +480,46 @@ class FailingAt:
         return self.inner.request(method, url, body, tls)
 
 
-@pytest.mark.parametrize("kind,gone", [
-    ("refused", True), ("timeout", True), ("dns", True), ("network", True),
-    ("tls", False), ("certificate", False), ("hostname", False), ("not_pinned", False),
-    ("reset", False)])
-def test_only_no_listener_no_route_or_no_answer_counts_as_gone(world, kind, gone):
-    """S1: a live lead with a broken certificate, a wrong clock or a reset
-    still answers; only refused, timed out, no route or no name is gone."""
+@pytest.mark.parametrize("kind,outcome", [
+    # Nothing there: gone.
+    ("refused", "gone"), ("timeout", "gone"), ("no_route", "gone"),
+    # A lead of this fleet answers (a fleet certificate for another host or
+    # intermediate, or out of date: a live lead with a wrong clock): refused.
+    ("certificate", "lead"), ("hostname", "lead"), ("not_pinned", "lead"),
+    # Provably not this fleet's lead (no TLS; a certificate outside the
+    # fleet's root): allowed, with the risk accepted.
+    ("tls", "risk"), ("foreign", "risk"),
+    # Nothing can be told (the name does not resolve here; cut after it was
+    # accepted; another socket error): allowed, with the risk accepted.
+    ("dns", "risk"), ("reset", "risk"), ("network", "risk")])
+def test_what_answers_at_the_old_leads_address_decides(world, kind, outcome):
+    """S1, M3, M4: only a lead of this fleet answering refuses; something
+    else, or nothing to tell, is a risk the person accepts by name."""
     w = world
     _copy(w)
     _die(w, LEAD_URL)
     transport = FailingAt(Wsgi(), LEAD_URL, kind=kind)
-    attempt = (lambda: promote.promote_unplanned(
-        standby_cfg(), w["paths"][STANDBY_URL], transport, lambda s: None, None,
-        now=w["clock"]))
-    if gone:
-        assert attempt()["preview"]
-    else:
+
+    def attempt(confirm=None, accept=False):
+        return promote.promote_unplanned(
+            standby_cfg(), w["paths"][STANDBY_URL], transport, lambda s: None, confirm,
+            now=w["clock"], accept_risk=accept)
+    if outcome == "lead":
         with pytest.raises(StandbyFailed) as err:
             attempt()
         assert err.value.code == "old_lead_answers" and kind in err.value.message
         assert LEAD_URL in err.value.message
+        return
+    about = attempt()
+    assert about["needs_ack"] is (outcome == "risk")
+    if outcome == "risk":
+        assert LEAD_URL in about["risks"][0]
+        assert ("not this fleet's lead" in about["risks"][0]) is (kind in ("tls", "foreign"))
+        with pytest.raises(StandbyFailed) as err:
+            attempt(about["fleet_name"])
+        assert err.value.code == "risk_not_accepted"
+        assert "promoted_at" not in fleet_json(w["paths"][STANDBY_URL])
+    assert attempt(about["fleet_name"], accept=True)["promoted"]
 
 
 def test_any_http_status_is_an_answer(world):
@@ -511,24 +530,24 @@ def test_any_http_status_is_an_answer(world):
         promote.promote_unplanned(standby_cfg(), w["paths"][STANDBY_URL],
                                   FailingAt(Wsgi(), LEAD_URL, status=502), lambda s: None,
                                   None, now=w["clock"])
-    assert "HTTP 502" in err.value.message
+    assert "HTTP 502" in err.value.message and err.value.code == "old_lead_answers"
 
 
 def test_records_over_an_hour_old_need_a_second_acknowledgement(world):
-    """S1 (c): the copy's real age, and above an hour, --accept-old-records."""
+    """S1 (c): the copy's real age, and above an hour, --accept-risk."""
     w = world
     _copy(w)
     _die(w, LEAD_URL)
     w["clock"].advance(3 * 3600 + 12 * 60)
     about = _gone_promote(w, STANDBY_URL, None)
-    assert about["needs_old_ack"] and about["age_text"].startswith("3 h 1")
+    assert about["needs_ack"] and about["age_text"].startswith("3 h 1")
     with pytest.raises(StandbyFailed) as err:
         _gone_promote(w, STANDBY_URL, about["fleet_name"])
-    assert err.value.code == "old_records" and "revocations" in err.value.message
+    assert err.value.code == "risk_not_accepted" and "revocations" in err.value.message
     assert "promoted_at" not in fleet_json(w["paths"][STANDBY_URL])
     out = promote.promote_unplanned(standby_cfg(), w["paths"][STANDBY_URL], Wsgi(),
                                     lambda s: None, about["fleet_name"], now=w["clock"],
-                                    accept_old=True)
+                                    accept_risk=True)
     assert out["promoted"]
 
 
@@ -546,9 +565,11 @@ def test_the_preview_shows_the_copy_loop_as_the_standby_reported_it(world):
                              "failures": 4, "last_error": "https://lead.example:8443: timeout"}
 
 
-def test_revocations_made_on_the_old_lead_after_the_copy_come_over_when_it_steps_down(world):
-    """S2: revoked on L1 after L2's copy, active on L2 after the takeover; when
-    L1 returns and steps down, L2 applies that revocation, and says so."""
+def test_revocations_the_returning_old_lead_reports_wait_for_the_operator(world):
+    """S2, M2: revoked on L1 after L2's copy, active on L2 after the
+    takeover. When L1 returns and steps down, it reports that revocation;
+    L2 records it as pending and changes nothing until the operator runs
+    the `fleet revoke` line it lists."""
     w = world
     _copy(w)
     w["clock"].advance(60)
@@ -564,13 +585,104 @@ def test_revocations_made_on_the_old_lead_after_the_copy_come_over_when_it_steps
     l1 = _start(w, LEAD_URL)
     stepdown.check_once(w["paths"][LEAD_URL], l1.lead, l1.ca, l1.registry,
                         Wsgi(**{STANDBY_URL: l2}), (LEAD_URL,), l1.store)
-    assert l2.registry.node(N_REVOKED_AFTER)["state"] == "revoked"
-    # Revoked before the copy: already revoked here, nothing to apply.
-    applied = fleet_json(w["paths"][STANDBY_URL])["unplanned"]["revocations_applied"]
-    assert [a["node_id"] for a in applied] == [N_REVOKED_AFTER]
+    # Recorded, not applied: the probe is still served.
+    assert l2.registry.node(N_REVOKED_AFTER)["state"] == "active"
+    pending = fleet_json(w["paths"][STANDBY_URL])["unplanned"]["revocations_pending"]
+    assert [a["node_id"] for a in pending] == [N_REVOKED_AFTER]  # not the one before
     note = admin._unplanned_note(w["paths"][STANDBY_URL])
-    assert "Revoked here when the old lead stepped down" in note
+    assert f"smoking-pi fleet revoke {N_REVOKED_AFTER}" in note
+    facts = lead.lead_facts(w["paths"][STANDBY_URL], l2.ca, l2.registry, l2.store,
+                            _start(w, STANDBY_URL).lead)
+    assert [a["node_id"] for a in facts["revocations_pending"]] == [N_REVOKED_AFTER]
+    l2 = w["leads"][STANDBY_URL]
+    w["probes"][N_REVOKED_AFTER].settle(w["leads"], beats=1)
+    assert w["probes"][N_REVOKED_AFTER].served_by == STANDBY_URL
+    # The operator runs the line: applied, and no longer listed.
+    admin.revoke(w["paths"][STANDBY_URL], N_REVOKED_AFTER, cfg())
+    assert admin.pending_revocations(w["paths"][STANDBY_URL]) == []
     assert w["probes"][N_REVOKED_AFTER].beat(w["leads"]) == ["revoked"]
+
+
+def test_a_returning_lead_claiming_every_probe_revoked_changes_nothing(world, monkeypatch):
+    """M2: whoever holds the old lead's key could claim every probe revoked.
+    Nothing is revoked until the operator acts; the claims are listed."""
+    w = world
+    _copy(w)
+    _die(w, LEAD_URL)
+    name = _gone_promote(w, STANDBY_URL, None)["fleet_name"]
+    _gone_promote(w, STANDBY_URL, name)
+    l2 = _start(w, STANDBY_URL)
+    active = [n["node_id"] for n in l2.registry.nodes() if n["state"] == "active"]
+    w["clock"].advance(60)
+    from fleet import roster as roster_mod
+    claims = tuple(protocol.RevokedNode(node_id=n, revoked_at=roster_mod._rfc(w["clock"]()))
+                   for n in active)
+    monkeypatch.setattr(stepdown, "_revoked_here", lambda _r: claims)
+    l1 = _start(w, LEAD_URL)
+    stepdown.check_once(w["paths"][LEAD_URL], l1.lead, l1.ca, l1.registry,
+                        Wsgi(**{STANDBY_URL: l2}), (LEAD_URL,), l1.store)
+    assert [n["node_id"] for n in l2.registry.nodes() if n["state"] == "active"] == active
+    pending = admin.pending_revocations(w["paths"][STANDBY_URL])
+    assert sorted(a["node_id"] for a in pending) == sorted(active)
+    for p in (NODE, N_RENEWED):
+        w["probes"][p].settle(w["leads"], beats=1)
+        assert w["probes"][p].served_by == STANDBY_URL
+
+
+def test_adoption_is_bounded_in_time_and_once_per_node(world):
+    """M1: a certificate the old lead's key minted after the takeover is not
+    adopted; nor one after ADOPT_WINDOW; nor a second one for a node already
+    adopted, or renewed here. The window and its state are reported."""
+    from fleet import service as service_mod
+    w = world
+    _copy(w)
+    w["clock"].advance(60)
+    p = w["probes"][N_RENEWED]
+    _renew_on(w, LEAD_URL, N_RENEWED)
+    first = p.cert
+    _renew_on(w, LEAD_URL, N_RENEWED)  # a second, also before the takeover
+    second = p.cert
+    l1_dead = _die(w, LEAD_URL)
+    name = _gone_promote(w, STANDBY_URL, None)["fleet_name"]
+    _gone_promote(w, STANDBY_URL, name)
+    l2 = _start(w, STANDBY_URL)
+    facts = service_mod.adoption_facts(l2.lead, l2.registry, l2.intermediate_sha256,
+                                       l2.clock())
+    assert facts["state"] == "open" and facts["until"]
+
+    def beat(cert, node=N_RENEWED):
+        body = heartbeat_body(node, _instance(node), epoch=p.epoch)
+        return call(l2, "POST", "/fleet/heartbeat", body, cert_pem=cert)[0]
+    # Minted by the old lead's key after the takeover: not adopted.
+    l1_dead.clock = lambda: l2.lead.promoted_at + 3600
+    import datetime as _dt
+
+    from fleet import pki
+    real_now = pki._now
+    pki._now = lambda: _dt.datetime.fromtimestamp(int(l2.lead.promoted_at + 3600),
+                                                  _dt.timezone.utc)
+    try:
+        p.cert = first
+        p.renew(l1_dead)
+        late = p.cert
+    finally:
+        pki._now = real_now
+    assert beat(late) == 401 and l2.registry.adopted() == {}
+    # After the window: not adopted (the window is the takeover + 90 days).
+    saved = l2.lead.promoted_at
+    l2.lead.promoted_at = saved - service_mod.ADOPT_WINDOW - 1
+    assert beat(first) == 401 and l2.registry.adopted() == {}
+    l2.lead.promoted_at = saved
+    # Within it: the first is adopted; the second, for the same node, is not.
+    assert beat(first) == 200 and N_RENEWED in l2.registry.adopted()
+    assert beat(second) == 401
+    # Once every active probe renewed here, adoption closes and says why.
+    for node in (NODE, N_RENEWED, N_REVOKED_AFTER, N_LATE):
+        w["probes"][node].cert = first if node == N_RENEWED else w["probes"][node].cert
+        w["probes"][node].settle(w["leads"])
+    facts = service_mod.adoption_facts(l2.lead, l2.registry, l2.intermediate_sha256,
+                                       l2.clock())
+    assert facts["state"] == "closed" and "renewed here" in facts["why"]
 
 
 def test_a_retired_lead_asks_the_lead_it_handed_over_to_and_names_the_real_one(world, tmp_path):
@@ -613,7 +725,7 @@ def test_a_retired_lead_asks_the_lead_it_handed_over_to_and_names_the_real_one(w
     w["clock"].advance(2 * 3600)
     about = promote.promote_unplanned(standby_cfg(), w["paths"][LEAD_URL], Wsgi(),
                                       lambda s: None, None, now=w["clock"])
-    assert about["role"] == "retired" and about["needs_old_ack"]
+    assert about["role"] == "retired" and about["needs_ack"]
     assert about["known_epoch"] == fleet_json(w["paths"][LEAD_URL])["lead_list"]["epoch"]
 
 

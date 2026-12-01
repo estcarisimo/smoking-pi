@@ -354,6 +354,20 @@ def _unplanned_note(paths: LeadPaths) -> str | None:
     if me.get("role") != "active" or not isinstance(rec, dict):
         return None
     lines = []
+    try:
+        from types import SimpleNamespace
+
+        from .service import adoption_facts
+        _fleet, ca, registry = _loaded(paths)
+        promoted = (protocol.parse_time(me["promoted_at"]).timestamp()
+                    if me.get("promoted_at") else None)
+        adoption = adoption_facts(SimpleNamespace(promoted_at=promoted, role="active"),
+                                  registry, pki.fingerprint(ca.intermediate), time.time())
+    except (Refusal, ValueError):
+        adoption = None
+    if adoption is not None:
+        lines.append(f"Adoption of certificates the old lead issued: {adoption['state']} "
+                     f"({adoption['why']}; it ends at {adoption['until']} at the latest).")
     if rec.get("unconfirmed"):
         lines.append(
             f"This lead took the role without the old lead at {rec.get('at')}, from records "
@@ -361,13 +375,31 @@ def _unplanned_note(paths: LeadPaths) -> str | None:
             "here: revoke it again. 'adopted' marks probes the old lead renewed after it. "
             "(Until the old lead says it stepped down, or 'smoking-pi fleet lead remove' "
             "takes it out.)")
-    applied = rec.get("revocations_applied") or []
-    if applied:
-        names = ", ".join(f"{a.get('node_name') or a.get('node_id')} (revoked there at "
-                          f"{a.get('revoked_at')})" for a in applied[:8])
-        lines.append(f"Revoked here when the old lead stepped down (revoked on it after the "
-                     f"records this lead took the role from): {names}.")
+    pending = pending_revocations(paths, rec)
+    if pending:
+        lines.append(f"The old lead reports {len(pending)} probe(s) revoked on it after the "
+                     "records this lead took the role from, still active here. Not applied "
+                     "by themselves (only you can tell whether the old lead's word is good); "
+                     "to apply them:")
+        lines += [f"  smoking-pi fleet revoke {a['node_id']}    # {a.get('node_name')}, "
+                  f"revoked there at {a.get('revoked_at')}" for a in pending]
     return "\n".join(lines) or None
+
+
+def pending_revocations(paths: LeadPaths, rec: dict | None = None) -> list[dict]:
+    """The revocations a returning old lead reported (unplanned
+    ``revocations_pending``) whose node is still active here."""
+    if rec is None:
+        rec = lead_self(paths).get("unplanned")
+    listed = (rec or {}).get("revocations_pending") or []
+    if not listed:
+        return []
+    try:
+        _fleet, _ca, registry = _loaded(paths)
+    except Refusal:
+        return []
+    return [a for a in listed if isinstance(a, dict)
+            and (registry.node(str(a.get("node_id"))) or {}).get("state") == "active"]
 
 
 def _retired_note(paths: LeadPaths) -> str | None:

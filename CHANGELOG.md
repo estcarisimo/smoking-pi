@@ -27,14 +27,19 @@ version gets a matching GitHub release and git tag.
     after it must be made again.
   - If the old lead is ever started again, it steps down by itself (also when
     restored from an older backup), keeps what it received meanwhile (the new
-    lead copies that from the probes), and hands over the revocations made
-    on it after the copy, which the new lead applies and lists. `fleet lead
-    standby NAME` then makes it a standby again.
-  - "Gone" means nothing answers at any of the old lead's addresses: a TLS or
-    certificate failure is an answer. The prompt shows the copy's real age
-    and how the copies were going, warns that "no answer from here" can be a
-    broken path, and records over an hour old need a second
-    acknowledgement.
+    lead copies that from the probes), and reports the revocations made on it
+    after the copy. The new lead lists them, with the `fleet revoke` lines to
+    run, and never applies them by itself. `fleet lead standby NAME` then
+    makes it a standby again.
+  - Adoption is bounded: only certificates issued before the takeover, of an
+    ordinary lifetime, once per probe, within 90 days. `fleet lead remove`
+    the old lead if it is not coming back.
+  - "Gone" means nothing answers at any of the old lead's addresses, and a
+    lead of this fleet answering refuses. Something that is not this fleet's
+    lead at the address, an unresolvable name, or records over an hour old
+    are risks the person accepts by typing it. The prompt shows the copy's
+    real age and how the copies were going, and warns that "no answer from
+    here" can be a broken path.
   - A standby removed from the roster is told so when it next reaches the
     active lead, and refuses every promotion from then on.
   - The same command on a retired lead takes the role back when the lead it

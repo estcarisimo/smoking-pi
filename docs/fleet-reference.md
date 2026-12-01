@@ -629,12 +629,21 @@ this lead's service stopped. In order, each refusal changing nothing:
    own registry, frozen when it handed over (`retired_at`).
 3. **The old lead is gone:** `GET /fleet/root` at every URL of the
    roster's active lead, 5 s each.
-   - Gone only when every URL fails with a kind of `NO_ANSWER_KINDS`
-     (`refused`, `timeout`, `dns`, `network`, i.e. no route).
-   - Any HTTP status, and any other failure kind (`tls`, `certificate`,
-     `hostname`, `not_pinned`, `reset`, which is a connection reset or
-     abort after it was accepted), is an answer and refuses ("use the
-     planned move"), naming the URL and how it answered.
+   - **The lead answers** (refused, "use the planned move", naming the URL
+     and how): any HTTP status (the check is TLS against the fleet root
+     only, so the peer's chain reached it), or `certificate` (a fleet
+     certificate out of date: verify codes other than the ones below),
+     `hostname`, `not_pinned`.
+   - **Gone:** every other URL fails with a kind of `NO_ANSWER_KINDS`:
+     `refused`, `timeout`, `no_route` (`EHOSTUNREACH`, `ENETUNREACH`,
+     `EHOSTDOWN`, `ENETDOWN`).
+   - **Not this fleet's lead** (`NOT_A_LEAD_KINDS`, a risk): `tls` (no TLS
+     at all: plain HTTP, a captive portal) and `foreign` (verify codes 2,
+     18, 19, 20, 21: the chain does not reach the fleet root).
+   - **Cannot tell** (`UNSURE_KINDS`, a risk): `dns` (the name does not
+     resolve from this Pi, whose own resolver may be what is broken),
+     `reset` (a connection reset or abort after it was accepted), `network`
+     (any other socket error).
    - The lead that answered is then asked `POST /fleet/lead/state`, and the
      refusal names the lead list's current lead as it says. A retired lead
      whose successor handed over again is told the real lead this way. There is no flag for a lead that
@@ -650,12 +659,14 @@ this lead's service stopped. In order, each refusal changing nothing:
    - `known_epoch`, the number of probes and the old lead;
    - on a standby, `copy`: the copy loop's state, last success, failures in
      a row and last error, from the running service's status file;
-   - `needs_old_ack`: the records are more than `OLD_RECORDS_SECONDS`
-     (3600) old, or of unknown age.
+   - `risks`: one sentence each, for records more than
+     `OLD_RECORDS_SECONDS` (3600) old or of unknown age, and for each URL
+     where something not this fleet's lead answers or nothing can be told;
+     `needs_ack` when there is any.
 
-   With `--confirm`, the name must be the fleet's, and with
-   `needs_old_ack`, `--accept-old-records` must be given too (code
-   `old_records` otherwise).
+   With `--confirm`, the name must be the fleet's, and with `needs_ack`,
+   `--accept-risk` must be given too (code `risk_not_accepted` otherwise;
+   the CLI asks to type `accept the risk`).
 6. **The change:**
    - The registry: the copy imported (`Registry.import_snapshot`, as
      after a planned move: a new store id, seed hints), or on a retired
@@ -692,7 +703,22 @@ with no registry record is taken in only when all of these hold:
 - the node is in the registry and `active` (as of the copy: a revocation
   made after it is lost);
 - it was issued by the `intermediate_pem` of a `retired` roster lead, itself
-  issued by the fleet's root.
+  issued by the fleet's root;
+- **bounded, since whoever holds that key chooses a certificate's dates:**
+  - its issuing time (`not_before` + `pki.BACKDATE`) is not after this
+    lead took the role (`promoted_at`);
+  - its span is at most `CERT_SPAN_MAX` (the 90-day lifetime and a day);
+  - it is within `ADOPT_WINDOW` (90 days, a certificate's whole life) of
+    `promoted_at`. By then every certificate the old lead issued before
+    the takeover has expired, and every probe that reported renewed here;
+  - the node was not adopted already, and holds no certificate this lead
+    issued since `promoted_at`.
+
+`service.adoption_facts` gives `adoption: {state, until, why}` in `fleet
+status` and the `fleet nodes` header. It is `closed` when the window ended
+or every active probe renewed here, and `open` otherwise. `fleet lead
+remove` of the old lead ends adoption at once (its entry and intermediate
+go).
 
 It is then recorded (`Registry.adopt_cert`), the node is listed in the
 `adopted` table (added like `seed_hints`), and the heartbeat asks it to
@@ -717,13 +743,15 @@ lead after the copy) makes this lead publish its own list above it
   - It marks its registry retired and closes its stores (as a handover
     does).
   - It asks once more with `stepped_down: true` and `revoked` (`RevokedNode`:
-    every node an operator revoked on it, newest 4096). The new lead revokes
-    those revoked after its records' `as_of` that are still active there (a
-    revocation only adds a restriction; the caller proved it is that old
-    lead with its lead certificate), records them in
-    `unplanned.revocations_applied`, and drops it from
-    `unplanned.unconfirmed` (`roster.confirm_stepped_down`). `fleet nodes`
-    and the doctor list what was applied.
+    every node an operator revoked on it, newest 4096). The new lead keeps
+    those revoked after its records' `as_of` that are still active there in
+    `unplanned.revocations_pending`, **without applying them**: whoever holds
+    the old lead's key could claim every probe revoked, and a revocation is
+    undone only by a new join. It drops the old lead from
+    `unplanned.unconfirmed` (`roster.confirm_stepped_down`). The `fleet
+    nodes` header, `fleet status` (`revocations_pending`, those still active)
+    and the doctor (a warning) list the exact `smoking-pi fleet revoke NODE`
+    lines; the operator runs them.
   - It steps down when the answer's list is newer, or when the answer's
     roster names it `retired`, whatever the epochs (it was restored from an
     older backup, or a probe made it catch up above the new lead). A lead

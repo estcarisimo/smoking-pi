@@ -260,6 +260,7 @@ def test_an_unexpected_error_keeps_nothing_and_prints_no_traceback(paths, monkey
 @pytest.mark.parametrize("kind,words", [
     ("hostname", "does not name that host"),
     ("certificate", "does not lead to that root"),
+    ("foreign", "does not lead to that root"),
 ])
 def test_enrollment_tls_failures_say_which(paths, kind, words):
     """The root fetch worked; the verified enrollment's handshake did not."""

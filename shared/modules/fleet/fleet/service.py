@@ -140,6 +140,35 @@ class _Inflation:
             self.valid = False
 
 
+#: How long after a takeover a certificate the old lead issued may be adopted:
+#: the longest life of a node certificate (CERT_LIFETIME_DAYS). One issued
+#: before the takeover has expired by then, and every probe that reported
+#: meanwhile renewed here; a certificate offered later can only be new.
+ADOPT_WINDOW = protocol.CERT_LIFETIME_DAYS * 86400
+#: The longest span (not_before to not_after) of a certificate adopted: the
+#: node lifetime, and a day for clocks.
+CERT_SPAN_MAX = (protocol.CERT_LIFETIME_DAYS + 1) * 86400
+
+
+def adoption_facts(lead_state, registry, intermediate_sha256: str, now: float) -> dict | None:
+    """Whether adoption is still open on this lead, until when, and why it
+    closed (`fleet status`, `fleet nodes`, the doctor). None when this lead
+    never took the role over."""
+    taken = lead_state.promoted_at
+    if taken is None or lead_state.role != "active":
+        return None
+    until = taken + ADOPT_WINDOW
+    waiting = registry.active_without_cert_from(intermediate_sha256, taken)
+    if now >= until:
+        state, why = "closed", "its window ended"
+    elif not waiting:
+        state, why = "closed", "every active probe renewed here"
+    else:
+        state, why = "open", f"{len(waiting)} active probe(s) not yet renewed here"
+    return {"state": state, "until": pki.rfc3339(dt.datetime.fromtimestamp(
+        int(until), dt.timezone.utc)), "why": why}
+
+
 def directive_id() -> str:
     return "d-" + secrets.token_hex(6)
 
@@ -348,7 +377,25 @@ class LeadService:
         else: None (refused; an unknown probe joins again)."""
         if self.lead.role != "active" or pki.node_id_of(cert) != node_id:
             return None
-        if pki.not_after(cert).timestamp() <= self.clock():
+        now = self.clock()
+        if pki.not_after(cert).timestamp() <= now:
+            return None
+        # Bounded (whoever holds a retired lead's key chooses a certificate's
+        # dates): only a renewal the old lead could have made before this
+        # lead took the role, of an ordinary lifetime, while such a
+        # certificate can still be in use (ADOPT_WINDOW after the takeover),
+        # and once per node: never once it renewed here or was adopted.
+        taken = self.lead.promoted_at
+        if taken is None or now >= taken + ADOPT_WINDOW:
+            return None
+        # Its issuing time: not_before, plus the backdate pki gives every
+        # certificate for clocks.
+        if (cert.not_valid_before_utc + pki.BACKDATE).timestamp() > taken:
+            return None
+        if (pki.not_after(cert) - cert.not_valid_before_utc).total_seconds() > CERT_SPAN_MAX:
+            return None
+        if (node_id in self.registry.adopted()
+                or self.registry.has_cert_from(node_id, self.intermediate_sha256, taken)):
             return None
         node = self.registry.node(node_id)
         if node is None or node["state"] != "active":
@@ -690,19 +737,22 @@ class LeadService:
             raise Refused("unauthenticated", "state: the certificate names another lead",
                           _version=version)
         if req.stepped_down and self.paths is not None and roster.awaits(self.lead, lead_id):
-            applied = self._apply_old_revocations(lead_id, req.revoked or ())
-            roster.confirm_stepped_down(self.paths, self.lead, lead_id, applied)
+            pending = self._old_revocations(lead_id, req.revoked or ())
+            roster.confirm_stepped_down(self.paths, self.lead, lead_id, pending)
         return 200, protocol.LeadStateResponse(
             protocol=version, lead_id=self.lead.lead_id, role=self.lead.role,
             serving=self.lead.serving, lead_endpoints=self.endpoints,
             leads=tuple(roster_entry(e) for e in self._roster_out()))
 
-    def _apply_old_revocations(self, lead_id: str, revoked) -> list[dict]:
+    def _old_revocations(self, lead_id: str, revoked) -> list[dict]:
         """The old lead (replaced without it, now stepped down) sends the
         nodes an operator revoked on it. Those revoked after the records this
-        lead took the role from, and still active here, are revoked here
-        too: a revocation only ever adds a restriction. Returns what was
-        applied (node id, name, when it was revoked there)."""
+        lead took the role from, and still active here, are recorded as
+        PENDING: never applied by themselves (whoever holds the old lead's
+        key could claim every probe revoked, and a revocation cannot be
+        undone but by a new join). The operator applies them with `fleet
+        revoke`; `fleet nodes`, `fleet status` and the doctor list the exact
+        lines. Returns them (node id, name, when it was revoked there)."""
         as_of = (self.lead.unplanned or {}).get("as_of")
         try:
             since = protocol.parse_time(as_of).timestamp() if as_of else None
@@ -719,15 +769,13 @@ class LeadService:
             node = self.registry.node(r.node_id)
             if node is None or node["state"] != "active":
                 continue
-            if self.registry.set_state(r.node_id, "revoked", "operator"):
-                if self.store is not None:
-                    self.store.close(r.node_id)
-                applied.append({"node_id": r.node_id, "node_name": node["node_name"],
-                                "revoked_at": r.revoked_at})
-                log.warning("revoked node %s (%s) here: it was revoked on lead %s at %s, "
-                            "after the records this lead took the role from", r.node_id,
-                            node["node_name"], lead_id, r.revoked_at)
-        return applied
+            applied.append({"node_id": r.node_id, "node_name": node["node_name"],
+                            "revoked_at": r.revoked_at})
+            log.warning("lead %s reports node %s (%s) revoked there at %s, after the records "
+                        "this lead took the role from; it is still active here: smoking-pi "
+                        "fleet revoke %s applies it", lead_id, r.node_id, node["node_name"],
+                        r.revoked_at, r.node_id)
+        return applied[:256]
 
     def _invalid_token(self, source: str, version: int, detail: str):
         """Refuse an invalid token: token_invalid, or rate_limited once this

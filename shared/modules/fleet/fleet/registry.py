@@ -528,6 +528,23 @@ class Registry:
                          (node_id, fp, self.now()))
         return True
 
+    def has_cert_from(self, node_id: str, issuer: str, since: float) -> bool:
+        """Whether this node got a certificate from ``issuer`` (an
+        intermediate's SHA-256) at or after ``since``: renewed by that lead
+        since it took the role."""
+        with self._db() as conn:
+            return conn.execute("SELECT 1 FROM certs WHERE node_id = ? AND issuer = ?"
+                                " AND issued_at >= ?", (node_id, issuer, int(since))
+                                ).fetchone() is not None
+
+    def active_without_cert_from(self, issuer: str, since: float) -> list[str]:
+        """The active nodes that got no certificate from ``issuer`` since."""
+        with self._db() as conn:
+            return [r["node_id"] for r in conn.execute(
+                "SELECT node_id FROM nodes WHERE state = 'active' AND node_id NOT IN"
+                " (SELECT node_id FROM certs WHERE issuer = ? AND issued_at >= ?)",
+                (issuer, int(since)))]
+
     def adopted(self) -> dict[str, int]:
         """node id -> when it was adopted (adopt_cert)."""
         with self._db() as conn:

@@ -4,6 +4,7 @@ checked, and the one unverified context is the join's root fetch.
 The handshakes run between two SSLObjects over in-memory BIOs: no socket."""
 
 import ast
+import errno
 import ssl
 from pathlib import Path
 
@@ -125,11 +126,14 @@ def test_a_certificate_for_another_name_is_refused_as_hostname(tmp_path, ca, roo
     assert transport.failure_kind(err.value) == "hostname"
 
 
-def test_a_certificate_from_another_ca_is_refused_as_certificate(tmp_path, root_file):
+def test_a_certificate_from_another_ca_is_refused_as_foreign(tmp_path, root_file):
+    """A real handshake: a chain that does not reach the fleet root is
+    ``foreign`` (not this fleet's lead: fleet lead promote --old-lead-gone
+    tells it from a lead with a bad clock, which is ``certificate``)."""
     server = server_context(tmp_path, CA("impostor"), dns=("lead.example",))
     with pytest.raises(ssl.SSLCertVerificationError) as err:
         handshake(transport.context(Tls(root=root_file)), server, "lead.example")
-    assert transport.failure_kind(err.value) == "certificate"
+    assert transport.failure_kind(err.value) == "foreign"
 
 
 def test_the_system_store_is_not_consulted(tmp_path, root_file, monkeypatch):
@@ -142,12 +146,22 @@ def test_the_system_store_is_not_consulted(tmp_path, root_file, monkeypatch):
         handshake(transport.context(Tls(root=root_file)), server, "lead.example")
 
 
+def _verify_error(code):
+    err = ssl.SSLCertVerificationError()
+    err.verify_code = code
+    return err
+
+
 @pytest.mark.parametrize("err,kind", [
     (ConnectionRefusedError(), "refused"), (TimeoutError(), "timeout"),
     (ssl.SSLError(), "tls"), (OSError(), "network"),
     # Accepted, then cut: something is there (fleet lead promote --old-lead-gone
     # counts it as an answer, transport.NO_ANSWER_KINDS).
     (ConnectionResetError(), "reset"), (BrokenPipeError(), "reset"),
+    (OSError(errno.EHOSTUNREACH, "x"), "no_route"), (OSError(errno.ENETUNREACH, "x"),
+                                                      "no_route"),
+    (_verify_error(18), "foreign"), (_verify_error(20), "foreign"),
+    (_verify_error(10), "certificate"), (_verify_error(62), "hostname"),
 ])
 def test_failure_kinds_are_literal(err, kind):
     assert transport.failure_kind(err) == kind

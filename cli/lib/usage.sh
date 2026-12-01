@@ -114,13 +114,15 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      On a standby (or a retired lead moving back): take the
                      fleet's lead role; the active lead retires, keeping its
                      data and keys. Safe to run again if it stops half-way.
-  fleet lead promote --old-lead-gone [--fleet-name NAME] [--accept-old-records]
+  fleet lead promote --old-lead-gone [--fleet-name NAME] [--accept-risk]
                      The active lead is gone for good: take the role from this
                      standby's last copy (or a retired lead's own records).
                      Refused while the old lead answers; says what is lost;
                      deletes nothing. --yes does not apply: type the fleet's
                      name (--fleet-name NAME in scripts); records over an hour
-                     old also need --accept-old-records (or typing it).
+                     old, or an address where something other than the lead
+                     answers or nothing can be told, also need --accept-risk
+                     (or typing it).
   fleet lead catch-up [--yes]
                      On a lead restored from an older backup whose probes hold a
                      newer lead list: publish one above it (asks first; the

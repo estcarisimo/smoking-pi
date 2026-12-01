@@ -14,6 +14,7 @@ can make a join fail, never succeed.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.client
 import socket
@@ -41,12 +42,32 @@ class Tls:
 #: Why no HTTP answer came, as a literal kind (:func:`failure_kind`).
 #: ``not_pinned``: the lead's chain reaches the fleet root, through an
 #: intermediate the lead list does not pin (a retired or unknown lead).
-FAILURE_KINDS = ("hostname", "certificate", "tls", "timeout", "refused", "dns",
-                 "local_credentials", "network", "not_pinned", "reset")
-#: The kinds where nothing answered at the address (no listener, no route, no
-#: name, no answer in time). Every other kind means something is there and
-#: spoke: a TLS handshake, a certificate, a connection reset after accepting.
-NO_ANSWER_KINDS = ("timeout", "refused", "dns", "network")
+#: ``foreign``: the peer's certificate does not lead to the fleet root at all
+#: (self-signed, or another CA): not a lead of this fleet. ``certificate``:
+#: any other failed check (expired, not yet valid: a lead with a wrong
+#: clock looks like this). ``no_route``: no route to the host or network.
+#: ``network``: any other socket error.
+FAILURE_KINDS = ("hostname", "certificate", "foreign", "tls", "timeout", "refused", "dns",
+                 "local_credentials", "network", "no_route", "not_pinned", "reset")
+#: Nothing answered at the address: no listener, no route, no answer in
+#: time (`fleet lead promote --old-lead-gone`: gone).
+NO_ANSWER_KINDS = ("timeout", "refused", "no_route")
+#: Something answered that is provably not a lead of this fleet: no TLS at
+#: all (plain HTTP, a captive portal), or a certificate outside its root.
+NOT_A_LEAD_KINDS = ("tls", "foreign")
+#: Nothing can be told from here: the name does not resolve (this Pi's
+#: resolver may be the one broken), the connection was cut after it was
+#: accepted, any other socket error. Every other kind is a lead of this
+#: fleet answering (an HTTP status; a fleet certificate for another host,
+#: another intermediate, or out of date).
+UNSURE_KINDS = ("dns", "reset", "network")
+
+#: OpenSSL's X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT, SELF_SIGNED_CERT_IN_CHAIN,
+#: UNABLE_TO_GET_ISSUER_CERT_LOCALLY, UNABLE_TO_VERIFY_LEAF_SIGNATURE and
+#: UNABLE_TO_GET_ISSUER_CERT: the chain does not reach the trusted root.
+_FOREIGN = (18, 19, 20, 21, 2)
+#: errno values that mean no route to the address.
+_NO_ROUTE = (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EHOSTDOWN, errno.ENETDOWN)
 
 #: OpenSSL's X509_V_ERR_HOSTNAME_MISMATCH and X509_V_ERR_IP_ADDRESS_MISMATCH.
 _NAME_MISMATCH = (62, 64)
@@ -65,7 +86,10 @@ class TransportError(Exception):
 def failure_kind(err: BaseException) -> str:
     """A literal from FAILURE_KINDS for a connection failure."""
     if isinstance(err, ssl.SSLCertVerificationError):
-        return "hostname" if getattr(err, "verify_code", None) in _NAME_MISMATCH else "certificate"
+        code = getattr(err, "verify_code", None)
+        if code in _NAME_MISMATCH:
+            return "hostname"
+        return "foreign" if code in _FOREIGN else "certificate"
     if isinstance(err, ssl.SSLError):
         return "tls"
     if isinstance(err, (TimeoutError, socket.timeout)):
@@ -77,6 +101,8 @@ def failure_kind(err: BaseException) -> str:
         return "reset"
     if isinstance(err, socket.gaierror):
         return "dns"
+    if isinstance(err, OSError) and err.errno in _NO_ROUTE:
+        return "no_route"
     return "network"
 
 

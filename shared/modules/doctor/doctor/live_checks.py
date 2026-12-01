@@ -1158,6 +1158,17 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
             + (f". Probes adopted (renewed by the old lead after the copy): "
                f"{', '.join(adopted[:8])}" if adopted else "")
             + " (docs/fleet.md, \"When the lead is lost\")")], "", status=Status.WARN)
+    pending = [a for a in lead.get("revocations_pending") or [] if isinstance(a, dict)]
+    if role == "active" and pending:
+        lines = "; ".join(f"sudo smoking-pi fleet revoke {a.get('node_id')} "
+                          f"({a.get('node_name')}, revoked there at {a.get('revoked_at')})"
+                          for a in pending[:8])
+        return result(name, [Finding(
+            f"the old lead reports {len(pending)} probe(s) revoked on it after the records "
+            "this lead took the role from, still active here. They are not applied by "
+            "themselves (only you can tell whether the old lead's word is good). To apply "
+            f"them: {lines} (docs/fleet.md, \"When the lead is lost\")")], "",
+            status=Status.WARN)
     ahead = lead.get("nodes_ahead") or 0
     last = lead.get("catch_up_refused_last")
     at = _epoch(last.get("at")) if isinstance(last, dict) and last.get("at") else None
@@ -1190,14 +1201,13 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
             "nodes --json shows each probe's lead_epoch, and sudo smoking-pi fleet lead "
             "catch-up brings a restored lead above them (docs/fleet.md, \"The doctor's Fleet "
             "warnings\")")], "", status=Status.WARN)
-    applied = [a.get("node_name") or a.get("node_id")
-               for a in (unplanned or {}).get("revocations_applied") or []
-               if isinstance(a, dict)] if isinstance(unplanned, dict) else []
+    adoption = lead.get("adoption")
     return result(name, [], f"{role} lead, lead list epoch {epoch}"
                   + (f"; probes adopted after the unplanned promotion: {', '.join(adopted[:8])}"
                      if adopted else "")
-                  + (f"; revoked here from the old lead when it stepped down: "
-                     f"{', '.join(applied[:8])}" if applied else ""))
+                  + (f"; adoption of the old lead's certificates {adoption.get('state')} "
+                     f"({adoption.get('why')}; until {adoption.get('until')} at the latest)"
+                     if isinstance(adoption, dict) and lead.get("unplanned") else ""))
 
 
 PROC_ROUTE = pathlib.Path("/proc/net/route")

@@ -5855,18 +5855,18 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.20:8443\n' > "$SMOKING_PI_ENV_FILE"
     export STUB_FLEET_LEAD_ID=abc123
     export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "name": "Staging", "urls": ["https://192.0.2.20:8443"]}\n'
-    export STUB_PROMOTE='{"preview": true, "fleet_name": "Home fleet", "role": "standby", "as_of": "2027-01-15T08:00:00Z", "age_seconds": 2400, "age_text": "40 min old", "needs_old_ack": false, "known_epoch": 8, "copy": {"state": "failing", "taken_at": "2027-01-15T08:00:00Z", "failures": 4, "last_error": "https://192.0.2.10:8443: timeout"}, "nodes": 3, "old_lead": {"lead_id": "x", "name": "Home", "urls": ["https://192.0.2.10:8443"]}, "promoted": true, "unplanned": true, "epoch": 9, "urls": ["https://192.0.2.20:8443"]}'
+    export STUB_PROMOTE='{"preview": true, "fleet_name": "Home fleet", "role": "standby", "as_of": "2027-01-15T08:00:00Z", "age_seconds": 2400, "age_text": "40 min old", "needs_ack": false, "risks": [], "known_epoch": 8, "copy": {"state": "failing", "taken_at": "2027-01-15T08:00:00Z", "failures": 4, "last_error": "https://192.0.2.10:8443: timeout"}, "nodes": 3, "old_lead": {"lead_id": "x", "name": "Home", "urls": ["https://192.0.2.10:8443"]}, "promoted": true, "unplanned": true, "epoch": 9, "urls": ["https://192.0.2.20:8443"]}'
     # Not on a terminal, no name: what it would do, nothing changed.
     run bash -c "'$CLI' fleet lead promote --old-lead-gone < /dev/null"
     [ "$status" -eq 1 ]
-    [[ "$output" == *"Nothing answers at the active lead's address(es) (Home), from this Pi: https://192.0.2.10:8443"* ]]
+    [[ "$output" == *"No lead of this fleet answers, from this Pi, at the active lead's address(es) (Home): https://192.0.2.10:8443"* ]]
     [[ "$output" == *"taken at 2027-01-15T08:00:00Z: it is 40 min old (3 probe(s)). Enrollments, labels and REVOCATIONS"* ]]
     [[ "$output" == *"Its copy loop: failing, last success 2027-01-15T08:00:00Z, 4 failure(s) in a row, last error: https://192.0.2.10:8443: timeout"* ]]
     [[ "$output" == *"a broken path between these two Pis rather than a dead lead"* ]]
     [[ "$output" == *"REVOKE THEM AGAIN"* ]]
     [[ "$output" == *"Nothing is deleted"* ]]
     [[ "$output" == *"--fleet-name NAME"* ]]
-    if [[ "$output" == *"--accept-old-records"* ]]; then false; fi
+    if [[ "$output" == *"--accept-risk"* ]]; then false; fi
     if grep -q -- '--confirm\|stop fleet-lead' "$DOCKER_LOG"; then false; fi
     # The wrong name: nothing changed.
     : > "$DOCKER_LOG"
@@ -5889,22 +5889,24 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     tail -1 "$BATS_TEST_TMPDIR/order" | grep -q 'force-recreate fleet-lead'
 }
 
-@test "fleet lead promote --old-lead-gone: records over an hour old need a second acknowledgement; --yes is refused" {
+@test "fleet lead promote --old-lead-gone: each risk is shown and needs a second acknowledgement; --yes is refused" {
     export STUB_FLEET_LEAD_ID=abc123
     export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "retired", "urls": ["https://192.0.2.20:8443"]}\n'
-    export STUB_PROMOTE='{"preview": true, "fleet_name": "Home fleet", "role": "retired", "as_of": "2027-01-15T08:00:00Z", "age_seconds": 11520, "age_text": "3 h 12 min old", "needs_old_ack": true, "known_epoch": 8, "copy": null, "nodes": 3, "old_lead": {"lead_id": "x", "name": "Cabin", "urls": ["https://192.0.2.30:8443"]}, "promoted": true, "unplanned": true, "epoch": 9, "urls": ["https://192.0.2.20:8443"]}'
+    export STUB_PROMOTE='{"preview": true, "fleet_name": "Home fleet", "role": "retired", "as_of": "2027-01-15T08:00:00Z", "age_seconds": 11520, "age_text": "3 h 12 min old", "needs_ack": true, "risks": ["the records this Pi would lead from are 3 h 12 min old (more than 60 minutes): enrollments, labels and revocations made on the old lead since then are not on this Pi.", "something answers at https://192.0.2.30:8443, but it is not this fleet'"'"'s lead (no TLS at all)"], "known_epoch": 8, "copy": null, "nodes": 3, "old_lead": {"lead_id": "x", "name": "Cabin", "urls": ["https://192.0.2.30:8443"]}, "promoted": true, "unplanned": true, "epoch": 9, "urls": ["https://192.0.2.20:8443"]}'
     run "$CLI" fleet lead promote --old-lead-gone --yes
     [ "$status" -eq 2 ]
     [[ "$output" == *"--yes does not apply to --old-lead-gone"* ]]
     run bash -c "'$CLI' fleet lead promote --old-lead-gone --fleet-name 'Home fleet' < /dev/null"
     [ "$status" -eq 1 ]
     [[ "$output" == *"last knew the fleet at lead list epoch 8, when it handed the lead role over at 2027-01-15T08:00:00Z (3 h 12 min old)"* ]]
-    [[ "$output" == *"3 h 12 min old: run it again with --accept-old-records as well"* ]]
+    [[ "$output" == *"RISK: the records this Pi would lead from are 3 h 12 min old"* ]]
+    [[ "$output" == *"RISK: something answers at https://192.0.2.30:8443, but it is not this fleet's lead (no TLS at all)"* ]]
+    [[ "$output" == *"run it again with --accept-risk as well"* ]]
     if grep -q -- '--confirm\|stop fleet-lead' "$DOCKER_LOG"; then false; fi
     : > "$DOCKER_LOG"
-    run "$CLI" fleet lead promote --old-lead-gone --fleet-name "Home fleet" --accept-old-records
+    run "$CLI" fleet lead promote --old-lead-gone --fleet-name "Home fleet" --accept-risk
     [ "$status" -eq 0 ]
-    compose_calls | grep -q -- '--confirm Home fleet --accept-old-records'
+    compose_calls | grep -q -- '--confirm Home fleet --accept-risk'
 }
 
 @test "fleet lead promote --old-lead-gone: refused while the old lead answers, and on the active lead" {

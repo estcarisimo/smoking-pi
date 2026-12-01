@@ -1316,7 +1316,7 @@ fleet_lead_promote() {
         case "$1" in
             --yes) yes=1; shift ;;
             --old-lead-gone) gone=1; shift ;;
-            --accept-old-records) accept=1; shift ;;
+            --accept-risk) accept=1; shift ;;
             --fleet-name)
                 [ $# -ge 2 ] || { echo "--fleet-name needs the fleet's name" >&2; return 2; }
                 typed="$2"; shift 2 ;;
@@ -1399,7 +1399,7 @@ fleet_lead_promote() {
     fi
     [ "$role" = active ] && { echo "Done."; return 0; }
     if [ "$gone" = 1 ]; then
-        echo "REVOKE AGAIN, here, any probe you revoked on the old lead after ${FLEET_AS_OF:-the copy}: it is active here ('$(cli_name) fleet revoke NAME'). If the old lead comes back, it hands its revocations over and this lead applies them."
+        echo "REVOKE AGAIN, here, any probe you revoked on the old lead after ${FLEET_AS_OF:-the copy}: it is active here ('$(cli_name) fleet revoke NAME'). If the old lead comes back, it reports the revocations made on it; this lead lists them with the lines to run, and never applies them by itself."
         echo "This Pi is the fleet's lead (lead list epoch $epoch), without the old lead. Each probe that cannot reach the old lead tries this Pi (it is in its lead list), takes the new list, and copies its history here at most 64 KiB/s; a probe the old lead renewed after the copy is adopted ('$(cli_name) fleet nodes' says 'adopted'). A probe that joined after the copy is refused: on it, '$(cli_name) fleet leave', then join again with '$(cli_name) fleet token' here."
         echo "If the old lead${old_name:+ ($old_name)} is ever started again, it asks this lead, steps down by itself and keeps what it received meanwhile; until then '$(cli_name) doctor' here warns about it. Then: '$(cli_name) fleet lead standby ${old_name:-NAME}' here makes it a standby again, or '$(cli_name) fleet lead remove ${old_name:-NAME}' takes it out of the fleet for good."
         return 0
@@ -1429,10 +1429,10 @@ fleet_lead_promote_gone() {
     nodes="$(fleet_json_get "$preview" nodes)"
     role="$(fleet_json_get "$preview" role)"
     epoch="$(fleet_json_get "$preview" known_epoch)"
-    needs_ack="$(fleet_json_get "$preview" needs_old_ack)"
+    needs_ack="$(fleet_json_get "$preview" needs_ack)"
     old_name="$(fleet_json_get "$preview" old_lead name)"
     old_urls="$(fleet_json_get "$preview" old_lead urls)"
-    echo "Nothing answers at the active lead's address(es)${old_name:+ ($old_name)}, from this Pi: ${old_urls//,/, }."
+    echo "No lead of this fleet answers, from this Pi, at the active lead's address(es)${old_name:+ ($old_name)}: ${old_urls//,/, }."
     if [ "$role" = retired ]; then
         echo "This Pi last knew the fleet at lead list epoch ${epoch:-?}, when it handed the lead role over at ${as_of:-?} ($age_text). It takes the role back from its own records as they were then ($nodes probe(s))."
         echo "LOST: everything only the lead it handed over to knew since (and any lead after it, which this Pi never heard of): probes that joined there must join again; probes revoked there are active here again: REVOKE THEM AGAIN; labels changed there are as they were. Probes it renewed are adopted."
@@ -1446,11 +1446,16 @@ fleet_lead_promote_gone() {
         echo "A copy that worked minutes ago, and a lead that does not answer from here, can be a broken path between these two Pis rather than a dead lead. Check first: on a probe, '$(cli_name) fleet status' (its lead now, its last heartbeat): if probes still reach the old lead, it is alive; from another machine, whether the old lead's port answers."
         echo "LOST: what the old lead did after the copy: probes that joined after it must join again; probes revoked after it are active here again: REVOKE THEM AGAIN; labels changed after it are as they were. Probes it renewed after the copy are adopted."
     fi
+    FLEET_DATA="$preview" python3 -c '
+import json, os
+for r in json.loads(os.environ["FLEET_DATA"]).get("risks") or []:
+    print("RISK: " + r)
+' 2>/dev/null || true
     echo "Nothing is deleted, here or anywhere. Probes' data since then comes back from the probes."
-    echo "Do this only if the old lead is gone for good, not restarting or cut off for a while: if it is ever started again it steps down by itself, hands over the revocations made on it, and keeps what it received meanwhile."
+    echo "Do this only if the old lead is gone for good, not restarting or cut off for a while: if it is ever started again it steps down by itself, reports the revocations made on it, and keeps what it received meanwhile."
     if [ -z "$typed" ]; then
         if [ ! -t 0 ]; then
-            echo "Not on a terminal: run it again with --fleet-name NAME (the fleet's name)$([ "$needs_ack" = True ] && echo " and --accept-old-records")." >&2
+            echo "Not on a terminal: run it again with --fleet-name NAME (the fleet's name)$([ "$needs_ack" = True ] && echo " and --accept-risk")." >&2
             return 1
         fi
         printf "Type the fleet's name (%s) to go ahead: " "$fleet_name"
@@ -1463,14 +1468,14 @@ fleet_lead_promote_gone() {
     if [ "$needs_ack" = True ]; then
         if [ "$accept" != 1 ]; then
             if [ ! -t 0 ]; then
-                echo "These records are $age_text: run it again with --accept-old-records as well." >&2
+                echo "The RISK lines above must be accepted: run it again with --accept-risk as well." >&2
                 return 1
             fi
-            printf "These records are %s. Type 'accept the loss' to lead from them anyway: " "$age_text"
+            printf "Type 'accept the risk' to go ahead despite the RISK lines above: "
             IFS= read -r ack || ack=""
-            [ "$ack" = "accept the loss" ] || { echo "Nothing changed." >&2; return 1; }
+            [ "$ack" = "accept the risk" ] || { echo "Nothing changed." >&2; return 1; }
         fi
-        extra=(--accept-old-records)
+        extra=(--accept-risk)
     fi
     if [ -n "$(compose ps -q --status running fleet-lead 2>/dev/null)" ]; then
         compose stop fleet-lead >/dev/null 2>&1 || true

@@ -161,6 +161,9 @@ class LeadState:
     #: fleet.json's ``stepped_down``: this lead came back after another took
     #: the role without it, and stepped down by itself (step_down).
     stepped_down: dict | None = None
+    #: fleet.json's ``promoted_at``: when this lead took the role (planned or
+    #: not), as a time; None for a lead that never took it over.
+    promoted_at: float | None = None
     #: fleet.json's ``removed``: the active lead said this lead was removed.
     removed: dict | None = None
     #: Lead ids `fleet lead remove` took out (fleet.json ``removed_leads``):
@@ -254,10 +257,15 @@ def ensure(paths, fleet: dict, registry, lead_id: str, urls: tuple[str, ...],
         unplanned = dict(unplanned, unconfirmed=[
             i for i in unplanned.get("unconfirmed") or [] if i in ids])
     stepped = fleet.get("stepped_down") if isinstance(fleet.get("stepped_down"), dict) else None
+    try:
+        promoted = (protocol.parse_time(fleet["promoted_at"]).timestamp()
+                    if isinstance(fleet.get("promoted_at"), str) else None)
+    except ValueError:
+        promoted = None
     return LeadState(lead_id=lead_id, role=role, endpoints=endpoints,
                      superseded=superseded, migrated_from=migrated_from,
                      roster_ids=frozenset(e["lead_id"] for e in roster), roster=roster,
-                     unplanned=unplanned, stepped_down=stepped,
+                     unplanned=unplanned, stepped_down=stepped, promoted_at=promoted,
                      removed=fleet.get("removed") if isinstance(fleet.get("removed"), dict)
                      else None,
                      removed_ids=frozenset(str(r.get("lead_id")) for r in
@@ -436,10 +444,11 @@ def awaits(state: LeadState, lead_id: str) -> bool:
 
 
 def confirm_stepped_down(paths, state: LeadState, lead_id: str,
-                         applied: list | None = None) -> bool:
+                         pending: list | None = None) -> bool:
     """A lead this one took the role from without it says it stepped down:
     it is no longer awaited (fleet.json ``unplanned.unconfirmed``). The
-    revocations taken from it (``applied``) are recorded beside."""
+    revocations it reports made after the copy (``pending``) are recorded
+    beside, for the operator to apply."""
     with state._lock:
         if not awaits(state, lead_id):
             return False
@@ -448,17 +457,17 @@ def confirm_stepped_down(paths, state: LeadState, lead_id: str,
             return False
         left = [i for i in state.unplanned.get("unconfirmed") or [] if i != lead_id]
         record = dict(read["unplanned"], unconfirmed=left)
-        if applied:
-            record["revocations_applied"] = (list(record.get("revocations_applied") or [])
-                                             + list(applied))[-256:]
+        if pending:
+            record["revocations_pending"] = (list(record.get("revocations_pending") or [])
+                                             + list(pending))[-256:]
         try:
             _write(paths, dict(read, unplanned=record))
         except OSError:
             return False
         state.unplanned = dict(record)
         log.warning("lead %s confirmed it stepped down%s", lead_id,
-                    f"; {len(applied)} revocation(s) made there after the copy applied here"
-                    if applied else "")
+                    f"; it reports {len(pending)} revocation(s) made there after the copy, "
+                    "not applied here (fleet nodes lists the commands)" if pending else "")
         return True
 
 

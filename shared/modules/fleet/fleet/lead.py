@@ -126,7 +126,27 @@ def lead_facts(paths: LeadPaths, ca: pki.CA | None, registry: Registry | None,
                     and (n.get("lead_epoch") or 0) > lead_state.endpoints.epoch)
             except Exception:  # a locked registry must not stop the status
                 out["nodes_ahead"] = None
+            if ca is not None:
+                # Whether a certificate the old lead issued may still be
+                # adopted here, until when, or why not (service._adopt).
+                from .service import adoption_facts
+                try:
+                    out["adoption"] = adoption_facts(lead_state, registry,
+                                                     pki.fingerprint(ca.intermediate),
+                                                     time.time())
+                except Exception:  # a locked registry must not stop the status
+                    out["adoption"] = None
             if lead_state.unplanned:
+                # Revocations a returning old lead reported, not applied:
+                # still active here (the operator runs fleet revoke).
+                try:
+                    out["revocations_pending"] = [
+                        a for a in lead_state.unplanned.get("revocations_pending") or []
+                        if isinstance(a, dict)
+                        and (registry.node(str(a.get("node_id"))) or {}).get("state")
+                        == "active"]
+                except Exception:  # a locked registry must not stop the status
+                    out["revocations_pending"] = None
                 # Probes taken in after the unplanned promotion (their
                 # certificate came from the old lead after the copy).
                 try:
