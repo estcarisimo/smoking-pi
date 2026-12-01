@@ -55,6 +55,11 @@ FORWARDER_URL = f"http://fleet-agent:{settings.FORWARDER_PORT}"
 FULL_MARGIN_MIN = 1 << 20
 FULL_MARGIN_FRACTION = 50  # 2 %
 MAX_ERROR_CHARS = 512
+#: Queued data that has not moved for this long is a stall: shown in
+#: `fleet status`, sent to the lead (ReplicationState.stalled_since), and
+#: checked by the doctor. Ten minutes: two exporter cycles, longer than any
+#: drain of a healthy queue, shorter than anyone would want to not know.
+STALL_SECONDS = 600
 
 
 @dataclass(frozen=True)
@@ -92,6 +97,12 @@ class DataPlane:
         self.clock = clock
         self.full_seen = False
         self.full_last_at: float | None = None
+        #: When the queue last moved: it was empty, or smaller than at the
+        #: look before. Queued data that has not moved for STALL_SECONDS is
+        #: a stall (stalled_since), whatever InfluxDB's last answer says.
+        self.progress_at: float | None = None
+        self._last_remaining: int | None = None
+        self._stall_said = False
         # A full queue stays reported until a heartbeat carrying it is
         # answered: heartbeats fail exactly when the queue fills.
         self._full_gen = 0
@@ -160,9 +171,29 @@ class DataPlane:
         return True
 
     def look(self) -> Replication | None:
-        """Read the replication now; note a full queue. Raises InfluxError."""
+        """Read the replication now; note a full queue and whether the queue
+        moves. Raises InfluxError."""
         rep = self.influx.find_replication()
         self.last = rep
+        now = self.clock()
+        if rep is None or not rep.remaining_known:
+            self.progress_at, self._last_remaining = None, None
+        else:
+            # Moved: empty, smaller than at the look before, or data that
+            # just arrived in an empty queue (its wait starts now).
+            moved = (rep.remaining_bytes == 0 or not self._last_remaining
+                     or rep.remaining_bytes < self._last_remaining)
+            if moved or self.progress_at is None:
+                self.progress_at = now
+            self._last_remaining = rep.remaining_bytes
+            stalled = self.stalled_since() is not None
+            said, self._stall_said = self._stall_said, stalled
+            if stalled and not said:
+                log.warning("the fleet replication has not delivered anything for %d min "
+                            "while %d bytes wait (InfluxDB's last answer %s): the lead's copy "
+                            "is behind; see 'smoking-pi fleet status'",
+                            int((now - (self.progress_at or now)) // 60),
+                            rep.remaining_bytes, rep.latest_response_code)
         if rep is not None and queue_full(rep.remaining_bytes, rep.max_queue_bytes):
             if not self.full_seen:
                 log.warning("the fleet replication queue is full (%d of %d bytes): InfluxDB "
@@ -172,6 +203,14 @@ class DataPlane:
             self.full_last_at = self.clock()
             self._full_gen += 1
         return rep
+
+    def stalled_since(self) -> float | None:
+        """When the queue stopped moving, if data has waited without moving
+        for STALL_SECONDS; else None."""
+        if (self.progress_at is None or not self._last_remaining
+                or self.clock() - self.progress_at < STALL_SECONDS):
+            return None
+        return self.progress_at
 
     def acknowledged(self) -> None:
         """A heartbeat built by :meth:`state` was answered: what it said
@@ -191,7 +230,8 @@ class DataPlane:
             else 0,
             latest_error=clean_error(rep.latest_error), queue_full_seen=seen,
             queue_full_last_at=_iso(at) if (seen and at is not None) else None,
-            max_queue_bytes=min(rep.max_queue_bytes, 2**53))
+            max_queue_bytes=min(rep.max_queue_bytes, 2**53),
+            stalled_since=_iso(self.stalled_since()) if self.stalled_since() else None)
 
 
 def _iso(ts: float) -> str:

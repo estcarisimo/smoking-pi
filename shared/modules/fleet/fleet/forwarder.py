@@ -165,8 +165,17 @@ UPSTREAM_TIMEOUT = 45.0
 CONNECT_TIMEOUT = 8.0
 CONNECT_BUDGET = 20.0
 #: Connections the listener serves at once; one more is closed unanswered
-#: (InfluxDB retries it), so no flood of connections makes threads.
-MAX_CONNECTIONS = 16
+#: (counted, logged, and recorded as answered 0), so no flood of
+#: connections makes threads. Every answer closes its connection
+#: (``Connection: close``): InfluxDB 2.9's replication opens a new
+#: connection for each queued write and leaves it open after the answer,
+#: and a kept-alive connection would hold a thread here for CLIENT_TIMEOUT.
+#: That is what stalled a probe for hours (docs/fleet-reference.md, "The
+#: forwarder's connections"): with more than this many writes queued, each
+#: drain got this many through, the next was closed unanswered, and
+#: InfluxDB, which rewinds its queue when any write of a drain fails, sent
+#: the same writes again, forever.
+MAX_CONNECTIONS = 64
 #: InfluxDB's own answers (no X-Fleet-Refused) that say this node's token
 #: or bucket is gone on the lead: held (429, 60 s) like the lead's refusals,
 #: and the agent asks the lead for a fresh token (it stops reporting the
@@ -373,6 +382,12 @@ class Stats:
     last_local_status: int | None = None
     last_local_at: float | None = None
     busy: int = 0
+    #: Connections closed unanswered because MAX_CONNECTIONS were open.
+    saturated: int = 0
+    last_saturated_at: float | None = None
+    #: Bodies read and discarded so a refusal reaches InfluxDB intact (a
+    #: socket closed with unread bytes is reset, and the answer lost).
+    drained: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def as_dict(self) -> dict:
@@ -391,7 +406,9 @@ class Stats:
                     "last_answer": self.last_answer, "last_answer_at": self.last_answer_at,
                     "local_refused": self.local_refused,
                     "last_local_status": self.last_local_status,
-                    "last_local_at": self.last_local_at, "busy": self.busy}
+                    "last_local_at": self.last_local_at, "busy": self.busy,
+                    "saturated": self.saturated, "last_saturated_at": self.last_saturated_at,
+                    "drained": self.drained}
 
 
 class Forwarder:
@@ -427,7 +444,7 @@ class Forwarder:
         with self.stats.lock:
             for k, v in changes.items():
                 if k in ("forwarded", "refused", "unreachable", "rejected", "cut_by_influxdb",
-                         "local_refused", "busy"):
+                         "local_refused", "busy", "saturated", "drained"):
                     setattr(self.stats, k, getattr(self.stats, k) + v)
                 else:
                     setattr(self.stats, k, v)
@@ -439,6 +456,68 @@ class Forwarder:
         self._say(f"local:{status}", "forwarder: a request from this node's InfluxDB was "
                   "turned away (%d): %s", status, message)
         return _json_reply(status, message)
+
+    def saturated(self) -> None:
+        """A connection closed unanswered: every slot was taken. Counted,
+        logged (once an hour), and recorded as the last answer (0)."""
+        self._count(saturated=1, last_saturated_at=self.clock(), last_answer=0,
+                    last_answer_at=self.clock())
+        self._say("saturated", "forwarder: %d connections were open at once, so one from "
+                  "this node's InfluxDB was closed unanswered; InfluxDB retries it",
+                  MAX_CONNECTIONS)
+
+    def drain(self, readline, read, chunked: bool, length: int | None) -> bool:
+        """Read and discard a request body the answer did not need, so the
+        answer is not lost to a reset: a chunked one up to MAX_CHUNKED_BYTES
+        within CHUNKED_DEADLINE, a sized one up to MAX_BODY_BYTES. False
+        when it could not be (too large, cut, too slow)."""
+        try:
+            if chunked:
+                deadline = self.monotonic() + CHUNKED_DEADLINE
+                total = 0
+                while True:
+                    if self.monotonic() > deadline:
+                        return False
+                    line = readline(_CHUNK_LINE + 1)
+                    if not line.endswith(b"\n"):
+                        return False
+                    size_text = line.split(b";", 1)[0].strip()
+                    if not size_text or not all(c in b"0123456789abcdefABCDEF"
+                                                for c in size_text):
+                        return False
+                    size = int(size_text, 16)
+                    if size == 0:
+                        for _ in range(MAX_TRAILER_LINES + 1):
+                            t = readline(_CHUNK_LINE + 1)
+                            if t in (b"\r\n", b"\n"):
+                                self._count(drained=1)
+                                return True
+                            if not t.endswith(b"\n"):
+                                return False
+                        return False
+                    total += size
+                    if total > MAX_CHUNKED_BYTES:
+                        return False
+                    left = size + 2  # the chunk and its CRLF
+                    while left:
+                        if self.monotonic() > deadline:
+                            return False
+                        piece = read(min(CHUNK_BYTES, left))
+                        if not piece:
+                            return False
+                        left -= len(piece)
+            if length is None or length > MAX_BODY_BYTES:
+                return False
+            left = length
+            while left:
+                piece = read(min(CHUNK_BYTES, left))
+                if not piece:
+                    return False
+                left -= len(piece)
+            self._count(drained=1)
+            return True
+        except OSError:
+            return False
 
     def _take(self, n: int) -> bool:
         with self._spool_lock:
@@ -706,23 +785,30 @@ class Handler(BaseHTTPRequestHandler):
         reader = type("Body", (), {"read": staticmethod(read),
                                    "readline": staticmethod(readline)})()
         reply = self.forwarder.handle(self.command, self.path, self.headers, reader)
+        # One request per connection: InfluxDB's replication opens a new one
+        # for every write and would leave this one idle, holding a thread
+        # (MAX_CONNECTIONS). Closing after the answer frees it at once.
+        self.close_connection = True
         if reply.abort:
-            self.close_connection = True
             return
         declared = self.headers.get("Content-Length") or "0"
-        has_transfer = self.headers.get("Transfer-Encoding") is not None
-        if not (reply.consumed or (not has_transfer and declared.isascii()
-                                   and declared.isdigit() and int(declared) == got[0])):
-            # A body left unread cannot be skipped reliably: close after this.
-            self.close_connection = True
+        chunked = (self.headers.get("Transfer-Encoding") or "").strip().lower() == "chunked"
+        sized = (declared.isascii() and declared.isdigit()) and not chunked
+        if not reply.consumed and not (sized and int(declared) == got[0]):
+            # The body was not read (a refusal): read it now, so closing does
+            # not reset the connection under the answer, which InfluxDB would
+            # then never see.
+            self.forwarder.drain(readline, read, chunked,
+                                 int(declared) - got[0] if sized else None)
         self.send_response(reply.status)
         for k, v in reply.headers:
             self.send_header(k, v)
-        self.send_header("Content-Length", str(len(reply.body)))
-        if self.close_connection:
-            self.send_header("Connection", "close")
+        if reply.status != 204:  # a 204 has no Content-Length (RFC 9110, 8.6)
+            self.send_header("Content-Length", str(len(reply.body)))
+        self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(reply.body)
+        if reply.status != 204:
+            self.wfile.write(reply.body)
 
     do_POST = do_GET = do_PUT = do_DELETE = do_PATCH = do_HEAD = _any
 
@@ -743,6 +829,9 @@ class _Server(ThreadingHTTPServer):
         # Before a thread exists: past MAX_CONNECTIONS the connection is
         # closed unanswered, and InfluxDB retries it.
         if not self._conns.acquire(blocking=False):
+            forwarder = getattr(getattr(self, "RequestHandlerClass", None), "forwarder", None)
+            if forwarder is not None:
+                forwarder.saturated()
             self.shutdown_request(request)
             return
         try:

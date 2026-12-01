@@ -451,16 +451,134 @@ def test_holds_are_429_the_one_answer_whose_retry_after_influxdb_honors():
     assert reply.status == 429 and ("Retry-After", "60") in reply.headers
 
 
-def test_the_listener_keeps_a_connection_after_a_whole_chunked_body():
+def test_every_answer_closes_its_connection_and_a_204_has_no_length():
+    """InfluxDB's replication opens a new connection for every write and
+    leaves it open after the answer: kept alive, each one held a thread
+    here for CLIENT_TIMEOUT (the stalled probe, 2026-11-30)."""
     body = gzip.compress(LP)
     raw = (b"POST /api/v2/write?bucket=b&org=o HTTP/1.1\r\nHost: fleet-agent:8186\r\n"
            b"Transfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n"
            b"Authorization: Token " + TOKEN.encode() + b"\r\n\r\n" + chunked(body))
     store = FakeStore()
     out = _serve_bytes(Forwarder(lambda: ROUTE, store), raw)
-    assert out.startswith(b"HTTP/1.1 204") and b"Connection: close" not in out
+    assert out.startswith(b"HTTP/1.1 204") and b"Connection: close" in out
+    assert b"Content-Length" not in out and out.endswith(b"\r\n\r\n")
     assert store.sent[0].body == body
 
+
+def test_a_refusal_reads_the_body_first_so_the_answer_is_not_reset():
+    """A socket closed with unread bytes is reset (RST), and the client may
+    never see the answer: InfluxDB logged EOF / broken pipe instead of 429."""
+    body = gzip.compress(LP)
+    raw = (b"POST /api/v2/write?bucket=b&org=o HTTP/1.1\r\nHost: fleet-agent:8186\r\n"
+           b"Transfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n"
+           + chunked(body[:10], body[10:]) + b"NEXT")
+    fw = Forwarder(lambda: Nowhere("the replication is not set up yet"), FakeStore())
+    handler = type("H", (forwarder.Handler,), {"forwarder": fw})
+    sock = _Sock(raw)
+    h = handler.__new__(handler)
+    h.request, h.client_address, h.server = sock, ("10.0.0.2", 1), None
+    h.connection, h.rfile, h.wfile, h.close_connection = sock, sock.rfile, sock.wfile, True
+    h.handle_one_request()
+    out = sock.wfile.getvalue()
+    assert out.startswith(b"HTTP/1.1 429") and b"Retry-After: 60" in out
+    assert b"Connection: close" in out
+    assert sock.rfile.read() == b"NEXT"  # the body read to its end, nothing more
+    assert fw.stats.drained == 1
+    # A sized body the same way.
+    raw2 = (b"POST /api/v2/write HTTP/1.1\r\nHost: x\r\nContent-Length: "
+            + str(len(body)).encode() + b"\r\n\r\n" + body + b"NEXT")
+    sock = _Sock(raw2)
+    h = handler.__new__(handler)
+    h.request, h.client_address, h.server = sock, ("10.0.0.2", 1), None
+    h.connection, h.rfile, h.wfile, h.close_connection = sock, sock.rfile, sock.wfile, True
+    h.handle_one_request()
+    assert sock.rfile.read() == b"NEXT" and fw.stats.drained == 2
+
+
+def test_a_connection_closed_unanswered_is_counted_and_never_reads_as_204(monkeypatch):
+    import socketserver
+    monkeypatch.setattr(socketserver.ThreadingMixIn, "process_request",
+                        lambda self, request, address: None)
+    monkeypatch.setattr(forwarder, "MAX_CONNECTIONS", 1)
+    fw = Forwarder(lambda: ROUTE, FakeStore())
+    fw.stats.last_answer = 204
+    server = forwarder._Server.__new__(forwarder._Server)
+    server._conns = threading.BoundedSemaphore(1)
+    server.RequestHandlerClass = type("H", (forwarder.Handler,), {"forwarder": fw})
+    closed = []
+    server.shutdown_request = closed.append
+    server.process_request("first", None)
+    server.process_request("second", None)
+    assert closed == ["second"]
+    s = fw.stats.as_dict()
+    assert s["saturated"] == 1 and s["last_saturated_at"] and s["last_answer"] == 0
+
+
+class InfluxLikeQueue:
+    """What InfluxDB 2.9's replication does, as measured against the real
+    one (2026-12-01, a 2.9.1 container replicating to this listener): a
+    new connection for every queued write, left open after its answer;
+    a drain sends the writes in order and commits only when all of them
+    were answered 204; any failure rewinds to the last commit."""
+
+    def __init__(self, port: int, writes: list[bytes]):
+        self.port, self.writes, self.committed = port, writes, 0
+        self.kept: list = []
+
+    def _post(self, body: bytes) -> int:
+        import socket
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        self.kept.append(s)  # never closed: the client keeps it idle
+        s.sendall(b"POST /api/v2/write?bucket=b&org=o HTTP/1.1\r\nHost: fleet-agent\r\n"
+                  b"Transfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n"
+                  + chunked(body))
+        data = b""
+        while b"\r\n\r\n" not in data:
+            piece = s.recv(4096)
+            if not piece:
+                raise ConnectionError("EOF")
+            data += piece
+        return int(data.split(b" ", 2)[1])
+
+    def drain(self) -> bool:
+        for body in self.writes[self.committed:]:
+            try:
+                if self._post(body) != 204:
+                    return False
+            except OSError:
+                return False  # rewound: the next drain starts at the commit again
+        self.committed = len(self.writes)
+        return True
+
+    def close(self):
+        for s in self.kept:
+            s.close()
+
+
+def test_a_queue_longer_than_the_connection_cap_drains(monkeypatch):
+    """The stalled probe (2026-11-30): with more writes queued than the
+    listener's connection cap, every drain got the cap's worth through,
+    the next was closed unanswered, and the queue rewound, forever.
+    Loopback only, in this process."""
+    monkeypatch.setattr(forwarder, "MAX_CONNECTIONS", 4)
+    store = FakeStore()
+    fw = Forwarder(lambda: ROUTE, store)
+    handler = type("H", (forwarder.Handler,), {"forwarder": fw})
+    server = forwarder._Server(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05},
+                              daemon=True)
+    thread.start()
+    queue = InfluxLikeQueue(server.server_address[1],
+                            [gzip.compress(LP + b"%d" % i) for i in range(12)])
+    try:
+        assert queue.drain(), fw.stats.as_dict()
+        assert len(store.sent) == 12  # each once: nothing re-sent
+        assert fw.stats.saturated == 0
+    finally:
+        queue.close()
+        server.shutdown()
+        server.server_close()
 
 
 # -- the review of #478: framing, deadlines, empty bodies ------------------------

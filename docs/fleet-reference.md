@@ -473,6 +473,48 @@ node's InfluxDB ──replication──▶ forwarder ──mutual TLS──▶ l
 4. While the lead cannot be reached, InfluxDB **keeps the writes in a
    queue** on the node's disk and sends them, in order, once it can.
 
+### The forwarder's connections
+
+InfluxDB 2.9's replication, measured against a real 2.9.1 replicating to
+the forwarder (2026-12-01, the incident below):
+
+- it opens a **new connection for every queued write** and leaves it open
+  after the answer (its client is made anew for each write);
+- it sends the queue's writes one after another, and **when any of them
+  fails it starts again from the last position it committed**: the writes
+  before the failure are sent again (the lead takes them again; a point
+  sent twice is one point).
+
+So the forwarder answers **one request per connection** (`Connection:
+close` on every answer, and a 204 without a `Content-Length`), which frees
+its thread at once. A write it refuses without reading (nowhere to send,
+busy, a local refusal) is **read to its end before the answer** (at most
+16 MiB, within 2 minutes): a socket closed with unread bytes is reset, and
+the client may never see the answer. At most 64 connections are served at
+once (`MAX_CONNECTIONS`); one more is closed unanswered, **counted**
+(`saturated`, shown in `fleet status`), logged once an hour, and recorded
+as answered `0`.
+
+**The incident (v2.56.0–v2.58.0).** The forwarder kept connections alive,
+so each of InfluxDB's idle connections held one of its 16 threads for 30
+seconds, and the 17th connection was closed unanswered. With more than 16
+writes queued (an upgrade of both Pis had left a backlog), every drain got
+16 through and failed on the 17th, and InfluxDB rewound: the same 16 writes
+reached the lead again and again (each answered 204, so the forwarder's
+last answer read 204), and the queue only grew. Reproduced with a real
+InfluxDB 2.9.1: 60 queued writes stayed queued, 16 at a time re-sent at
+every wake-up; with the fix, 301 queued writes drained in under 10 seconds.
+
+**A queue that does not move.** The agent looks at the replication once a
+minute. Queued data that has not gone down (nor drained to empty) for
+`STALL_SECONDS` (600) is a stall: `stalled_since` in `fleet status`
+(`STALLED:`), in the heartbeat (`ReplicationState.stalled_since`), and in
+the doctor's `fleet-probe-sending`. On the lead, the node directory knows
+each node's newest point: an active node that reports in, was given a
+store, and has no point newer than `DATA_SILENT_SECONDS` (1800) is listed
+(`no_new_data` in the lead's status, `no data:` in `fleet status`); either
+signal makes its DATA `stalled`.
+
 ### When the lead or the network is away
 
 Nothing is lost while the queue has room. The queue is 256 MiB by default
@@ -739,6 +781,7 @@ The **DATA** column:
 | `token sent` | the node has its bucket and token, and does not replicate yet (an older node, or one still setting up). A node that says it can replicate but does not report this store gets a fresh token, at most every 15 minutes. |
 | `pending` | the bucket exists, no token yet (the lead's InfluxDB was away when the node joined; the next heartbeat brings it) |
 | `closed (kept)` | revoked or left: no token, writes refused, data kept |
+| `stalled` (`STALLED: no new data`) | the node says it replicates here, but its queued data does not move (it reports `stalled_since`), or this lead has had no new point from it for 30 minutes while it reports in ([A probe sends nothing](fleet.md#a-probe-sends-nothing)) |
 | `-` | no data on this lead (no store, or its data was deleted) |
 
 ### `fleet nodes --json` {#fleet-nodes-json}
@@ -755,7 +798,7 @@ joined its fleet, which is listed all the same), `last_seen`, `version`,
 
 | Field | What |
 | --- | --- |
-| `data` | `location` (`bucket`, `local` or null), `state` (the DATA column: `local`, `unknown`, `replicating`, `token_sent`, `pending`, `closed`, `none`), `bucket_name`, `bucket_id`, `token_issued_at`, `closed_at` |
+| `data` | `location` (`bucket`, `local` or null), `state` (the DATA column: `local`, `unknown`, `replicating`, `stalled`, `token_sent`, `pending`, `closed`, `none`), `stalled_since` (as the node reported it), `newest_point` (when this lead sees nothing new from it), `bucket_name`, `bucket_id`, `token_issued_at`, `closed_at` |
 | `replication` | the replication state the node last reported (bytes queued, last response code and error, whether its queue overflowed) with `reported_at` |
 | `seed` | the history copy's progress as the node last reported it, with `reported_at` |
 | `seed_requested` | what the lead asked for: `since`, `until`, `sent_at`, and the node's `result` |
@@ -1234,6 +1277,7 @@ The node's replication as InfluxDB reports it, plus what the agent saw in the lo
 | `queue_full_seen` | boolean | yes | A 'queue is full' log line since the last heartbeat. |
 | `queue_full_last_at` | time | no | When the last one was seen. |
 | `max_queue_bytes` | integer | yes | The queue's size limit. (0..9007199254740992) |
+| `stalled_since` | time | no | Since when queued data has not moved (nothing reached the store); absent while the queue moves or is empty. |
 
 #### SeedProgress
 

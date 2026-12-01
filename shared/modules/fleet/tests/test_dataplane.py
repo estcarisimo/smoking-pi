@@ -599,3 +599,49 @@ def test_a_replication_that_has_sent_nothing_has_no_response_fields():
     assert rep.remaining_known and rep.remaining_bytes == 0
     unknown = nodeinflux.Replication.from_api({"id": "x", "remainingBytesToBeSynced": None})
     assert not unknown.remaining_known and unknown.max_queue_bytes == 0
+
+
+# -- a queue that does not move (the stalled probe, 2026-11-30) --------------------
+
+
+def test_queued_data_that_does_not_move_for_ten_minutes_is_a_stall(caplog):
+    db = FakeInflux()
+    t = [1000.0]
+    data = settings.load_data(dict(ENV))
+    p = dataplane.DataPlane(data, nodeinflux.Influx(data.influx_url, data.token, data.org,
+                                                    data.bucket, db), lambda: t[0])
+    p.apply(store_dict(store()), protocol.Secret(WRITE_TOKEN))
+    rep = db.the_replication()
+    rep.update(remainingBytesToBeSynced=686164, latestResponseCode=0,
+               latestErrorMessage='Post "http://fleet-agent:8186/api/v2/write": EOF')
+    p.look()
+    for grown in (690000, 700000, 712105):  # it only grows, a minute at a time
+        t[0] += 200
+        rep["remainingBytesToBeSynced"] = grown
+        p.look()
+    assert t[0] - 1000 == 600 and p.stalled_since() == 1000.0
+    st = p.state(STORE_ID, p.look())
+    assert st.stalled_since == "1970-01-01T00:16:40Z"
+    protocol.decode(protocol.ReplicationState, protocol.encode(st))
+    assert sum("has not delivered anything" in r.getMessage() for r in caplog.records) == 1
+    # It moves (smaller than the look before): no longer a stall.
+    t[0] += 60
+    rep["remainingBytesToBeSynced"] = 300000
+    p.look()
+    assert p.stalled_since() is None
+    assert p.state(STORE_ID, p.look()).stalled_since is None
+
+
+def test_an_empty_queue_or_one_that_drains_is_never_a_stall():
+    db = FakeInflux()
+    t = [1000.0]
+    data = settings.load_data(dict(ENV))
+    p = dataplane.DataPlane(data, nodeinflux.Influx(data.influx_url, data.token, data.org,
+                                                    data.bucket, db), lambda: t[0])
+    p.apply(store_dict(store()), protocol.Secret(WRITE_TOKEN))
+    rep = db.the_replication()
+    for remaining in (0, 0, 4000, 0, 3000, 2000, 0):
+        rep["remainingBytesToBeSynced"] = remaining
+        p.look()
+        t[0] += 300
+        assert p.stalled_since() is None

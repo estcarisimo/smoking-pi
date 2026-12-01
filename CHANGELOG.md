@@ -9,6 +9,34 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A fleet probe could stop sending its measurements to the lead for
+  hours, silently.** On 2026-11-30 the staging probe sent nothing from
+  21:15 UTC on, while its heartbeats, its own measurements and every
+  status looked fine (the lead said `replicating`, the forwarder's last
+  answer read 204); it was found by chance. InfluxDB 2.9's replication
+  opens a new connection for every queued write and leaves it open; the
+  probe's Fleet service kept each one alive, holding one of its 16 threads
+  for 30 seconds, and closed the 17th unanswered. With more than 16 writes
+  queued (an upgrade of both Pis had left a backlog), every attempt got 16
+  through and failed on the 17th, and InfluxDB, which resends its queue
+  from the last commit when any write fails, sent the same 16 again,
+  forever. Nothing was lost (the queue holds about two weeks, and the
+  probe's own data is complete), but the lead's copy stopped for hours.
+  The Fleet service now closes each connection after its answer, reads a
+  refused write before answering it (closing over unread bytes reset the
+  connection, and InfluxDB never saw a 429), serves up to 64 connections,
+  and counts and logs any it closes unanswered. A queue that does not move
+  for ten minutes is now said everywhere: `fleet status` on the probe
+  (`STALLED`), its heartbeat, `fleet nodes` and Fleet – Nodes on the lead
+  (`STALLED: no new data`, also when the lead simply gets nothing new from
+  a probe that reports in), `fleet status` on the lead (`no data:`), and the
+  doctor on both sides (`fleet-probe-sending`, `fleet-lead-role`).
+  Reproduced and checked against a real InfluxDB 2.9.1: a stuck queue of 51
+  writes drained within 10 seconds of the fix, and one of 301 as well
+  (docs/fleet.md, "A probe sends nothing").
+
 ### Added
 
 - **A fleet has one version of its lead list, a roster of its leads, and
