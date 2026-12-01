@@ -6905,3 +6905,57 @@ STUB
     run "$CLI" fleet status
     [[ "$output" == *"role:       lead, lead mode"* ]]
 }
+
+@test "fleet lead name: names this lead or another, restarting the lead around the write" {
+    export STUB_FLEET_LEAD_ID=abc123
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "0ca55c2b-1111-4222-8333-444455556666", "name": null, "urls": ["https://192.0.2.27:8443"], "label": "lead 0ca55c2b", "described": "lead 0ca55c2b at https://192.0.2.27:8443", "role": "active", "this_lead": true, "new_name": "Production", "renamed": false}\n'
+    # No confirmation word: it is reversible and changes no role.
+    run bash -c "'$CLI' fleet lead name Production < /dev/null"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Renamed: lead 0ca55c2b (no name) -> Production (this lead)."* ]]
+    [[ "$output" == *"This lead's Fleet service restarted"* ]]
+    [[ "$output" == *"Standbys show the new name after their next copy"* ]]
+    # Previewed first (without --ref: this lead), then applied to the lead
+    # the preview named, between the stop and the start.
+    compose_calls | grep -q 'fleet.admin lead-name -- Production'
+    compose_calls | grep -n 'stop fleet-lead\|fleet.admin lead-name --ref 0ca55c2b-1111-4222-8333-444455556666 --apply -- Production\|up -d --no-deps fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
+    grep -c . "$BATS_TEST_TMPDIR/order" | grep -qx 3
+    head -1 "$BATS_TEST_TMPDIR/order" | grep -q 'stop fleet-lead'
+    tail -1 "$BATS_TEST_TMPDIR/order" | grep -q 'up -d --no-deps fleet-lead'
+    # Another lead, by its short id, with a name with spaces: the old name said.
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Staging", "urls": ["https://192.0.2.20:8443"], "label": "Staging", "described": "Staging at https://192.0.2.20:8443", "role": "standby", "this_lead": false, "new_name": "Lab Pi", "renamed": false}\n'
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead name 1d2c3b4a "Lab Pi"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Renamed: Staging -> Lab Pi."* ]]
+    compose_calls | grep -q 'fleet.admin lead-name --ref 1d2c3b4a -- Lab Pi'
+    # Already called that: nothing stopped, nothing written.
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Lab Pi", "described": "Lab Pi at https://192.0.2.20:8443", "unchanged": true}\n'
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead name 1d2c3b4a "Lab Pi"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"is already called Lab Pi: nothing to change"* ]]
+    if grep -q 'stop fleet-lead\|--apply' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet lead name: a refusal changes nothing, and the usage is said" {
+    export STUB_FLEET_LEAD_ID=abc123
+    export STUB_FLEET_ADMIN_OUT='' STUB_FLEET_ADMIN_RC=1
+    export STUB_FLEET_ADMIN_ERR="This is not the fleet's active lead: run this on the active lead; 'smoking-pi fleet lead list' says which it is. Nothing was changed.\n"
+    run "$CLI" fleet lead name Production
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"run this on the active lead"* ]]
+    if grep -q 'stop fleet-lead\|--apply' "$DOCKER_LOG"; then false; fi
+    run "$CLI" fleet lead name
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"fleet lead name [LEAD] NEW_NAME"* ]]
+    run "$CLI" fleet lead name a b c
+    [ "$status" -eq 2 ]
+    run "$CLI" fleet lead name --bogus x
+    [ "$status" -eq 2 ]
+    run "$CLI" fleet --help
+    [[ "$output" == *"fleet lead name [LEAD] NEW_NAME"* ]]
+    run "$CLI" fleet lead bogus
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"standby, name, list"* ]]
+}

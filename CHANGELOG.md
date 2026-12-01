@@ -9,6 +9,23 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Added
+
+- **`smoking-pi fleet lead name [LEAD] NEW_NAME` names a lead.** A
+  fleet's first lead never had a name (`fleet init` names the fleet, not
+  its lead), and nothing could give it one: every message about it said
+  `lead 0ca55c2b at https://…`, and in the 2026-12-01 move the old lead
+  could only be typed back by its id. Now, on the active lead, `fleet lead
+  name Production` names the lead it runs on, and `fleet lead name LEAD
+  NEW_NAME` any other (by name, id or its first 8 characters), saying the
+  old name. The name is checked as `fleet lead join --name` checks it, and
+  one another lead already has (in any case) is refused. It needs no
+  confirmation (no role changes, and it is undone by naming again); the
+  lead's Fleet service restarts for a few seconds, and the lead list goes to
+  the next epoch so standbys, including those of v2.60.0, take the name
+  with their next registry copy. Probes hold no lead names: nothing changes
+  for them. Standalone installs are not touched.
+
 ### Fixed
 
 - **Four frictions of the first real lead move.** On 2026-12-01 the lead

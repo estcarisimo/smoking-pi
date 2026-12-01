@@ -1123,7 +1123,8 @@ class RosterEntry:
                                     pattern=_SHA256)
     intermediate_pem: str | None = spec("pem", "Its intermediate certificate.",
                                         required=False)
-    name: str | None = spec("name", "The name it was added under.", required=False)
+    name: str | None = spec("name", "Its name: given at `fleet lead join`, or later by "
+                             "`fleet lead name`.", required=False)
 
 
 @dataclass(frozen=True, kw_only=True)

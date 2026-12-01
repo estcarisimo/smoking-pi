@@ -1257,9 +1257,10 @@ fleet_lead() {
         leave) fleet_lead_leave "$@" ;;
         promote) fleet_lead_promote "$@" ;;
         standby) fleet_lead_standby "$@" ;;
+        name) fleet_lead_name "$@" ;;
         catch-up) fleet_lead_catch_up "$@" ;;
         ""|-h|--help) command_help fleet ;;
-        *) echo "unknown fleet lead command: $action (one of: token, join, approve, remove, standby, list, leave, promote, catch-up)" >&2; return 2 ;;
+        *) echo "unknown fleet lead command: $action (one of: token, join, approve, remove, standby, name, list, leave, promote, catch-up)" >&2; return 2 ;;
     esac
 }
 
@@ -1755,6 +1756,47 @@ fleet_lead_approve() {
         fleet_admin lead-approve "$ref" --confirm "$shown" < /dev/null > /dev/null || return 1
     fi
     echo "Approved. The new lead fetches its certificate within seconds; this lead then lists it as a standby and hands its probes a new lead list ('$(cli_name) fleet lead list')."
+}
+
+# fleet lead name [LEAD] NEW_NAME: on the active lead, give a lead of the
+# roster a name, or another one (this lead without LEAD). Reversible and no
+# role changes, so no confirmation word; the lead's service restarts around
+# the write, as for standby and remove (docs/fleet.md, "Naming a lead").
+fleet_lead_name() {
+    local args=() about ref=() new old ldesc was_on=0 rc=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h|--help) command_help fleet; return 0 ;;
+            --) shift; args+=("$@"); break ;;
+            -*) echo "unknown option $1" >&2; return 2 ;;
+            *) args+=("$1"); shift ;;
+        esac
+    done
+    case "${#args[@]}" in
+        1) new="${args[0]}" ;;
+        2) ref=(--ref "${args[0]}"); new="${args[1]}" ;;
+        *) echo "Usage: $(cli_name) fleet lead name [LEAD] NEW_NAME (quote a name with spaces)" >&2; return 2 ;;
+    esac
+    about="$(fleet_admin lead-name ${ref[@]+"${ref[@]}"} -- "$new")" || return 1
+    old="$(fleet_json_get "$about" name)"
+    ldesc="$(fleet_json_get "$about" described)"
+    if [ "$(fleet_json_get "$about" unchanged)" = True ]; then
+        echo "${ldesc:-That lead} is already called $new: nothing to change."
+        return 0
+    fi
+    if [ -n "$(compose ps -q --status running fleet-lead 2>/dev/null)" ]; then
+        was_on=1
+        fleet_lead_stop || return 1
+    fi
+    fleet_admin lead-name --ref "$(fleet_json_get "$about" lead_id)" --apply -- "$new" > /dev/null || rc=1
+    if [ "$was_on" = 1 ] && ! compose up -d --no-deps fleet-lead >/dev/null 2>&1; then
+        echo "The lead's Fleet service did not start again: $(cli_name) up" >&2
+        rc=1
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "Renamed: ${old:-$(fleet_json_get "$about" label) (no name)} -> $new$([ "$(fleet_json_get "$about" this_lead)" = True ] && echo " (this lead)")."
+    [ "$was_on" = 0 ] || echo "This lead's Fleet service restarted (probes kept their data queued for those seconds)."
+    echo "Standbys show the new name after their next copy of this lead's records (within 10 minutes); commands take it at once ('$(cli_name) fleet lead list')."
 }
 
 # On the active lead: take a standby out of the fleet.
