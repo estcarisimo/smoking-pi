@@ -45,15 +45,20 @@ version gets a matching GitHub release and git tag.
   version from any other lead changes nothing; it is counted, and `fleet
   status` and the doctor say so. Only a serving lead acts, so a returning
   old lead never does; it still steps down as before. No protocol change.
-- **Two leads that each list the other as retired no longer raise the
-  list version in turn.** After a planned move X → Y, Y lost, X back with
-  `--old-lead-gone`, and Y returning, both serve and each lists the other
+- **Two leads that both serve no longer raise the list version in turn
+  without end.** When the role was taken without the old lead while it
+  was not gone (a planned move then `--old-lead-gone` back, or
+  `--old-lead-gone` both ways), both Pis serve and each lists the other
   retired. A probe holding one's list that reached the other made it
   publish one version above; the next probe the other way did the same,
   every 10 minutes for as long as probes reached both, each move handing
-  every probe a new list. Now only the record of an unplanned takeover
-  counts (only X holds one), so X moves once and Y only counts. (That
-  neither lead steps down in that state is not changed here.)
+  every probe a new list. Now a lead moves above another lead's lists only
+  if it took the role from that lead without it, and at most 3 times per
+  such takeover (kept in `fleet.json`, so a restart does not renew it).
+  Past that, the old lead is evidently alive: `fleet status` says `TWO
+  LEADS:`, the doctor fails, and docs/fleet.md, "Two leads serve", says
+  which lead to stop and the one command that makes the fleet whole. (That
+  neither lead steps down by itself in that state is not changed here.)
 
 - **Four frictions of the first real lead move.** On 2026-12-01 the lead
   role moved from production to staging and back with the packaged

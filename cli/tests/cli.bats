@@ -6081,6 +6081,10 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     [[ "$output" == *"lead list:  epoch 4; 1 probe(s) hold another lead's list at this epoch (smoking-pi doctor --live)"* ]]
     run bash -c "'$CLI' fleet status --json 2>/dev/null"
     echo "$output" | python3 -c 'import json,sys; d=json.load(sys.stdin)["lead"]; assert d["nodes_other_list"] == 1, d'
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"active\", \"epoch\": 4, \"nodes_ahead\": 0, \"replaced_publishing\": {\"lead_id\": \"0ca55c2b-0000-4000-8000-000000000001\", \"epoch\": 5, \"at\": \"2027-01-15T08:00:00Z\"}}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"TWO LEADS:  the lead this one replaced (0ca55c2b) still publishes lead lists"* ]]
+    [[ "$output" == *"sudo smoking-pi fleet lead remove 0ca55c2b"* ]]
     export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"active\", \"epoch\": 4, \"superseded\": {\"epoch\": 5, \"lead_id\": \"9e8d7c6b-5a49-4382-a716-151413121110\"}}}"
     run "$CLI" fleet status
     [[ "$output" == *"lead list:  REPLACED: a probe reported epoch 5 from lead 9e8d7c6b-5a49-4382-a716-151413121110, above this lead's 4; this lead serves no probe"* ]]

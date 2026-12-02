@@ -1375,10 +1375,12 @@ def test_a_same_epoch_move_keeps_the_catch_up_limits(world, monkeypatch):
     probe = w["probes"][NODE]
     assert _beat_as(l2, probe, n + 1, l1_id)[0] == 200
     assert l2.endpoints.epoch == n + 2
+    assert fleet_json(w["paths"][STANDBY_URL])["unplanned"]["moves_above"] == 1
     # Another divergence within 10 minutes (a probe claiming L1's N+2): later.
     clock.advance(60)
     assert _beat_as(l2, probe, n + 2, l1_id)[0] == 200
     assert l2.endpoints.epoch == n + 2
+    assert fleet_json(w["paths"][STANDBY_URL])["unplanned"]["moves_above"] == 1  # not spent
     facts = lead.lead_facts(w["paths"][STANDBY_URL], l2.ca, l2.registry, l2.store, l2.lead)
     assert facts["nodes_other_list"] == 1
     clock.advance(roster.CATCH_UP_EVERY)
@@ -1391,6 +1393,8 @@ def test_a_same_epoch_move_keeps_the_catch_up_limits(world, monkeypatch):
     assert l2.endpoints.epoch == n + 3 and l2.lead.catch_up_refused == 1
     assert l2.lead.last_refused["epoch"] == n + 3
     assert fleet_json(w["paths"][STANDBY_URL])["lead_list"]["epoch"] == n + 3
+    assert fleet_json(w["paths"][STANDBY_URL])["unplanned"]["moves_above"] == 2  # not spent
+    assert l2.lead.replaced_publishing is None
 
 
 THIRD_URL = "https://third.example:8443"
@@ -1473,8 +1477,10 @@ def test_two_leads_that_each_list_the_other_retired_move_the_epoch_once(world):
     """The review of #506: in the state above, a probe reaching each lead
     in turn made each publish one above the other's list, without end
     (with any retired lead counting, in _ahead and _beside alike). Only
-    the lead with the ``unplanned`` record of the other (L1) moves now:
-    once, then the epochs stay. L2 counts the probes (the doctor warns)."""
+    the lead with the ``unplanned`` record of the other (L1) moves here:
+    once, then the epochs stay. L2 counts the probes (the doctor warns).
+    When both hold such a record, the budget bounds it:
+    test_takeovers_both_ways_stop_moving_after_the_budget_even_across_restarts."""
     w, clock = world, world["clock"]
     n, l1, l2 = _mutual_retired(w)
     # A probe both leads accept (L2's certificate, which L1 adopts), never
@@ -1549,3 +1555,93 @@ def test_each_cause_has_its_own_limit_and_says_which_it_is(world, monkeypatch):
     assert l2.endpoints.epoch == n + 6
     assert l2.lead.last_refused == {"at": l2.lead.last_refused["at"], "node_id": NODE,
                                     "epoch": n + 6, "own": n + 6, "lead_id": l1_id}
+
+
+def test_takeovers_both_ways_stop_moving_after_the_budget_even_across_restarts(world):
+    """The second review of #506: L2 takes the role from L1 without it; L1
+    returns and steps down; L2 is lost and L1 takes it back without it;
+    L2 returns. Each serves, lists the other retired and holds an
+    ``unplanned`` record naming the other. A probe both accept, reaching
+    each in turn past the rate limit, with both leads restarted midway:
+    each moves at most MOVES_ABOVE_MAX times, then both stay, and each
+    says two leads serve."""
+    w, clock = world, world["clock"]
+    _copy(w)
+    _die(w, LEAD_URL)
+    name = _gone_promote(w, STANDBY_URL, None)["fleet_name"]
+    _gone_promote(w, STANDBY_URL, name)
+    l2 = _start(w, STANDBY_URL)
+    l1 = _start(w, LEAD_URL)
+    assert stepdown.check_once(w["paths"][LEAD_URL], l1.lead, l1.ca, l1.registry,
+                               Wsgi(**{STANDBY_URL: l2}), (LEAD_URL,), l1.store) == \
+        l2.lead.lead_id
+    _die(w, STANDBY_URL)
+    clock.advance(600)
+    out = promote.promote_unplanned(standby_cfg((LEAD_URL,)), w["paths"][LEAD_URL], Wsgi(),
+                                    lambda s: None, name, now=clock, accept_risk=True)
+    assert out["promoted"] and out["unplanned"]
+    l1 = _start(w, LEAD_URL)
+    l2 = _start(w, STANDBY_URL)
+    ids = (l1.lead.lead_id, l2.lead.lead_id)
+    assert l1.lead.serving and l2.lead.serving
+    assert l1.lead.unplanned["from_lead_id"] == ids[1]
+    assert l2.lead.unplanned["from_lead_id"] == ids[0]
+    probe = w["probes"][N_LATE]
+    held = (probe.epoch, probe.list["lead_id"])
+    seen = []
+    for i in range(12):
+        if i == 6:  # both restart: the budget is on disk
+            l1, l2 = _start(w, LEAD_URL), _start(w, STANDBY_URL)
+        for svc in (l1, l2):
+            clock.advance(roster.CATCH_UP_EVERY + 1)
+            status, body = _beat_as(svc, probe, *held)
+            assert status == 200, body
+            for d in body.get("directives", []):
+                if d["type"] == "lead_endpoints" and d["lead_endpoints"]["epoch"] > held[0]:
+                    held = (d["lead_endpoints"]["epoch"], d["lead_endpoints"]["lead_id"])
+            seen.append((l1.endpoints.epoch, l2.endpoints.epoch))
+    moves = [fleet_json(w["paths"][u])["unplanned"].get("moves_above", 0)
+             for u in (LEAD_URL, STANDBY_URL)]
+    assert all(m <= roster.MOVES_ABOVE_MAX for m in moves) and max(moves) == \
+        roster.MOVES_ABOVE_MAX
+    assert len(set(seen[-8:])) == 1  # stable
+    assert l1.lead.serving and l2.lead.serving
+    told = [lead.lead_facts(w["paths"][u], s.ca, s.registry, s.store, s.lead)
+            ["replaced_publishing"] for u, s in ((LEAD_URL, l1), (STANDBY_URL, l2))]
+    assert any(t and t["lead_id"] in ids for t in told)
+
+
+def test_probes_on_two_different_lists_of_the_lost_lead_both_heal(world):
+    """The legitimate case the budget leaves room for: L1 changed its list
+    three times after L2's copy; one probe took its N+1, another its N+3.
+    L2 takes the role at N+1: it moves above the first (N+2), then, after
+    the rate limit, above the second (N+4). Both probes end on L2's list,
+    two moves of the budget spent."""
+    w, clock = world, world["clock"]
+    _copy(w)
+    apaths = w["paths"][LEAD_URL]
+    n = fleet_json(apaths)["lead_list"]["epoch"]
+    a, b = w["probes"][NODE], w["probes"][N_RENEWED]
+    for i, label in enumerate(("Production", "Prod", "Main")):
+        admin.lead_name(apaths, None, label, apply=True)
+        _start(w, LEAD_URL)
+        if i == 0:
+            a.settle(w["leads"])
+    b.settle(w["leads"])
+    assert a.epoch == n + 1 and b.epoch == n + 3
+    _die(w, LEAD_URL)
+    name = _gone_promote(w, STANDBY_URL, None)["fleet_name"]
+    _gone_promote(w, STANDBY_URL, name)
+    l2 = _start(w, STANDBY_URL)
+    a.settle(w["leads"])
+    assert l2.endpoints.epoch == n + 2 and a.list["lead_id"] == l2.lead.lead_id
+    b.settle(w["leads"])  # within the limit: later
+    assert l2.endpoints.epoch == n + 2
+    clock.advance(roster.CATCH_UP_EVERY + 1)
+    b.settle(w["leads"])
+    a.settle(w["leads"])
+    assert l2.endpoints.epoch == n + 4
+    for p in (a, b):
+        assert p.epoch == n + 4 and p.list["lead_id"] == l2.lead.lead_id
+    assert fleet_json(w["paths"][STANDBY_URL])["unplanned"]["moves_above"] == 2
+    assert l2.lead.replaced_publishing is None

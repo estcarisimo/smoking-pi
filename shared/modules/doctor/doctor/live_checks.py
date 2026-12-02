@@ -1159,6 +1159,16 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
                f"{', '.join(adopted[:8])}" if adopted else "")
             + " (docs/fleet.md, \"When the lead is lost\")")], "", status=Status.WARN)
     pending = [a for a in lead.get("revocations_pending") or [] if isinstance(a, dict)]
+    both = lead.get("replaced_publishing")
+    if role == "active" and isinstance(both, dict):
+        return result(name, [Finding(
+            f"the lead this one replaced ({both.get('lead_id')}) is still publishing lead "
+            f"lists: probe {both.get('node_id')} reported its list at epoch "
+            f"{both.get('epoch')} at {both.get('at')}, after this lead had already published "
+            f"above that lead's lists {both.get('moves')} time(s). Two leads serve this fleet. "
+            "Keep one: on the other, sudo smoking-pi disable fleet-lead; then on the one you "
+            "keep, sudo smoking-pi fleet lead remove OTHER (docs/fleet.md, \"Two leads "
+            "serve\")")], "", status=Status.FAIL)
     if role == "active" and pending:
         lines = "; ".join(f"sudo smoking-pi fleet revoke {a.get('node_id')} "
                           f"({a.get('node_name')}, revoked there at {a.get('revoked_at')})"

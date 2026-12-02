@@ -521,13 +521,14 @@ class LeadService:
         this lead's epoch for a reason this lead knows: they were published
         before it learned it was replaced.
 
-        Only this record counts, not ``handover_from``: a planned move
-        writes that too, so two leads can each name the other there. After
-        a planned move X → Y, Y lost, X back by --old-lead-gone, and Y
-        returning, each lists the other retired, and both serve; with any
-        retired lead counting, each would publish above the other's lists
-        in turn. ``unplanned`` is on X only (a planned move never writes
-        it), so only X moves; Y counts the probes and the doctor warns."""
+        Only this record counts, not ``handover_from``, which a planned
+        move writes too. The record narrows who may move; it does not by
+        itself stop two serving leads from moving above each other in
+        turn: takeovers both ways (each --old-lead-gone from the other)
+        leave each lead with a record naming the other. What bounds it is
+        the record's budget (roster.MOVES_ABOVE_MAX moves per takeover,
+        kept in fleet.json with each move): past it, this lead only counts
+        and reports that the lead it replaced still publishes."""
         return (lead_id is not None and self._retired_here(lead_id)
                 and (self.lead.unplanned or {}).get("from_lead_id") == lead_id)
 

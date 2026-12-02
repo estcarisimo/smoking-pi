@@ -186,6 +186,9 @@ if "lead" in role:
         "nodes_ahead": facts.get("nodes_ahead"),
         # Probes on another lead's list at this very epoch (fleet/service.py _beside).
         "nodes_other_list": facts.get("nodes_other_list"),
+        # The lead this one replaced still publishes: two leads serve (roster.catch_up).
+        "replaced_publishing": facts.get("replaced_publishing")
+        if isinstance(facts.get("replaced_publishing"), dict) else None,
         # The store nodes replicate to (fleet/store.py facts; no secret).
         "store": facts.get("store") if isinstance(facts.get("store"), dict) else None,
         "port": int(e["FLEET_PORT"]) if e["FLEET_PORT"].isdigit() else e["FLEET_PORT"],
@@ -452,6 +455,13 @@ if lead is not None:
               + (f"; {ahead} probe(s) hold a newer one ({cli} doctor --live)" if ahead else "")
               + (f"; {other} probe(s) hold another lead's list at this epoch ({cli} doctor "
                  "--live)" if other else ""))
+        both = lead.get("replaced_publishing")
+        if both:
+            print(f"  TWO LEADS:  the lead this one replaced ({both.get('lead_id', '?')[:8]}) "
+                  f"still publishes lead lists (a probe reported its epoch {both.get('epoch')} "
+                  f"at {both.get('at')}): two leads serve this fleet. Keep one: on the other, "
+                  f"sudo {cli} disable fleet-lead; then here, sudo {cli} fleet lead remove "
+                  f"{both.get('lead_id', '?')[:8]} (docs/fleet.md, \"Two leads serve\")")
     store = lead["store"]
     if state == "serving" and store:
         kept = (f"{store.get('retention_days')} days" if store.get("retention_days")

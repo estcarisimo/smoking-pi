@@ -188,6 +188,10 @@ class LeadState:
     #: (catch_up with ``retired``): its own limit, so it never holds back
     #: the other. Both in memory only: a restart allows one more each.
     last_retired_at: float | None = None
+    #: The last report of the replaced lead's list after the budget was
+    #: spent (MOVES_ABOVE_MAX): that lead still publishes, two leads serve.
+    #: In memory: the next such report after a restart sets it again.
+    replaced_publishing: dict | None = None
     #: fleet.json's ``unplanned``: this lead took the role without the old
     #: one (`fleet lead promote --old-lead-gone`): when, from which lead, the
     #: copy's time, and the leads not yet confirmed stepped down.
@@ -224,6 +228,8 @@ class LeadState:
                 "unplanned": dict(self.unplanned) if self.unplanned else None,
                 "stepped_down": dict(self.stepped_down) if self.stepped_down else None,
                 "removed": dict(self.removed) if self.removed else None,
+                "replaced_publishing": dict(self.replaced_publishing)
+                if self.replaced_publishing else None,
                 "pinned": bool(self.endpoints.lead_intermediates)}
 
 
@@ -683,11 +689,32 @@ EPOCH_LIMIT = EPOCH_MAX - 2**20
 #: limit, a probe repeating a claim 64 ahead would move the epoch, rewrite
 #: fleet.json and hand every probe a new list at each heartbeat.
 CATCH_UP_EVERY = 600
+#: How many times a lead that took the role without the old one (`fleet
+#: lead promote --old-lead-gone`) publishes above that old lead's lists
+#: (catch_up with ``retired``), per takeover. Kept in fleet.json
+#: (``unplanned.moves_above``), written with the epoch it moves, so a
+#: restart does not renew it. A lead that is really gone published a fixed
+#: few lists after the copy this lead took over from (a copy is at most
+#: about 10 minutes old when it dies): one move gets above the one most
+#: probes hold, a second above another probe's later one, a third leaves
+#: room. A replaced lead whose lists keep appearing above this lead's is
+#: alive and serving: that is two leads, for a person, and no number of
+#: moves settles it; past the budget this lead only counts and says so
+#: (``replaced_publishing``). A new --old-lead-gone writes a new record,
+#: so a new budget: bounded per person's action.
+MOVES_ABOVE_MAX = 3
 
 
 def _rfc(t: float) -> str:
     import datetime as dt
     return dt.datetime.fromtimestamp(int(t), dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _moves(record: dict) -> int:
+    """``unplanned.moves_above``: moves made above the replaced lead's
+    lists since that takeover (absent: none; written by this release)."""
+    moves = record.get("moves_above")
+    return moves if isinstance(moves, int) and moves >= 0 else 0
 
 
 def _once(state: LeadState, node_id: str, seen: int) -> bool:
@@ -718,8 +745,11 @@ def catch_up(paths, state: LeadState, registry, seen: int, urls: tuple[str, ...]
     more than CATCH_UP_MAX above this lead's epoch, or would reach
     EPOCH_LIMIT: logged once per node and epoch, counted and recorded in
     :meth:`LeadState.facts` for the doctor), ``later`` (a catch-up was made
-    less than CATCH_UP_EVERY ago) or ``failed`` (fleet.json could not be
-    read or written). The file is written first and the list in memory
+    less than CATCH_UP_EVERY ago), ``spent`` (``retired`` is not the lead
+    this one took the role from, or this lead already moved above its lists
+    MOVES_ABOVE_MAX times since: two leads serve; recorded as
+    ``replaced_publishing``) or ``failed`` (fleet.json could not be read or
+    written). The file is written first and the list in memory
     replaced only after, so a disk error never leaves the lead publishing
     what it did not keep."""
     now = time.time() if now is None else now
@@ -727,13 +757,26 @@ def catch_up(paths, state: LeadState, registry, seen: int, urls: tuple[str, ...]
         own = state.endpoints.epoch
         if seen < own or not state.serving:
             return "done"
+        record = state.unplanned or {}
+        if retired is not None and (record.get("from_lead_id") != retired
+                                    or _moves(record) >= MOVES_ABOVE_MAX):
+            state.replaced_publishing = {"at": _rfc(now), "node_id": node_id, "epoch": seen,
+                                         "own": own, "lead_id": retired,
+                                         "moves": _moves(record)}
+            if _once(state, node_id, seen):
+                log.error("node %s holds lead %s's list at epoch %d (this lead's: %d), and "
+                          "this lead already published above that lead's lists %d time(s) "
+                          "since it took the role from it: that lead still publishes, so two "
+                          "leads serve this fleet; not acted on (docs/fleet.md, \"Two leads "
+                          "serve\")", node_id, retired, seen, own, _moves(record))
+            return "spent"
         if seen - own > CATCH_UP_MAX or seen + 1 > EPOCH_LIMIT:
             state.catch_up_refused += 1
             state.last_refused = {"at": _rfc(now), "node_id": node_id, "epoch": seen,
                                   "own": own, **({"lead_id": retired} if retired else {})}
             if not _once(state, node_id, seen):
-                pass
-            elif retired is not None:
+                return "refused"
+            if retired is not None:
                 log.error("node %s holds retired lead %s's list at epoch %d (this lead's: "
                           "%d), %s; not acted on", node_id, retired, seen, own,
                           "too close to the end of the epoch range to go above it"
@@ -761,8 +804,16 @@ def catch_up(paths, state: LeadState, registry, seen: int, urls: tuple[str, ...]
         if not isinstance(read, dict):
             return "failed"
         new = _with_epoch(state.endpoints, seen + 1)
+        out = dict(read, lead_list=protocol.encode(new))
+        if retired is not None:
+            # The budget is spent in the same write as the epoch it moves.
+            on_disk = read.get("unplanned")
+            if not isinstance(on_disk, dict) or on_disk.get("from_lead_id") != retired:
+                return "failed"
+            moves = max(_moves(on_disk), _moves(record)) + 1
+            out["unplanned"] = dict(on_disk, moves_above=moves)
         try:
-            _write(paths, dict(read, lead_list=protocol.encode(new)))
+            _write(paths, out)
         except OSError as err:
             log.error("could not write fleet.json to catch up with epoch %d (%s); the lead "
                       "keeps publishing epoch %d", seen, type(err).__name__, own)
@@ -770,6 +821,7 @@ def catch_up(paths, state: LeadState, registry, seen: int, urls: tuple[str, ...]
         state.endpoints = new
         if retired is not None:
             state.last_retired_at = now
+            state.unplanned = dict(state.unplanned or {}, moves_above=moves)
         else:
             state.last_catch_up_at = now
         registry.mirror_epoch(new.epoch, urls, new.lead_mode)

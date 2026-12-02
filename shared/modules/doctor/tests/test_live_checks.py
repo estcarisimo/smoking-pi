@@ -1402,6 +1402,17 @@ def test_a_refused_move_above_the_replaced_leads_list_is_not_called_a_backup():
     assert "far above" not in msg and "backup" not in msg
 
 
+def test_a_replaced_lead_still_publishing_fails_and_says_what_to_do():
+    both = {"at": "2027-01-15T08:00:00Z", "node_id": "6f1c2a3b", "epoch": 12, "own": 11,
+            "lead_id": "0ca55c2b-0000-4000-8000-000000000001", "moves": 3}
+    res = live_checks.check_fleet_lead_role(_lead({"role": "active", "epoch": 11,
+                                                   "superseded": None, "nodes_ahead": 0,
+                                                   "replaced_publishing": both}))
+    msg = res.findings[0].message
+    assert res.status == Status.FAIL and "Two leads serve this fleet" in msg
+    assert "sudo smoking-pi disable fleet-lead" in msg and "fleet lead remove" in msg
+
+
 def test_probes_on_another_leads_list_at_this_epoch_warn():
     res = live_checks.check_fleet_lead_role(_lead({"role": "active", "epoch": 5,
                                                    "superseded": None, "nodes_ahead": 0,
