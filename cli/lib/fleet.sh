@@ -184,6 +184,11 @@ if "lead" in role:
         # The active lead said this lead was removed (fleet/roster.py mark_removed).
         "removed": facts.get("removed") if isinstance(facts.get("removed"), dict) else None,
         "nodes_ahead": facts.get("nodes_ahead"),
+        # Probes on another lead's list at this very epoch (fleet/service.py _beside).
+        "nodes_other_list": facts.get("nodes_other_list"),
+        # The lead this one replaced still publishes: two leads serve (roster.catch_up).
+        "replaced_publishing": facts.get("replaced_publishing")
+        if isinstance(facts.get("replaced_publishing"), dict) else None,
         # The store nodes replicate to (fleet/store.py facts; no secret).
         "store": facts.get("store") if isinstance(facts.get("store"), dict) else None,
         "port": int(e["FLEET_PORT"]) if e["FLEET_PORT"].isdigit() else e["FLEET_PORT"],
@@ -445,8 +450,22 @@ if lead is not None:
             print(f"  standby:    {sb.get('described') or sb.get('name') or sb.get('lead_id', '?')[:8]}"
                   ": registry copied "
                   f"{sb.get('copied_at') or 'not yet'}")
+        other = lead.get("nodes_other_list") or 0
         print(f"  lead list:  epoch {lead['epoch']}"
-              + (f"; {ahead} probe(s) hold a newer one ({cli} doctor --live)" if ahead else ""))
+              + (f"; {ahead} probe(s) hold a newer one ({cli} doctor --live)" if ahead else "")
+              + (f"; {other} probe(s) hold another lead's list at this epoch ({cli} doctor "
+                 "--live)" if other else ""))
+        both = lead.get("replaced_publishing")
+        if both:
+            nodes = [str(n)[:8] for n in both.get("nodes") or [both.get("node_id")] if n]
+            print(f"  TWO LEADS:  the lead this one replaced ({both.get('lead_id', '?')[:8]}) "
+                  f"still publishes lead lists, by the report of {len(nodes)} probe(s) "
+                  f"({', '.join(nodes)}; last at {both.get('at')}, epoch {both.get('epoch')}). "
+                  "If that Pi is verifiably off and one probe alone reports it, that probe is "
+                  f"the problem: sudo {cli} fleet revoke PROBE. Otherwise two leads serve; keep "
+                  f"one: on the other, sudo {cli} disable fleet-lead; then here, sudo {cli} "
+                  f"fleet lead remove {both.get('lead_id', '?')[:8]} (docs/fleet.md, \"Two "
+                  "leads serve\")")
     store = lead["store"]
     if state == "serving" and store:
         kept = (f"{store.get('retention_days')} days" if store.get("retention_days")
@@ -1964,15 +1983,19 @@ a = json.loads(os.environ["FLEET_ABOUT"])
 print("%d\t%d" % (int(a["epoch"]), int(a["target"])))
 ' 2>/dev/null) || true
     [[ "$target" =~ ^[0-9]+$ ]] || { echo "The lead did not say which epoch; nothing changed." >&2; return 1; }
-    echo "This lead publishes lead list epoch $own. Probes that hold a newer one:"
+    echo "This lead publishes lead list epoch $own. Probes that hold a newer one, or another"
+    echo "lead's list at this epoch:"
     FLEET_ABOUT="$about" python3 -c '
 import json, os
 for n in json.loads(os.environ["FLEET_ABOUT"])["nodes"]:
     print("  %s (%s): epoch %d" % (n["node_name"], n["node_id"][:8], int(n["lead_epoch"])))
 '
     echo "It will publish epoch $target, one above the highest, and every probe takes it at"
-    echo "its next report. Do this only if this Pi is the fleet's lead and was restored from"
-    echo "an older backup. Its Fleet service restarts (probes keep their data queued)."
+    echo "its next report. Do this only on the fleet's lead: one restored from an older"
+    echo "backup, one whose probes still hold the list of a lead it replaced, or after"
+    echo "'fleet lead remove'. Never while another lead still serves: run on two serving"
+    echo "leads in turn, it raises the epoch by hand without end (docs/fleet.md, \"Two leads"
+    echo "serve\"). Its Fleet service restarts (probes keep their data queued)."
     if [ "$yes" -ne 1 ]; then
         if [ ! -t 0 ]; then
             echo "Not on a terminal: run it again with --yes." >&2

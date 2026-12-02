@@ -1143,6 +1143,23 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
             "smoking-pi fleet lead standby NAME makes it a standby again, or sudo smoking-pi "
             "fleet lead remove NAME takes it out (docs/fleet.md, \"When the lead is lost\")")],
             "", status=Status.WARN)
+    both = lead.get("replaced_publishing")
+    both_at = _epoch(both.get("at")) if isinstance(both, dict) and both.get("at") else None
+    if (role == "active" and both_at is not None
+            and now() - both_at < FLEET_REFUSAL_RECENT):
+        # Before the unplanned warning: in that state the old lead has not
+        # stepped down either, and the warning would hide this.
+        nodes = [str(n) for n in both.get("nodes") or [both.get("node_id")] if n]
+        return result(name, [Finding(
+            f"the lead this one replaced ({both.get('lead_id')}) is still publishing lead "
+            f"lists, by the report of {len(nodes)} probe(s) ({', '.join(nodes[:8])}; the last "
+            f"at {both.get('at')}, its list at epoch {both.get('epoch')}), after this lead had "
+            f"already published above that lead's lists {both.get('moves')} time(s). Two leads "
+            "serve this fleet. If that lead's Pi is verifiably off and one probe alone reports "
+            "it, that probe is the problem: sudo smoking-pi fleet revoke PROBE. Otherwise keep "
+            "one lead: on the other, sudo smoking-pi disable fleet-lead; then on the one you "
+            "keep, sudo smoking-pi fleet lead remove OTHER (docs/fleet.md, \"Two leads "
+            "serve\")")], "", status=Status.FAIL)
     unplanned = lead.get("unplanned")
     adopted = [a.get("node_name") or a.get("node_id")
                for a in lead.get("adopted") or [] if isinstance(a, dict)]
@@ -1152,9 +1169,10 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
             f"records as of {unplanned.get('as_of')}); lead(s) "
             f"{', '.join(unplanned['unconfirmed'])} have not said they stepped down. A probe "
             f"revoked on the old lead after {unplanned.get('as_of')} is active here: revoke "
-            "it again. Started again, such a lead steps down by itself (and its later "
-            "revocations are applied here); one gone for good: sudo smoking-pi fleet lead "
-            "remove NAME"
+            "it again. Started again, such a lead normally steps down by itself (and its "
+            "later revocations are applied here); if it is running and still serves, see "
+            "docs/fleet.md, \"Two leads serve\"; one gone for good: sudo smoking-pi fleet "
+            "lead remove NAME"
             + (f". Probes adopted (renewed by the old lead after the copy): "
                f"{', '.join(adopted[:8])}" if adopted else "")
             + " (docs/fleet.md, \"When the lead is lost\")")], "", status=Status.WARN)
@@ -1172,6 +1190,19 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
     ahead = lead.get("nodes_ahead") or 0
     last = lead.get("catch_up_refused_last")
     at = _epoch(last.get("at")) if isinstance(last, dict) and last.get("at") else None
+    if (role == "active" and at is not None and now() - at < FLEET_REFUSAL_RECENT
+            and last.get("lead_id")):
+        # The list of the lead this one took the role from (no backup involved).
+        return result(name, [Finding(
+            f"at {last.get('at')}, probe {last.get('node_id')} reported the list of lead "
+            f"{last.get('lead_id')}, which this lead took the role from, at epoch "
+            f"{last.get('epoch')}, too far above this lead's ({last.get('own')}) for a lead "
+            "that is gone, or too near the end of the range; this lead did not move "
+            f"({lead.get('catch_up_refused') or 0} refusal(s) since it started). Look at that "
+            "probe (smoking-pi fleet status there); if you trust it and that lead is gone, "
+            "sudo smoking-pi fleet lead catch-up publishes above it (docs/fleet.md, \"The "
+            "doctor's Fleet warnings\")")], "",
+            status=Status.WARN)
     if role == "active" and at is not None and now() - at < FLEET_REFUSAL_RECENT:
         return result(name, [Finding(
             f"at {last.get('at')}, probe {last.get('node_id')} claimed this lead's own lead "
@@ -1201,6 +1232,16 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
             "nodes --json shows each probe's lead_epoch, and sudo smoking-pi fleet lead "
             "catch-up brings a restored lead above them (docs/fleet.md, \"The doctor's Fleet "
             "warnings\")")], "", status=Status.WARN)
+    other = lead.get("nodes_other_list") or 0
+    if role == "active" and other:
+        return result(name, [Finding(
+            f"{other} probe(s) hold another lead's lead list at this lead's own epoch "
+            f"({epoch}). One from the lead this one took the role from without it is "
+            "replaced at the probe's next heartbeat (this lead moves to the next epoch, at "
+            "most once every 10 minutes). One that stays is from another lead: two leads may "
+            "each believe they lead; smoking-pi fleet lead list on each says which "
+            "(docs/fleet.md, \"The doctor's Fleet warnings\")")], "",
+            status=Status.WARN)
     adoption = lead.get("adoption")
     return result(name, [], f"{role} lead, lead list epoch {epoch}"
                   + (f"; probes adopted after the unplanned promotion: {', '.join(adopted[:8])}"

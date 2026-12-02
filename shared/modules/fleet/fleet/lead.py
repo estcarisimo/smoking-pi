@@ -121,12 +121,19 @@ def lead_facts(paths: LeadPaths, ca: pki.CA | None, registry: Registry | None,
             try:
                 # Probes that hold a newer lead list than this lead's: the
                 # doctor warns (docs/fleet.md, "The doctor's Fleet warnings").
+                nodes = [n for n in registry.nodes() if n.get("state") == "active"]
                 out["nodes_ahead"] = sum(
-                    1 for n in registry.nodes()
-                    if n.get("state") == "active"
-                    and (n.get("lead_epoch") or 0) > lead_state.endpoints.epoch)
+                    1 for n in nodes
+                    if (n.get("lead_epoch") or 0) > lead_state.endpoints.epoch)
+                # Probes that hold another lead's list at this lead's very
+                # epoch (service._beside): one a retired lead published
+                # moves the epoch at its next heartbeat; any other stays.
+                out["nodes_other_list"] = sum(
+                    1 for n in nodes
+                    if (n.get("lead_epoch") or 0) == lead_state.endpoints.epoch
+                    and roster.reported_lead(n) not in (None, lead_state.lead_id))
             except Exception:  # a locked registry must not stop the status
-                out["nodes_ahead"] = None
+                out["nodes_ahead"] = out["nodes_other_list"] = None
             if ca is not None:
                 # Whether a certificate the old lead issued may still be
                 # adopted here, until when, or why not (service._adopt).

@@ -1390,6 +1390,51 @@ def test_probes_ahead_of_the_lead_warn():
     assert res.status == Status.WARN and "2 probe(s)" in res.findings[0].message
 
 
+def test_a_refused_move_above_the_replaced_leads_list_is_not_called_a_backup():
+    at = "2027-01-15T08:00:00Z"
+    lead = {"role": "active", "epoch": 9, "superseded": None, "nodes_ahead": 0,
+            "catch_up_refused": 1,
+            "catch_up_refused_last": {"at": at, "node_id": "6f1c2a3b", "epoch": 9, "own": 9,
+                                      "lead_id": "0ca55c2b-0000-4000-8000-000000000001"}}
+    res = live_checks.check_fleet_lead_role(_lead(lead), now=lambda: live_checks._epoch(at))
+    msg = res.findings[0].message
+    assert res.status == Status.WARN and "which this lead took the role from" in msg
+    assert "claimed this lead's own lead list" not in msg and "backup" not in msg
+
+
+def test_a_replaced_lead_still_publishing_fails_and_says_what_to_do():
+    at = "2027-01-15T08:00:00Z"
+    both = {"at": at, "node_id": "6f1c2a3b", "epoch": 12, "own": 11, "moves": 3,
+            "lead_id": "0ca55c2b-0000-4000-8000-000000000001", "nodes": ["6f1c2a3b"]}
+    # The real state: the old lead has not said it stepped down either.
+    lead = {"role": "active", "epoch": 11, "superseded": None, "nodes_ahead": 0,
+            "replaced_publishing": both,
+            "unplanned": {"at": at, "as_of": at, "unconfirmed": [both["lead_id"]]}}
+    res = live_checks.check_fleet_lead_role(_lead(lead), now=lambda: live_checks._epoch(at))
+    msg = res.findings[0].message
+    assert res.status == Status.FAIL and "Two leads serve this fleet" in msg
+    assert "1 probe(s) (6f1c2a3b" in msg and "fleet revoke" in msg
+    assert "sudo smoking-pi disable fleet-lead" in msg and "fleet lead remove" in msg
+    # A day later without another report: the unplanned warning again.
+    day_after = live_checks._epoch(at) + live_checks.FLEET_REFUSAL_RECENT + 1
+    res = live_checks.check_fleet_lead_role(_lead(lead), now=lambda: day_after)
+    assert res.status == Status.WARN and "have not said they stepped down" in \
+        res.findings[0].message
+
+
+def test_probes_on_another_leads_list_at_this_epoch_warn():
+    res = live_checks.check_fleet_lead_role(_lead({"role": "active", "epoch": 5,
+                                                   "superseded": None, "nodes_ahead": 0,
+                                                   "nodes_other_list": 3}))
+    assert res.status == Status.WARN
+    assert "3 probe(s) hold another lead's lead list at this lead's own epoch (5)" in \
+        res.findings[0].message
+    # A lead of v2.60.0 or older reports no such count: nothing changes.
+    res = live_checks.check_fleet_lead_role(_lead({"role": "active", "epoch": 5,
+                                                   "superseded": None, "nodes_ahead": 0}))
+    assert res.status == Status.OK
+
+
 def test_a_standby_names_old_lead_gone_only_after_an_hour_of_failed_copies():
     at = live_checks._epoch("2027-01-15T08:00:00Z")
 

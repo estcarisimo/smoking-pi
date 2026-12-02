@@ -28,6 +28,44 @@ version gets a matching GitHub release and git tag.
 
 ### Fixed
 
+- **A probe left on the old lead's list after an unplanned takeover now
+  takes the new lead's.** `fleet lead promote --old-lead-gone` gives the
+  new lead its copy's list version + 1; if the old lead had changed its
+  list once after that copy (a rename, a standby made or removed), both
+  published the same version. A probe that took the old lead's kept it,
+  with the old lead as its first address, until the new lead's next list
+  change: probes take only a higher version, and nothing said so. Its data
+  was unaffected, but it depended on the old lead refusing it first, and no
+  status or doctor check showed it. Now the serving lead compares whose
+  list a probe reports at its own version: one from the lead it took the
+  role from without it (`unplanned` in its `fleet.json`) makes it publish
+  its own at the next version, once (at most once in 10 minutes, a limit
+  apart from the restored-backup catch-up's; never near the end of the
+  range), and the probe takes it in the same answer. A list at that
+  version from any other lead changes nothing; it is counted, and `fleet
+  status` and the doctor say so. Only a serving lead acts, so a returning
+  old lead never does; it still steps down as before. No protocol change.
+- **Two leads that both serve no longer raise the list version in turn
+  without end.** When the role was taken without the old lead while it
+  was not gone (a planned move then `--old-lead-gone` back, or
+  `--old-lead-gone` both ways), both Pis serve and each lists the other
+  retired. A probe holding one's list that reached the other made it
+  publish one version above; the next probe the other way did the same,
+  every 10 minutes for as long as probes reached both, each move handing
+  every probe a new list. Now a lead moves above another lead's lists only
+  if it took the role from that lead without it, and at most 3 times per
+  such takeover (kept in `fleet.json`, so a restart does not renew it),
+  and only for a list at most 8 above its own (a claim further above is
+  refused and spends nothing). Past that, either the old lead still
+  serves or one probe keeps claiming it does: `fleet status` says `TWO
+  LEADS:` and names the probes, the doctor fails for a day after the last
+  report, and docs/fleet.md, "Two leads serve", says how to tell the two
+  apart and which lead to stop. `fleet lead remove` now publishes the
+  remaining list above the removed lead's lists that probes reported, and
+  `fleet lead catch-up` also lifts probes on another lead's list at this
+  lead's own version, so probes of the removed lead come over. (That
+  neither lead steps down by itself in that state is not changed here.)
+
 - **Four frictions of the first real lead move.** On 2026-12-01 the lead
   role moved from production to staging and back with the packaged
   commands, without a data gap, but four things misled or slowed the person
