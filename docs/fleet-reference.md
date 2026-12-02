@@ -310,7 +310,7 @@ When the epoch is above the lead's own:
 
 | The node's list is | The lead |
 | --- | --- |
-| this lead's own (`lead_id` is its id): an older copy of this lead, say a backup restored here | publishes its list again at the node's epoch + 1, and sends it: the node takes this lead's current list. Only up to 64 epochs ahead (`CATCH_UP_MAX`: a restored backup is behind by the few list changes made since), never into the last 2²⁰ of the range, and at most once in 10 minutes (`CATCH_UP_EVERY`: one catch-up is all a restored lead needs, and a probe repeating a claim would otherwise move the epoch and hand every probe a new list at each heartbeat). A larger claim is ignored, logged once per node and claimed epoch, counted, and recorded with its time, node and epoch (`catch_up_refused`, `catch_up_refused_last`; the doctor warns for a day after the last one), because the epoch is never lowered and a hostile or broken probe could otherwise spend its whole range. A lead restored from a backup older than that is brought up by a person: `smoking-pi fleet lead catch-up` (with the lead's service stopped, it publishes one above the highest `lead_epoch` an active probe reported, counting a probe that reported another lead's list at this lead's own epoch; [the guide](fleet.md#a-lead-restored-from-an-older-backup)). `fleet.json` is written first: a disk error leaves the lead publishing what it kept |
+| this lead's own (`lead_id` is its id): an older copy of this lead, say a backup restored here | publishes its list again at the node's epoch + 1, and sends it: the node takes this lead's current list. Only up to 64 epochs ahead (`CATCH_UP_MAX`: a restored backup is behind by the few list changes made since), never into the last 2²⁰ of the range, and at most once in 10 minutes (`CATCH_UP_EVERY`: one catch-up is all a restored lead needs, and a probe repeating a claim would otherwise move the epoch and hand every probe a new list at each heartbeat). A larger claim is ignored, logged once per node and claimed epoch, counted, and recorded with its time, node and epoch (`catch_up_refused`, `catch_up_refused_last`; the doctor warns for a day after the last one), because the epoch is never lowered and a hostile or broken probe could otherwise spend its whole range. A lead restored from a backup older than that is brought up by a person: `smoking-pi fleet lead catch-up` (with the lead's service stopped, it publishes one above the highest `lead_epoch` an active probe reported, counting a probe that reported another lead's list at this lead's own epoch, so it also lifts the probes of a lead this one replaced or removed; [the guide](fleet.md#a-lead-restored-from-an-older-backup)). Never on a lead while another lead still serves: run on two serving leads in turn, it raises the epoch by hand without end ([Two leads serve](fleet.md#two-leads-serve)). `fleet.json` is written first: a disk error leaves the lead publishing what it kept |
 | another lead's of this fleet's roster | **was replaced**: it records `superseded` in `fleet.json`, answers that heartbeat and every later request as a lead that does not serve, and stays so across restarts, publishing nothing. The doctor fails on it. It fails closed: when the record cannot be written it stops serving all the same and says so (`saved: false`, a critical log line, the doctor's failure); after a restart it would serve again only until the next heartbeat of a probe holding the newer list, and a `fleet.json` it cannot read keeps it from serving at all |
 | unknown: an agent of v2.58.0 or older (no `lead_id`), or a lead the roster does not list | changes nothing, as before; logs it once per node and epoch, and counts the node (`nodes_ahead` in its status; the doctor warns) |
 
@@ -352,7 +352,10 @@ list it was, the doctor warns), spends nothing, and is not taken for two
 leads; `fleet lead catch-up` goes above it when a person knows better.
 Past the budget the lead only counts and records `replaced_publishing`,
 with the probes that reported it: `fleet status` says `TWO LEADS:`, and
-the doctor fails for a day after the last such report. That is two leads
+the doctor fails for a day after the last such report (in memory: a
+restart of the lead clears it until the next report; when each lead keeps
+its own probes, nothing reports it, and the lasting sign is the old lead's
+unconfirmed step-down). That is two leads
 serving, or one probe repeating a claim (a probe can spend the budget in
 30 minutes on a healthy fleet): [Two leads serve](fleet.md#two-leads-serve)
 says how to tell and what to do. Only the lead that receives such reports
@@ -361,8 +364,8 @@ answers a second `--old-lead-gone` with `already`; it gets a new record
 when it lost the role (stepped down, handed over) and takes it again
 without the old lead. The same rule and budget apply to a node *ahead* of
 the lead ("Catching up instead of stepping down" below); before this
-release a retired lead of any kind counted there, without a budget, and two such leads
-raised the epoch in turn whenever probes reached both.
+release a retired lead of any kind counted there, without a budget, and
+two such leads raised the epoch in turn whenever probes reached both.
 
 The record goes from lead to lead only with that lead: a planned move
 B → C after B took the role from A without it gives C no record for A. A
@@ -515,8 +518,11 @@ and the list without it is written at the next epoch, or above the highest
 epoch at which an active probe reported the removed lead's own list here
 (within `CATCH_UP_MAX`: a lead that also served, [Two leads
 serve](fleet.md#two-leads-serve)), so probes holding its lists take the
-new one; the lead publishes it at its start. The active lead is never
-removed.
+new one; the lead publishes it at its start. When that cannot be written
+(no list held, or the epoch limit), the entry still goes and the next
+start publishes the list as before, without lifting those probes: `fleet
+status` then shows them ahead, and `fleet lead catch-up` is the way. The
+active lead is never removed.
 `smoking-pi fleet lead leave` on the standby turns its service off and
 deletes its volume, only after `fleet.admin lead-self` positively reads,
 from `fleet.json` alone (no registry, no CA, no running service needed),

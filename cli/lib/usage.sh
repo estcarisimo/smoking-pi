@@ -129,9 +129,10 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      answers or nothing can be told, also need --accept-risk
                      (or typing it).
   fleet lead catch-up [--yes]
-                     On a lead restored from an older backup whose probes hold a
-                     newer lead list: publish one above it (asks first; the
-                     lead's Fleet service restarts).
+                     Probes hold a newer lead list than this lead's (a lead
+                     restored from an older backup), or another lead's at its
+                     epoch: publish one above it (asks first; the lead's Fleet
+                     service restarts). Never while another lead still serves.
   tunnel [status | start [--yes] | stop]
                      Cloudflare quick tunnels: public trycloudflare.com URLs
                      for the web pages, no account needed. Anyone with a URL

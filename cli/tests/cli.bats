@@ -6006,6 +6006,7 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     [[ "$output" == *"This lead publishes lead list epoch 1"* ]]
     [[ "$output" == *"Kitchen Pi (6f1c2a3b): epoch 200"* ]]
     [[ "$output" == *"It will publish epoch 201"* ]]
+    [[ "$output" == *"Never while another lead still serves"* ]]
     [[ "$output" == *"--yes"* ]]
     if grep -q -- '--confirm' "$DOCKER_LOG"; then false; fi
     if compose_calls | grep -q 'stop fleet-lead'; then false; fi
@@ -6084,7 +6085,7 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"active\", \"epoch\": 4, \"nodes_ahead\": 0, \"replaced_publishing\": {\"lead_id\": \"0ca55c2b-0000-4000-8000-000000000001\", \"epoch\": 5, \"at\": \"2027-01-15T08:00:00Z\", \"nodes\": [\"6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\"]}}}"
     run "$CLI" fleet status
     [[ "$output" == *"TWO LEADS:  the lead this one replaced (0ca55c2b) still publishes lead lists, by the report of 1 probe(s) (6f1c2a3b; "* ]]
-    [[ "$output" == *"one probe alone reports it, that probe is the problem: sudo smoking-pi fleet revoke it"* ]]
+    [[ "$output" == *"one probe alone reports it, that probe is the problem: sudo smoking-pi fleet revoke PROBE"* ]]
     [[ "$output" == *"sudo smoking-pi fleet lead remove 0ca55c2b"* ]]
     export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"active\", \"epoch\": 4, \"superseded\": {\"epoch\": 5, \"lead_id\": \"9e8d7c6b-5a49-4382-a716-151413121110\"}}}"
     run "$CLI" fleet status

@@ -54,7 +54,7 @@ version gets a matching GitHub release and git tag.
   every 10 minutes for as long as probes reached both, each move handing
   every probe a new list. Now a lead moves above another lead's lists only
   if it took the role from that lead without it, and at most 3 times per
-  such takeover (kept in `fleet.json`, so a restart does not renew it).
+  such takeover (kept in `fleet.json`, so a restart does not renew it),
   and only for a list at most 8 above its own (a claim further above is
   refused and spends nothing). Past that, either the old lead still
   serves or one probe keeps claiming it does: `fleet status` says `TWO

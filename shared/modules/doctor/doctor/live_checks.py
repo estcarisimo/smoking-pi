@@ -1156,7 +1156,7 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
             f"at {both.get('at')}, its list at epoch {both.get('epoch')}), after this lead had "
             f"already published above that lead's lists {both.get('moves')} time(s). Two leads "
             "serve this fleet. If that lead's Pi is verifiably off and one probe alone reports "
-            "it, that probe is the problem: sudo smoking-pi fleet revoke it. Otherwise keep "
+            "it, that probe is the problem: sudo smoking-pi fleet revoke PROBE. Otherwise keep "
             "one lead: on the other, sudo smoking-pi disable fleet-lead; then on the one you "
             "keep, sudo smoking-pi fleet lead remove OTHER (docs/fleet.md, \"Two leads "
             "serve\")")], "", status=Status.FAIL)
@@ -1169,9 +1169,10 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
             f"records as of {unplanned.get('as_of')}); lead(s) "
             f"{', '.join(unplanned['unconfirmed'])} have not said they stepped down. A probe "
             f"revoked on the old lead after {unplanned.get('as_of')} is active here: revoke "
-            "it again. Started again, such a lead steps down by itself (and its later "
-            "revocations are applied here); one gone for good: sudo smoking-pi fleet lead "
-            "remove NAME"
+            "it again. Started again, such a lead normally steps down by itself (and its "
+            "later revocations are applied here); if it is running and still serves, see "
+            "docs/fleet.md, \"Two leads serve\"; one gone for good: sudo smoking-pi fleet "
+            "lead remove NAME"
             + (f". Probes adopted (renewed by the old lead after the copy): "
                f"{', '.join(adopted[:8])}" if adopted else "")
             + " (docs/fleet.md, \"When the lead is lost\")")], "", status=Status.WARN)
