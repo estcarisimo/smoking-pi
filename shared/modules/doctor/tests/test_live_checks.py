@@ -1390,6 +1390,19 @@ def test_probes_ahead_of_the_lead_warn():
     assert res.status == Status.WARN and "2 probe(s)" in res.findings[0].message
 
 
+def test_probes_on_another_leads_list_at_this_epoch_warn():
+    res = live_checks.check_fleet_lead_role(_lead({"role": "active", "epoch": 5,
+                                                   "superseded": None, "nodes_ahead": 0,
+                                                   "nodes_other_list": 3}))
+    assert res.status == Status.WARN
+    assert "3 probe(s) hold another lead's lead list at this lead's own epoch (5)" in \
+        res.findings[0].message
+    # A lead of v2.60.0 or older reports no such count: nothing changes.
+    res = live_checks.check_fleet_lead_role(_lead({"role": "active", "epoch": 5,
+                                                   "superseded": None, "nodes_ahead": 0}))
+    assert res.status == Status.OK
+
+
 def test_a_standby_names_old_lead_gone_only_after_an_hour_of_failed_copies():
     at = live_checks._epoch("2027-01-15T08:00:00Z")
 

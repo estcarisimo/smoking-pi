@@ -184,6 +184,8 @@ if "lead" in role:
         # The active lead said this lead was removed (fleet/roster.py mark_removed).
         "removed": facts.get("removed") if isinstance(facts.get("removed"), dict) else None,
         "nodes_ahead": facts.get("nodes_ahead"),
+        # Probes on another lead's list at this very epoch (fleet/service.py _beside).
+        "nodes_other_list": facts.get("nodes_other_list"),
         # The store nodes replicate to (fleet/store.py facts; no secret).
         "store": facts.get("store") if isinstance(facts.get("store"), dict) else None,
         "port": int(e["FLEET_PORT"]) if e["FLEET_PORT"].isdigit() else e["FLEET_PORT"],
@@ -445,8 +447,11 @@ if lead is not None:
             print(f"  standby:    {sb.get('described') or sb.get('name') or sb.get('lead_id', '?')[:8]}"
                   ": registry copied "
                   f"{sb.get('copied_at') or 'not yet'}")
+        other = lead.get("nodes_other_list") or 0
         print(f"  lead list:  epoch {lead['epoch']}"
-              + (f"; {ahead} probe(s) hold a newer one ({cli} doctor --live)" if ahead else ""))
+              + (f"; {ahead} probe(s) hold a newer one ({cli} doctor --live)" if ahead else "")
+              + (f"; {other} probe(s) hold another lead's list at this epoch ({cli} doctor "
+                 "--live)" if other else ""))
     store = lead["store"]
     if state == "serving" and store:
         kept = (f"{store.get('retention_days')} days" if store.get("retention_days")

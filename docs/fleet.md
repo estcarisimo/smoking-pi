@@ -1250,7 +1250,11 @@ backup older than the takeover, or when a probe made it catch up above
 the new lead's epoch: the new lead's roster names it retired, and that
 decides. The new lead never steps down to a lead it replaced, and probes
 that still hold the old lead's higher list make the new lead catch up
-above it (at most 64 above, as for a lead restored from a backup).
+above it (at most 64 above, as for a lead restored from a backup). The
+same goes for a list the old lead published at exactly the new lead's
+version (the new lead starts one above its copy, and the old lead may have
+changed its list once after that copy): the new lead moves one version up
+at that probe's next report, and every probe follows.
 
 Between its start and its first check (seconds), it may serve a probe that
 was off too and still holds the old list. What that probe sends it then
@@ -1685,6 +1689,7 @@ The doctor also checks that the lead is the fleet's current one
 | --- | --- | --- |
 | `ok … active lead, lead list epoch 3` | this lead serves the fleet | nothing |
 | warning: `2 probe(s) hold a lead list newer than this lead's` | probes hold a list this lead never published: it was restored from an older backup, or another lead replaced it | `smoking-pi fleet nodes --json` shows each probe's `lead_epoch`. If this lead was restored from a backup: [A lead restored from an older backup](#a-lead-restored-from-an-older-backup) |
+| warning: `2 probe(s) hold another lead's lead list at this lead's own epoch` | probes hold a list, at the same version as this lead's, that another lead published. A list from a lead this one replaced (`fleet lead promote --old-lead-gone`) is replaced by itself at the probe's next report, at most once in 10 minutes, so the warning goes; one that stays is from a lead this one does not list as retired | `smoking-pi fleet lead list` on each lead: if two leads each say they are active, see [When the lead is lost](#when-the-lead-is-lost) |
 | warning: `at …, probe … claimed this lead's own lead list at epoch …, far above` | within the last day, a probe reported this lead's list more than 64 versions ahead, which a restored backup rarely explains; the lead did not act on it | look at that probe (`smoking-pi fleet status` there; `smoking-pi logs fleet-lead` has every such report), and revoke it if you do not trust it. If this lead really was restored from a backup that old: [A lead restored from an older backup](#a-lead-restored-from-an-older-backup). The warning goes after a day without another such report |
 | failure: `this lead was replaced` | a probe reported a newer list from another lead of this fleet: this lead refuses every probe and collects no data | another lead took the role while this one was away ([When the lead is lost](#when-the-lead-is-lost)). On the active lead, `sudo smoking-pi fleet lead remove NAME` takes this one out; then `sudo smoking-pi disable fleet-lead` here. To keep it, restart it once (`sudo smoking-pi up`): it asks the active lead, steps down (the warning below), and `fleet lead standby NAME` there makes it a standby |
 | warning: `this lead stepped down at …` | another lead took the role while this one was away; this one serves no probe and keeps what it received | on the active lead: `sudo smoking-pi fleet lead standby NAME` (a standby again) or `sudo smoking-pi fleet lead remove NAME` |

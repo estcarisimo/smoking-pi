@@ -230,7 +230,7 @@ class LeadService:
         self.store = store
         self._store_slots = threading.BoundedSemaphore(STORE_CONCURRENCY)
         self._store_logged: dict[tuple[str, str], float] = {}
-        self._ahead_logged: set[tuple[str, int]] = set()
+        self._ahead_logged: set[tuple] = set()
         self.monotonic = time.monotonic
         self.heartbeat_interval = heartbeat_interval
         self.intermediate_sha256 = pki.fingerprint(ca.intermediate)
@@ -489,7 +489,7 @@ class LeadService:
             # the role without knowing: fleet lead promote --old-lead-gone),
             # newer than this lead's: this lead publishes its own above it.
             roster.catch_up(self.paths, self.lead, self.registry, req.lead_epoch,
-                            self.lead_urls, req.node_id, self.clock())
+                            self.lead_urls, req.node_id, self.clock(), retired=req.lead_id)
             return
         elif (req.lead_id is not None and req.lead_id in self.lead.roster_ids
               and self.paths is not None):
@@ -507,6 +507,37 @@ class LeadService:
             log.warning("node %s holds lead list epoch %d, above this lead's %d, from %s; "
                         "nothing changes (docs/fleet.md, \"The doctor's Fleet warnings\")",
                         req.node_id, req.lead_epoch, self.endpoints.epoch, source)
+
+    def _beside(self, req: protocol.HeartbeatRequest) -> None:
+        """The probe holds a list at this lead's epoch that is not this
+        lead's: its ``lead_id`` (the lead ``current`` belongs to, which every
+        lead list names) is another lead's. Probes take only a higher epoch,
+        so without a move here it would keep that list until the next one.
+
+        A lead retired in this roster published it before it knew it was
+        replaced (`fleet lead promote --old-lead-gone` minted the same
+        epoch): this lead publishes its own list at the next epoch, which
+        the probe then takes (roster.catch_up: once, at most one per
+        CATCH_UP_EVERY, never into EPOCH_LIMIT). Any other lead (a standby
+        here, a removed or unknown one): nothing changes, logged once per
+        node, epoch and lead, and counted in the status (``nodes_other_list``)
+        for the doctor. A lead that does not serve never gets here (the
+        route answers 421 first), so a returning old lead never moves the
+        epoch this way."""
+        retired = any(e["lead_id"] == req.lead_id and e["role"] == "retired"
+                      for e in self.lead.roster)
+        if retired and self.paths is not None:
+            roster.catch_up(self.paths, self.lead, self.registry, req.lead_epoch,
+                            self.lead_urls, req.node_id, self.clock(), retired=req.lead_id)
+            return
+        key = (req.node_id, req.lead_epoch, req.lead_id)
+        if key not in self._ahead_logged:
+            if len(self._ahead_logged) > 10000:
+                self._ahead_logged.clear()
+            self._ahead_logged.add(key)
+            log.warning("node %s holds lead list epoch %d, this lead's, but lead %s's, not this "
+                        "lead's; nothing changes (docs/fleet.md, \"The doctor's Fleet "
+                        "warnings\")", req.node_id, req.lead_epoch, req.lead_id)
 
     def root(self, environ: dict):
         return 200, protocol.RootResponse(
@@ -822,6 +853,9 @@ class LeadService:
                 directives=(protocol.Revoked(id=directive_id(), reason=reason),))
         if req.lead_epoch > self.endpoints.epoch:
             self._ahead(req)
+        elif (req.lead_epoch == self.endpoints.epoch and req.lead_id is not None
+              and req.lead_id != self.lead.lead_id):
+            self._beside(req)
         if self.registry.claim_instance(req.node_id, req.instance_id) != "ok":
             raise Refused("duplicate_node", f"node {req.node_id}: a replaced instance spoke "
                           "again, two installations share this node id", _version=version)

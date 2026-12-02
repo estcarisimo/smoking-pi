@@ -1201,6 +1201,16 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
             "nodes --json shows each probe's lead_epoch, and sudo smoking-pi fleet lead "
             "catch-up brings a restored lead above them (docs/fleet.md, \"The doctor's Fleet "
             "warnings\")")], "", status=Status.WARN)
+    other = lead.get("nodes_other_list") or 0
+    if role == "active" and other:
+        return result(name, [Finding(
+            f"{other} probe(s) hold another lead's lead list at this lead's own epoch "
+            f"({epoch}). One a retired lead published before it knew it was replaced is "
+            "replaced at the probe's next heartbeat (this lead moves to the next epoch, at "
+            "most once every 10 minutes). One that stays is from a lead this one does not "
+            "list as retired: two leads may each believe they lead; smoking-pi fleet lead "
+            "list on each says which (docs/fleet.md, \"The doctor's Fleet warnings\")")], "",
+            status=Status.WARN)
     adoption = lead.get("adoption")
     return result(name, [], f"{role} lead, lead list epoch {epoch}"
                   + (f"; probes adopted after the unplanned promotion: {', '.join(adopted[:8])}"

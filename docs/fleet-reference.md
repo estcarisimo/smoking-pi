@@ -314,6 +314,32 @@ When the epoch is above the lead's own:
 | another lead's of this fleet's roster | **was replaced**: it records `superseded` in `fleet.json`, answers that heartbeat and every later request as a lead that does not serve, and stays so across restarts, publishing nothing. The doctor fails on it. It fails closed: when the record cannot be written it stops serving all the same and says so (`saved: false`, a critical log line, the doctor's failure); after a restart it would serve again only until the next heartbeat of a probe holding the newer list, and a `fleet.json` it cannot read keeps it from serving at all |
 | unknown: an agent of v2.58.0 or older (no `lead_id`), or a lead the roster does not list | changes nothing, as before; logs it once per node and epoch, and counts the node (`nodes_ahead` in its status; the doctor warns) |
 
+**A node beside its lead.** A node can also hold a list at the lead's very
+epoch that is not the lead's: its `lead_id` (the lead `current` belongs to,
+which every lead list names) is another lead's. It happens after `fleet lead
+promote --old-lead-gone`: the new lead mints its copy's epoch + 1, and the
+old lead may have published its own list at that same epoch after the copy
+(a rename, a standby made or removed). A node takes only a higher epoch, so
+on its own it would keep the old lead's list, with the old lead as its first
+address, until the new lead's next list change. The serving lead compares
+the `lead_id` the node reports at its own epoch:
+
+| The node's list at this lead's epoch is | The lead |
+| --- | --- |
+| this lead's own, or one without `lead_id` (an agent of v2.58.0 or older) | nothing: the same list |
+| a lead's that this roster lists as **retired** | publishes its own list at the next epoch (`roster.catch_up`, the same limits: at most once in 10 minutes, never into the last 2²⁰ of the range) and sends it in that heartbeat's answer: the node takes it. The other nodes holding the old list take the new epoch at their next heartbeat, as below it now; one divergence moves the epoch once |
+| any other lead's: a standby here, a removed or an unknown one | changes nothing, logs it once per node, epoch and lead, and counts the node (`nodes_other_list` in its status, the `lead list:` line of `fleet status`; the doctor warns). On a lead that still believes it leads while another took the role, that other lead is a standby in its roster: it must not move the epoch, or two leads would raise it in turn |
+
+Only a lead that serves gets here: a lead that does not (retired, a standby,
+removed, superseded) answers the heartbeat 421 before reading it, so a
+returning old lead never moves the epoch this way. A node cannot make a lead
+move by replaying a heartbeat: heartbeats come over mutual TLS with the
+node's own certificate, and once the lead is at the next epoch, the same
+report is below it. A broken or hostile node repeating the claim moves it at
+most once in 10 minutes (six an hour, of a range of 2⁵³). The lead cannot
+check that such a list existed, since a node reports only its epoch and
+`lead_id`; the rate limit is the bound.
+
 Only a node can tell a lead it was replaced, and only by naming a lead of
 the roster: a lead never trusts an epoch alone (a buggy or hostile node could
 send any number), and it never sends the other leads' ids to nodes. Today
@@ -784,8 +810,9 @@ not know, the agent stops and the probe joins again.
 
 **Catching up instead of stepping down:** a probe that holds a newer list
 from a lead that is `retired` in this lead's roster (published by the old
-lead after the copy) makes this lead publish its own list above it
-(`roster.catch_up`), never supersede it.
+lead after the copy), or such a list at this lead's very epoch, makes this
+lead publish its own list above it (`roster.catch_up`), never supersede it
+("A node beside its lead" above).
 
 **The old lead comes back** (`fleet/stepdown.py`):
 - An active lead, serving or superseded, asks every other lead of its
@@ -854,12 +881,10 @@ lead after the copy) makes this lead publish its own list above it
   standby had not copied yet is lost if that standby then takes the role
   without the old lead (`promote --old-lead-gone`, from its older copy):
   the returning old lead steps down to the new lead's roster, without the
-  name (tested); run `fleet lead name` again on the new lead. In that same
-  case a probe that took the old lead's list after the rename keeps it, with
-  the old lead as its first address, until the new lead's next list change:
-  the new list has the same epoch, and a probe takes only a higher one. Its
-  data is unaffected (its store is the new lead's, and the new lead serves
-  it after the old one refuses), but nothing flags it today.
+  name (tested); run `fleet lead name` again on the new lead. A probe that
+  took the old lead's list after the rename holds it at the new lead's own
+  epoch: at its next heartbeat the new lead publishes its list at the next
+  epoch and the probe takes it ("A node beside its lead" above).
 
 **A standby again** (`fleet lead standby NAME`, `roster.make_standby`):
 - On the active lead, with its service stopped, a `retired` entry whose

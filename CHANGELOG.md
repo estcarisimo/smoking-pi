@@ -28,6 +28,25 @@ version gets a matching GitHub release and git tag.
 
 ### Fixed
 
+- **A probe left on the old lead's list after an unplanned takeover now
+  takes the new lead's.** `fleet lead promote --old-lead-gone` gives the
+  new lead its copy's list version + 1; if the old lead had changed its
+  list once after that copy (a rename, a standby made or removed), both
+  published the same version. A probe that took the old lead's kept it,
+  with the old lead as its first address, until the new lead's next list
+  change: probes take only a higher version, and nothing said so. Its data
+  was unaffected, but it depended on the old lead refusing it first, and no
+  status or doctor check showed it. Now the serving lead compares whose
+  list a probe reports at its own version: one from a lead it lists as
+  retired makes it publish its own at the next version, once (the same
+  limits as catching up with a restored backup: at most once in 10
+  minutes, never near the end of the range), and the probe takes it in the
+  same answer. A list at that version from any other lead changes nothing
+  (that is two leads each believing they lead, and moving the version
+  there would let them raise it in turn); it is counted, and `fleet status`
+  and the doctor say so. Only a serving lead acts, so a returning old lead
+  never does; it still steps down as before. No protocol change.
+
 - **Four frictions of the first real lead move.** On 2026-12-01 the lead
   role moved from production to staging and back with the packaged
   commands, without a data gap, but four things misled or slowed the person

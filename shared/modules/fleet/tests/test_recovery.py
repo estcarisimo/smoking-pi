@@ -21,7 +21,7 @@ from leadkit import (LEAD_URL, NODE, Clock, attach_store, call, cfg, csr_pem, en
                      heartbeat_body, make_lead, store_write)
 from test_standby import STANDBY_URL, Wsgi, fleet_json, run_join, standby_cfg, token
 
-from fleet import admin, lead, promote, protocol, registry, standby, stepdown
+from fleet import admin, lead, promote, protocol, registry, roster, standby, stepdown
 from fleet import store as store_mod
 from fleet.standby import StandbyFailed
 
@@ -1175,11 +1175,8 @@ def test_a_rename_the_standby_had_not_copied_is_lost_in_a_takeover(world):
     """L1 is renamed (epoch N+1), and dies before L2's next copy (L2 holds
     N). L2 takes the role at its own N+1, without the name; L1 comes back,
     steps down, and both leads hold L2's list. The name is lost: run `fleet
-    lead name` again on the new lead.
-
-    Not asserted here (reported with PR #505): a probe that took L1's N+1
-    keeps it, since L2's list has the same epoch, until L2's next list
-    change; it is served by L2 meanwhile."""
+    lead name` again on the new lead. (The probes that took L1's N+1:
+    test_probes_on_the_old_leads_list_at_the_new_leads_epoch_take_the_new_one.)"""
     w, clock = world, world["clock"]
     _copy(w)
     apaths, spaths = w["paths"][LEAD_URL], w["paths"][STANDBY_URL]
@@ -1210,3 +1207,230 @@ def test_a_rename_the_standby_had_not_copied_is_lost_in_a_takeover(world):
     admin.lead_name(spaths, l1_id[:8], "Production", apply=True)
     assert next(e for e in fleet_json(spaths)["leads"]
                 if e["lead_id"] == l1_id)["name"] == "Production"
+
+
+# -- a list at the same epoch (two leads minted N+1) ------------------------------
+
+
+def _renamed_then_lost(w):
+    """L1 renamed (N+1) after L2's copy (N); every probe takes L1's N+1;
+    L1 dies; L2 takes the role at its own N+1. Returns (n, l1_id, l2)."""
+    _copy(w)
+    apaths = w["paths"][LEAD_URL]
+    n = fleet_json(apaths)["lead_list"]["epoch"]
+    l1_id = fleet_json(apaths)["lead_id"]
+    admin.lead_name(apaths, None, "Production", apply=True)
+    _start(w, LEAD_URL)
+    for p in w["probes"].values():
+        p.settle(w["leads"])
+    assert w["probes"][NODE].list["lead_id"] == l1_id and w["probes"][NODE].epoch == n + 1
+    _die(w, LEAD_URL)
+    name = _gone_promote(w, STANDBY_URL, None)["fleet_name"]
+    assert _gone_promote(w, STANDBY_URL, name)["epoch"] == n + 1
+    return n, l1_id, _start(w, STANDBY_URL)
+
+
+def test_probes_on_the_old_leads_list_at_the_new_leads_epoch_take_the_new_one(world):
+    """The defect #505 reported: a probe holding L1's N+1 kept it (current
+    = L1) while L2 published its own N+1. Now L2 sees whose list it is at
+    its own epoch, publishes N+2 once, and every probe ends on L2's list.
+    Then L1 comes back and steps down without moving any epoch."""
+    w, clock = world, world["clock"]
+    n, l1_id, l2 = _renamed_then_lost(w)
+    l2_id = l2.lead.lead_id
+    probes = [p for k, p in w["probes"].items() if k != N_REVOKED_BEFORE]
+    # Before any heartbeat: the status already sees the probes on L1's list.
+    facts = lead.lead_facts(w["paths"][STANDBY_URL], l2.ca, l2.registry, l2.store, l2.lead)
+    assert facts["epoch"] == n + 1 and facts["nodes_ahead"] == 0
+    first = probes[0]
+    assert first.beat(w["leads"])[0] == "lead_endpoints"  # moved and sent in that answer
+    assert l2.endpoints.epoch == n + 2 and first.epoch == n + 2
+    assert first.list["lead_id"] == l2_id and first.list["current"] == STANDBY_URL
+    after_first = l2.lead.last_catch_up_at
+    # Four more probes with the same old list, several beats each: one bump.
+    for p in probes:
+        p.settle(w["leads"])
+        assert p.epoch == n + 2 and p.list["lead_id"] == l2_id
+        assert p.list["current"] == STANDBY_URL and p.served_by == STANDBY_URL
+    assert l2.endpoints.epoch == n + 2 and l2.lead.last_catch_up_at == after_first
+    assert fleet_json(w["paths"][STANDBY_URL])["lead_list"]["epoch"] == n + 2
+    assert first.write(w["leads"]) == 204
+    facts = lead.lead_facts(w["paths"][STANDBY_URL], l2.ca, l2.registry, l2.store, l2.lead)
+    assert facts["nodes_other_list"] == 0 and facts["nodes_ahead"] == 0
+    # L1 comes back at its own N+1 and steps down to L2's N+2 (a newer
+    # list, and a roster that names it retired); it never publishes.
+    clock.advance(3600)
+    l1 = _start(w, LEAD_URL)
+    assert l1.endpoints.epoch == n + 1 and l1.lead.serving
+    assert stepdown.check_once(w["paths"][LEAD_URL], l1.lead, l1.ca, l1.registry,
+                               Wsgi(**{STANDBY_URL: l2}), (LEAD_URL,), l1.store) == l2_id
+    assert l1.lead.role == "retired" and l1.endpoints.epoch == n + 2
+    assert fleet_json(w["paths"][LEAD_URL])["lead_list"] == \
+        fleet_json(w["paths"][STANDBY_URL])["lead_list"]
+    for p in probes:
+        p.settle(w["leads"])
+    assert l2.endpoints.epoch == n + 2 and l1.endpoints.epoch == n + 2
+
+
+def _beat_as(service, probe, epoch, lead_id):
+    body = heartbeat_body(probe.node_id, probe.instance, epoch=epoch)
+    body["lead_id"] = lead_id
+    return call(service, "POST", "/fleet/heartbeat", body, cert_pem=probe.cert)
+
+
+def test_two_leads_that_each_believe_they_lead_never_raise_the_epoch_in_turn(world):
+    """A split: L1 alive but unreachable from L2 when L2 takes the role
+    (both at N+1, each its own). L1, for which L2 is a standby, does not
+    move on a probe holding L2's N+1: it counts it. L2, for which L1 is
+    retired, moves once to N+2. A probe then carries N+2 to L1, which stops
+    serving (superseded): it never answers with a move of its own."""
+    w = world
+    _copy(w)
+    apaths = w["paths"][LEAD_URL]
+    n = fleet_json(apaths)["lead_list"]["epoch"]
+    admin.lead_name(apaths, None, "Production", apply=True)
+    l1 = _start(w, LEAD_URL)
+    for p in w["probes"].values():
+        p.settle(w["leads"])
+    w["leads"].pop(LEAD_URL)  # unreachable from L2, still running
+    name = _gone_promote(w, STANDBY_URL, None)["fleet_name"]
+    _gone_promote(w, STANDBY_URL, name)
+    l2 = _start(w, STANDBY_URL)
+    assert l1.endpoints.epoch == l2.endpoints.epoch == n + 1 and l1.lead.serving
+    a, b = w["probes"][NODE], w["probes"][N_RENEWED]
+    # b holds L2's N+1 and reaches only L1: L1 changes nothing, counts it.
+    for _ in range(5):
+        status, out = _beat_as(l1, b, n + 1, l2.lead.lead_id)
+        assert status == 200, out
+    assert l1.endpoints.epoch == n + 1 and l1.lead.serving
+    assert fleet_json(apaths)["lead_list"]["epoch"] == n + 1
+    facts = lead.lead_facts(apaths, l1.ca, l1.registry, l1.store, l1.lead)
+    assert facts["nodes_other_list"] == 1
+    # a holds L1's N+1 and reaches only L2: L2 moves once.
+    a.settle({STANDBY_URL: l2})
+    assert l2.endpoints.epoch == n + 2 and a.epoch == n + 2
+    for _ in range(5):
+        _beat_as(l2, b, n + 1, l1.lead.lead_id)
+    assert l2.endpoints.epoch == n + 2
+    # a carries N+2 to L1: L1 is superseded, publishes nothing, moves nothing.
+    status, _out = _beat_as(l1, a, n + 2, l2.lead.lead_id)
+    assert status == 421 and l1.lead.superseded and not l1.lead.serving
+    assert l1.endpoints.epoch == n + 1
+    # Every later report at any epoch: L1 answers 421 before reading it.
+    for epoch, lid in ((n + 1, l2.lead.lead_id), (n + 2, l2.lead.lead_id),
+                       (n + 1, l1.lead.lead_id)):
+        assert _beat_as(l1, b, epoch, lid)[0] == 421
+    assert l1.endpoints.epoch == n + 1 and l2.endpoints.epoch == n + 2
+
+
+def test_a_lead_that_does_not_serve_never_moves_on_a_same_epoch_list(world):
+    """Retired (stepped down), a standby, or removed: the heartbeat is
+    answered 421 before it is read, and roster.catch_up itself refuses on a
+    lead that does not serve."""
+    w, clock = world, world["clock"]
+    n, l1_id, l2 = _renamed_then_lost(w)
+    clock.advance(3600)
+    l1 = _start(w, LEAD_URL)
+    stepdown.check_once(w["paths"][LEAD_URL], l1.lead, l1.ca, l1.registry,
+                        Wsgi(**{STANDBY_URL: l2}), (LEAD_URL,), l1.store)
+    assert l1.lead.role == "retired"
+    held = l1.endpoints.epoch
+    probe = w["probes"][NODE]
+    for lid in (l2.lead.lead_id, l1_id, "0" * 8 + "-0000-4000-8000-" + "0" * 12):
+        assert _beat_as(l1, probe, held, lid)[0] == 421
+    assert l1.endpoints.epoch == held
+    assert roster.catch_up(w["paths"][LEAD_URL], l1.lead, l1.registry, held, (LEAD_URL,),
+                           NODE, clock(), retired=l2.lead.lead_id) == "done"
+    assert l1.endpoints.epoch == held
+    assert fleet_json(w["paths"][LEAD_URL])["lead_list"]["epoch"] == held
+
+
+def test_a_same_epoch_list_from_a_lead_not_retired_here_changes_nothing(world):
+    """An unknown lead id, or this roster's own standby: logged and counted,
+    never a move. A list without lead_id (an agent of v2.58.0 or older) is
+    not counted at all."""
+    w = world
+    l1 = w["leads"][LEAD_URL]
+    _copy(w)
+    own = l1.endpoints.epoch
+    probe = w["probes"][NODE]
+    for lid in ("9" * 8 + "-9999-4999-8999-" + "9" * 12, w["standby_id"]):
+        assert _beat_as(l1, probe, own, lid)[0] == 200
+        assert l1.endpoints.epoch == own
+        facts = lead.lead_facts(w["paths"][LEAD_URL], l1.ca, l1.registry, l1.store, l1.lead)
+        assert facts["nodes_other_list"] == 1
+    assert _beat_as(l1, probe, own, None)[0] == 200
+    facts = lead.lead_facts(w["paths"][LEAD_URL], l1.ca, l1.registry, l1.store, l1.lead)
+    assert facts["nodes_other_list"] == 0 and l1.endpoints.epoch == own
+
+
+def test_a_same_epoch_move_keeps_the_catch_up_limits(world, monkeypatch):
+    """At most one move per CATCH_UP_EVERY (a second divergence within it
+    waits, counted meanwhile), and none into EPOCH_LIMIT (NO_NEW_EPOCH:
+    refused, counted, recorded for the doctor, nothing written)."""
+    w, clock = world, world["clock"]
+    n, l1_id, l2 = _renamed_then_lost(w)
+    probe = w["probes"][NODE]
+    assert _beat_as(l2, probe, n + 1, l1_id)[0] == 200
+    assert l2.endpoints.epoch == n + 2
+    # Another divergence within 10 minutes (a probe claiming L1's N+2): later.
+    clock.advance(60)
+    assert _beat_as(l2, probe, n + 2, l1_id)[0] == 200
+    assert l2.endpoints.epoch == n + 2
+    facts = lead.lead_facts(w["paths"][STANDBY_URL], l2.ca, l2.registry, l2.store, l2.lead)
+    assert facts["nodes_other_list"] == 1
+    clock.advance(roster.CATCH_UP_EVERY)
+    _beat_as(l2, probe, n + 2, l1_id)
+    assert l2.endpoints.epoch == n + 3
+    # At the limit: refused and recorded; the file keeps its epoch.
+    monkeypatch.setattr(roster, "EPOCH_LIMIT", n + 3)
+    clock.advance(roster.CATCH_UP_EVERY)
+    assert _beat_as(l2, probe, n + 3, l1_id)[0] == 200
+    assert l2.endpoints.epoch == n + 3 and l2.lead.catch_up_refused == 1
+    assert l2.lead.last_refused["epoch"] == n + 3
+    assert fleet_json(w["paths"][STANDBY_URL])["lead_list"]["epoch"] == n + 3
+
+
+THIRD_URL = "https://third.example:8443"
+
+
+def test_a_standby_holding_the_old_leads_list_takes_the_new_leads_at_the_same_epoch(
+        world, tmp_path):
+    """Two standbys: S3 copies L1's renamed N+1, L1 dies, S2 (copy at N)
+    takes the role at its own N+1. At S3's next copy, roster.adopt takes
+    S2's roster and list though the epoch is the same: the roles differ (L1
+    retired, S2 active), as they always do after a takeover."""
+    w = world
+    apaths = w["paths"][LEAD_URL]
+    l1 = w["leads"][LEAD_URL]
+    s3paths, s3res, *_ = run_join(tmp_path / "third", apaths, l1, token(apaths, "Third"),
+                                  name="Third", urls=(THIRD_URL,))
+    w["paths"][THIRD_URL], w["fakes"][THIRD_URL] = s3paths, FakeInflux()
+    l1 = _start(w, LEAD_URL)
+    _copy(w)  # S2 at N
+    n = fleet_json(apaths)["lead_list"]["epoch"]
+    admin.lead_name(apaths, None, "Production", apply=True)
+    l1 = _start(w, LEAD_URL)
+
+    def copy_s3(leads):
+        s3 = _start(w, THIRD_URL, (THIRD_URL,))
+        copy = standby.CopyState()
+        standby.copy_once(s3paths, s3.lead, s3.fleet.fleet_id, s3.ca, Wsgi(**leads), copy,
+                          (THIRD_URL,))
+        assert copy.state == "ok", copy.last_error
+        return s3
+
+    s3 = copy_s3({LEAD_URL: l1})
+    held = fleet_json(s3paths)
+    assert held["lead_list"]["epoch"] == n + 1 and held["lead_list"]["lead_id"] == l1.lead.lead_id
+    _die(w, LEAD_URL)
+    name = _gone_promote(w, STANDBY_URL, None)["fleet_name"]
+    _gone_promote(w, STANDBY_URL, name)
+    l2 = _start(w, STANDBY_URL)
+    assert l2.endpoints.epoch == n + 1
+    s3 = copy_s3({STANDBY_URL: l2})
+    f3 = fleet_json(s3paths)
+    assert f3["lead_list"] == fleet_json(w["paths"][STANDBY_URL])["lead_list"]
+    roles = {e["lead_id"]: e["role"] for e in f3["leads"]}
+    assert roles[l1.lead.lead_id] == "retired" and roles[l2.lead.lead_id] == "active"
+    assert roles[s3res["lead_id"]] == "standby" and s3.lead.role == "standby"
