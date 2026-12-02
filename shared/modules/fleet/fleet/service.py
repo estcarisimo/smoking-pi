@@ -474,7 +474,8 @@ class LeadService:
         here): publish ours above it. Another lead's of this fleet's
         roster: this lead was replaced, and stops serving. Anything else
         (an agent older than the roster, which does not say whose list it
-        holds, or a lead this roster does not know): nothing changes,
+        holds, a lead this roster does not know, or a retired lead this
+        one did not take the role from: see _took_from): nothing changes,
         logged once per node and epoch, and counted for the doctor."""
         if req.lead_id is not None and req.lead_id == self.lead.lead_id:
             if self.paths is not None:
@@ -482,17 +483,15 @@ class LeadService:
                 roster.catch_up(self.paths, self.lead, self.registry, req.lead_epoch,
                                 self.lead_urls, req.node_id, self.clock())
                 return
-        elif (req.lead_id is not None and self.paths is not None
-              and any(e["lead_id"] == req.lead_id and e["role"] == "retired"
-                      for e in self.lead.roster)):
-            # A list a lead published before it was retired here (it lost
-            # the role without knowing: fleet lead promote --old-lead-gone),
+        elif self.paths is not None and self._took_from(req.lead_id):
+            # A list the lead this one took the role from without it
+            # published before it knew (fleet lead promote --old-lead-gone),
             # newer than this lead's: this lead publishes its own above it.
             roster.catch_up(self.paths, self.lead, self.registry, req.lead_epoch,
                             self.lead_urls, req.node_id, self.clock(), retired=req.lead_id)
             return
         elif (req.lead_id is not None and req.lead_id in self.lead.roster_ids
-              and self.paths is not None):
+              and not self._retired_here(req.lead_id) and self.paths is not None):
             roster.supersede(self.paths, self.lead, req.lead_epoch, req.lead_id,
                              req.node_id, self._server_time())
             raise Refused("not_current_lead", "superseded by a newer lead list",
@@ -503,10 +502,34 @@ class LeadService:
                 self._ahead_logged.clear()
             self._ahead_logged.add(key)
             source = ("an agent that does not say whose list" if req.lead_id is None
+                      else f"lead {req.lead_id}, retired in this roster but not the lead this "
+                      "one took the role from without it" if self._retired_here(req.lead_id)
                       else "a lead this fleet's roster does not list")
             log.warning("node %s holds lead list epoch %d, above this lead's %d, from %s; "
                         "nothing changes (docs/fleet.md, \"The doctor's Fleet warnings\")",
                         req.node_id, req.lead_epoch, self.endpoints.epoch, source)
+
+    def _retired_here(self, lead_id: str | None) -> bool:
+        return any(e["lead_id"] == lead_id and e["role"] == "retired"
+                   for e in self.lead.roster)
+
+    def _took_from(self, lead_id: str | None) -> bool:
+        """Whether this lead took the role from ``lead_id`` without it
+        (fleet.json ``unplanned.from_lead_id``, written by `fleet lead
+        promote --old-lead-gone`, kept across restarts) and still lists it
+        retired. The one case where that lead's lists may sit at or above
+        this lead's epoch for a reason this lead knows: they were published
+        before it learned it was replaced.
+
+        Only this record counts, not ``handover_from``: a planned move
+        writes that too, so two leads can each name the other there. After
+        a planned move X → Y, Y lost, X back by --old-lead-gone, and Y
+        returning, each lists the other retired, and both serve; with any
+        retired lead counting, each would publish above the other's lists
+        in turn. ``unplanned`` is on X only (a planned move never writes
+        it), so only X moves; Y counts the probes and the doctor warns."""
+        return (lead_id is not None and self._retired_here(lead_id)
+                and (self.lead.unplanned or {}).get("from_lead_id") == lead_id)
 
     def _beside(self, req: protocol.HeartbeatRequest) -> None:
         """The probe holds a list at this lead's epoch that is not this
@@ -514,19 +537,17 @@ class LeadService:
         lead list names) is another lead's. Probes take only a higher epoch,
         so without a move here it would keep that list until the next one.
 
-        A lead retired in this roster published it before it knew it was
-        replaced (`fleet lead promote --old-lead-gone` minted the same
-        epoch): this lead publishes its own list at the next epoch, which
-        the probe then takes (roster.catch_up: once, at most one per
-        CATCH_UP_EVERY, never into EPOCH_LIMIT). Any other lead (a standby
-        here, a removed or unknown one): nothing changes, logged once per
-        node, epoch and lead, and counted in the status (``nodes_other_list``)
-        for the doctor. A lead that does not serve never gets here (the
-        route answers 421 first), so a returning old lead never moves the
-        epoch this way."""
-        retired = any(e["lead_id"] == req.lead_id and e["role"] == "retired"
-                      for e in self.lead.roster)
-        if retired and self.paths is not None:
+        The lead this one took the role from without it (_took_from)
+        published it before it knew it was replaced (`fleet lead promote
+        --old-lead-gone` minted the same epoch): this lead publishes its own
+        list at the next epoch, which the probe then takes (roster.catch_up:
+        once, at most one per CATCH_UP_EVERY, never into EPOCH_LIMIT). Any
+        other lead (a standby here, another retired one, a removed or
+        unknown one): nothing changes, logged once per node, epoch and lead,
+        and counted in the status (``nodes_other_list``) for the doctor. A
+        lead that does not serve never gets here (the route answers 421
+        first), so a returning old lead never moves the epoch this way."""
+        if self.paths is not None and self._took_from(req.lead_id):
             roster.catch_up(self.paths, self.lead, self.registry, req.lead_epoch,
                             self.lead_urls, req.node_id, self.clock(), retired=req.lead_id)
             return

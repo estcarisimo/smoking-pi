@@ -327,8 +327,22 @@ the `lead_id` the node reports at its own epoch:
 | The node's list at this lead's epoch is | The lead |
 | --- | --- |
 | this lead's own, or one without `lead_id` (an agent of v2.58.0 or older) | nothing: the same list |
-| a lead's that this roster lists as **retired** | publishes its own list at the next epoch (`roster.catch_up`, the same limits: at most once in 10 minutes, never into the last 2²⁰ of the range) and sends it in that heartbeat's answer: the node takes it. The other nodes holding the old list take the new epoch at their next heartbeat, as below it now; one divergence moves the epoch once |
-| any other lead's: a standby here, a removed or an unknown one | changes nothing, logs it once per node, epoch and lead, and counts the node (`nodes_other_list` in its status, the `lead list:` line of `fleet status`; the doctor warns). On a lead that still believes it leads while another took the role, that other lead is a standby in its roster: it must not move the epoch, or two leads would raise it in turn |
+| the lead this one took the role from **without it** (`fleet.json` `unplanned.from_lead_id`, written by `--old-lead-gone`, kept across restarts; that lead is retired in this roster) | publishes its own list at the next epoch (`roster.catch_up`, the same limits: at most once in 10 minutes, never into the last 2²⁰ of the range) and sends it in that heartbeat's answer: the node takes it. The other nodes holding the old list take the new epoch at their next heartbeat, as below it now; one divergence moves the epoch once |
+| any other lead's: a standby here, another retired lead, a removed or an unknown one | changes nothing, logs it once per node, epoch and lead, and counts the node (`nodes_other_list` in its status, the `lead list:` line of `fleet status`; the doctor warns) |
+
+What this prevents: two leads that both serve each publishing one above the
+other's list, in turn, for as long as probes reach both. Both can serve at
+once in two ways. A lead that still believes it leads while another took
+the role without it: it lists that other lead as a standby, so it never
+moves. And a planned move X → Y, Y lost, X back by `--old-lead-gone`, Y
+returning: each lists the other **retired** (`handover_from` names the
+other on both, since a planned move writes it too). Only `unplanned` is
+one-sided (only X holds it, naming Y), so only X moves, and only above
+Y's lists; Y counts the probes holding X's lists (`nodes_ahead`). The
+same rule applies to a node *ahead* of the lead ("Catching up instead of
+stepping down" below): before this release a retired lead of any kind
+counted there, and that state let the two leads raise the epoch in turn
+whenever probes reached both.
 
 Only a lead that serves gets here: a lead that does not (retired, a standby,
 removed, superseded) answers the heartbeat 421 before reading it, so a
@@ -336,7 +350,11 @@ returning old lead never moves the epoch this way. A node cannot make a lead
 move by replaying a heartbeat: heartbeats come over mutual TLS with the
 node's own certificate, and once the lead is at the next epoch, the same
 report is below it. A broken or hostile node repeating the claim moves it at
-most once in 10 minutes (six an hour, of a range of 2⁵³). The lead cannot
+most once in 10 minutes (six an hour, of a range of 2⁵³), and only while it
+holds the list of the lead this one took the role from; that limit is its
+own, apart from the catch-up of a lead restored from a backup, so one never
+holds back the other. Both limits are kept in memory: a restart allows one
+more move each, no more. The lead cannot
 check that such a list existed, since a node reports only its epoch and
 `lead_id`; the rate limit is the bound.
 
@@ -809,10 +827,13 @@ other unknown certificate is `unauthenticated`; for a node the copy does
 not know, the agent stops and the probe joins again.
 
 **Catching up instead of stepping down:** a probe that holds a newer list
-from a lead that is `retired` in this lead's roster (published by the old
-lead after the copy), or such a list at this lead's very epoch, makes this
-lead publish its own list above it (`roster.catch_up`), never supersede it
-("A node beside its lead" above).
+from the lead this one took the role from without it (`unplanned.from_lead_id`;
+published by the old lead after the copy), or such a list at this lead's
+very epoch, makes this lead publish its own list above it
+(`roster.catch_up`), never supersede it ("A node beside its lead" above). A
+list from any other retired lead changes nothing and is counted
+(`nodes_ahead`): moving above it is what let two leads that each list the
+other retired raise the epoch in turn.
 
 **The old lead comes back** (`fleet/stepdown.py`):
 - An active lead, serving or superseded, asks every other lead of its

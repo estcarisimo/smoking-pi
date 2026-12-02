@@ -184,6 +184,10 @@ class LeadState:
     #: When this lead last caught up (time.time()): at most one per
     #: CATCH_UP_EVERY.
     last_catch_up_at: float | None = None
+    #: The same for a list of the lead this one took the role from
+    #: (catch_up with ``retired``): its own limit, so it never holds back
+    #: the other. Both in memory only: a restart allows one more each.
+    last_retired_at: float | None = None
     #: fleet.json's ``unplanned``: this lead took the role without the old
     #: one (`fleet lead promote --old-lead-gone`): when, from which lead, the
     #: copy's time, and the leads not yet confirmed stepped down.
@@ -725,8 +729,17 @@ def catch_up(paths, state: LeadState, registry, seen: int, urls: tuple[str, ...]
             return "done"
         if seen - own > CATCH_UP_MAX or seen + 1 > EPOCH_LIMIT:
             state.catch_up_refused += 1
-            state.last_refused = {"at": _rfc(now), "node_id": node_id, "epoch": seen}
-            if _once(state, node_id, seen):
+            state.last_refused = {"at": _rfc(now), "node_id": node_id, "epoch": seen,
+                                  "own": own, **({"lead_id": retired} if retired else {})}
+            if not _once(state, node_id, seen):
+                pass
+            elif retired is not None:
+                log.error("node %s holds retired lead %s's list at epoch %d (this lead's: "
+                          "%d), %s; not acted on", node_id, retired, seen, own,
+                          "too close to the end of the epoch range to go above it"
+                          if seen + 1 > EPOCH_LIMIT else
+                          f"more than {CATCH_UP_MAX} above")
+            else:
                 log.error("node %s claims this lead's own list at epoch %d, %d above this "
                           "lead's %d: more than a restored backup's few list changes explain "
                           "(at most %d); not acted on. If this lead was restored from an old "
@@ -735,8 +748,10 @@ def catch_up(paths, state: LeadState, registry, seen: int, urls: tuple[str, ...]
             return "refused"
         whose = (f"retired lead {retired}'s list" if retired is not None
                  else "this lead's own list")
-        if (state.last_catch_up_at is not None
-                and now - state.last_catch_up_at < CATCH_UP_EVERY):
+        # One limit per cause: a probe holding the replaced lead's list
+        # never holds back the catch-up of a lead restored from a backup.
+        last = state.last_retired_at if retired is not None else state.last_catch_up_at
+        if last is not None and now - last < CATCH_UP_EVERY:
             if _once(state, node_id, seen):
                 log.warning("node %s holds %s at epoch %d (this lead's: %d); this lead "
                             "caught up less than %d s ago and does not again before then",
@@ -753,7 +768,10 @@ def catch_up(paths, state: LeadState, registry, seen: int, urls: tuple[str, ...]
                       "keeps publishing epoch %d", seen, type(err).__name__, own)
             return "failed"
         state.endpoints = new
-        state.last_catch_up_at = now
+        if retired is not None:
+            state.last_retired_at = now
+        else:
+            state.last_catch_up_at = now
         registry.mirror_epoch(new.epoch, urls, new.lead_mode)
         if retired is not None:
             log.warning("node %s held retired lead %s's list at epoch %d (published before "

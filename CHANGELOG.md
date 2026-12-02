@@ -37,15 +37,23 @@ version gets a matching GitHub release and git tag.
   change: probes take only a higher version, and nothing said so. Its data
   was unaffected, but it depended on the old lead refusing it first, and no
   status or doctor check showed it. Now the serving lead compares whose
-  list a probe reports at its own version: one from a lead it lists as
-  retired makes it publish its own at the next version, once (the same
-  limits as catching up with a restored backup: at most once in 10
-  minutes, never near the end of the range), and the probe takes it in the
-  same answer. A list at that version from any other lead changes nothing
-  (that is two leads each believing they lead, and moving the version
-  there would let them raise it in turn); it is counted, and `fleet status`
-  and the doctor say so. Only a serving lead acts, so a returning old lead
-  never does; it still steps down as before. No protocol change.
+  list a probe reports at its own version: one from the lead it took the
+  role from without it (`unplanned` in its `fleet.json`) makes it publish
+  its own at the next version, once (at most once in 10 minutes, a limit
+  apart from the restored-backup catch-up's; never near the end of the
+  range), and the probe takes it in the same answer. A list at that
+  version from any other lead changes nothing; it is counted, and `fleet
+  status` and the doctor say so. Only a serving lead acts, so a returning
+  old lead never does; it still steps down as before. No protocol change.
+- **Two leads that each list the other as retired no longer raise the
+  list version in turn.** After a planned move X → Y, Y lost, X back with
+  `--old-lead-gone`, and Y returning, both serve and each lists the other
+  retired. A probe holding one's list that reached the other made it
+  publish one version above; the next probe the other way did the same,
+  every 10 minutes for as long as probes reached both, each move handing
+  every probe a new list. Now only the record of an unplanned takeover
+  counts (only X holds one), so X moves once and Y only counts. (That
+  neither lead steps down in that state is not changed here.)
 
 - **Four frictions of the first real lead move.** On 2026-12-01 the lead
   role moved from production to staging and back with the packaged

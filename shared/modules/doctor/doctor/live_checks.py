@@ -1172,6 +1172,17 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
     ahead = lead.get("nodes_ahead") or 0
     last = lead.get("catch_up_refused_last")
     at = _epoch(last.get("at")) if isinstance(last, dict) and last.get("at") else None
+    if (role == "active" and at is not None and now() - at < FLEET_REFUSAL_RECENT
+            and last.get("lead_id")):
+        # The list of the lead this one took the role from (no backup involved).
+        return result(name, [Finding(
+            f"at {last.get('at')}, probe {last.get('node_id')} held the list of lead "
+            f"{last.get('lead_id')}, which this lead took the role from, at epoch "
+            f"{last.get('epoch')}, and this lead could not publish its own above it (the "
+            f"limits on moving the epoch; {lead.get('catch_up_refused') or 0} refusal(s) since "
+            "it started). That probe still holds the old lead's list: look at it (smoking-pi "
+            "fleet status there) (docs/fleet.md, \"The doctor's Fleet warnings\")")], "",
+            status=Status.WARN)
     if role == "active" and at is not None and now() - at < FLEET_REFUSAL_RECENT:
         return result(name, [Finding(
             f"at {last.get('at')}, probe {last.get('node_id')} claimed this lead's own lead "
@@ -1205,11 +1216,11 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
     if role == "active" and other:
         return result(name, [Finding(
             f"{other} probe(s) hold another lead's lead list at this lead's own epoch "
-            f"({epoch}). One a retired lead published before it knew it was replaced is "
+            f"({epoch}). One from the lead this one took the role from without it is "
             "replaced at the probe's next heartbeat (this lead moves to the next epoch, at "
-            "most once every 10 minutes). One that stays is from a lead this one does not "
-            "list as retired: two leads may each believe they lead; smoking-pi fleet lead "
-            "list on each says which (docs/fleet.md, \"The doctor's Fleet warnings\")")], "",
+            "most once every 10 minutes). One that stays is from another lead: two leads may "
+            "each believe they lead; smoking-pi fleet lead list on each says which "
+            "(docs/fleet.md, \"The doctor's Fleet warnings\")")], "",
             status=Status.WARN)
     adoption = lead.get("adoption")
     return result(name, [], f"{role} lead, lead list epoch {epoch}"

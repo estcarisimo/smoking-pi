@@ -1278,12 +1278,14 @@ def _beat_as(service, probe, epoch, lead_id):
     return call(service, "POST", "/fleet/heartbeat", body, cert_pem=probe.cert)
 
 
-def test_two_leads_that_each_believe_they_lead_never_raise_the_epoch_in_turn(world):
+def test_a_split_after_an_unplanned_takeover_moves_the_epoch_once(world):
     """A split: L1 alive but unreachable from L2 when L2 takes the role
     (both at N+1, each its own). L1, for which L2 is a standby, does not
-    move on a probe holding L2's N+1: it counts it. L2, for which L1 is
-    retired, moves once to N+2. A probe then carries N+2 to L1, which stops
-    serving (superseded): it never answers with a move of its own."""
+    move on a probe holding L2's N+1: it counts it. L2, which took the role
+    from L1 without it, moves once to N+2. A probe then carries N+2 to L1,
+    which stops serving (superseded): it never answers with a move of its
+    own. (Two leads that each list the other retired:
+    test_two_leads_that_each_list_the_other_retired_move_the_epoch_once.)"""
     w = world
     _copy(w)
     apaths = w["paths"][LEAD_URL]
@@ -1434,3 +1436,116 @@ def test_a_standby_holding_the_old_leads_list_takes_the_new_leads_at_the_same_ep
     roles = {e["lead_id"]: e["role"] for e in f3["leads"]}
     assert roles[l1.lead.lead_id] == "retired" and roles[l2.lead.lead_id] == "active"
     assert roles[s3res["lead_id"]] == "standby" and s3.lead.role == "standby"
+
+
+def _mutual_retired(w):
+    """Through the commands: a planned move L1 -> L2 (L2's roster: L1
+    retired); L2 renames itself (its list at N+1, which the probes take)
+    and is lost; L1 takes the role back with --old-lead-gone from its
+    records as it handed over (its own N+1: L2 retired, ``unplanned`` from
+    L2); L2 comes back, still believing it leads. Each lists the other
+    retired. Returns (n, l1, l2)."""
+    l1 = w["leads"][LEAD_URL]
+    promote.promote(standby_cfg(), w["paths"][STANDBY_URL], Wsgi(**{LEAD_URL: l1}),
+                    lambda s: None)
+    l2 = _start(w, STANDBY_URL)
+    l1 = _start(w, LEAD_URL)
+    n = l2.endpoints.epoch
+    admin.lead_name(w["paths"][STANDBY_URL], None, "Lab", apply=True)
+    l2 = _start(w, STANDBY_URL)
+    for p in w["probes"].values():
+        p.settle(w["leads"])
+    assert w["probes"][NODE].epoch == n + 1 and w["probes"][NODE].served_by == STANDBY_URL
+    _die(w, STANDBY_URL)
+    w["clock"].advance(600)
+    name = _gone_promote(w, LEAD_URL, None)["fleet_name"]
+    assert _gone_promote(w, LEAD_URL, name)["epoch"] == n + 1
+    l1 = _start(w, LEAD_URL)
+    l2 = _start(w, STANDBY_URL)
+    roles1 = {e["lead_id"]: e["role"] for e in l1.lead.roster}
+    roles2 = {e["lead_id"]: e["role"] for e in l2.lead.roster}
+    assert roles1[l2.lead.lead_id] == "retired" and roles2[l1.lead.lead_id] == "retired"
+    assert l1.lead.unplanned["from_lead_id"] == l2.lead.lead_id and not l2.lead.unplanned
+    return n, l1, l2
+
+
+def test_two_leads_that_each_list_the_other_retired_move_the_epoch_once(world):
+    """The review of #506: in the state above, a probe reaching each lead
+    in turn made each publish one above the other's list, without end
+    (with any retired lead counting, in _ahead and _beside alike). Only
+    the lead with the ``unplanned`` record of the other (L1) moves now:
+    once, then the epochs stay. L2 counts the probes (the doctor warns)."""
+    w, clock = world, world["clock"]
+    n, l1, l2 = _mutual_retired(w)
+    # A probe both leads accept (L2's certificate, which L1 adopts), never
+    # renewed, reaching each in turn as the reviewer's trace did: it takes
+    # any higher list an answer carries, as an agent does.
+    probe = w["probes"][N_LATE]
+    held = (probe.epoch, probe.list["lead_id"])
+    assert held == (n + 1, l2.lead.lead_id)
+    seen = []
+    for _ in range(8):
+        for svc in (l1, l2):
+            clock.advance(roster.CATCH_UP_EVERY + 1)
+            status, out = _beat_as(svc, probe, *held)
+            assert status == 200, out
+            for d in out.get("directives", []):
+                if d["type"] == "lead_endpoints" and d["lead_endpoints"]["epoch"] > held[0]:
+                    held = (d["lead_endpoints"]["epoch"], d["lead_endpoints"]["lead_id"])
+            seen.append((l1.endpoints.epoch, l2.endpoints.epoch))
+    assert seen[0] == (n + 2, n + 1) and set(seen) == {(n + 2, n + 1)}
+    assert held == (n + 2, l1.lead.lead_id)
+    assert l1.lead.serving and l2.lead.serving
+    facts = lead.lead_facts(w["paths"][STANDBY_URL], l2.ca, l2.registry, l2.store, l2.lead)
+    assert facts["nodes_ahead"] == 1
+    # A probe one ahead: at L2, L1's list starts nothing (counted). At L1,
+    # L2's list (L1 took the role from L2) makes L1 publish above it once,
+    # which L2 then never answers with a move of its own.
+    assert _beat_as(l2, probe, n + 3, l1.lead.lead_id)[0] == 200
+    assert l2.endpoints.epoch == n + 1
+    clock.advance(roster.CATCH_UP_EVERY + 1)
+    assert _beat_as(l1, probe, n + 3, l2.lead.lead_id)[0] == 200
+    assert l1.endpoints.epoch == n + 4
+    for _ in range(4):
+        clock.advance(roster.CATCH_UP_EVERY + 1)
+        assert _beat_as(l2, probe, n + 4, l1.lead.lead_id)[0] == 200
+        assert _beat_as(l1, probe, n + 4, l1.lead.lead_id)[0] == 200
+    assert l1.endpoints.epoch == n + 4 and l2.endpoints.epoch == n + 1
+    # The agent's own loop: the probes that settle on L1 stay there.
+    for p in w["probes"].values():
+        p.settle({LEAD_URL: l1})
+    assert l1.endpoints.epoch == n + 4 and l2.endpoints.epoch == n + 1
+
+
+def test_in_that_state_neither_lead_steps_down(world):
+    """Pre-existing, reported with the review of #506 and not changed here:
+    each lead's step-down refuses a lead it lists as retired (so that an
+    old lead caught up above the new one never takes the role back), and
+    here each lists the other so. Both keep serving until a person acts."""
+    w = world
+    _n, l1, l2 = _mutual_retired(w)
+    assert stepdown.check_once(w["paths"][LEAD_URL], l1.lead, l1.ca, l1.registry,
+                               Wsgi(**{STANDBY_URL: l2}), (LEAD_URL,), l1.store) is None
+    assert stepdown.check_once(w["paths"][STANDBY_URL], l2.lead, l2.ca, l2.registry,
+                               Wsgi(**{LEAD_URL: l1}), (STANDBY_URL,), l2.store) is None
+    assert l1.lead.serving and l2.lead.serving
+
+
+def test_each_cause_has_its_own_limit_and_says_which_it_is(world, monkeypatch):
+    """A move above the replaced lead's list never holds back the catch-up
+    of a lead restored from a backup (its own list ahead), nor the other
+    way; a refusal records whose list it was."""
+    w, clock = world, world["clock"]
+    n, l1_id, l2 = _renamed_then_lost(w)
+    probe = w["probes"][NODE]
+    assert _beat_as(l2, probe, n + 1, l1_id)[0] == 200
+    assert l2.endpoints.epoch == n + 2
+    clock.advance(60)  # well within CATCH_UP_EVERY
+    assert _beat_as(l2, probe, n + 5, l2.lead.lead_id)[0] == 200  # its own list, ahead
+    assert l2.endpoints.epoch == n + 6
+    clock.advance(roster.CATCH_UP_EVERY + 1)
+    monkeypatch.setattr(roster, "EPOCH_LIMIT", n + 6)
+    assert _beat_as(l2, probe, n + 6, l1_id)[0] == 200
+    assert l2.endpoints.epoch == n + 6
+    assert l2.lead.last_refused == {"at": l2.lead.last_refused["at"], "node_id": NODE,
+                                    "epoch": n + 6, "own": n + 6, "lead_id": l1_id}

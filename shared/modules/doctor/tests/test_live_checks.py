@@ -1390,6 +1390,18 @@ def test_probes_ahead_of_the_lead_warn():
     assert res.status == Status.WARN and "2 probe(s)" in res.findings[0].message
 
 
+def test_a_refused_move_above_the_replaced_leads_list_is_not_called_a_backup():
+    at = "2027-01-15T08:00:00Z"
+    lead = {"role": "active", "epoch": 9, "superseded": None, "nodes_ahead": 0,
+            "catch_up_refused": 1,
+            "catch_up_refused_last": {"at": at, "node_id": "6f1c2a3b", "epoch": 9, "own": 9,
+                                      "lead_id": "0ca55c2b-0000-4000-8000-000000000001"}}
+    res = live_checks.check_fleet_lead_role(_lead(lead), now=lambda: live_checks._epoch(at))
+    msg = res.findings[0].message
+    assert res.status == Status.WARN and "which this lead took the role from" in msg
+    assert "far above" not in msg and "backup" not in msg
+
+
 def test_probes_on_another_leads_list_at_this_epoch_warn():
     res = live_checks.check_fleet_lead_role(_lead({"role": "active", "epoch": 5,
                                                    "superseded": None, "nodes_ahead": 0,
