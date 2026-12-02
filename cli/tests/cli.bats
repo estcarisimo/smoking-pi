@@ -128,6 +128,8 @@ case "$*" in
     *"python -m fleet.admin"*)
         case "$*" in *-root-key*) cat >> "$DOCKER_LOG.stdin" ;; esac
         printf '%b' "${STUB_FLEET_ADMIN_OUT:-}"; printf '%b' "${STUB_FLEET_ADMIN_ERR:-}" >&2
+        # An --apply call alone can fail: STUB_FLEET_ADMIN_APPLY_RC.
+        case "$*" in *" --apply"*) exit "${STUB_FLEET_ADMIN_APPLY_RC:-${STUB_FLEET_ADMIN_RC:-0}}" ;; esac
         exit "${STUB_FLEET_ADMIN_RC:-0}" ;;
     *"exec -T postgres pg_dumpall"*) echo "-- dump" ;;
     # Quick tunnels: labeled ones as "page name" (STUB_TUNNELS), every
@@ -6958,4 +6960,26 @@ STUB
     run "$CLI" fleet lead bogus
     [ "$status" -eq 2 ]
     [[ "$output" == *"standby, name, list"* ]]
+}
+
+@test "fleet lead name: a failed write still starts the lead again; a failed stop writes nothing" {
+    export STUB_FLEET_LEAD_ID=abc123
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "0ca55c2b-1111-4222-8333-444455556666", "name": null, "urls": ["https://192.0.2.27:8443"], "label": "lead 0ca55c2b", "described": "lead 0ca55c2b at https://192.0.2.27:8443", "role": "active", "this_lead": true, "new_name": "Production", "renamed": false}\n'
+    # The preview passes, the stop works, the write fails: started again, exit 1.
+    export STUB_FLEET_ADMIN_APPLY_RC=1
+    run "$CLI" fleet lead name Production
+    [ "$status" -eq 1 ]
+    [[ "$output" != *"Renamed:"* ]]
+    compose_calls | grep -n 'stop fleet-lead\|lead-name --ref 0ca55c2b-1111-4222-8333-444455556666 --apply\|up -d --no-deps fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
+    grep -c . "$BATS_TEST_TMPDIR/order" | grep -qx 3
+    tail -1 "$BATS_TEST_TMPDIR/order" | grep -q 'up -d --no-deps fleet-lead'
+    # The stop fails: no write, no start, exit 1.
+    unset STUB_FLEET_ADMIN_APPLY_RC
+    export STUB_LEAD_STOP_RC=1
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead name Production
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"did not stop"*"nothing was changed"* ]]
+    if grep -q -- '--apply' "$DOCKER_LOG"; then false; fi
+    if grep -q 'up -d --no-deps fleet-lead' "$DOCKER_LOG"; then false; fi
 }

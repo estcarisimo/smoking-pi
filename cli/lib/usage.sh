@@ -114,6 +114,7 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      On the active lead: give a lead a name, or another one
                      (this lead without LEAD; LEAD is a name, a lead id or its
                      first 8 characters). The lead's Fleet service restarts.
+                     A name that starts with "-" goes after --.
   fleet lead promote [--yes]
                      On a standby (or a retired lead moving back): take the
                      fleet's lead role; the active lead retires, keeping its

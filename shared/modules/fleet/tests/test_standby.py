@@ -646,6 +646,11 @@ def test_a_lead_name_is_refused_where_it_would_be_ambiguous_or_not_on_the_active
             admin.lead_name(apaths, None, taken, apply=True)
         assert "already called" in str(err.value)
     assert fleet_json(apaths) == before
+    # What a lead without a name is shown as: never a name.
+    for label_like in (f"lead {sid[:8]}", "Lead 0CA55C2B"):
+        with pytest.raises(admin.Refusal) as err:
+            admin.lead_name(apaths, None, label_like, apply=True)
+        assert "without a name is shown" in str(err.value)
     # An unknown lead.
     with pytest.raises(admin.Refusal):
         admin.lead_name(apaths, "Nowhere", "Lab", apply=True)

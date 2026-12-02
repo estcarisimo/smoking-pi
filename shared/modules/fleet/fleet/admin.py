@@ -962,6 +962,11 @@ def lead_standby(paths: LeadPaths, ref: str, confirm: str | None) -> dict:
     return dict(about, standby=True)
 
 
+#: What roster.lead_label shows for a lead without a name: never a name, so
+#: two leads never print alike in `fleet lead list`.
+_LABEL_LIKE = re.compile(r"lead [0-9a-f]{8}", re.IGNORECASE)
+
+
 def lead_name(paths: LeadPaths, ref: str | None, new_name: str, apply: bool) -> dict:
     """Give a lead of the roster a name, or another one: ``ref`` (a name, a
     lead id or its first 8 characters), or this lead when None. Only on the
@@ -978,6 +983,9 @@ def lead_name(paths: LeadPaths, ref: str | None, new_name: str, apply: bool) -> 
         raise Refusal("A lead's name is 1 to 64 letters, digits, spaces and . _ - ' ( ), "
                       "without spaces at either end (as 'fleet lead join --name'). Nothing "
                       "was changed.")
+    if _LABEL_LIKE.fullmatch(new_name):
+        raise Refusal(f"{new_name} is how a lead without a name is shown: give it a name "
+                      "that is not 'lead' and 8 characters of an id. Nothing was changed.")
     for other in leads:
         if other["lead_id"] == entry["lead_id"]:
             continue

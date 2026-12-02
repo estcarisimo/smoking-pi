@@ -832,8 +832,9 @@ lead after the copy) makes this lead publish its own list above it
   `standby` and `remove` (name, lead id, or 8-character prefix; ambiguous
   refused), and without it the lead it runs on is named. `NEW_NAME` passes
   `protocol.valid_name`, the check of `fleet lead join --name`, and is
-  refused when another lead's name equals it case-insensitively, or another
-  lead's id starts with it.
+  refused when another lead's name equals it case-insensitively, another
+  lead's id starts with it, or it reads like the label of a lead without a
+  name (`lead` and 8 hex digits).
 - The preview (`lead-name` without `--apply`) runs every check before the
   command stops the service; the write is one atomic, fsynced replacement
   of `fleet.json` (`statefile.write_bytes`), with the service stopped, as
@@ -849,7 +850,11 @@ lead after the copy) makes this lead publish its own list above it
   their next copy (within `SNAPSHOT_SECONDS`), into their own `fleet.json`,
   so their `fleet lead list` and a later promote say it. Probes never hold
   a lead's name (`LeadEndpoints` has none): they only take the new epoch, a
-  no-op. The Fleet views and the doctor show no lead name.
+  no-op. The Fleet views and the doctor show no lead name. A rename that a
+  standby had not copied yet is lost if that standby then takes the role
+  without the old lead (`promote --old-lead-gone`, from its older copy):
+  the returning old lead steps down to the new lead's roster, without the
+  name (tested); run `fleet lead name` again on the new lead.
 
 **A standby again** (`fleet lead standby NAME`, `roster.make_standby`):
 - On the active lead, with its service stopped, a `retired` entry whose

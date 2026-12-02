@@ -865,8 +865,9 @@ name, its lead id or the id's first 8 characters. A lead that already has a
 name gets the new one, and the line says the old one. The name follows the
 rules of `fleet lead join --name` (1 to 64 letters, digits, spaces and `. _
 - ' ( )`, no space at either end; quote one with spaces), and one another
-lead already has, in any case, is refused, so commands can always tell
-leads apart. On a standby or a retired lead it is refused and says to run it
+lead already has, in any case, is refused, as is one like `lead 0ca55c2b`
+(what a lead without a name is shown as), so commands and lists can always
+tell leads apart. A name that starts with `-` goes after `--`. On a standby or a retired lead it is refused and says to run it
 on the active lead.
 
 It asks for no confirmation: it changes no role and is undone by naming the
@@ -874,7 +875,10 @@ lead again. Like `fleet lead standby` and `remove`, it restarts the active
 lead's Fleet service (a few seconds; probes keep their data queued), and the
 lead list goes to the next epoch with the same addresses, so each probe
 takes it at its next report, a no-op for them (probes never see leads'
-names). Standbys take the new name with their next copy of the registry.
+names). Standbys take the new name with their next copy of the registry;
+if a standby takes the role without the old lead before that copy
+([When the lead is lost](#when-the-lead-is-lost)), the name is lost: name
+the lead again on the new lead.
 
 `smoking-pi fleet status` on the standby says what it is. On a Pi that is
 also a probe of the fleet, both roles:
