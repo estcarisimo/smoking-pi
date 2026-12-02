@@ -854,7 +854,12 @@ lead after the copy) makes this lead publish its own list above it
   standby had not copied yet is lost if that standby then takes the role
   without the old lead (`promote --old-lead-gone`, from its older copy):
   the returning old lead steps down to the new lead's roster, without the
-  name (tested); run `fleet lead name` again on the new lead.
+  name (tested); run `fleet lead name` again on the new lead. In that same
+  case a probe that took the old lead's list after the rename keeps it, with
+  the old lead as its first address, until the new lead's next list change:
+  the new list has the same epoch, and a probe takes only a higher one. Its
+  data is unaffected (its store is the new lead's, and the new lead serves
+  it after the old one refuses), but nothing flags it today.
 
 **A standby again** (`fleet lead standby NAME`, `roster.make_standby`):
 - On the active lead, with its service stopped, a `retired` entry whose
