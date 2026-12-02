@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives import serialization
 from leadkit import (LEAD_URL, NODE, Clock, FakeTLSSocket, cfg, enroll, heartbeat_body,
                      make_lead)
 
-from fleet import admin, layout, lead, pki, protocol, roster, settings, standby
+from fleet import admin, layout, lead, pki, protocol, roster, settings, standby, statefile
 from fleet.registry import Registry
 from fleet.transport import TransportError
 
@@ -553,3 +553,121 @@ def test_a_restarted_active_lead_keeps_its_standby_and_its_epoch(tmp_path, activ
     again = rebuild(apaths, clock=clock)
     assert again.endpoints == service.endpoints and again.endpoints.epoch == 2
     assert apaths.fleet.read_bytes() == paths_bytes == before
+
+
+# -- naming a lead (fleet lead name) ------------------------------------------------
+
+
+def _named(paths, lead_id):
+    return next(e.get("name") for e in fleet_json(paths)["leads"] if e["lead_id"] == lead_id)
+
+
+def test_naming_a_lead_reaches_the_standby_at_its_next_copy(tmp_path, active):
+    from leadkit import rebuild
+    apaths, service, clock = active
+    spaths, *_ = run_join(tmp_path, apaths, service, token(apaths))
+    me = fleet_json(apaths)["lead_id"]
+    sb = standby_service(spaths)
+    copy, ca = standby.CopyState(), pki.load(spaths)
+    standby.copy_once(spaths, sb.lead, sb.fleet.fleet_id, ca, Wsgi(**{LEAD_URL: service}),
+                      copy, (STANDBY_URL,))
+    assert _named(spaths, me) is None  # the first lead: no name
+    before = fleet_json(apaths)
+    epoch = before["lead_list"]["epoch"]
+    # The preview: what would change, nothing written.
+    about = admin.lead_name(apaths, None, "Production", apply=False)
+    assert about["lead_id"] == me and about["name"] is None and about["this_lead"]
+    assert about["label"] == f"lead {me[:8]}" and not about["renamed"]
+    assert fleet_json(apaths) == before
+    # Applied (the command has stopped the lead): the name, at the next epoch,
+    # the list's content otherwise the same.
+    assert admin.lead_name(apaths, None, "Production", apply=True)["renamed"]
+    after = fleet_json(apaths)
+    assert _named(apaths, me) == "Production"
+    assert after["lead_list"]["epoch"] == epoch + 1
+    assert {k: v for k, v in after["lead_list"].items() if k != "epoch"} == {
+        k: v for k, v in before["lead_list"].items() if k != "epoch"}
+    # Started again: it publishes that epoch and writes nothing more.
+    restarted = rebuild(apaths, clock=clock)
+    assert restarted.lead.endpoints.epoch == epoch + 1
+    assert fleet_json(apaths) == after
+    assert any(e.get("name") == "Production" for e in restarted.lead.roster)
+    # The standby takes the name with its next copy (the newer list), through
+    # roster.adopt as a standby of v2.60.0 has it.
+    standby.copy_once(spaths, sb.lead, sb.fleet.fleet_id, ca, Wsgi(**{LEAD_URL: restarted}),
+                      copy, (STANDBY_URL,))
+    assert copy.state == "ok" and _named(spaths, me) == "Production"
+    assert sb.lead.endpoints.epoch == epoch + 1
+    listed = {e["lead_id"]: e for e in admin.lead_list(spaths)["leads"]}
+    assert listed[me]["label"] == "Production"
+    # Renaming a lead that has a name says the old one; the standby by its
+    # short id.
+    sid = next(e["lead_id"] for e in after["leads"] if e["lead_id"] != me)
+    again = admin.lead_name(apaths, sid[:8], "Lab", apply=True)
+    assert again["name"] == "Staging" and again["renamed"] and not again["this_lead"]
+    assert _named(apaths, sid) == "Lab"
+    # The same name again: nothing to do, nothing written.
+    snapshot = fleet_json(apaths)
+    assert admin.lead_name(apaths, "Lab", "Lab", apply=True).get("unchanged")
+    assert fleet_json(apaths) == snapshot
+
+
+def test_without_a_new_epoch_a_standby_would_keep_the_old_name(tmp_path, active):
+    # Why rename_lead raises the epoch: a standby (this release and v2.60.0
+    # alike) takes a roster at the same epoch only when a role changed.
+    apaths, service, clock = active
+    spaths, *_ = run_join(tmp_path, apaths, service, token(apaths))
+    sb = standby_service(spaths)
+    held = fleet_json(spaths)
+    renamed = [dict(e, name="Production") for e in held["leads"]]
+    assert not roster.adopt(spaths, sb.lead, renamed, held["lead_list"])
+
+
+@pytest.mark.parametrize("bad", ["", "   ", " Lab", "Lab ", "x" * 65, "a/b", "Lab\n"])
+def test_a_lead_name_is_checked_as_fleet_lead_join_checks_it(active, bad):
+    apaths, _service, _clock = active
+    before = fleet_json(apaths)
+    with pytest.raises(admin.Refusal) as err:
+        admin.lead_name(apaths, None, bad, apply=True)
+    assert "fleet lead join --name" in str(err.value)
+    assert fleet_json(apaths) == before
+
+
+def test_a_lead_name_is_refused_where_it_would_be_ambiguous_or_not_on_the_active_lead(
+        tmp_path, active):
+    apaths, service, _clock = active
+    spaths, *_ = run_join(tmp_path, apaths, service, token(apaths))
+    me = fleet_json(apaths)["lead_id"]
+    sid = next(e["lead_id"] for e in fleet_json(apaths)["leads"] if e["lead_id"] != me)
+    before = fleet_json(apaths)
+    # Another lead's name, in any case; another lead's id prefix.
+    for taken in ("Staging", "staging", sid[:8]):
+        with pytest.raises(admin.Refusal) as err:
+            admin.lead_name(apaths, None, taken, apply=True)
+        assert "already called" in str(err.value)
+    assert fleet_json(apaths) == before
+    # What a lead without a name is shown as: never a name.
+    for label_like in (f"lead {sid[:8]}", "Lead 0CA55C2B"):
+        with pytest.raises(admin.Refusal) as err:
+            admin.lead_name(apaths, None, label_like, apply=True)
+        assert "without a name is shown" in str(err.value)
+    # An unknown lead.
+    with pytest.raises(admin.Refusal):
+        admin.lead_name(apaths, "Nowhere", "Lab", apply=True)
+    # On the standby: refused, saying where to run it.
+    s_before = fleet_json(spaths)
+    with pytest.raises(admin.Refusal) as err:
+        admin.lead_name(spaths, None, "Lab", apply=True)
+    assert "run this on the active lead" in str(err.value)
+    assert fleet_json(spaths) == s_before
+
+
+def test_a_lead_name_at_the_epoch_limit_changes_nothing(active):
+    apaths, _service, _clock = active
+    f = fleet_json(apaths)
+    f["lead_list"]["epoch"] = roster.EPOCH_LIMIT
+    statefile.write_bytes(apaths.fleet, (json.dumps(f, indent=1) + "\n").encode(), 0o644)
+    with pytest.raises(admin.Refusal) as err:
+        admin.lead_name(apaths, None, "Production", apply=True)
+    assert "new lead list" in str(err.value)
+    assert fleet_json(apaths) == f

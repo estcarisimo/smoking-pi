@@ -533,6 +533,32 @@ def make_standby(paths, lead_id: str) -> dict:
     return entry
 
 
+def rename_lead(paths, lead_id: str, name: str) -> dict:
+    """`smoking-pi fleet lead name`, with the active lead stopped: give a
+    lead of the roster a name (or another one). The lead list goes to the
+    next epoch, its content otherwise the same (as make_standby): a standby
+    takes a roster from its registry copy only with a newer list, or with a
+    role changed at the same epoch, so without it a standby (of any release)
+    would keep the old name. Returns the entry as it was; raises RosterError
+    (nothing written) for an unknown lead, and RosterError(NO_NEW_EPOCH)
+    when no new epoch can be made."""
+    read = statefile.read_object(paths.fleet)
+    if not isinstance(read, dict):
+        raise RosterError()
+    current = roster_of(read) or []
+    entry = next((e for e in current if e["lead_id"] == lead_id), None)
+    if entry is None:
+        raise RosterError()
+    new_roster = [dict(e, name=name) if e["lead_id"] == lead_id else e for e in current]
+    held = _held_list(read)
+    fresh = (list_for(new_roster, held.lead_mode, held.epoch + 1)
+             if held is not None and held.epoch + 1 <= EPOCH_LIMIT else None)
+    if fresh is None:
+        raise RosterError(NO_NEW_EPOCH)
+    _write(paths, dict(read, leads=new_roster, lead_list=protocol.encode(fresh)))
+    return entry
+
+
 def own_urls(fleet: dict, lead_id: str) -> list[str] | None:
     """This lead's URLs as its roster has them (None without a roster or an
     entry): what a lead that does not serve names in its certificate."""

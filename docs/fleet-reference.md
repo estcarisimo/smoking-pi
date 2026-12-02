@@ -826,6 +826,41 @@ lead after the copy) makes this lead publish its own list above it
   probe (`seed_hints`: from when it joined, minus `FLEET_STORE_SEED_DAYS`)
   covers it from the probe's own disk (tested).
 
+**A lead's name** (`fleet lead name [LEAD] NEW_NAME`, `admin.lead_name`,
+`roster.rename_lead`):
+- Only on the active lead (`_serving_roster`); `LEAD` is matched as for
+  `standby` and `remove` (name, lead id, or 8-character prefix; ambiguous
+  refused), and without it the lead it runs on is named. `NEW_NAME` passes
+  `protocol.valid_name`, the check of `fleet lead join --name`, and is
+  refused when another lead's name equals it case-insensitively, another
+  lead's id starts with it, or it reads like the label of a lead without a
+  name (`lead` and 8 hex digits).
+- The preview (`lead-name` without `--apply`) runs every check before the
+  command stops the service; the write is one atomic, fsynced replacement
+  of `fleet.json` (`statefile.write_bytes`), with the service stopped, as
+  for `standby` and `remove`.
+- The lead list goes to the next epoch, its content otherwise the same.
+  Needed: a standby takes a roster from its registry copy only with a newer
+  list, or with a role changed at the same epoch (`roster.adopt`, the same
+  in v2.60.0), so a name alone would never reach it. `NO_NEW_EPOCH` refuses
+  it with nothing written.
+- Who sees the name, and when: the active lead's commands (`fleet lead
+  list`, `fleet status`, the move messages) at once, from `fleet.json`, and
+  its registry copy (`RosterEntry.name`) from its restart; standbys after
+  their next copy (within `SNAPSHOT_SECONDS`), into their own `fleet.json`,
+  so their `fleet lead list` and a later promote say it. Probes never hold
+  a lead's name (`LeadEndpoints` has none): they only take the new epoch, a
+  no-op. The Fleet views and the doctor show no lead name. A rename that a
+  standby had not copied yet is lost if that standby then takes the role
+  without the old lead (`promote --old-lead-gone`, from its older copy):
+  the returning old lead steps down to the new lead's roster, without the
+  name (tested); run `fleet lead name` again on the new lead. In that same
+  case a probe that took the old lead's list after the rename keeps it, with
+  the old lead as its first address, until the new lead's next list change:
+  the new list has the same epoch, and a probe takes only a higher one. Its
+  data is unaffected (its store is the new lead's, and the new lead serves
+  it after the old one refuses), but nothing flags it today.
+
 **A standby again** (`fleet lead standby NAME`, `roster.make_standby`):
 - On the active lead, with its service stopped, a `retired` entry whose
   intermediate it holds becomes `standby`.
@@ -2007,7 +2042,7 @@ One lead of the fleet's roster, as a standby receives it (enrollment, registry c
 | `urls` | list of https URL | yes | Its base URLs. (1..8 items) |
 | `intermediate_sha256` | string | yes | SHA-256 of its intermediate's DER. |
 | `intermediate_pem` | PEM certificate | no | Its intermediate certificate. |
-| `name` | name | no | The name it was added under. |
+| `name` | name | no | Its name: given at `fleet lead join`, or later by `fleet lead name`. |
 
 #### LeadHandoverRequest
 

@@ -962,6 +962,56 @@ def lead_standby(paths: LeadPaths, ref: str, confirm: str | None) -> dict:
     return dict(about, standby=True)
 
 
+#: What roster.lead_label shows for a lead without a name: never a name, so
+#: two leads never print alike in `fleet lead list`.
+_LABEL_LIKE = re.compile(r"lead [0-9a-f]{8}", re.IGNORECASE)
+
+
+def lead_name(paths: LeadPaths, ref: str | None, new_name: str, apply: bool) -> dict:
+    """Give a lead of the roster a name, or another one: ``ref`` (a name, a
+    lead id or its first 8 characters), or this lead when None. Only on the
+    active lead. Without ``apply``: what would change (every refusal comes
+    here, before the command stops the lead service). With it, with this
+    lead's service stopped by the command: written to fleet.json at the next
+    lead list epoch, so standbys take the name with their next registry copy
+    (fleet/roster.py rename_lead)."""
+    fleet, _ca, _registry = _loaded(paths)
+    leads = _serving_roster(fleet, need_roster=True)
+    entry = (_roster_match(leads, ref) if ref is not None else
+             next(e for e in leads if e["lead_id"] == fleet.get("lead_id")))
+    if not protocol.valid_name(new_name):
+        raise Refusal("A lead's name is 1 to 64 letters, digits, spaces and . _ - ' ( ), "
+                      "without spaces at either end (as 'fleet lead join --name'). Nothing "
+                      "was changed.")
+    if _LABEL_LIKE.fullmatch(new_name):
+        raise Refusal(f"{new_name} is how a lead without a name is shown: give it a name "
+                      "that is not 'lead' and 8 characters of an id. Nothing was changed.")
+    for other in leads:
+        if other["lead_id"] == entry["lead_id"]:
+            continue
+        if (str(other.get("name") or "").casefold() == new_name.casefold()
+                or (len(new_name) >= 8 and other["lead_id"].startswith(new_name.lower()))):
+            raise Refusal(f"Another lead of this fleet is already called {new_name}, or its "
+                          "id starts with it: commands could not tell them apart. Nothing "
+                          "was changed.")
+    about = dict(roster.lead_about(entry), role=entry["role"],
+                 this_lead=entry["lead_id"] == fleet.get("lead_id"), new_name=new_name,
+                 renamed=False)
+    if entry.get("name") == new_name:
+        return dict(about, unchanged=True)
+    if not apply:
+        return about
+    try:
+        roster.rename_lead(paths, entry["lead_id"], new_name)
+    except roster.RosterError as err:
+        if err.args == (roster.NO_NEW_EPOCH,):
+            raise Refusal("This lead cannot publish a new lead list (it holds none, or its "
+                          "epoch is at its limit), so the standbys could not learn the new "
+                          "name: nothing was changed.") from None
+        raise Refusal("The roster changed; nothing was changed. Run it again.") from None
+    return dict(about, renamed=True)
+
+
 #: fleet.json keys only a lead that held the lead role ever has: ``led_at``
 #: (written at its first promotion, never removed) and the records a
 #: tenure leaves, which a lead from before ``led_at`` has instead.
@@ -1098,6 +1148,10 @@ def _parser() -> argparse.ArgumentParser:
     ls = sub.add_parser("lead-standby")
     ls.add_argument("ref")
     ls.add_argument("--confirm")
+    ln = sub.add_parser("lead-name")
+    ln.add_argument("new_name")
+    ln.add_argument("--ref")
+    ln.add_argument("--apply", action="store_true")
     sub.add_parser("lead-list")
     sub.add_parser("lead-self")
     cu = sub.add_parser("catch-up")
@@ -1150,6 +1204,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(lead_remove(paths, args.ref, args.confirm)))
         elif args.command == "lead-standby":
             print(json.dumps(lead_standby(paths, args.ref, args.confirm)))
+        elif args.command == "lead-name":
+            print(json.dumps(lead_name(paths, args.ref, args.new_name, args.apply)))
         elif args.command == "lead-self":
             print(json.dumps(lead_self(paths)))
         elif args.command == "lead-list":

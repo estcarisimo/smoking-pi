@@ -1169,3 +1169,44 @@ def test_a_removed_lead_cannot_run_the_unplanned_promote(world):
                                   lambda s: None, "x", now=w["clock"], accept_risk=True)
     assert err.value.code == "removed"
     assert fleet_json(w["paths"][STANDBY_URL]) == before
+
+
+def test_a_rename_the_standby_had_not_copied_is_lost_in_a_takeover(world):
+    """L1 is renamed (epoch N+1), and dies before L2's next copy (L2 holds
+    N). L2 takes the role at its own N+1, without the name; L1 comes back,
+    steps down, and both leads hold L2's list. The name is lost: run `fleet
+    lead name` again on the new lead.
+
+    Not asserted here (reported with PR #505): a probe that took L1's N+1
+    keeps it, since L2's list has the same epoch, until L2's next list
+    change; it is served by L2 meanwhile."""
+    w, clock = world, world["clock"]
+    _copy(w)
+    apaths, spaths = w["paths"][LEAD_URL], w["paths"][STANDBY_URL]
+    n = fleet_json(apaths)["lead_list"]["epoch"]
+    l1_id = fleet_json(apaths)["lead_id"]
+    admin.lead_name(apaths, None, "Production", apply=True)
+    assert _start(w, LEAD_URL).lead.endpoints.epoch == n + 1
+    _die(w, LEAD_URL)
+    name = _gone_promote(w, STANDBY_URL, None)["fleet_name"]
+    assert _gone_promote(w, STANDBY_URL, name)["epoch"] == n + 1
+    l2 = _start(w, STANDBY_URL)
+    clock.advance(3600)
+    l1 = _start(w, LEAD_URL)
+    assert l1.lead.serving  # back, believing it leads
+    assert stepdown.check_once(apaths, l1.lead, l1.ca, l1.registry,
+                               Wsgi(**{STANDBY_URL: l2}), (LEAD_URL,),
+                               l1.store) == l2.lead.lead_id
+    assert not l1.lead.serving and l1.lead.role == "retired"
+    assert l2.lead.serving
+    f1, f2 = fleet_json(apaths), fleet_json(spaths)
+    assert f1["lead_list"] == f2["lead_list"]  # one list, the new lead's
+    assert [e["lead_id"] for e in f2["leads"] if e["role"] == "active"] == [
+        l2.lead.lead_id]
+    # The name did not survive: L2 never copied it, and L1 took L2's roster.
+    for f in (f1, f2):
+        assert next(e for e in f["leads"] if e["lead_id"] == l1_id).get("name") is None
+    # Named again on the new lead: done.
+    admin.lead_name(spaths, l1_id[:8], "Production", apply=True)
+    assert next(e for e in fleet_json(spaths)["leads"]
+                if e["lead_id"] == l1_id)["name"] == "Production"
