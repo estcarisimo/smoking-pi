@@ -20,7 +20,6 @@ its status (``lead.store``).
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import sqlite3
@@ -132,7 +131,7 @@ def lead_facts(paths: LeadPaths, ca: pki.CA | None, registry: Registry | None,
                 out["nodes_other_list"] = sum(
                     1 for n in nodes
                     if (n.get("lead_epoch") or 0) == lead_state.endpoints.epoch
-                    and _reported_lead(n) not in (None, lead_state.lead_id))
+                    and roster.reported_lead(n) not in (None, lead_state.lead_id))
             except Exception:  # a locked registry must not stop the status
                 out["nodes_ahead"] = out["nodes_other_list"] = None
             if ca is not None:
@@ -183,16 +182,6 @@ def lead_facts(paths: LeadPaths, ca: pki.CA | None, registry: Registry | None,
         except Exception:  # a locked or damaged registry must not stop the status
             out["nodes"] = None
     return out
-
-
-def _reported_lead(node: dict) -> str | None:
-    """The ``lead_id`` of the list a node said it holds, in its last
-    heartbeat (None: none said, or not readable)."""
-    try:
-        said = json.loads(node.get("last_heartbeat") or "{}").get("lead_id")
-    except (ValueError, AttributeError):
-        return None
-    return said if isinstance(said, str) else None
 
 
 def _utc(ts):

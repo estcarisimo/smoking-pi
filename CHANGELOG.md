@@ -55,9 +55,15 @@ version gets a matching GitHub release and git tag.
   every probe a new list. Now a lead moves above another lead's lists only
   if it took the role from that lead without it, and at most 3 times per
   such takeover (kept in `fleet.json`, so a restart does not renew it).
-  Past that, the old lead is evidently alive: `fleet status` says `TWO
-  LEADS:`, the doctor fails, and docs/fleet.md, "Two leads serve", says
-  which lead to stop and the one command that makes the fleet whole. (That
+  and only for a list at most 8 above its own (a claim further above is
+  refused and spends nothing). Past that, either the old lead still
+  serves or one probe keeps claiming it does: `fleet status` says `TWO
+  LEADS:` and names the probes, the doctor fails for a day after the last
+  report, and docs/fleet.md, "Two leads serve", says how to tell the two
+  apart and which lead to stop. `fleet lead remove` now publishes the
+  remaining list above the removed lead's lists that probes reported, and
+  `fleet lead catch-up` also lifts probes on another lead's list at this
+  lead's own version, so probes of the removed lead come over. (That
   neither lead steps down by itself in that state is not changed here.)
 
 - **Four frictions of the first real lead move.** On 2026-12-01 the lead

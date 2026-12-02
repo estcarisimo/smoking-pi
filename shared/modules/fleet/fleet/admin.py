@@ -623,14 +623,20 @@ def catch_up(paths: LeadPaths, cfg: settings.Settings, confirm: str | None = Non
                       f"{me['role']}{', replaced' if fleet.get('superseded') else ''}); "
                       "it does not publish a lead list.")
     own = max(held.epoch, registry.legacy_epoch())
+    # Newer than this lead's, or at its very epoch but another lead's (a
+    # lead that also served, or one removed: docs/fleet.md, "Two leads
+    # serve"): one above the highest, every probe takes it.
     ahead = sorted(({"node_id": n["node_id"], "node_name": n["node_name"],
                      "lead_epoch": int(n["lead_epoch"])}
                     for n in registry.nodes()
-                    if n.get("state") == "active" and (n.get("lead_epoch") or 0) > own),
+                    if n.get("state") == "active" and (
+                        (n.get("lead_epoch") or 0) > own
+                        or ((n.get("lead_epoch") or 0) == own
+                            and roster.reported_lead(n) not in (None, lead_id)))),
                    key=lambda v: -v["lead_epoch"])
     if not ahead:
-        raise Refusal(f"No active probe holds a newer lead list than this lead's (epoch {own}): "
-                      "nothing to catch up with.")
+        raise Refusal(f"No active probe holds a newer lead list than this lead's (epoch {own}), "
+                      "or another lead's at that epoch: nothing to catch up with.")
     target = ahead[0]["lead_epoch"] + 1
     if target > roster.EPOCH_LIMIT:
         raise Refusal(f"A probe reported epoch {ahead[0]['lead_epoch']}, too close to the end "
@@ -913,17 +919,30 @@ def lead_remove(paths: LeadPaths, ref: str, confirm: str | None) -> dict:
     active lead. Without ``confirm``: what would go. With it (the lead id),
     with this lead's service stopped by the command: written to fleet.json;
     the lead publishes the list without it, at a new epoch, when it starts."""
-    fleet, _ca, _registry = _loaded(paths)
+    fleet, _ca, registry = _loaded(paths)
     entry = _roster_match(_serving_roster(fleet, need_roster=True), ref)
     if entry["role"] == "active":
         raise Refusal("That is the active lead (this one); it cannot be removed.")
-    about = dict(roster.lead_about(entry), role=entry["role"], removed=False)
+    # Probes that reported the removed lead's own list here, at or above
+    # this lead's epoch (it served too: docs/fleet.md, "Two leads serve"):
+    # the new list goes above the highest, within CATCH_UP_MAX (a larger
+    # claim is a probe to look at, and fleet lead catch-up is the way).
+    try:
+        own = roster._epoch_of(fleet)
+    except roster.RosterError:
+        own = 0
+    theirs = [int(n.get("lead_epoch") or 0) for n in registry.nodes()
+              if n.get("state") == "active" and roster.reported_lead(n) == entry["lead_id"]
+              and own <= int(n.get("lead_epoch") or 0) <= own + roster.CATCH_UP_MAX]
+    above = max(theirs, default=0)
+    about = dict(roster.lead_about(entry), role=entry["role"], removed=False,
+                 above=above or None, probes_on_its_list=len(theirs))
     if confirm is None:
         return about
     if confirm != entry["lead_id"]:
         raise Refusal("That is not the lead's id; nothing was removed.")
     try:
-        roster.remove_lead(paths, entry["lead_id"])
+        roster.remove_lead(paths, entry["lead_id"], above)
     except roster.RosterError:
         raise Refusal("The roster changed; nothing was removed. Run it again.") from None
     return dict(about, removed=True)

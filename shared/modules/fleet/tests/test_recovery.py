@@ -996,12 +996,21 @@ def test_an_old_lead_restored_or_caught_up_above_the_new_one_still_steps_down(wo
     assert stepdown.check_once(w["paths"][LEAD_URL], l1.lead, l1.ca, l1.registry,
                                Wsgi(**{STANDBY_URL: l2}), (LEAD_URL,)) == l2.lead.lead_id
     assert l1.lead.role == "retired"
-    # A probe still holding L1's higher list makes L2 catch up above it.
+    # A probe still holding L1's list 40 above: more than a lead that is
+    # gone publishes (RETIRED_AHEAD_MAX), so L2 does not move by itself; it
+    # counts it, and a person's fleet lead catch-up publishes above it.
     probe = w["probes"][NODE]
-    probe.list = dict(probe.list, epoch=l1.endpoints.epoch + 0, lead_id=l1.lead.lead_id)
+    probe.list = dict(probe.list, lead_id=l1.lead.lead_id)
     probe.list["epoch"] = f1["lead_list"]["epoch"]
     probe.settle(w["leads"])
-    assert probe.served_by == STANDBY_URL and probe.epoch > f1["lead_list"]["epoch"]
+    assert probe.served_by == STANDBY_URL and probe.epoch == f1["lead_list"]["epoch"]
+    assert l2.lead.last_refused["lead_id"] == l1.lead.lead_id
+    _die(w, STANDBY_URL)
+    target = admin.catch_up(w["paths"][STANDBY_URL], standby_cfg())["target"]
+    admin.catch_up(w["paths"][STANDBY_URL], standby_cfg(), str(target))
+    _start(w, STANDBY_URL)
+    probe.settle(w["leads"])
+    assert probe.served_by == STANDBY_URL and probe.epoch == target > f1["lead_list"]["epoch"]
 
 
 def test_adoption_refuses_another_nodes_id_and_an_expired_certificate(world):
@@ -1557,15 +1566,11 @@ def test_each_cause_has_its_own_limit_and_says_which_it_is(world, monkeypatch):
                                     "epoch": n + 6, "own": n + 6, "lead_id": l1_id}
 
 
-def test_takeovers_both_ways_stop_moving_after_the_budget_even_across_restarts(world):
-    """The second review of #506: L2 takes the role from L1 without it; L1
-    returns and steps down; L2 is lost and L1 takes it back without it;
-    L2 returns. Each serves, lists the other retired and holds an
-    ``unplanned`` record naming the other. A probe both accept, reaching
-    each in turn past the rate limit, with both leads restarted midway:
-    each moves at most MOVES_ABOVE_MAX times, then both stay, and each
-    says two leads serve."""
-    w, clock = world, world["clock"]
+def _both_ways(w):
+    """L2 takes the role from L1 without it; L1 returns and steps down; L2
+    is lost and L1 takes it back without it; L2 returns. Both serve, each
+    lists the other retired and holds ``unplanned`` naming the other."""
+    clock = w["clock"]
     _copy(w)
     _die(w, LEAD_URL)
     name = _gone_promote(w, STANDBY_URL, None)["fleet_name"]
@@ -1582,10 +1587,35 @@ def test_takeovers_both_ways_stop_moving_after_the_budget_even_across_restarts(w
     assert out["promoted"] and out["unplanned"]
     l1 = _start(w, LEAD_URL)
     l2 = _start(w, STANDBY_URL)
-    ids = (l1.lead.lead_id, l2.lead.lead_id)
     assert l1.lead.serving and l2.lead.serving
-    assert l1.lead.unplanned["from_lead_id"] == ids[1]
-    assert l2.lead.unplanned["from_lead_id"] == ids[0]
+    assert l1.lead.unplanned["from_lead_id"] == l2.lead.lead_id
+    assert l2.lead.unplanned["from_lead_id"] == l1.lead.lead_id
+    return l1, l2
+
+
+def _beat_and_take(service, probe, held):
+    """One heartbeat as the agent sends it (no renewal): it takes any
+    higher list the answer carries. Returns what it holds after."""
+    status, body = _beat_as(service, probe, *held)
+    assert status == 200, body
+    for d in body.get("directives", []):
+        if d["type"] == "lead_endpoints" and d["lead_endpoints"]["epoch"] > held[0]:
+            held = (d["lead_endpoints"]["epoch"], d["lead_endpoints"]["lead_id"])
+            probe.list = d["lead_endpoints"]
+    return held
+
+
+def test_takeovers_both_ways_stop_moving_after_the_budget_even_across_restarts(world):
+    """The second review of #506: L2 takes the role from L1 without it; L1
+    returns and steps down; L2 is lost and L1 takes it back without it;
+    L2 returns. Each serves, lists the other retired and holds an
+    ``unplanned`` record naming the other. A probe both accept, reaching
+    each in turn past the rate limit, with both leads restarted midway:
+    each moves at most MOVES_ABOVE_MAX times, then both stay, and each
+    says two leads serve."""
+    w, clock = world, world["clock"]
+    l1, l2 = _both_ways(w)
+    ids = (l1.lead.lead_id, l2.lead.lead_id)
     probe = w["probes"][N_LATE]
     held = (probe.epoch, probe.list["lead_id"])
     seen = []
@@ -1594,11 +1624,7 @@ def test_takeovers_both_ways_stop_moving_after_the_budget_even_across_restarts(w
             l1, l2 = _start(w, LEAD_URL), _start(w, STANDBY_URL)
         for svc in (l1, l2):
             clock.advance(roster.CATCH_UP_EVERY + 1)
-            status, body = _beat_as(svc, probe, *held)
-            assert status == 200, body
-            for d in body.get("directives", []):
-                if d["type"] == "lead_endpoints" and d["lead_endpoints"]["epoch"] > held[0]:
-                    held = (d["lead_endpoints"]["epoch"], d["lead_endpoints"]["lead_id"])
+            held = _beat_and_take(svc, probe, held)
             seen.append((l1.endpoints.epoch, l2.endpoints.epoch))
     moves = [fleet_json(w["paths"][u])["unplanned"].get("moves_above", 0)
              for u in (LEAD_URL, STANDBY_URL)]
@@ -1645,3 +1671,81 @@ def test_probes_on_two_different_lists_of_the_lost_lead_both_heal(world):
         assert p.epoch == n + 4 and p.list["lead_id"] == l2.lead.lead_id
     assert fleet_json(w["paths"][STANDBY_URL])["unplanned"]["moves_above"] == 2
     assert l2.lead.replaced_publishing is None
+
+
+def test_keeping_the_lower_lead_and_removing_the_other_brings_every_probe_over(world):
+    """Two leads serve and each spent its budget; keep the one with the
+    LOWER epoch (docs/fleet.md, "Two leads serve"): the other's Pi stops
+    (disable fleet-lead), then fleet lead remove on the kept one. Its new
+    list goes above the highest list of the removed lead a probe reported
+    here, so every probe holding the removed lead's list takes it."""
+    w, clock = world, world["clock"]
+    l1, l2 = _both_ways(w)
+    probe = w["probes"][N_LATE]
+    held = (probe.epoch, probe.list["lead_id"])
+    for _ in range(8):
+        for svc in (l1, l2):
+            clock.advance(roster.CATCH_UP_EVERY + 1)
+            held = _beat_and_take(svc, probe, held)
+    keep_url, gone_url = ((LEAD_URL, STANDBY_URL) if l1.endpoints.epoch < l2.endpoints.epoch
+                          else (STANDBY_URL, LEAD_URL))
+    keep, gone = w["leads"][keep_url], w["leads"][gone_url]
+    assert keep.endpoints.epoch < gone.endpoints.epoch
+    top = gone.endpoints  # the removed lead's highest list
+    # Every other probe holds the removed lead's highest list (as agents
+    # that last heard from it would), certificates unchanged.
+    others = [w["probes"][n] for n in (NODE, N_RENEWED, N_REVOKED_AFTER)]
+    for p in others:
+        p.list = protocol.encode(top)
+    _beat_and_take(gone, probe, held)  # the probe also reported it to the kept lead earlier
+    _die(w, gone_url)  # sudo smoking-pi disable fleet-lead, on the other Pi
+    _die(w, keep_url)  # the command stops the kept lead's service around the write
+    kpaths = w["paths"][keep_url]
+    about = admin.lead_remove(kpaths, gone.lead.lead_id[:8], None)
+    assert about["above"] is not None and about["above"] >= keep.endpoints.epoch
+    admin.lead_remove(kpaths, gone.lead.lead_id[:8], gone.lead.lead_id)
+    kept = _start(w, keep_url)
+    assert kept.endpoints.epoch > top.epoch - 1
+    for p in [probe, *others]:
+        p.settle({keep_url: kept})
+        assert p.served_by == keep_url, p.refused
+        assert p.list["lead_id"] == kept.lead.lead_id and p.epoch == kept.endpoints.epoch
+    facts = lead.lead_facts(kpaths, kept.ca, kept.registry, kept.store, kept.lead)
+    assert facts["nodes_ahead"] == 0 and facts["nodes_other_list"] == 0
+
+
+def test_a_claim_far_above_from_the_replaced_lead_spends_nothing(world):
+    """One probe claiming the replaced lead's list 60 above: refused as not
+    a lead that is gone (RETIRED_AHEAD_MAX), recorded with whose list, no
+    move, no budget spent, and not taken for two leads; repeated every
+    rate-limit period, the same."""
+    w, clock = world, world["clock"]
+    n, l1_id, l2 = _renamed_then_lost(w)
+    probe = w["probes"][NODE]
+    own = l2.endpoints.epoch
+    for _ in range(4):
+        clock.advance(roster.CATCH_UP_EVERY + 1)
+        assert _beat_as(l2, probe, l2.endpoints.epoch + 60, l1_id)[0] == 200
+    assert l2.endpoints.epoch == own
+    assert fleet_json(w["paths"][STANDBY_URL])["unplanned"].get("moves_above", 0) == 0
+    assert l2.lead.replaced_publishing is None and l2.lead.catch_up_refused == 4
+    assert l2.lead.last_refused["lead_id"] == l1_id
+    # Within the bound it still moves.
+    assert _beat_as(l2, probe, own + roster.RETIRED_AHEAD_MAX, l1_id)[0] == 200
+    assert l2.endpoints.epoch == own + roster.RETIRED_AHEAD_MAX + 1
+
+
+def test_the_budget_counts_only_whole_numbers(world):
+    from fleet.roster import _moves
+    assert [_moves({"moves_above": v}) for v in (True, 2.0, "3", -1, 2)] == [0, 0, 0, 0, 2]
+
+
+def test_catch_up_also_lifts_probes_on_another_leads_list_at_this_epoch(world):
+    w = world
+    l1 = w["leads"][LEAD_URL]
+    _copy(w)
+    own = l1.endpoints.epoch
+    probe = w["probes"][NODE]
+    assert _beat_as(l1, probe, own, w["standby_id"])[0] == 200
+    about = admin.catch_up(w["paths"][LEAD_URL], cfg())
+    assert about["target"] == own + 1 and about["nodes"][0]["node_id"] == NODE

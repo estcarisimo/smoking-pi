@@ -1250,7 +1250,8 @@ backup older than the takeover, or when a probe made it catch up above
 the new lead's epoch: the new lead's roster names it retired, and that
 decides. The new lead never steps down to a lead it replaced, and probes
 that still hold the old lead's higher list make the new lead catch up
-above it (at most 64 above, as for a lead restored from a backup). The
+above it (at most 8 above, three times per takeover: further above, the
+doctor warns and `sudo smoking-pi fleet lead catch-up` does it). The
 same goes for a list the old lead published at exactly the new lead's
 version (the new lead starts one above its copy, and the old lead may have
 changed its list once after that copy): the new lead moves one version up
@@ -1689,7 +1690,7 @@ The doctor also checks that the lead is the fleet's current one
 | --- | --- | --- |
 | `ok … active lead, lead list epoch 3` | this lead serves the fleet | nothing |
 | warning: `2 probe(s) hold a lead list newer than this lead's` | probes hold a list this lead never published: it was restored from an older backup, or another lead replaced it | `smoking-pi fleet nodes --json` shows each probe's `lead_epoch`. If this lead was restored from a backup: [A lead restored from an older backup](#a-lead-restored-from-an-older-backup) |
-| failure: `the lead this one replaced (…) is still publishing lead lists` | this lead took the role without the old one, already published above that lead's lists three times, and probes still bring newer ones: two leads serve | see [Two leads serve](#two-leads-serve) |
+| failure: `the lead this one replaced (…) is still publishing lead lists` | this lead took the role without the old one, already published above that lead's lists three times, and a probe brought one again within the last day: two leads serve, or that probe is the problem | see [Two leads serve](#two-leads-serve) |
 | warning: `2 probe(s) hold another lead's lead list at this lead's own epoch` | probes hold a list, at the same version as this lead's, that another lead published. A list from the lead this one replaced with `fleet lead promote --old-lead-gone` is replaced by itself at the probe's next report, at most once in 10 minutes, so the warning goes; one that stays is from another lead | `smoking-pi fleet lead list` on each lead: if two leads each say they are active, see [When the lead is lost](#when-the-lead-is-lost) |
 | warning: `at …, probe … claimed this lead's own lead list at epoch …, far above` | within the last day, a probe reported this lead's list more than 64 versions ahead, which a restored backup rarely explains; the lead did not act on it | look at that probe (`smoking-pi fleet status` there; `smoking-pi logs fleet-lead` has every such report), and revoke it if you do not trust it. If this lead really was restored from a backup that old: [A lead restored from an older backup](#a-lead-restored-from-an-older-backup). The warning goes after a day without another such report |
 | failure: `this lead was replaced` | a probe reported a newer list from another lead of this fleet: this lead refuses every probe and collects no data | another lead took the role while this one was away ([When the lead is lost](#when-the-lead-is-lost)). On the active lead, `sudo smoking-pi fleet lead remove NAME` takes this one out; then `sudo smoking-pi disable fleet-lead` here. To keep it, restart it once (`sudo smoking-pi up`): it asks the active lead, steps down (the warning below), and `fleet lead standby NAME` there makes it a standby |
@@ -1705,12 +1706,28 @@ Two Pis can both act as the fleet's lead when the lead role was taken
 without the old lead (`fleet lead promote --old-lead-gone`) while that
 old lead was not really gone, or when such takeovers went both ways. Each
 then serves the probes that report to it. A lead that took the role
-publishes its list above the old lead's a few times at most (three per
-takeover); after that, `smoking-pi fleet status` on it says `TWO LEADS:`,
-and `smoking-pi doctor --live` fails with "the lead this one replaced is
-still publishing lead lists". Nothing settles it by itself today. Keep one
-lead (the one most probes report to: `smoking-pi fleet nodes` on each
-shows when each probe was last seen). On the **other** Pi:
+publishes its list above the old lead's at most three times per takeover;
+after that, when a probe brings it the old lead's list again,
+`smoking-pi fleet status` on it says `TWO LEADS:` and `smoking-pi doctor
+--live` fails with "the lead this one replaced is still publishing lead
+lists", naming the probes that reported it (for a day after the last
+report). Only the lead that receives such a report says so: the other one
+may show nothing, or only probes holding a newer list. Nothing settles it
+by itself today.
+
+First, **one probe alone** reporting it while the other lead's Pi is
+verifiably off (powered down, its lead service disabled) is not two
+leads: that probe is broken or not yours. Revoke it on this lead (`sudo
+smoking-pi fleet revoke PROBE`), and look at it.
+
+Otherwise, choose the lead to keep. Most probes reporting to it
+(`smoking-pi fleet nodes` on each shows when each probe was last seen) is
+the first criterion, but not the only one: what was done on the other lead
+while both served is **not** on the one you keep: probes that joined or
+renewed there, and above all **revocations** made there (a probe revoked
+on the other lead is still active on the one you keep). Compare `smoking-pi
+fleet nodes` on both before stopping one, and afterwards revoke again on
+the kept lead every probe revoked on the other. Then, on the **other** Pi:
 
 ```bash
 sudo smoking-pi disable fleet-lead
@@ -1724,10 +1741,15 @@ the short id `fleet status` shows):
 sudo smoking-pi fleet lead remove OTHER
 ```
 
-It publishes a list without the other lead, which every probe takes. A
-probe the other lead renewed that the kept one cannot accept joins again
-(`smoking-pi fleet status` on that probe says so). Data a probe sent to
-the other lead stays on that Pi.
+It publishes a list without the other lead, above the highest of the other
+lead's lists any probe reported to this lead, and probes take it at their
+next report. A probe that only ever reported to the other lead may hold a
+list above that: `smoking-pi fleet status` here then says "N probe(s) hold
+a newer one" (or "another lead's list at this epoch"); run `sudo
+smoking-pi fleet lead catch-up` here, which publishes above every list the
+probes report. A probe the other lead renewed that the kept one cannot
+accept joins again (`smoking-pi fleet status` on that probe says so).
+Data a probe sent to the other lead stays on that Pi.
 
 ### A lead restored from an older backup
 

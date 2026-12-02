@@ -580,12 +580,26 @@ def own_urls(fleet: dict, lead_id: str) -> list[str] | None:
     return list(me["urls"]) if me and me["urls"] else None
 
 
-def remove_lead(paths, lead_id: str) -> dict:
+def reported_lead(node: dict) -> str | None:
+    """The ``lead_id`` of the list a registry node said it holds, in its
+    last heartbeat (None: none said, or not readable)."""
+    try:
+        said = json.loads(node.get("last_heartbeat") or "{}").get("lead_id")
+    except (ValueError, AttributeError):
+        return None
+    return said if isinstance(said, str) else None
+
+
+def remove_lead(paths, lead_id: str, above: int = 0) -> dict:
     """`smoking-pi fleet lead remove`, with the active lead stopped: take a
-    standby or retired lead out of the roster. The active lead publishes
-    the list without it at its next start (a new epoch: fleet/roster.py's
-    ensure). Returns the entry removed; raises RosterError (nothing
-    written) for an unknown lead or the active one."""
+    standby or retired lead out of the roster, and write the list without
+    it at a new epoch: one above this lead's, or above ``above`` (the
+    highest epoch at which a probe reported the removed lead's own list
+    here: a lead that also served, docs/fleet.md "Two leads serve"), so
+    that every probe holding one of its lists takes this one. Without a
+    list held, or at the limit, the next start's ensure makes it as before.
+    Returns the entry removed; raises RosterError (nothing written) for an
+    unknown lead or the active one."""
     read = statefile.read_object(paths.fleet)
     if not isinstance(read, dict):
         raise RosterError()
@@ -598,8 +612,14 @@ def remove_lead(paths, lead_id: str) -> dict:
     removed = [r for r in read.get("removed_leads") or [] if isinstance(r, dict)
                and r.get("lead_id") != lead_id][-63:]
     removed.append({"lead_id": lead_id, "at": _rfc(time.time())})
-    _write(paths, dict(read, leads=[e for e in current if e["lead_id"] != lead_id],
-                       removed_leads=removed))
+    left = [e for e in current if e["lead_id"] != lead_id]
+    out = dict(read, leads=left, removed_leads=removed)
+    held = _held_list(read)
+    epoch = max(held.epoch, above) + 1 if held is not None else 0
+    fresh = list_for(left, held.lead_mode, epoch) if held and epoch <= EPOCH_LIMIT else None
+    if fresh is not None:
+        out["lead_list"] = protocol.encode(fresh)
+    _write(paths, out)
     return gone
 
 
@@ -703,6 +723,18 @@ CATCH_UP_EVERY = 600
 #: (``replaced_publishing``). A new --old-lead-gone writes a new record,
 #: so a new budget: bounded per person's action.
 MOVES_ABOVE_MAX = 3
+#: How far above this lead's epoch a list of the lead it replaced may be
+#: for this lead to move above it (catch_up with ``retired``). That lead
+#: published only the list changes made after the copy this lead took the
+#: role from: a copy is at most about 10 minutes old (SNAPSHOT_SECONDS)
+#: when its lead dies, and each change is a person's command (a rename, a
+#: standby made or removed), so a few. 8 leaves room for an older copy. A
+#: claim further above is not that: a broken or hostile probe, or a lead
+#: that kept leading; it is refused like a restored backup's far claim
+#: (counted, recorded with whose list, the doctor warns), spends no move
+#: of the budget, and is not taken for two leads. `fleet lead catch-up`
+#: is the way above it when a person knows better.
+RETIRED_AHEAD_MAX = 8
 
 
 def _rfc(t: float) -> str:
@@ -714,7 +746,7 @@ def _moves(record: dict) -> int:
     """``unplanned.moves_above``: moves made above the replaced lead's
     lists since that takeover (absent: none; written by this release)."""
     moves = record.get("moves_above")
-    return moves if isinstance(moves, int) and moves >= 0 else 0
+    return moves if type(moves) is int and moves >= 0 else 0
 
 
 def _once(state: LeadState, node_id: str, seen: int) -> bool:
@@ -745,11 +777,13 @@ def catch_up(paths, state: LeadState, registry, seen: int, urls: tuple[str, ...]
     more than CATCH_UP_MAX above this lead's epoch, or would reach
     EPOCH_LIMIT: logged once per node and epoch, counted and recorded in
     :meth:`LeadState.facts` for the doctor), ``later`` (a catch-up was made
-    less than CATCH_UP_EVERY ago), ``spent`` (``retired`` is not the lead
-    this one took the role from, or this lead already moved above its lists
-    MOVES_ABOVE_MAX times since: two leads serve; recorded as
-    ``replaced_publishing``) or ``failed`` (fleet.json could not be read or
-    written). The file is written first and the list in memory
+    less than CATCH_UP_EVERY ago), ``spent`` (this lead already moved
+    above the ``retired`` lead's lists MOVES_ABOVE_MAX times since it took
+    the role from it: that lead still publishes, or a probe keeps claiming
+    it does; recorded as ``replaced_publishing`` with the probes that
+    reported it) or ``failed`` (fleet.json could not be read or written).
+    For ``retired``, ``refused`` is a claim more than RETIRED_AHEAD_MAX
+    above, which spends nothing. The file is written first and the list in memory
     replaced only after, so a disk error never leaves the lead publishing
     what it did not keep."""
     now = time.time() if now is None else now
@@ -757,20 +791,8 @@ def catch_up(paths, state: LeadState, registry, seen: int, urls: tuple[str, ...]
         own = state.endpoints.epoch
         if seen < own or not state.serving:
             return "done"
-        record = state.unplanned or {}
-        if retired is not None and (record.get("from_lead_id") != retired
-                                    or _moves(record) >= MOVES_ABOVE_MAX):
-            state.replaced_publishing = {"at": _rfc(now), "node_id": node_id, "epoch": seen,
-                                         "own": own, "lead_id": retired,
-                                         "moves": _moves(record)}
-            if _once(state, node_id, seen):
-                log.error("node %s holds lead %s's list at epoch %d (this lead's: %d), and "
-                          "this lead already published above that lead's lists %d time(s) "
-                          "since it took the role from it: that lead still publishes, so two "
-                          "leads serve this fleet; not acted on (docs/fleet.md, \"Two leads "
-                          "serve\")", node_id, retired, seen, own, _moves(record))
-            return "spent"
-        if seen - own > CATCH_UP_MAX or seen + 1 > EPOCH_LIMIT:
+        far = RETIRED_AHEAD_MAX if retired is not None else CATCH_UP_MAX
+        if seen - own > far or seen + 1 > EPOCH_LIMIT:
             state.catch_up_refused += 1
             state.last_refused = {"at": _rfc(now), "node_id": node_id, "epoch": seen,
                                   "own": own, **({"lead_id": retired} if retired else {})}
@@ -781,7 +803,7 @@ def catch_up(paths, state: LeadState, registry, seen: int, urls: tuple[str, ...]
                           "%d), %s; not acted on", node_id, retired, seen, own,
                           "too close to the end of the epoch range to go above it"
                           if seen + 1 > EPOCH_LIMIT else
-                          f"more than {CATCH_UP_MAX} above")
+                          f"more than {RETIRED_AHEAD_MAX} above: not a lead that is gone")
             else:
                 log.error("node %s claims this lead's own list at epoch %d, %d above this "
                           "lead's %d: more than a restored backup's few list changes explain "
@@ -789,6 +811,22 @@ def catch_up(paths, state: LeadState, registry, seen: int, urls: tuple[str, ...]
                           "backup: smoking-pi fleet lead catch-up", node_id, seen, seen - own,
                           own, CATCH_UP_MAX)
             return "refused"
+        record = state.unplanned or {}
+        if retired is not None and record.get("from_lead_id") != retired:
+            return "done"  # not the lead this one took the role from (service._took_from)
+        if retired is not None and _moves(record) >= MOVES_ABOVE_MAX:
+            before = (state.replaced_publishing or {}).get("nodes") or []
+            nodes = [*[n for n in before if n != node_id], node_id][-8:]
+            state.replaced_publishing = {"at": _rfc(now), "node_id": node_id, "epoch": seen,
+                                         "own": own, "lead_id": retired,
+                                         "moves": _moves(record), "nodes": nodes}
+            if _once(state, node_id, seen):
+                log.error("node %s holds lead %s's list at epoch %d (this lead's: %d), and "
+                          "this lead already published above that lead's lists %d time(s) "
+                          "since it took the role from it: that lead still publishes, so two "
+                          "leads serve this fleet; not acted on (docs/fleet.md, \"Two leads "
+                          "serve\")", node_id, retired, seen, own, _moves(record))
+            return "spent"
         whose = (f"retired lead {retired}'s list" if retired is not None
                  else "this lead's own list")
         # One limit per cause: a probe holding the replaced lead's list

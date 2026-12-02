@@ -457,11 +457,15 @@ if lead is not None:
                  "--live)" if other else ""))
         both = lead.get("replaced_publishing")
         if both:
+            nodes = [str(n)[:8] for n in both.get("nodes") or [both.get("node_id")] if n]
             print(f"  TWO LEADS:  the lead this one replaced ({both.get('lead_id', '?')[:8]}) "
-                  f"still publishes lead lists (a probe reported its epoch {both.get('epoch')} "
-                  f"at {both.get('at')}): two leads serve this fleet. Keep one: on the other, "
-                  f"sudo {cli} disable fleet-lead; then here, sudo {cli} fleet lead remove "
-                  f"{both.get('lead_id', '?')[:8]} (docs/fleet.md, \"Two leads serve\")")
+                  f"still publishes lead lists, by the report of {len(nodes)} probe(s) "
+                  f"({', '.join(nodes)}; last at {both.get('at')}, epoch {both.get('epoch')}). "
+                  "If that Pi is verifiably off and one probe alone reports it, that probe is "
+                  f"the problem: sudo {cli} fleet revoke it. Otherwise two leads serve; keep "
+                  f"one: on the other, sudo {cli} disable fleet-lead; then here, sudo {cli} "
+                  f"fleet lead remove {both.get('lead_id', '?')[:8]} (docs/fleet.md, \"Two "
+                  "leads serve\")")
     store = lead["store"]
     if state == "serving" and store:
         kept = (f"{store.get('retention_days')} days" if store.get("retention_days")

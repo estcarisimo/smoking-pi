@@ -1143,6 +1143,23 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
             "smoking-pi fleet lead standby NAME makes it a standby again, or sudo smoking-pi "
             "fleet lead remove NAME takes it out (docs/fleet.md, \"When the lead is lost\")")],
             "", status=Status.WARN)
+    both = lead.get("replaced_publishing")
+    both_at = _epoch(both.get("at")) if isinstance(both, dict) and both.get("at") else None
+    if (role == "active" and both_at is not None
+            and now() - both_at < FLEET_REFUSAL_RECENT):
+        # Before the unplanned warning: in that state the old lead has not
+        # stepped down either, and the warning would hide this.
+        nodes = [str(n) for n in both.get("nodes") or [both.get("node_id")] if n]
+        return result(name, [Finding(
+            f"the lead this one replaced ({both.get('lead_id')}) is still publishing lead "
+            f"lists, by the report of {len(nodes)} probe(s) ({', '.join(nodes[:8])}; the last "
+            f"at {both.get('at')}, its list at epoch {both.get('epoch')}), after this lead had "
+            f"already published above that lead's lists {both.get('moves')} time(s). Two leads "
+            "serve this fleet. If that lead's Pi is verifiably off and one probe alone reports "
+            "it, that probe is the problem: sudo smoking-pi fleet revoke it. Otherwise keep "
+            "one lead: on the other, sudo smoking-pi disable fleet-lead; then on the one you "
+            "keep, sudo smoking-pi fleet lead remove OTHER (docs/fleet.md, \"Two leads "
+            "serve\")")], "", status=Status.FAIL)
     unplanned = lead.get("unplanned")
     adopted = [a.get("node_name") or a.get("node_id")
                for a in lead.get("adopted") or [] if isinstance(a, dict)]
@@ -1159,16 +1176,6 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
                f"{', '.join(adopted[:8])}" if adopted else "")
             + " (docs/fleet.md, \"When the lead is lost\")")], "", status=Status.WARN)
     pending = [a for a in lead.get("revocations_pending") or [] if isinstance(a, dict)]
-    both = lead.get("replaced_publishing")
-    if role == "active" and isinstance(both, dict):
-        return result(name, [Finding(
-            f"the lead this one replaced ({both.get('lead_id')}) is still publishing lead "
-            f"lists: probe {both.get('node_id')} reported its list at epoch "
-            f"{both.get('epoch')} at {both.get('at')}, after this lead had already published "
-            f"above that lead's lists {both.get('moves')} time(s). Two leads serve this fleet. "
-            "Keep one: on the other, sudo smoking-pi disable fleet-lead; then on the one you "
-            "keep, sudo smoking-pi fleet lead remove OTHER (docs/fleet.md, \"Two leads "
-            "serve\")")], "", status=Status.FAIL)
     if role == "active" and pending:
         lines = "; ".join(f"sudo smoking-pi fleet revoke {a.get('node_id')} "
                           f"({a.get('node_name')}, revoked there at {a.get('revoked_at')})"
@@ -1186,12 +1193,14 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
             and last.get("lead_id")):
         # The list of the lead this one took the role from (no backup involved).
         return result(name, [Finding(
-            f"at {last.get('at')}, probe {last.get('node_id')} held the list of lead "
+            f"at {last.get('at')}, probe {last.get('node_id')} reported the list of lead "
             f"{last.get('lead_id')}, which this lead took the role from, at epoch "
-            f"{last.get('epoch')}, and this lead could not publish its own above it (the "
-            f"limits on moving the epoch; {lead.get('catch_up_refused') or 0} refusal(s) since "
-            "it started). That probe still holds the old lead's list: look at it (smoking-pi "
-            "fleet status there) (docs/fleet.md, \"The doctor's Fleet warnings\")")], "",
+            f"{last.get('epoch')}, too far above this lead's ({last.get('own')}) for a lead "
+            "that is gone, or too near the end of the range; this lead did not move "
+            f"({lead.get('catch_up_refused') or 0} refusal(s) since it started). Look at that "
+            "probe (smoking-pi fleet status there); if you trust it and that lead is gone, "
+            "sudo smoking-pi fleet lead catch-up publishes above it (docs/fleet.md, \"The "
+            "doctor's Fleet warnings\")")], "",
             status=Status.WARN)
     if role == "active" and at is not None and now() - at < FLEET_REFUSAL_RECENT:
         return result(name, [Finding(
