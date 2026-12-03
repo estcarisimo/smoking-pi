@@ -9,6 +9,25 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.62.0] — 2026-12-03
+
+This release is what the first day of the real fleet with its root key
+offline turned up. The key went into a password manager by hand, through
+a file on the lead and a hash compared by eye; now `fleet ca export-root`
+and `fleet ca remove-root -` do it through pipes, the lead deletes its
+key only for an exact stored copy, and `fleet lead approve --root-key -
+--confirm LEAD_ID:KEY_SHA256` signs a new lead with the key on standard
+input, for the request the person compared. A standby lead's `fleet
+status` and `fleet lead list` say what they are counted from and as of
+when, instead of a number that looked wrong for up to ten minutes. The
+Internet Topology hop chart no longer fails, and no longer fails the
+doctor, when one trace is longer than 31 hops. A standalone install and
+a fleet whose root key stays on the lead behave as before. Tried before
+the candidate on a throwaway fleet on the staging Pi (the piped
+commands, with a plain pipe standing in for the password manager); not
+tried: the 1Password `op` lines themselves, the commands over `ssh` from
+another machine, and a standby's new status lines on the real fleet.
+
 ### Added
 
 - **The Fleet root key goes to a password manager, and comes back, through
