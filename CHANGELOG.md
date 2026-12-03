@@ -11,6 +11,15 @@ version gets a matching GitHub release and git tag.
 
 ### Fixed
 
+- **Internet Topology: one long trace no longer blanks the hop chart.**
+  *Networks at each hop distance* counted how many traces reach each hop
+  with a histogram whose last bin was 31 hops. Flux refuses a value above
+  the last bin, so a single trace of 32 hops in the range (production
+  recorded one to `microsoft.com`) made the whole panel fail with `found
+  value greater than any bin` for as long as that trace stayed in the
+  range, and the doctor's `dashboard-queries-run` fail with it. The bins
+  now go to 64 hops and end in an open one, which no hop count can exceed.
+
 - **A standby lead says what it knows, and as of when.** Three lines of a
   standby were wrong or looked wrong on the real fleet's standby (v2.61.0):
   - `fleet lead list` printed `probes: 0 of 1 hold the current lead list`
