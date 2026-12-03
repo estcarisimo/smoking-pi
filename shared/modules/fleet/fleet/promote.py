@@ -45,7 +45,7 @@ from . import pki, protocol, roster, settings, statefile
 from . import store as store_mod
 from .layout import LeadPaths, lead_paths
 from .lead import open_state, read_fleet
-from .standby import SNAPSHOT_MAX_BYTES, StandbyFailed, _valid_snapshot
+from .standby import SNAPSHOT_MAX_BYTES, StandbyFailed, valid_snapshot
 from .transport import NO_ANSWER_KINDS, HttpsTransport, Tls, Transport, TransportError
 
 
@@ -147,7 +147,7 @@ def promote(cfg: settings.Settings, paths: LeadPaths, transport: Transport,
         raise StandbyFailed("bad_answer", "The handover's answer is not usable. The old lead "
                             "has retired: run 'smoking-pi fleet lead promote' again.") from None
     mine_now = next((e for e in new_roster if e["lead_id"] == me), None)
-    if (not _valid_snapshot(data, str(fleet["fleet_id"])) or mine_now is None
+    if (not valid_snapshot(data, str(fleet["fleet_id"])) or mine_now is None
             or mine_now["role"] != "active" or new_list.lead_id != me
             or new_list.epoch <= held.epoch or "handover" not in data):
         raise StandbyFailed("bad_answer", "The handover's answer does not make this Pi the "
@@ -385,7 +385,7 @@ def promote_unplanned(cfg: settings.Settings, paths: LeadPaths, transport: Trans
     # The registry this lead would serve from, and as of when.
     if entry["role"] == "standby":
         snap = statefile.read_object(paths.snapshot)
-        if not isinstance(snap, dict) or not _valid_snapshot(snap, str(fleet["fleet_id"])):
+        if not isinstance(snap, dict) or not valid_snapshot(snap, str(fleet["fleet_id"])):
             raise StandbyFailed(
                 "no_copy", "This standby holds no usable copy of the active lead's registry "
                 "(it never took one, or it is damaged): there is nothing to lead from. Restore "

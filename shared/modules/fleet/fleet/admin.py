@@ -38,7 +38,7 @@ from .layout import LeadPaths, lead_paths
 from .lead import make_store, open_state, read_fleet
 from .registry import (LEAD_PICKUP_SECONDS, LEAD_TOKEN_TTL_DEFAULT, TOKEN_TTL_DEFAULT,
                        TOKEN_TTL_MAX, Registry, RegistryRetired)
-from .standby import _valid_snapshot
+from .standby import valid_snapshot
 from .statefile import ABSENT, CORRUPT
 
 
@@ -1162,7 +1162,19 @@ def _probes_on_list(paths: LeadPaths, fleet: dict, leads: list[dict], me, regist
     own registry is not the fleet's (empty, or frozen at when it last led),
     so a lead that serves no probe counts from its copy of the active
     lead's registry, at the list that copy carried, as of when it was taken
-    (``source: copy``), or says it cannot count (``source: none``)."""
+    (``source: copy``), or says it cannot count (``source: none``).
+
+    Not serving: a standby; a retired lead (its registry frozen at its
+    retirement); an active lead a probe reported replaced (superseded: its
+    registry stopped hearing probes then); a lead removed from the roster.
+
+    Only a copy at the very list this lead holds is counted from. Nothing
+    deletes ``lead/snapshot.json``, so a Pi that copied as a standby, then
+    led, then retired or became a standby again still has that old copy;
+    but taking the role publishes a list above the copy's, and a lead's
+    held list never goes down, so an old copy is always below it. A fresh
+    copy is at the held list: ``roster.adopt`` takes the copy's list
+    whenever it is not older."""
     mine = next((e for e in leads if e["lead_id"] == me), None)
     serving = (((mine is None and not leads) or (mine or {}).get("role") == "active")
                and not fleet.get("superseded") and not fleet.get("removed"))
@@ -1172,16 +1184,17 @@ def _probes_on_list(paths: LeadPaths, fleet: dict, leads: list[dict], me, regist
                 "on_epoch": sum(1 for n in active if epoch is not None
                                 and (n.get("lead_epoch") or 0) >= epoch)}
     snap = statefile.read_object(paths.snapshot)
-    if not isinstance(snap, dict) or not _valid_snapshot(snap, str(fleet["fleet_id"])):
+    if not isinstance(snap, dict) or not valid_snapshot(snap, str(fleet["fleet_id"])):
         return {"source": "none", "active": 0, "on_epoch": 0, "epoch": None, "as_of": None}
     at = snap["lead_list"].get("epoch")
-    at = at if type(at) is int else None
+    if type(at) is not int or epoch is None or at != epoch:
+        return {"source": "none", "active": 0, "on_epoch": 0, "epoch": None, "as_of": None}
     taken = snap.get("taken_at") if isinstance(snap.get("taken_at"), str) else None
     active = [n for n in snap["registry"]["nodes"]
               if isinstance(n, dict) and n.get("state") == "active"]
     return {"source": "copy", "active": len(active), "epoch": at, "as_of": taken,
-            "on_epoch": sum(1 for n in active if at is not None
-                            and type(n.get("lead_epoch")) is int and n["lead_epoch"] >= at)}
+            "on_epoch": sum(1 for n in active
+                            if type(n.get("lead_epoch")) is int and n["lead_epoch"] >= at)}
 
 
 # ---------------------------------------------------------------------------

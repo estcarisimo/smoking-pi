@@ -276,7 +276,7 @@ class CopyState:
                 "failures": self.failures, "every_seconds": SNAPSHOT_SECONDS}
 
 
-def _valid_snapshot(data: Any, fleet_id: str) -> bool:
+def valid_snapshot(data: Any, fleet_id: str) -> bool:
     if not isinstance(data, dict) or data.get("snapshot") != 1:
         return False
     if data.get("fleet_id") != fleet_id:
@@ -347,7 +347,7 @@ def copy_once(paths: LeadPaths, state: roster.LeadState, fleet_id: str, ca: pki.
         except ValueError:
             errors.append(f"{url}: not JSON")
             continue
-        if not _valid_snapshot(data, fleet_id):
+        if not valid_snapshot(data, fleet_id):
             errors.append(f"{url}: not a registry copy of this fleet")
             continue
         statefile.write_bytes(paths.snapshot, json.dumps(data).encode(), 0o600)

@@ -900,7 +900,7 @@ also a probe of the fleet, both roles:
 ```
 
 A standby takes a new lead list (a lead named, added or removed) only with
-its next copy, at most 10 minutes later, and `fleet status` shows what its
+its next successful copy (every 10 minutes), and `fleet status` shows what its
 Fleet service wrote at its last minute. So just after a copy, `fleet lead
 list` (which reads the list itself) can show the next epoch a minute before
 `fleet status` does.

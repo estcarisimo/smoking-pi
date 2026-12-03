@@ -729,3 +729,134 @@ def test_a_standby_says_its_store_is_not_used_never_unreachable(tmp_path, active
     mine = attach_store(service, FakeInflux(), clock=clock)
     assert lead.lead_facts(apaths, service.ca, service.registry, mine,
                            service.lead)["store"]["state"] == mine.state == "unreachable"
+
+
+def _set_fleet(paths, **changes):
+    data = fleet_json(paths)
+    data.update(changes)
+    paths.fleet.write_text(json.dumps(data, indent=1) + "\n")
+
+
+def _set_role(paths, role, others=None):
+    """This lead's role in its roster (and the others', when given)."""
+    data = fleet_json(paths)
+    for e in data["leads"]:
+        if e["lead_id"] == data["lead_id"]:
+            e["role"] = role
+        elif others is not None:
+            e["role"] = others
+    paths.fleet.write_text(json.dumps(data, indent=1) + "\n")
+
+
+def _copy_at(paths, epoch):
+    snap = json.loads(paths.snapshot.read_text())
+    snap["lead_list"]["epoch"] = epoch
+    paths.snapshot.write_text(json.dumps(snap))
+
+
+NONE = {"source": "none", "active": 0, "on_epoch": 0, "epoch": None, "as_of": None}
+
+
+def test_a_lead_that_serves_no_probe_never_counts_from_its_own_registry(tmp_path, active):
+    """Superseded (an active lead a probe reported replaced) and retired
+    leads serve no probe: their registry stopped hearing probes at that
+    moment, so neither counts from it. Only the active lead that serves
+    does (its role is still 'active' when superseded)."""
+    apaths, service, clock = active
+    _key, resp = enroll(service, apaths)
+    spaths, *_ = run_join(tmp_path, apaths, service, token(apaths))
+    _beat(service, resp, 2)
+    assert admin.lead_list(apaths)["probes"]["source"] == "registry"
+    # Superseded: role active in the roster, yet no count from its registry.
+    _set_fleet(apaths, superseded={"at": "2027-01-15T08:00:00Z", "epoch": 9,
+                                   "lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a",
+                                   "node_id": NODE})
+    out = admin.lead_list(apaths)
+    assert [e["role"] for e in out["leads"] if e["this_lead"]] == ["active"]
+    assert out["probes"] == NONE
+    # Retired: no count from its frozen registry either.
+    _set_fleet(apaths, superseded=None, retired_at="2027-01-15T08:00:00Z")
+    _set_role(apaths, "retired")
+    assert admin.lead_list(apaths)["probes"] == NONE
+
+
+def test_an_old_copy_is_never_counted_from(tmp_path, active):
+    """Nothing deletes lead/snapshot.json: a Pi that copied as a standby,
+    then led, then retired or became a standby again keeps that copy. Its
+    held list is above the copy's (taking the role publishes a newer one),
+    so the copy is not counted from until a new copy at that list."""
+    apaths, service, clock = active
+    _key, resp = enroll(service, apaths)
+    spaths, *_ = run_join(tmp_path, apaths, service, token(apaths))
+    _beat(service, resp, 2)
+    sb = standby_service(spaths)
+    copy = standby.CopyState()
+    standby.copy_once(spaths, sb.lead, sb.fleet.fleet_id, pki.load(spaths),
+                      Wsgi(**{LEAD_URL: service}), copy, (STANDBY_URL,))
+    assert admin.lead_list(spaths)["probes"]["source"] == "copy"
+    # It led since (its list went to 4), and is a standby again: the copy of epoch 2 is old.
+    held = fleet_json(spaths)["lead_list"]
+    _set_fleet(spaths, lead_list=dict(held, epoch=4))
+    assert admin.lead_list(spaths)["probes"] == NONE
+    # Retired after leading, the same old copy: not counted.
+    _set_role(spaths, "retired")
+    _set_fleet(spaths, retired_at="2027-01-15T08:00:00Z")
+    assert admin.lead_list(spaths)["probes"] == NONE
+    # Superseded while it led, the same old copy: not counted.
+    _set_role(spaths, "active", others="retired")
+    _set_fleet(spaths, retired_at=None, superseded={"at": "2027-01-15T08:00:00Z",
+                                                    "epoch": 9, "lead_id": "x",
+                                                    "node_id": NODE})
+    assert admin.lead_list(spaths)["probes"] == NONE
+    # A standby again, and its next copy is at the list it holds: counted.
+    _set_role(spaths, "standby", others="active")
+    _set_fleet(spaths, superseded=None)
+    _copy_at(spaths, 4)
+    out = admin.lead_list(spaths)["probes"]
+    assert out["source"] == "copy" and out["epoch"] == 4 and out["as_of"] == copy.taken_at
+    assert out["active"] == 1 and out["on_epoch"] == 0  # the probe held epoch 2 then
+
+
+@pytest.mark.parametrize("role,superseded,says", [
+    ("standby", None, "a standby serves no probe and asks no store; once promoted"),
+    ("unlisted", None, "this lead's role is unlisted: it serves no probe and asks no store"),
+    ("active", {"at": "2027-01-15T08:00:00Z", "epoch": 9, "lead_id": "x", "node_id": "y"},
+     "this lead was replaced (a probe reported a newer lead list from another lead): it "
+     "serves no probe and asks no store"),
+])
+def test_the_store_line_of_each_lead_that_serves_no_probe(tmp_path, active, role,
+                                                          superseded, says):
+    from fakeinflux import FakeInflux
+    from leadkit import attach_store
+    apaths, service, clock = active
+    spaths, *_ = run_join(tmp_path, apaths, service, token(apaths))
+    sb = standby_service(spaths)
+    s = attach_store(sb, FakeInflux(), clock=clock)
+    sb.lead.role, sb.lead.superseded = role, superseded
+    assert not sb.lead.serving
+    facts = lead.lead_facts(spaths, sb.ca, sb.registry, s, sb.lead)["store"]
+    assert facts["state"] == "not_used" and facts["detail"].startswith(says)
+    # A retired lead asks its store (to delete the tokens it closed): its own state.
+    sb.lead.role, sb.lead.superseded = "retired", None
+    assert lead.lead_facts(spaths, sb.ca, sb.registry, s, sb.lead)["store"]["state"] \
+        == "unreachable"
+
+
+def test_the_status_file_carries_the_time_fleet_status_says_it_is_as_of(tmp_path, active):
+    """`fleet status` says 'as of' the status file's top-level `at`: the
+    housekeeping writes it with the lead's facts at each tick."""
+    import threading
+
+    from fleet import status
+    apaths, service, clock = active
+    spaths, *_ = run_join(tmp_path, apaths, service, token(apaths))
+    sb = standby_service(spaths)
+    stop = threading.Event()
+    stop.set()  # one round, then return
+    before = __import__("time").time()
+    lead.housekeeping({"role": "lead", "state": "serving"}, spaths, sb.ca, sb.lead.lead_id,
+                      ["standby.example"], sb.registry, stop, tick=0, lead_state=sb.lead,
+                      copy=standby.CopyState())
+    written = status.read(spaths.root)
+    assert written["at"] >= before and written["lead"]["role"] == "standby"
+    assert written["lead"]["epoch"] == sb.lead.endpoints.epoch

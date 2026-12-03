@@ -14,15 +14,27 @@ version gets a matching GitHub release and git tag.
 - **A standby lead says what it knows, and as of when.** Three lines of a
   standby were wrong or looked wrong on the real fleet's standby (v2.61.0):
   - `fleet lead list` printed `probes: 0 of 1 hold the current lead list`
-    while the active lead said `1 of 1`. A probe reports the list it holds
-    to the lead it heartbeats, and the standby counted from its own
-    registry, which is not the fleet's: it is empty, or frozen at when that
-    Pi last led. It now counts from its copy of the active lead's records,
-    at the list that copy carried and with that copy's time, or says it
-    cannot count before its first copy.
+    while the active lead said `1 of 1`, which sends a person chasing a
+    probe that does not take its lead list when nothing is wrong. A probe
+    reports the list it holds to the lead it heartbeats, and the standby
+    counted from its own registry, which is not the fleet's: it is empty,
+    or frozen at when that Pi last led. It now counts from its copy of the
+    active lead's records, with that copy's time, and only from a copy at
+    the very list it holds (an older copy, kept from before that Pi led, is
+    not counted from); otherwise it says it cannot count. The same goes for
+    every lead that serves no probe: a retired lead (its registry frozen at
+    its retirement) and an active lead a probe reported replaced (its role
+    is still `active`, but its registry stopped hearing probes then) no
+    longer count from their own registry either. The active lead that
+    serves counts as before. `fleet lead list --json` gains `source`,
+    `epoch` and `as_of` under `probes`.
   - `fleet status` printed `store: unreachable: InfluxDB not asked yet`.
     A standby's lead service never asks its store, so that read as a fault
-    on a healthy standby. It now says `not used`, and why.
+    on a healthy standby, and a person could go looking for an InfluxDB
+    problem there. It now says `not used`, and why; so does a lead that
+    was replaced or is no longer in the roster. A retired lead, which asks
+    its store to delete the tokens it closed, shows its store's state as
+    before.
   - Right after `fleet lead name`, `fleet lead list` on the standby showed
     the new epoch while `fleet status` still showed the old one, with the
     copy before. Not a bug, a lag: `fleet lead list` reads the list on

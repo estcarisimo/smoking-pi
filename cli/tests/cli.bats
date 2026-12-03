@@ -5833,6 +5833,9 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     [[ "$output" == *"lead list:  epoch 6 as of 2027-01-15T08:00:00Z (this status is written every minute; the list changes at each copy below; 'smoking-pi fleet lead list' reads it now); this lead is standby"* ]]
     [[ "$output" == *"store:      not used: a standby serves no probe and asks no store"* ]]
     [[ "$output" != *"unreachable"* ]]
+    # The time is the status file's own top-level "at", never the copy's.
+    run bash -c "'$CLI' fleet status --json | python3 -c 'import json,sys; assert json.load(sys.stdin)[\"lead\"][\"as_of\"] == 1800000000'"
+    [ "$status" -eq 0 ]
 }
 
 @test "fleet lead list on a standby counts the probes from its copy, with that copy's time" {
