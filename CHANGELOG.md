@@ -9,6 +9,35 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A standby lead says what it knows, and as of when.** Three lines of a
+  standby were wrong or looked wrong on the real fleet's standby (v2.61.0):
+  - `fleet lead list` printed `probes: 0 of 1 hold the current lead list`
+    while the active lead said `1 of 1`. A probe reports the list it holds
+    to the lead it heartbeats, and the standby counted from its own
+    registry, which is not the fleet's: it is empty, or frozen at when that
+    Pi last led. It now counts from its copy of the active lead's records,
+    at the list that copy carried and with that copy's time, or says it
+    cannot count before its first copy.
+  - `fleet status` printed `store: unreachable: InfluxDB not asked yet`.
+    A standby's lead service never asks its store, so that read as a fault
+    on a healthy standby. It now says `not used`, and why.
+  - Right after `fleet lead name`, `fleet lead list` on the standby showed
+    the new epoch while `fleet status` still showed the old one, with the
+    copy before. Not a bug, a lag: `fleet lead list` reads the list on
+    disk, which the copy writes at once; `fleet status` reads what the
+    lead service wrote at its last minute. It catches up within a minute;
+    `fleet status` now says the time it is as of, and `fleet lead list`
+    on a standby says the list is as of its copy.
+
+### Documentation
+
+- docs/fleet.md says what has now been tried on a real Pi about the root
+  key: taking it offline, approving with `--root-key`, the refusals and
+  restoring it, at the admin-command level; and that the `smoking-pi fleet
+  ca offline-root FILE` command itself has not.
+
 ## [2.61.0] — 2026-12-03
 
 This release is what the first real lead move and the tests after it

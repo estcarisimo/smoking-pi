@@ -115,6 +115,18 @@ def lead_facts(paths: LeadPaths, ca: pki.CA | None, registry: Registry | None,
             for e in lead_state.roster if e["role"] == "standby"]
     if store is not None:
         out["store"] = store.facts()
+        if (lead_state is not None and not lead_state.serving
+                and lead_state.role != "retired" and store.configured):
+            # Only a serving lead asks its store (housekeeping; a retired one
+            # too, to delete the write tokens it closed): a standby never
+            # does, so the store's own "not asked yet" would read as a fault.
+            out["store"].update(state="not_used", detail=(
+                "a standby serves no probe and asks no store; once promoted (fleet lead "
+                "promote) it keeps the probes' data in this Pi's InfluxDB"
+                if lead_state.role == "standby" else
+                f"this lead serves no probe (its role is {lead_state.role}"
+                + (", and it was replaced" if lead_state.superseded else "")
+                + ") and asks no store"))
     if lead_state is not None:
         out.update(lead_state.facts())
         if registry is not None:

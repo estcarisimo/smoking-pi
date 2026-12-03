@@ -352,7 +352,8 @@ def test_lead_list_on_both(tmp_path, active):
     assert [(e["role"], e["this_lead"]) for e in out["leads"]] == [("active", True),
                                                                   ("standby", False)]
     assert out["leads"][1]["intermediate_not_after"]
-    assert out["probes"] == {"active": 1, "on_epoch": 0}
+    assert out["probes"] == {"source": "registry", "active": 1, "on_epoch": 0, "epoch": 2,
+                             "as_of": None}
     on_standby = admin.lead_list(spaths)
     assert [(e["role"], e["this_lead"]) for e in on_standby["leads"]] == [
         ("active", False), ("standby", True)]
@@ -671,3 +672,60 @@ def test_a_lead_name_at_the_epoch_limit_changes_nothing(active):
         admin.lead_name(apaths, None, "Production", apply=True)
     assert "new lead list" in str(err.value)
     assert fleet_json(apaths) == f
+
+
+# -- what a standby says it knows (staging, v2.61.0, 2026-12-03) ----------------
+
+
+def test_a_standby_counts_the_probes_from_its_copy_never_from_its_own_registry(
+        tmp_path, active):
+    """A probe reports the list it holds to the lead it heartbeats: a
+    standby's own registry never sees it (it is empty, or frozen at when it
+    last led), so its `fleet lead list` once printed '0 of 1' while the
+    active lead said '1 of 1'. It counts from its copy of the active lead's
+    registry now, at that copy's list and with its time, or says it cannot."""
+    apaths, service, clock = active
+    _key, resp = enroll(service, apaths)
+    spaths, *_ = run_join(tmp_path, apaths, service, token(apaths))
+    _beat(service, resp, 2)  # the probe takes the list with the standby in it
+    on_active = admin.lead_list(apaths)["probes"]
+    assert on_active == {"source": "registry", "active": 1, "on_epoch": 1, "epoch": 2,
+                         "as_of": None}
+    sb = standby_service(spaths)
+    # No copy yet: no count, rather than one from a registry that is not the fleet's.
+    assert admin.lead_list(spaths)["probes"] == {"source": "none", "active": 0,
+                                                 "on_epoch": 0, "epoch": None,
+                                                 "as_of": None}
+    copy = standby.CopyState()
+    standby.copy_once(spaths, sb.lead, sb.fleet.fleet_id, pki.load(spaths),
+                      Wsgi(**{LEAD_URL: service}), copy, (STANDBY_URL,))
+    assert copy.state == "ok"
+    out = admin.lead_list(spaths)
+    assert out["probes"] == {"source": "copy", "active": 1, "on_epoch": 1, "epoch": 2,
+                             "as_of": copy.taken_at}
+    assert out["epoch"] == 2
+    # The standby's own registry holds no node at all: the count is the copy's.
+    assert [n for n in sb.registry.nodes() if n["state"] == "active"] == []
+    # A damaged copy is not counted from.
+    spaths.snapshot.write_text("{}")
+    assert admin.lead_list(spaths)["probes"]["source"] == "none"
+
+
+def test_a_standby_says_its_store_is_not_used_never_unreachable(tmp_path, active):
+    """A standby's lead service never asks its store (lead.housekeeping):
+    the store's own 'unreachable: InfluxDB not asked yet' read as a fault.
+    The active lead's store facts are its store's, unchanged."""
+    from fakeinflux import FakeInflux
+    from leadkit import attach_store
+    apaths, service, clock = active
+    spaths, *_ = run_join(tmp_path, apaths, service, token(apaths))
+    sb = standby_service(spaths)
+    fake = FakeInflux()
+    s = attach_store(sb, fake, clock=clock)
+    assert s.state == "unreachable" and s.configured
+    facts = lead.lead_facts(spaths, sb.ca, sb.registry, s, sb.lead)["store"]
+    assert facts["state"] == "not_used" and "standby" in facts["detail"]
+    assert "unreachable" not in json.dumps(facts) and fake.calls == []
+    mine = attach_store(service, FakeInflux(), clock=clock)
+    assert lead.lead_facts(apaths, service.ca, service.registry, mine,
+                           service.lead)["store"]["state"] == mine.state == "unreachable"
