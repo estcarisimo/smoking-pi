@@ -9,6 +9,27 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.61.0] — 2026-12-03
+
+This release is what the first real lead move and the tests after it
+turned up. A probe that tried, once, a lead that did not know its
+certificate was answered `unauthenticated` and stopped reporting and
+forwarding for 6 hours, although its own lead was healthy: after any
+episode with two leads that was every probe the new lead had renewed.
+Now only the lead a probe's list names as current can stop it. Two leads
+that both serve (a planned move, the new lead lost, the old one taking
+the role back, the lost one returning) used to stay that way until a
+person stepped in; now the one whose term began earlier steps down by
+itself, tells the other what it had that the other lacks, and what does
+not resolve says so in `fleet status` and fails the doctor. A probe left
+on a replaced lead's list after an unplanned takeover is moved to the
+new lead's. `smoking-pi fleet lead name` names a lead, and `fleet
+status` on a lead says first what that lead is. A fleet with one lead,
+and a standalone install, behave as before. Tried before the candidate
+on throwaway fleets on the staging Pi (two leads and a probe on one
+host); not tried: two leads on separate machines with a real network
+split, and a lead of v2.60.0 beside one of this release.
+
 ### Added
 
 - **`smoking-pi fleet lead name [LEAD] NEW_NAME` names a lead.** A
