@@ -106,6 +106,14 @@ def test_ca_commands(env, capsys, monkeypatch):
     code, out, _ = run(["ca", "restore-root-key"], capsys, stdin=key.encode(),
                        monkeypatch=monkeypatch)
     assert code == 0 and env.root_key.exists()
+    # Nothing on stdin (an empty password-manager item): a refusal, the key stays.
+    code, _out, err = run(["ca", "remove-root-key"], capsys, stdin=b"", monkeypatch=monkeypatch)
+    assert code == 1 and "No key on standard input" in err and env.root_key.exists()
+    # Other text in the copy: it loads, but it is not what left the lead.
+    code, _out, err = run(["ca", "remove-root-key"], capsys,
+                          stdin=b"Welcome to the Pi (a line .bashrc printed)\n" + key.encode(),
+                          monkeypatch=monkeypatch)
+    assert code == 1 and "nothing was removed" in err and env.root_key.exists()
 
 
 # -- the entrypoint -------------------------------------------------------------

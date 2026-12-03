@@ -9,6 +9,35 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Added
+
+- **The Fleet root key goes to a password manager, and comes back, through
+  pipes.** On 2026-12-03 the real fleet's root key went into 1Password by
+  hand: `fleet ca offline-root` to a second file on the lead, an SSH pipe
+  into `op document create`, a SHA-256 of both copies compared by eye, and
+  `shred -u` of the file. It worked, but the key sat in a file on the lead
+  meanwhile, the check and the deletion were a person's to get right, and
+  a polluted pipe (a line a login script prints, which happened) would
+  have stored a copy that is not the key, and the docs said both "never
+  copy the key over the network" and "keep it in a password manager". A
+  slip there loses the only copy of the key that adds or moves a lead.
+  Now, from the computer the password manager runs on:
+  `ssh lead 'sudo smoking-pi fleet ca export-root' | <store>` writes the
+  key to the pipe (refused on a terminal) and keeps it on the lead;
+  `<print the stored copy> | ssh lead 'sudo smoking-pi fleet ca remove-root -'`
+  deletes it from the lead only when the lead finds the stored copy is
+  exactly its root key: another key, a cut copy, or the key with other
+  text around it (which still loads as the key) deletes nothing.
+  `fleet ca restore-root -` and `fleet lead approve NAME --root-key - --yes`
+  read it on stdin; the approve needs `--yes`, since the confirmation
+  prompt cannot read the stdin the key took, and still signs only the id
+  and key it showed. Each refuses a terminal and an empty stdin.
+  `offline-root FILE`, `restore-root FILE` and `--root-key FILE` work as
+  before; a restored key is written without any text that came around it.
+  `docs/fleet.md`, "The root key", has the 1Password round trip, what
+  `sudo` over SSH does when it wants a password, and what is and is not a
+  safe way to move the key; standalone installs see no change.
+
 ### Fixed
 
 - **A standby lead says what it knows, and as of when.** Three lines of a
