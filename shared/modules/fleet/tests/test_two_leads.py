@@ -1029,15 +1029,38 @@ def test_a_certificate_issued_in_the_very_second_the_term_began_is_adoptions(wor
     assert _beat_l2(l2, late)[0] != 421
 
 
-def test_a_node_this_lead_holds_revoked_or_left_gets_no_softer_answer(world, monkeypatch):
-    """Revoked (or left) on L2, presenting a certificate L1 issued during
-    L2's term: refused as on v2.60.0 ('unauthenticated'), never 421."""
+@pytest.mark.parametrize("state", ["revoked", "left", "conflict"])
+def test_a_node_this_lead_does_not_hold_active_gets_no_softer_answer(world, monkeypatch,
+                                                                    state):
+    """Revoked, left or in conflict on L2 (each a fresh node, active until
+    then), presenting a certificate L1 issued during L2's term: refused as
+    on v2.60.0 ('unauthenticated'), never 421."""
     w = world
     n, l1, l2, late = _renewed_by_l1(w, monkeypatch, lambda l2: l2.lead.promoted_at + 60)
-    for state in ("revoked", "left"):
-        l2.registry.set_state(N_LATE, state, "operator" if state == "revoked" else "node")
-        status, out = _beat_l2(l2, late)
-        assert status == 401 and out["code"] == "unauthenticated", state
+    assert l2.registry.node(N_LATE)["state"] == "active"
+    if state == "conflict":
+        # A replaced instance speaking again (registry.claim_instance).
+        for instance in ("a" * 36, "b" * 36, "a" * 36):
+            l2.registry.claim_instance(N_LATE, instance)
+    else:
+        assert l2.registry.set_state(N_LATE, state, "operator" if state == "revoked"
+                                     else "node")
+    assert l2.registry.node(N_LATE)["state"] == state
+    status, out = _beat_l2(l2, late)
+    assert status == 401 and out["code"] == "unauthenticated"
+
+
+def test_an_expired_certificate_of_another_lead_gets_no_softer_answer(world, monkeypatch):
+    from cryptography import x509
+
+    from fleet import pki
+    w = world
+    n, l1, l2, late = _renewed_by_l1(w, monkeypatch, lambda l2: l2.lead.promoted_at + 60)
+    cert = x509.load_pem_x509_certificate(late.cert.encode())
+    assert _beat_l2(l2, late)[0] == 421
+    l2.clock = lambda: pki.not_after(cert).timestamp() + 1
+    status, out = _beat_l2(l2, late)
+    assert status == 401 and out["code"] == "unauthenticated"
 
 
 def test_only_a_roster_leads_certificate_for_that_node_gets_the_softer_answer(
@@ -1129,6 +1152,8 @@ def test_the_current_lead_is_matched_as_a_url():
     from fleet.agent import _same_url
     assert _same_url("https://Lead.Example:8443/", "https://lead.example:8443")
     assert _same_url("HTTPS://lead.example:8443", "https://lead.example:8443/")
+    assert _same_url("https://lead.example", "https://lead.example:443")
+    assert not _same_url("https://lead.example", "https://lead.example:8443")
     assert not _same_url("https://lead.example:8444", "https://lead.example:8443")
     assert not _same_url("https://lead2.example:8443", "https://lead.example:8443")
 
@@ -1175,3 +1200,36 @@ def test_three_leads_each_retiring_the_others_one_keeps_and_each_pair_has_one_lo
         top = max(range(3), key=lambda k: (terms[k], ids[k]))
         assert all(told[(top, j)] == "keep" for j in range(3) if j != top)
         assert all(told[(j, top)] == "rule" for j in range(3) if j != top)
+
+
+@pytest.mark.parametrize("why, setup", [
+    ("not_in_roster", "unknown"),
+    ("list_not_its_own", "other_list"),
+    ("unusable", "bad_roster"),
+])
+def test_each_step_down_refusal_is_logged_once(world, caplog, why, setup):
+    """Every way step_down refuses is logged, once per lead and reason, with
+    a static sentence (roster.STEP_DOWN_REFUSED): 'its log says which' is
+    true."""
+    import logging
+    w = world
+    _n, l1, l2 = _mutual_retired(w)
+    a = protocol.decode(protocol.LeadStateResponse, _answers(w, l1, l2)[STANDBY_URL])
+    leads = [protocol.encode(x) for x in a.leads]
+    lead_list = protocol.encode(a.lead_endpoints)
+    by = l1.lead.lead_id
+    if setup == "unknown":
+        by = str(uuid.uuid4())
+        lead_list = dict(lead_list, lead_id=by)
+    elif setup == "other_list":
+        lead_list = dict(lead_list, lead_id=str(uuid.uuid4()))
+    else:
+        leads = [{"not": "a roster entry"}]
+    caplog.set_level(logging.WARNING, logger="fleet")
+    for _ in range(3):
+        assert not roster.step_down(w["paths"][STANDBY_URL], l2.lead, leads, lead_list, by,
+                                    protocol.now_rfc3339())
+    said = [r.getMessage() for r in caplog.records
+            if r.getMessage().startswith("not stepping down to lead")]
+    assert said == [f"not stepping down to lead {by}: {roster.STEP_DOWN_REFUSED[why]}"]
+    assert l2.lead.serving

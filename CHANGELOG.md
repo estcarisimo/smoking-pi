@@ -91,8 +91,8 @@ version gets a matching GitHub release and git tag.
   revocation, by the current lead stops it as before. And a lead answers a
   certificate another lead of its roster issued while it led with where
   the lead is, never `unauthenticated`, so probes of older releases are not
-  stopped by it either; a node it holds revoked or left is refused as
-  before.
+  stopped by it either; a node it holds revoked, left or in conflict is
+  refused as before.
 
 - **A probe left on the old lead's list after an unplanned takeover now
   takes the new lead's.** `fleet lead promote --old-lead-gone` gives the

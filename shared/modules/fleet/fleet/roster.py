@@ -502,12 +502,12 @@ def step_down(paths, state: LeadState, leads: list, lead_list: dict, by_lead: st
         # An active lead, serving or superseded (a probe already said it was
         # replaced: stepping down tells it by whom, and what it is now).
         if state.role != "active":
-            return False
+            return _refused(state, by_lead, "no_longer_active")
         try:
             new_list = protocol.decode(protocol.LeadEndpoints, lead_list)
             fresh = roster_of({"leads": leads}) or []
         except (protocol.ValidationError, RosterError):
-            return False
+            return _refused(state, by_lead, "unusable")
         me_there = next((e for e in fresh if e["lead_id"] == state.lead_id), None)
         # A newer list, or (whatever the epochs: this lead restored from an
         # older backup, or caught up by a probe above the new lead's) a
@@ -529,11 +529,17 @@ def step_down(paths, state: LeadState, leads: list, lead_list: dict, by_lead: st
                         and rule_admits(state, by_lead, theirs_since, new_list.epoch)
                         and resolve_order(state.active_since, state.lead_id)
                         < resolve_order(theirs_since, by_lead))
-        if (not replaced or new_list.lead_id != by_lead or theirs is None
-                or (theirs["role"] == "retired" and rule is None)
-                or by_lead not in state.roster_ids or by_lead == state.lead_id
-                or not any(e["lead_id"] == by_lead and e["role"] == "active" for e in fresh)):
-            return False
+        if not replaced:
+            return _refused(state, by_lead, "not_replaced" if rule is None else "rule")
+        if new_list.lead_id != by_lead:
+            return _refused(state, by_lead, "list_not_its_own")
+        if (theirs is None or by_lead not in state.roster_ids
+                or by_lead == state.lead_id):
+            return _refused(state, by_lead, "not_in_roster")
+        if theirs["role"] == "retired" and rule is None:
+            return _refused(state, by_lead, "retired_here")
+        if not any(e["lead_id"] == by_lead and e["role"] == "active" for e in fresh):
+            return _refused(state, by_lead, "not_active_there")
         if rule is not None:
             # The other lead's roster is its word. Every lead keeps its
             # intermediate for good (nothing renews it), so one that gives
@@ -543,11 +549,7 @@ def step_down(paths, state: LeadState, leads: list, lead_list: dict, by_lead: st
             known = {e["lead_id"]: e for e in state.roster}
             if any(e["lead_id"] in known and e.get("intermediate_sha256")
                    != known[e["lead_id"]].get("intermediate_sha256") for e in fresh):
-                if _once(state, by_lead, -2):
-                    log.error("lead %s answered with a roster that gives a lead this one "
-                              "knows another signing certificate (or none): not stepping "
-                              "down to it", by_lead)
-                return False
+                return _refused(state, by_lead, "certificate_changed")
             mine = known.get(state.lead_id)
             if mine is not None:
                 fresh = [dict(mine, role=e["role"]) if e["lead_id"] == state.lead_id else e
@@ -619,6 +621,31 @@ def notice_pending(state: LeadState) -> bool:
     """Whether this lead stepped down and has not had an answer to its
     notice yet (records of older releases have no ``notice``: never)."""
     return bool(state.stepped_down) and state.stepped_down.get("notice") == "pending"
+
+
+#: Why step_down did not step down to a lead, as its log says it (once per
+#: lead and reason). Static sentences: nothing from the answer or an
+#: exception.
+STEP_DOWN_REFUSED = {
+    "no_longer_active": "this lead is no longer the active lead",
+    "unusable": "its answer's roster or lead list did not validate",
+    "not_replaced": "its list is not newer and its roster does not list this lead retired",
+    "rule": "the rule does not make this lead step down to it (its claim is out of "
+            "bounds, or this lead's term began later)",
+    "list_not_its_own": "its lead list names another lead",
+    "not_in_roster": "it is not another lead of this lead's roster",
+    "retired_here": "this lead lists it retired (it replaced it)",
+    "not_active_there": "its own roster does not list it active",
+    "certificate_changed": "its roster gives a lead this one knows another signing "
+                           "certificate, or none",
+}
+
+
+def _refused(state: LeadState, by_lead: str, why: str) -> bool:
+    """step_down's refusal: logged once per lead and reason. Always False."""
+    if _once(state, by_lead, -1000 - list(STEP_DOWN_REFUSED).index(why)):
+        log.warning("not stepping down to lead %s: %s", by_lead, STEP_DOWN_REFUSED[why])
+    return False
 
 
 def awaits(state: LeadState, lead_id: str) -> bool:

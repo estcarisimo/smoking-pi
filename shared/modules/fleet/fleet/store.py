@@ -388,12 +388,14 @@ class Store:
         it holds none that writes here (its row closed, as after a move back,
         or no token): at once, whatever store id it reports, since the row's
         token time may be from an earlier term. It does when it reports
-        another store: at most every REISSUE_SECONDS, which leaves a node
-        time to apply the last one; but at once when it ``moved``: its last
-        heartbeat here reported this store (it had applied it) and this one
-        another (another lead repointed it meanwhile, as while two leads
-        served): then after MOVED_REISSUE_SECONDS, so its writes are held
-        that long at most, not REISSUE_SECONDS."""
+        another store, once REISSUE_SECONDS have passed since its last token
+        here (time to apply that one); or, when it ``moved`` (its last
+        heartbeat here reported this store, so it had applied it, and this
+        one reports another: another lead repointed it meanwhile, as while
+        two leads served), once MOVED_REISSUE_SECONDS have passed since that
+        token. A node back within those 5 minutes waits until they pass;
+        meanwhile its writes are held (the forwarder answers its InfluxDB
+        429) and stay queued, then go here with the new token."""
         if row["closed_at"] is not None or row["auth_id"] is None:
             return True
         if reported == self.store_id():

@@ -1000,7 +1000,9 @@ record's budget of 3 (above).
   (`term_above_list`), its list more than 8 above (`list_far_above`),
   the other is the lead this one awaits (`awaited`), or `step_down`
   refused its answer (`refused`: a roster giving a lead it knows another
-  signing certificate, or none; logged once). The bounds apply only
+  signing certificate, or none). Every reason `step_down` refuses is
+  logged once per lead and reason (`roster.STEP_DOWN_REFUSED`, static
+  sentences). The bounds apply only
   to the lead whose term began lower (the one that would step down): the
   other keeps the role whatever it is told (`keep`). Logged once,
   `fleet status` says `TWO LEADS:` with the reason, and the doctor fails;
@@ -1093,7 +1095,7 @@ record's budget of 3 (above).
   during this lead's own term (strictly after its `promoted_at`; one issued
   in that very second is on `_adopt`'s side, which considers a certificate
   issued at or before the takeover), unexpired, for a node it does not hold
-  revoked or left (such a node is refused as before), answers
+  revoked, left or in conflict (such a node is refused as before), answers
   `not_current_lead` with its list (`LeadService._another_leads`), never
   `unauthenticated`: another lead was issuing while this one led, so that
   certificate is the other lead's to judge. Its list is older than the

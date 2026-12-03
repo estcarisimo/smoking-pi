@@ -1812,8 +1812,10 @@ A lead that stepped down tells the other, and sends it again until it gets
 an answer (at most an hour apart, across restarts); its `fleet status`
 says `NOT DELIVERED YET` meanwhile, and the other keeps warning. A probe
 that replicated to the lead that stepped down is moved back to the other's
-store at its next report there, and what its InfluxDB queued meanwhile
-goes with it (within 5 minutes of that lead's last token for the probe).
+store at its first report there once 5 minutes have passed since that lead
+last gave it a token (at once, if they already have); until then its
+writes are held and stay queued in its InfluxDB, and then go to the lead
+that kept the role.
 
 First, **one probe alone** reporting it while the other lead's Pi is
 verifiably off (powered down, its lead service disabled) is not two

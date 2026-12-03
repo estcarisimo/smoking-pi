@@ -384,15 +384,19 @@ class LeadService:
         One issued at or before (an old lead's: _adopt's side of the same
         boundary, which takes one issued at or before the takeover) is
         refused 'unauthenticated' as before when not adopted: that node
-        joins again. Never for a node this lead holds revoked or left: that
-        node is refused as before, whoever issued its certificate."""
+        joins again. Never for a node this lead holds revoked, left or in
+        conflict: that node is refused as before, whoever issued its
+        certificate."""
         if pki.node_id_of(cert) != node_id or pki.not_after(cert).timestamp() <= self.clock():
             return False
         issued = (cert.not_valid_before_utc + pki.BACKDATE).timestamp()
         if issued <= (self.lead.promoted_at or 0):
             return False
         node = self.registry.node(node_id)
-        if node is not None and node["state"] in ("revoked", "left"):
+        if node is not None and node["state"] != "active":
+            # Revoked, left, or in conflict (two installations) here: refused
+            # as before, whoever issued its certificate. Only a node this lead
+            # holds active, or does not know, is pointed to the lead.
             return False
         for e in self.lead.roster:
             if e["lead_id"] == self.lead.lead_id or not e.get("intermediate_pem"):

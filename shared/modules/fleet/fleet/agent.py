@@ -245,8 +245,12 @@ def _same_url(a: str, b: str) -> bool:
     from urllib.parse import urlsplit
 
     def norm(u: str) -> tuple:
+        # Scheme and host in any case, the scheme's default port written or
+        # not, a trailing slash or not: lenient only toward the same lead.
         p = urlsplit(u.strip())
-        return (p.scheme.lower(), (p.hostname or "").lower(), p.port, p.path.rstrip("/"))
+        scheme = p.scheme.lower()
+        port = p.port or {"https": 443, "http": 80}.get(scheme)
+        return (scheme, (p.hostname or "").lower(), port, p.path.rstrip("/"))
     try:
         return norm(a) == norm(b)
     except ValueError:
