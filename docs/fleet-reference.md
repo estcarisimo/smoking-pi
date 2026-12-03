@@ -224,25 +224,37 @@ that is not the root key changes nothing either way.
 **To a password manager** the same is split in two, so the key needs no
 file on the lead ([The root key](fleet.md#the-root-key) has the 1Password
 lines). `fleet ca export-root` writes the key to stdout (`fleet.admin ca
-export-root-key`, stdin `/dev/null`) and deletes nothing; the CLI refuses a
-terminal on stdout, where a pty would turn `\n` into `\r\n` and a sudo prompt
-could join the stream. `fleet ca remove-root -` reads the stored copy on
-stdin into a shell variable (never a file, an argument or the environment;
-16 KiB at most), refuses a terminal and an empty stdin, and pipes it to
-`fleet.admin ca remove-root-key`. That deletes the lead's key only when the
-copy (a) is the root's private key (`pki.root_key_matches`) and (b) is the
-lead's key file byte for byte once line ends and blank space around it are
-set aside (`admin._same_copy`). (b) is the new part: a copy with a login
-banner before the key still loads as the key, but it is not what left the
-lead, so it is refused as the only copy. `fleet ca restore-root -` and
-`fleet lead approve NAME --root-key - --yes` read the key the same way;
+export-root-key`, stdin `/dev/null`) and deletes nothing. It refuses when
+its own stdout is a terminal (on the lead's screen or under `ssh -t`, where
+a pty would turn `\n` into `\r\n` and a sudo prompt could join the stream);
+over `ssh lead '…'` without `-t` its stdout is a pipe whatever the person's
+is, so a forgotten `| <store>` is not caught there (the guide says so). It
+also refuses when the lead service is not running: `fleet_admin` would fall
+back to `compose run --rm`, and that container's stdout is its log, which
+the json-file driver writes to the disk until the container is removed;
+`compose exec` output is not logged. `fleet ca remove-root -` reads the
+stored copy on stdin into a shell variable local to the command (never a
+file, an argument or the environment: an inherited exported `FLEET_KEY` is
+un-exported first, since a bash `local` keeps the export flag), refuses a
+terminal, an empty stdin and 16 KiB or more (as `fleet.admin` refuses more
+than 16 KiB rather than cutting it), and pipes it to `fleet.admin ca
+remove-root-key`. That deletes the lead's key only when the copy (a) is the
+root's private key (`pki.root_key_matches`) and (b) is the lead's key file
+byte for byte once line ends and blank space around it are set aside
+(`admin._same_copy`). (b) is the new part: a copy with a login banner before
+the key still loads as the key, but it is not what left the lead, so it is
+refused as the only copy. `fleet ca restore-root -` and `fleet lead approve
+NAME --root-key - --confirm LEAD_ID:KEY_SHA256` read the key the same way;
 `restore-root-key` writes the key alone (`pki.key_pem` of what loaded),
 whatever text came around it. `--root-key -` is read before the first
 `fleet.admin` call, which gets `/dev/null` as stdin: `docker compose exec
 -T` forwards stdin, and the call that only shows the request would
-otherwise swallow the key. It requires `--yes`, because the typed
-confirmation reads the stdin the key took; the signature is still bound to
-the lead id and key SHA-256 the command showed (`--confirm`).
+otherwise swallow the key. It takes `--confirm`, not `--yes`: the typed
+confirmation would read the stdin the key took, and `--yes` would sign
+whatever this run finds under NAME. `--confirm` is what the person
+compared in an earlier look (which prints it); the command signs only if
+this run's lookup shows the same id and key SHA-256, and `fleet.admin`
+checks it once more as it signs.
 
 **A second lead** is built as a standby ([A standby lead](#a-standby-lead)):
 the new lead creates its own intermediate key and a request for it, a

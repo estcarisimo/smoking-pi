@@ -749,8 +749,15 @@ def ca_status(paths: LeadPaths) -> dict:
     }
 
 
+KEY_STDIN_MAX = 16 * 1024
+
+
 def _read_key_from_stdin() -> bytes:
-    data = sys.stdin.buffer.read(16 * 1024)
+    """The key on stdin, refused empty or over the cap: a P-256 key is ~250
+    bytes, and cutting a longer input would only hide that it is not one."""
+    data = sys.stdin.buffer.read(KEY_STDIN_MAX + 1)
+    if len(data) > KEY_STDIN_MAX:
+        raise Refusal(f"More than {KEY_STDIN_MAX} bytes on standard input: not one key.")
     if not data.strip():
         raise Refusal("No key on standard input.")
     return data

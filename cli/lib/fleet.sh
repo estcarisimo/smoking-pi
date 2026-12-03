@@ -1343,17 +1343,26 @@ fleet_token() {
 
 # fleet_key_stdin: the root key from this command's standard input, kept in
 # FLEET_KEY (memory: never a file, an argument or the environment) so the
-# docker calls before the one that needs it cannot swallow it. Refused on a
-# terminal (a key is never typed or pasted where it echoes) and when
-# nothing came (an empty item, or sudo that wanted a password).
-FLEET_KEY=""
+# docker calls before the one that needs it cannot swallow it. FLEET_KEY is
+# the caller's: it declares `export -n FLEET_KEY; local FLEET_KEY=""` (a
+# plain `local` keeps the export flag of an inherited FLEET_KEY, and would
+# hand the key to every child). Refused on a terminal (a key is never typed
+# or pasted where it echoes), when nothing came (an empty item, or sudo that
+# wanted a password), and at the size cap (a key is ~250 bytes: more is not
+# one key, and cutting it would only hide that).
+FLEET_KEY_MAX=16384
 fleet_key_stdin() {
     FLEET_KEY=""
     if [ -t 0 ]; then
         echo "With -, the root key comes on standard input from a pipe (your password manager's command | ssh ... '$(cli_name) ... -'), never typed or pasted on a terminal. Nothing changed." >&2
         return 1
     fi
-    FLEET_KEY="$(head -c 16384)"
+    FLEET_KEY="$(head -c "$((FLEET_KEY_MAX + 1))")"
+    if [ "${#FLEET_KEY}" -ge "$FLEET_KEY_MAX" ]; then
+        FLEET_KEY=""
+        echo "More than $FLEET_KEY_MAX bytes came on standard input: that is not one key. Nothing changed." >&2
+        return 1
+    fi
     if [ -z "${FLEET_KEY//[[:space:]]/}" ]; then
         FLEET_KEY=""
         echo "Nothing came on standard input (did the password manager print the key?). Nothing changed." >&2
@@ -1371,10 +1380,11 @@ fleet_key_send() {
 
 fleet_ca() {
     local action="${1:-}" file="${2:-}"
+    export -n FLEET_KEY; local FLEET_KEY=""
     case "$action" in
         status)
             local facts
-            facts="$(fleet_admin ca status)" || return 1
+            facts="$(fleet_admin ca status < /dev/null)" || return 1
             FLEET_FACTS="$facts" FLEET_CLI="$(cli_name)" python3 - <<'PY'
 import json, os
 f = json.loads(os.environ["FLEET_FACTS"])
@@ -1405,7 +1415,7 @@ PY
             # Written 0600 from the first byte, flushed to the disk (file and
             # directory), and removed from the lead only after the lead
             # itself checked that this copy is the key.
-            ( umask 077; fleet_admin ca export-root-key > "$file" ) || { rm -f "$file"; return 1; }
+            ( umask 077; fleet_admin ca export-root-key < /dev/null > "$file" ) || { rm -f "$file"; return 1; }
             if ! grep -q 'BEGIN PRIVATE KEY' "$file"; then
                 rm -f "$file"; echo "The root key could not be exported." >&2; return 1
             fi
@@ -1426,13 +1436,23 @@ PY
             # still on the lead. Never to a terminal (a screen, a scrollback,
             # a pty that turns its line ends into CRLF).
             [ -z "$file" ] || { echo "Usage: $(cli_name) fleet ca export-root | <your password manager's store command>" >&2; return 2; }
+            # (This sees the lead's own stdout: over 'ssh lead ...' without
+            # -t it is a pipe even when the person's is a terminal, so the
+            # docs say to type the '| <store>' part first.)
             if [ -t 1 ]; then
                 echo "export-root writes the root key to standard output: pipe it into your password manager, never to a terminal. Nothing exported." >&2
                 echo "  e.g. ssh <lead> 'sudo $(cli_name) fleet ca export-root' | op document create - --title \"Smoking Pi fleet root key\" --file-name fleet-root-key.pem" >&2
                 return 1
             fi
+            # Only through the running lead service ('compose exec'): a
+            # one-off 'compose run' container's stdout is its log, which
+            # Docker writes to the disk until the container is removed.
+            if [ -z "$(compose ps -q --status running fleet-lead 2>/dev/null)" ]; then
+                echo "The lead service is not running: start it ('$(cli_name) enable fleet-lead'), then export. (A one-off container would keep the key in its log on the disk.) Nothing exported." >&2
+                return 1
+            fi
             fleet_admin ca export-root-key < /dev/null || return 1
-            echo "The root key was exported and is still on this lead. Once it is stored, give the stored copy back to take it off: <print it> | $(cli_name) fleet ca remove-root -" >&2
+            echo "The root key went out on standard output and is still on this lead. Whether your password manager stored it is checked by the next step, which takes it off only for an exact stored copy: <print the stored copy> | $(cli_name) fleet ca remove-root -" >&2
             ;;
         remove-root)
             # Step two: delete the lead's key only when the copy kept is
@@ -1943,17 +1963,19 @@ print(json.loads(base64.urlsafe_b64decode(b + "=" * (-len(b) % 4)))["fleet_id"])
 
 # On the active lead: a person approves a waiting standby (the root signs it).
 fleet_lead_approve() {
-    local ref="" key="" yes=0 about lead_id lname online
+    local ref="" key="" yes=0 confirm="" about lead_id lname online
+    export -n FLEET_KEY; local FLEET_KEY=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --root-key) key="${2:-}"; shift 2 || { echo "--root-key needs a FILE (or -, the key on stdin)" >&2; return 2; } ;;
+            --confirm) confirm="${2:-}"; shift 2 || { echo "--confirm needs LEAD_ID:KEY_SHA256 (what 'fleet lead approve NAME' shows)" >&2; return 2; } ;;
             --yes) yes=1; shift ;;
             -h|--help) command_help fleet; return 0 ;;
             -*) echo "unknown option $1" >&2; return 2 ;;
             *) [ -z "$ref" ] || { echo "one NAME only" >&2; return 2; }; ref="$1"; shift ;;
         esac
     done
-    [ -n "$ref" ] || { echo "Usage: $(cli_name) fleet lead approve NAME [--root-key FILE|-] [--yes]" >&2; return 2; }
+    [ -n "$ref" ] || { echo "Usage: $(cli_name) fleet lead approve NAME [--root-key FILE] [--yes] | NAME --root-key - --confirm LEAD_ID:KEY_SHA256" >&2; return 2; }
     if [ "$key" = - ]; then
         # Read first: the calls below must not swallow it.
         fleet_key_stdin || return 1
@@ -1969,20 +1991,25 @@ fleet_lead_approve() {
     echo "  its key SHA-256: $(fleet_json_get "$about" key_sha256)"
     echo "Compare the id and the key SHA-256 with what 'fleet lead join' shows on the new lead."
     echo "Approving signs its certificate with the fleet's root key: it can then lead this fleet's probes."
-    if [ -z "$key" ] && [ "$online" != True ]; then
-        echo "The root key is offline: run it again with --root-key FILE, or --root-key - with the key on stdin (it is read, used, and never written to this lead)." >&2
-        return 1
-    fi
-    if [ "$key" = - ] && [ "$yes" -ne 1 ]; then
-        # Its stdin is the key: no prompt can be answered. Approving is a
-        # decision made on what was shown, so it is said with --yes.
-        FLEET_KEY=""
-        echo "The root key comes on standard input, so there is no prompt to answer here. Compare the id and the key SHA-256 above with what 'fleet lead join' showed on the new lead, then run it again with --yes. Nothing signed." >&2
-        return 1
-    fi
-    if [ "$yes" -ne 1 ]; then fleet_confirm_typed "$lname" "the new lead's name" || return 1; fi
     # What was shown is what gets signed: the lead id and its key's hash.
     local shown="$lead_id:$(fleet_json_get "$about" key_sha256)"
+    if [ -z "$key" ] && [ "$online" != True ]; then
+        echo "The root key is offline: run it again with --root-key FILE, or with the key on stdin: <print the key> | $(cli_name) fleet lead approve $ref --root-key - --confirm $shown (it is read, used, and never written to this lead)." >&2
+        return 1
+    fi
+    # --confirm says what the person compared: signed only if it is still
+    # what this run found (the pending request could have changed since).
+    if [ -n "$confirm" ] && [ "$confirm" != "$shown" ]; then
+        echo "The request is not the one you compared: --confirm says $confirm, the lead now shows $shown. Look again ('$(cli_name) fleet lead approve $ref'). Nothing signed." >&2
+        return 1
+    fi
+    if [ "$key" = - ] && [ -z "$confirm" ]; then
+        # Its stdin is the key: no prompt can be answered, and --yes would
+        # sign whatever this run finds. The person says what they compared.
+        echo "The root key comes on standard input, so there is no prompt to answer here. Compare the id and the key SHA-256 above with what 'fleet lead join' showed on the new lead, then run it again with --confirm $shown. Nothing signed." >&2
+        return 1
+    fi
+    if [ "$yes" -ne 1 ] && [ -z "$confirm" ]; then fleet_confirm_typed "$lname" "the new lead's name" || return 1; fi
     if [ "$key" = - ]; then
         fleet_key_send lead-approve "$ref" --confirm "$shown" --root-key-stdin > /dev/null || return 1
     elif [ -n "$key" ]; then

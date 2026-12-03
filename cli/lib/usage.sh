@@ -93,8 +93,9 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      (- reads it on stdin).
   fleet ca export-root | fleet ca remove-root FILE|-
                      To a password manager, in two steps: export-root writes
-                     the key to a pipe (never a terminal) and keeps it on the
-                     lead; remove-root takes the stored copy back on stdin and
+                     the key to a pipe (refused on the lead's own terminal)
+                     and keeps it on the lead; remove-root takes the stored
+                     copy back on stdin and
                      deletes the lead's key only if it is exactly that key.
   fleet lead token [--name NAME] [--ttl MINUTES]
                      On the active lead: a lead join string for a host that
@@ -102,11 +103,13 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
   fleet lead join --url URL [--url URL] [--name NAME] [--wait SECONDS]
                      On that host: paste the lead join string; it waits until
                      the request is approved on the active lead.
-  fleet lead approve NAME [--root-key FILE|-] [--yes]
+  fleet lead approve NAME [--root-key FILE] [--yes]
+  fleet lead approve NAME --root-key - --confirm LEAD_ID:KEY_SHA256
                      On the active lead: sign the waiting standby's certificate
                      with the root key (FILE when it is offline: read, used,
-                     never written to the lead; - reads it on stdin, and then
-                     --yes is required: no prompt can be answered).
+                     never written to the lead; - reads it on stdin, with no
+                     prompt: --confirm says what you compared, as the command
+                     without the key shows it).
   fleet lead remove NAME [--yes]
                      On the active lead: take a standby out of the fleet.
   fleet lead list [--json]

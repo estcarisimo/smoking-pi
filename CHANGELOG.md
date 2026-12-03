@@ -23,15 +23,19 @@ version gets a matching GitHub release and git tag.
   slip there loses the only copy of the key that adds or moves a lead.
   Now, from the computer the password manager runs on:
   `ssh lead 'sudo smoking-pi fleet ca export-root' | <store>` writes the
-  key to the pipe (refused on a terminal) and keeps it on the lead;
+  key to the pipe (refused when the lead's own output is a terminal, and
+  when the lead service is down, whose one-off container would log the key
+  to the disk) and keeps it on the lead;
   `<print the stored copy> | ssh lead 'sudo smoking-pi fleet ca remove-root -'`
   deletes it from the lead only when the lead finds the stored copy is
   exactly its root key: another key, a cut copy, or the key with other
   text around it (which still loads as the key) deletes nothing.
-  `fleet ca restore-root -` and `fleet lead approve NAME --root-key - --yes`
-  read it on stdin; the approve needs `--yes`, since the confirmation
-  prompt cannot read the stdin the key took, and still signs only the id
-  and key it showed. Each refuses a terminal and an empty stdin.
+  `fleet ca restore-root -` and `fleet lead approve NAME --root-key -
+  --confirm LEAD_ID:KEY_SHA256` read it on stdin; the approve takes the id
+  and key SHA-256 the person compared in a first look without the key
+  (which prints them), since no prompt can read the stdin the key took,
+  and signs nothing if the request changed since. Each refuses a terminal,
+  an empty stdin and more than 16 KiB (refused, not cut).
   `offline-root FILE`, `restore-root FILE` and `--root-key FILE` work as
   before; a restored key is written without any text that came around it.
   `docs/fleet.md`, "The root key", has the 1Password round trip, what

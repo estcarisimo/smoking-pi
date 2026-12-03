@@ -810,7 +810,8 @@ changed in between, nothing is signed). If
 the root key is offline ([The root key](#the-root-key)), bring its file:
 `sudo smoking-pi fleet lead approve Staging --root-key /media/usb/fleet-root-key.pem`.
 It is read from the file, used to sign, and never written to the lead.
-From a password manager, `--root-key -` reads it on stdin, with `--yes`
+From a password manager, `--root-key -` reads it on stdin, with
+`--confirm LEAD_ID:KEY_SHA256` as this command shows it
 ([The root key](#the-root-key) has the 1Password line).
 
 On the standby the join then finishes:
@@ -1649,7 +1650,10 @@ way: one command that stores what it reads on stdin, one that prints what
 it stored. The lead's side is two commands:
 
 - `smoking-pi fleet ca export-root` writes the key to standard output and
-  **leaves it on the lead**. It refuses to write to a terminal.
+  **leaves it on the lead**. It refuses when its own output is a terminal
+  (run on the lead's screen, or through `ssh -t`), and when the lead
+  service is not running (a one-off container would keep the key in its
+  Docker log on the disk until removed).
 - `smoking-pi fleet ca remove-root -` reads the copy you stored back on
   standard input, and deletes the lead's key only when the lead finds that
   copy is **exactly** its root key: not another key, not a copy cut short,
@@ -1664,13 +1668,26 @@ command line, `op` (signed in on your computer), and the lead reachable as
 ```bash
 # 1. Store it: the key goes from the lead, through SSH, into 1Password.
 ssh lead 'sudo smoking-pi fleet ca export-root' \
-  | op document create - --title "Smoking Pi fleet root key" --file-name fleet-root-key.pem
+  | op document create - --title "Smoking Pi fleet root key" --file-name fleet-root-key.pem --vault Private
 
 # 2. Check the stored copy and take the key off the lead: 1Password prints
 #    what it stored, the lead compares it with its own key.
-op document get "Smoking Pi fleet root key" \
+op document get "Smoking Pi fleet root key" --vault Private \
   | ssh lead 'sudo smoking-pi fleet ca remove-root -'
 ```
+
+Name the vault (`--vault`; `Private` here) in every line, or the item
+lands in, and is looked up in, whatever your `op` setup takes by default.
+Keep one item of that title: with two, `op document get` cannot tell which
+you mean and prints neither. 1Password's own documentation has the rest
+of `op`; any other password manager's two commands take the same places.
+
+**Type the whole line, pipe included, before you press Enter.** Over
+`ssh lead '…'` (no `-t`) the lead's output is a pipe even when yours is a
+terminal, so the lead cannot see that the `| op …` part is missing: step 1
+without it prints the key on your own screen (close that terminal, and
+clear its scrollback). Step 2 without the part before `|` waits for a key
+on your keyboard: press Ctrl-C; nothing changes on the lead.
 
 Step 2 is the check: what it reads is what 1Password holds, not what left
 the lead. If anything else got into the pipe at step 1 (a line your
@@ -1682,26 +1699,29 @@ short, step 2 says so, the key stays on the lead, and you store it again
 Later, with the key in 1Password:
 
 ```bash
-# Approve a standby lead (on the active lead): look first...
+# Approve a standby lead (on the active lead): look first. It shows the
+# request and the exact --confirm value for the line after.
 ssh lead 'sudo smoking-pi fleet lead approve Staging'
-# ...compare the id and key SHA-256 it shows with the new lead's screen,
-# then sign. The key comes on stdin, so there is no prompt: --yes says it.
-op document get "Smoking Pi fleet root key" \
-  | ssh lead 'sudo smoking-pi fleet lead approve Staging --root-key - --yes'
+# Compare the id and key SHA-256 it shows with the new lead's screen, then
+# sign, saying what you compared (LEAD_ID:KEY_SHA256, as it was shown):
+op document get "Smoking Pi fleet root key" --vault Private \
+  | ssh lead 'sudo smoking-pi fleet lead approve Staging --root-key - --confirm 1d2c3b4a-…:9f3e…'
 
 # Put the key back on a lead (refused on a standby).
-op document get "Smoking Pi fleet root key" \
+op document get "Smoking Pi fleet root key" --vault Private \
   | ssh lead 'sudo smoking-pi fleet ca restore-root -'
 ```
 
 `--root-key -` and `restore-root -` read the key into memory, use it, and
 write nothing of it but what they did before with a file (`restore-root`
 writes the key itself, without any text that came around it). Both refuse
-a terminal on stdin (a key is never typed or pasted) and an empty one.
-`fleet lead approve --root-key -` without `--yes` shows the request and
-signs nothing: the confirmation it would ask for needs the stdin the key
-is using. If `op` is installed on the lead itself, drop the `ssh lead`
-part and run the same commands there.
+a terminal on stdin (a key is never typed or pasted), an empty one and
+more than 16 KiB. With `--root-key -` there is no prompt to answer (the
+key took the stdin it would read), and `--yes` is not accepted: it would
+sign whatever request the lead holds under that name when the line runs.
+`--confirm LEAD_ID:KEY_SHA256` says what you compared; if the request
+changed since you looked, nothing is signed. If `op` is installed on the
+lead itself, drop the `ssh lead` part and run the same commands there.
 
 **`sudo` over SSH.** `ssh lead 'sudo …'` gives sudo no terminal, so it
 cannot ask for a password. On Raspberry Pi OS the first user's sudo asks
@@ -1712,20 +1732,22 @@ receives nothing (delete the empty item it may have made), at step 2 and
 later nothing changes on the lead. Do not add `-t` to ssh to get the
 prompt: the key would then cross a terminal, which turns its line ends
 into CRLF and mixes the password prompt into it, and `export-root`
-refuses one. Either log in to the lead first and use a file
-(`offline-root`), or let sudo run `smoking-pi` alone without a password
-(`sudo visudo -f /etc/sudoers.d/smoking-pi`, one line `YOU ALL=(root)
-NOPASSWD: PATH`, with your user and the path `command -v smoking-pi`
-prints; that user can then do through `smoking-pi` what root can, without
-a password, as Raspberry Pi OS's default already allows for everything).
+refuses one. If sudo asks you for a password, use a file on the lead
+instead (`offline-root` to a USB stick, logged in on the lead), or run
+these lines from an account whose sudo asks none. Do not write a sudoers
+rule that lets `smoking-pi` run without a password just for this: on an
+install from a clone, the command is a link into a folder your own user
+can change, and the rule would hand out root.
 
 **Is an SSH pipe safe for it?** Yes, to your own password manager: the key
 crosses the network encrypted end to end between the lead and your
 computer (SSH checks the lead's host key), is written to no disk on either
-side, and arrives in a vault that encrypts it. What not to do with it: send
-it by email or chat, put it on a share or cloud folder that is not
-encrypted, print it to a terminal (it stays in the scrollback), or leave a
-copy in a file on the lead or on your computer next to the vault.
+side (`export-root` runs only in the running lead service, whose command
+output Docker does not log), and arrives in a vault that encrypts it. What
+not to do with it: send it by email or chat, put it on a share or cloud
+folder that is not encrypted, print it to a terminal (it stays in the
+scrollback), or leave a copy in a file on the lead or on your computer
+next to the vault.
 
 The root key signs one thing: the signing certificate of a second lead,
 when you approve one ([A second lead](#a-second-lead)). With the key on the
@@ -2199,7 +2221,9 @@ pipe into `op document create`, a SHA-256 of both copies compared by eye,
 the file removed with `shred -u`). The piped commands that replace those
 manual steps (`fleet ca export-root`, `fleet ca remove-root -`,
 `restore-root -` and `fleet lead approve --root-key -`) are tested with a
-stubbed Docker and in-process, not yet on a Pi.
+stubbed Docker and in-process, not yet on a Pi. The `op` lines above are
+written from 1Password's documented command line; the project has not run
+them.
 
 **Not tried yet:**
 
