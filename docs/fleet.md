@@ -12,8 +12,8 @@ the others.
     and Grafana 13.0.2, with two probes running on one machine. Several
     things have **not** been tried yet: the install screen on a real Pi, the
     commands from an installed package, two separate machines, more than two
-    probes, a lead that does not measure, a real certificate renewal, and an
-    offline root key. [What has and has not been tried](#what-has-and-has-not-been-tried)
+    probes, a lead that does not measure, a real certificate renewal, and
+    the root key's password-manager commands. [What has and has not been tried](#what-has-and-has-not-been-tried)
     lists them.
 
 This page is the guide: what to run, what you will see, and what to do when
@@ -810,6 +810,9 @@ changed in between, nothing is signed). If
 the root key is offline ([The root key](#the-root-key)), bring its file:
 `sudo smoking-pi fleet lead approve Staging --root-key /media/usb/fleet-root-key.pem`.
 It is read from the file, used to sign, and never written to the lead.
+From a password manager, `--root-key -` reads it on stdin, with
+`--confirm LEAD_ID:KEY_SHA256` as this command shows it
+([The root key](#the-root-key) has the 1Password line).
 
 On the standby the join then finishes:
 
@@ -1622,8 +1625,13 @@ What to protect:
 
 The fleet's certificate authority has a **root key**, which could create a
 whole new set of leads. `fleet init` leaves it on the lead, which does not
-need it to serve probes. Once the fleet is set up, move it to a file you
-keep offline:
+need it to serve probes. Once the fleet is set up, take it off the lead and
+keep it somewhere offline: a file on a USB stick, or your password manager.
+The lead keeps working without it: it is needed only to add a lead
+([A second lead](#a-second-lead)). `smoking-pi fleet ca status` says where
+it is.
+
+**To a file** (a USB stick plugged into the lead):
 
 ```bash
 sudo smoking-pi fleet ca offline-root /media/usb/fleet-root-key.pem
@@ -1632,31 +1640,132 @@ sudo smoking-pi fleet ca offline-root /media/usb/fleet-root-key.pem
 The command refuses a place in memory that vanishes at a reboot (`/tmp`,
 `/dev/shm`, `/run`, any tmpfs), writes the key (mode 0600), flushes it to
 the disk, has the lead check that the copy is its root key, and only then
-deletes it from the lead. Keep the file offline (a USB stick in a drawer, a
-password manager): it is the only copy. The lead keeps working without it.
-`smoking-pi fleet ca restore-root FILE` puts it back, after checking it is
-the same key. `smoking-pi fleet ca status` says where it is.
+deletes it from the lead. The file is then the only copy: keep the stick in
+a drawer. `smoking-pi fleet ca restore-root FILE` puts it back, after
+checking it is the same key.
+
+**To a password manager**, in two steps, with the key never in a file on
+either machine. Every password manager with a command line works the same
+way: one command that stores what it reads on stdin, one that prints what
+it stored. The lead's side is two commands:
+
+- `smoking-pi fleet ca export-root` writes the key to standard output and
+  **leaves it on the lead**. It refuses when its own output is a terminal
+  (run on the lead's screen, or through `ssh -t`), and when the lead
+  service is not running (a one-off container would keep the key in its
+  Docker log on the disk until removed).
+- `smoking-pi fleet ca remove-root -` reads the copy you stored back on
+  standard input, and deletes the lead's key only when the lead finds that
+  copy is **exactly** its root key: not another key, not a copy cut short,
+  not the key with other text around it. A copy that fails changes nothing,
+  so a bad copy never becomes the only one.
+
+The password manager usually runs on your own computer, not on the Pi, so
+the commands run there and reach the lead over SSH. With 1Password's
+command line, `op` (signed in on your computer), and the lead reachable as
+`lead` (`ssh lead` logs you in):
+
+```bash
+# 1. Store it: the key goes from the lead, through SSH, into 1Password.
+ssh lead 'sudo smoking-pi fleet ca export-root' \
+  | op document create - --title "Smoking Pi fleet root key" --file-name fleet-root-key.pem --vault Private
+
+# 2. Check the stored copy and take the key off the lead: 1Password prints
+#    what it stored, the lead compares it with its own key.
+op document get "Smoking Pi fleet root key" --vault Private \
+  | ssh lead 'sudo smoking-pi fleet ca remove-root -'
+```
+
+Name the vault (`--vault`; `Private` here) in every line, or the item
+lands in, and is looked up in, whatever your `op` setup takes by default.
+Keep one item of that title: with two, `op document get` cannot tell which
+you mean and prints neither. 1Password's own documentation has the rest
+of `op`; any other password manager's two commands take the same places.
+
+**Type the whole line, pipe included, before you press Enter.** Over
+`ssh lead '…'` (no `-t`) the lead's output is a pipe even when yours is a
+terminal, so the lead cannot see that the `| op …` part is missing: step 1
+without it prints the key on your own screen (close that terminal, and
+clear its scrollback). Step 2 without the part before `|` waits for a key
+on your keyboard: press Ctrl-C; nothing changes on the lead.
+
+Step 2 is the check: what it reads is what 1Password holds, not what left
+the lead. If anything else got into the pipe at step 1 (a line your
+`.bashrc` prints on every SSH login, a warning), or the store was cut
+short, step 2 says so, the key stays on the lead, and you store it again
+(delete the bad item first). No checksum to compare by hand, nothing to
+`shred`.
+
+Later, with the key in 1Password:
+
+```bash
+# Approve a standby lead (on the active lead): look first. It shows the
+# request and the exact --confirm value for the line after.
+ssh lead 'sudo smoking-pi fleet lead approve Staging'
+# Compare the id and key SHA-256 it shows with the new lead's screen, then
+# sign, saying what you compared (LEAD_ID:KEY_SHA256, as it was shown):
+op document get "Smoking Pi fleet root key" --vault Private \
+  | ssh lead 'sudo smoking-pi fleet lead approve Staging --root-key - --confirm 1d2c3b4a-…:9f3e…'
+
+# Put the key back on a lead (refused on a standby).
+op document get "Smoking Pi fleet root key" --vault Private \
+  | ssh lead 'sudo smoking-pi fleet ca restore-root -'
+```
+
+`--root-key -` and `restore-root -` read the key into memory, use it, and
+write nothing of it but what they did before with a file (`restore-root`
+writes the key itself, without any text that came around it). Both refuse
+a terminal on stdin (a key is never typed or pasted), an empty one and
+more than 16 KiB. With `--root-key -` there is no prompt to answer (the
+key took the stdin it would read), and `--yes` is not accepted: it would
+sign whatever request the lead holds under that name when the line runs.
+`--confirm LEAD_ID:KEY_SHA256` says what you compared; if the request
+changed since you looked, nothing is signed. If `op` is installed on the
+lead itself, drop the `ssh lead` part and run the same commands there.
+
+**`sudo` over SSH.** `ssh lead 'sudo …'` gives sudo no terminal, so it
+cannot ask for a password. On Raspberry Pi OS the first user's sudo asks
+none, and the lines above work as they are. If yours asks, sudo stops
+(`sudo: a terminal is required to read the password`, then `sudo: a
+password is required`) and runs nothing: at step 1 the password manager
+receives nothing (delete the empty item it may have made), at step 2 and
+later nothing changes on the lead. Do not add `-t` to ssh to get the
+prompt: the key would then cross a terminal, which turns its line ends
+into CRLF and mixes the password prompt into it, and `export-root`
+refuses one. If sudo asks you for a password, use a file on the lead
+instead (`offline-root` to a USB stick, logged in on the lead), or run
+these lines from an account whose sudo asks none. Do not write a sudoers
+rule that lets `smoking-pi` run without a password just for this: on an
+install from a clone, the command is a link into a folder your own user
+can change, and the rule would hand out root.
+
+**Is an SSH pipe safe for it?** Yes, to your own password manager: the key
+crosses the network encrypted end to end between the lead and your
+computer (SSH checks the lead's host key), is written to no disk on either
+side (`export-root` runs only in the running lead service, whose command
+output Docker does not log), and arrives in a vault that encrypts it. What
+not to do with it: send it by email or chat, put it on a share or cloud
+folder that is not encrypted, print it to a terminal (it stays in the
+scrollback), or leave a copy in a file on the lead or on your computer
+next to the vault.
 
 The root key signs one thing: the signing certificate of a second lead,
 when you approve one ([A second lead](#a-second-lead)). With the key on the
 lead, `fleet lead approve` uses it there; with it offline, `fleet lead
-approve NAME --root-key FILE` reads the file, signs, and writes nothing of
-it on the lead. Bring the file to the lead itself (a USB stick plugged into
-it): never copy the key over the network. Taking it offline, approving with
-`--root-key`, the refusals and restoring it have been tried on a real Pi at
-the admin-command level; the `smoking-pi fleet ca offline-root FILE` command
-itself has not
-([What has and has not been tried](#what-has-and-has-not-been-tried)).
+approve NAME --root-key FILE` (or `--root-key -`) reads it, signs, and
+writes nothing of it on the lead. What of this has been tried on a real Pi:
+[What has and has not been tried](#what-has-and-has-not-been-tried).
 
 **After a move** ([Moving the lead](#moving-the-lead)) the root key stays
 where it was: the move needs it nowhere and copies it nowhere. If it was
 online on the old lead, it is still there, on a lead that is now retired;
 if you took it offline, it is still in your file.
-- `fleet ca status`, `offline-root` and `restore-root` act on **this
-  host's** copy, whatever the role. Run `fleet ca offline-root FILE` on the
+- `fleet ca status`, `offline-root`, `export-root`, `remove-root` and
+  `restore-root` act on **this host's** copy, whatever the role. Run
+  `fleet ca offline-root FILE` (or `export-root` and `remove-root -`) on the
   retired lead to take its copy offline, as on any lead.
 - The new lead signs with it only through `fleet lead approve NAME
-  --root-key FILE`, on the new lead.
+  --root-key FILE` (or `--root-key -`), on the new lead.
 - `fleet ca restore-root` is refused on a standby: a standby signs nothing,
   so the key there would only be one more copy to lose.
 
@@ -1687,7 +1796,7 @@ then a new join.
 | Join string | nowhere on the probe: read from the terminal or stdin, sent once; the lead keeps a fingerprint only | arguments, the environment, the env file, logs, status |
 | Probe's private key | the probe's `fleet-agent-state` volume, mode 0600 | any message |
 | Probe's write key for the lead | the same volume, and the probe's InfluxDB (which never shows it back) | logs, status, reports |
-| Root key | the `fleet-lead-state` volume of the lead that created the fleet (still there after a move, on a retired lead), mode 0600, until `fleet ca offline-root` moves it to a file you keep; on `fleet lead approve --root-key FILE`, read from the file into memory for that signature only | any message, the standby, the network, any log |
+| Root key | the `fleet-lead-state` volume of the lead that created the fleet (still there after a move, on a retired lead), mode 0600, until `fleet ca offline-root` moves it to a file you keep, or `fleet ca export-root` and `remove-root -` to your password manager; on `fleet lead approve --root-key FILE` (or `-`), read into memory for that signature only | any message, the standby, any log, a terminal, the network except an SSH pipe you run to your own password manager |
 | Lead join string | nowhere on the new lead: read from the terminal or stdin, sent until approved; the active lead keeps a fingerprint only | arguments, the environment, the env file, logs, status |
 | A standby's keys (its signing key, TLS key, client key) | the standby's `fleet-lead-state` volume, mode 0600 | any message |
 | The lead's own keys (its signing key, its TLS key) | the lead's `fleet-lead-state` volume, mode 0600 | any message |
@@ -2105,6 +2214,17 @@ when taking the key off the lead, when approving and when restoring;
 restoring on a standby); restoring the key. Data kept flowing throughout,
 and the lead restarted without the key.
 
+**Tried** on the real fleet's active lead (production, v2.61.0,
+2026-12-03): `smoking-pi fleet ca offline-root FILE` itself, to a file on
+the lead's disk; the key then went to a password manager by hand (an SSH
+pipe into `op document create`, a SHA-256 of both copies compared by eye,
+the file removed with `shred -u`). The piped commands that replace those
+manual steps (`fleet ca export-root`, `fleet ca remove-root -`,
+`restore-root -` and `fleet lead approve --root-key -`) are tested with a
+stubbed Docker and in-process, not yet on a Pi. The `op` lines above are
+written from 1Password's documented command line; the project has not run
+them.
+
 **Not tried yet:**
 
 - the install's Fleet screen on a real Pi;
@@ -2115,8 +2235,11 @@ and the lead restarted without the key.
 - a lead with `FLEET_LEAD_MODE=dedicated`, and a lead with no probe of its
   own;
 - a real certificate renewal (60 days after joining);
-- the `smoking-pi fleet ca offline-root FILE` command itself (its refusal
-  of a tmpfs, its flush to the disk, a real USB stick) on a real install;
+- `smoking-pi fleet ca offline-root FILE` to a real USB stick, and its
+  refusal of a tmpfs, on a real install;
+- the root key's piped commands (`fleet ca export-root`, `remove-root -`,
+  `restore-root -`, `fleet lead approve --root-key -`) over SSH on a real
+  Pi, with 1Password or any other password manager;
 - a standby lead on a real Pi (tested in-process with two real leads, and
   the commands with a stubbed Docker);
 - moving the lead role between two real Pis, and back (tested in-process

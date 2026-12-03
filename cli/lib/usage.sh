@@ -87,9 +87,16 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
   fleet delete-data NODE [--yes]
                      On the lead: delete everything a revoked or departed
                      node sent (its bucket). Asks for the node's name first.
-  fleet ca status | offline-root FILE | restore-root FILE
+  fleet ca status | offline-root FILE | restore-root FILE|-
                      On the lead: the fleet CA; move the root key to FILE (0600)
-                     and off the lead once the copy is checked, or put it back.
+                     and off the lead once the copy is checked, or put it back
+                     (- reads it on stdin).
+  fleet ca export-root | fleet ca remove-root FILE|-
+                     To a password manager, in two steps: export-root writes
+                     the key to a pipe (refused on the lead's own terminal)
+                     and keeps it on the lead; remove-root takes the stored
+                     copy back on stdin and
+                     deletes the lead's key only if it is exactly that key.
   fleet lead token [--name NAME] [--ttl MINUTES]
                      On the active lead: a lead join string for a host that
                      becomes a standby lead (single use, an hour by default).
@@ -97,9 +104,12 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      On that host: paste the lead join string; it waits until
                      the request is approved on the active lead.
   fleet lead approve NAME [--root-key FILE] [--yes]
+  fleet lead approve NAME --root-key - --confirm LEAD_ID:KEY_SHA256
                      On the active lead: sign the waiting standby's certificate
                      with the root key (FILE when it is offline: read, used,
-                     never written to the lead).
+                     never written to the lead; - reads it on stdin, with no
+                     prompt: --confirm says what you compared, as the command
+                     without the key shows it).
   fleet lead remove NAME [--yes]
                      On the active lead: take a standby out of the fleet.
   fleet lead list [--json]

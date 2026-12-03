@@ -218,6 +218,36 @@ def test_the_root_key_goes_offline_and_comes_back_only_as_itself(tmp_path):
     assert pki.load(paths, with_root_key=True).root_key is not None
 
 
+def test_only_a_clean_copy_of_the_root_key_takes_it_off_the_lead(tmp_path):
+    """What a password manager kept through an SSH pipe is fed back before
+    the lead deletes its key: a copy cut short, or with other text in it
+    (a login banner caught in the pipe), deletes nothing, even though the
+    second still loads as the key."""
+    paths, _service = make_lead(tmp_path)
+    exported = admin.export_root_key(paths)
+    for bad in (exported[:-40], b"", b"Warning: your password expires in 3 days\n" + exported,
+                exported + b"Last login: Thu Dec  3 09:12:44 2026\n"):
+        with pytest.raises(admin.Refusal, match="nothing was removed"):
+            admin.remove_root_key(paths, bad)
+        assert paths.root_key.read_bytes() == exported
+    # Line endings and a final newline are not the key's: CRLF from a
+    # password manager is the same copy.
+    admin.remove_root_key(paths, b"\n" + exported.replace(b"\n", b"\r\n") + b"\n\n")
+    assert not paths.root_key.exists()
+    assert "already offline" in admin.remove_root_key(paths, exported)
+
+
+def test_a_restored_root_key_is_the_key_alone(tmp_path):
+    """A copy with text around it still restores (it loads), but the lead
+    keeps the key alone, so what it exports again is clean."""
+    paths, _service = make_lead(tmp_path)
+    exported = admin.export_root_key(paths)
+    admin.remove_root_key(paths, exported)
+    admin.restore_root_key(paths, b"motd line\n" + exported.replace(b"\n", b"\r\n"))
+    assert paths.root_key.read_bytes() == exported
+    assert admin.export_root_key(paths) == exported
+
+
 def test_init_refuses_without_urls_or_over_an_existing_fleet(tmp_path):
     paths = layout.lead_paths(tmp_path)
     with pytest.raises(admin.Refusal, match="at least one URL"):

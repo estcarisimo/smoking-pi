@@ -749,8 +749,15 @@ def ca_status(paths: LeadPaths) -> dict:
     }
 
 
+KEY_STDIN_MAX = 16 * 1024
+
+
 def _read_key_from_stdin() -> bytes:
-    data = sys.stdin.buffer.read(16 * 1024)
+    """The key on stdin, refused empty or over the cap: a P-256 key is ~250
+    bytes, and cutting a longer input would only hide that it is not one."""
+    data = sys.stdin.buffer.read(KEY_STDIN_MAX + 1)
+    if len(data) > KEY_STDIN_MAX:
+        raise Refusal(f"More than {KEY_STDIN_MAX} bytes on standard input: not one key.")
     if not data.strip():
         raise Refusal("No key on standard input.")
     return data
@@ -766,14 +773,31 @@ def export_root_key(paths: LeadPaths) -> bytes:
     return data
 
 
+def _same_copy(stored: bytes, offered: bytes) -> bool:
+    """Whether ``offered`` is ``stored`` byte for byte, but for line endings
+    and blank space around it (a password manager or a pipe may store CRLF,
+    or add a final newline)."""
+    def canonical(data: bytes) -> bytes:
+        return b"\n".join(line.rstrip() for line in data.strip().splitlines())
+    return canonical(stored) == canonical(offered)
+
+
 def remove_root_key(paths: LeadPaths, offered: bytes) -> str:
     """Delete the root key from the volume, but only when ``offered`` (the
-    copy the operator kept) is the same key: never delete the last copy."""
+    copy the operator kept) is the same key, and that copy is clean: the
+    key's own lines and nothing else. A copy that carries more (a login
+    banner or a warning caught in an SSH pipe before the key) still loads,
+    but it is not what left the lead, so it is not trusted as the only one:
+    never delete the last copy."""
     _fleet, ca, _registry = _loaded(paths)
     if not paths.root_key.exists():
         return "The root key was already offline."
     if not pki.root_key_matches(ca, offered):
         raise Refusal("The key offered is not this fleet's root key; nothing was removed.")
+    if not _same_copy(paths.root_key.read_bytes(), offered):
+        raise Refusal("The copy offered holds the root key, but with other text around it "
+                      "(a login message or a warning caught in the pipe?). Store a clean "
+                      "copy and offer it again; nothing was removed.")
     paths.root_key.unlink()
     return "The root key is no longer on this lead. Keep the exported copy safe and offline."
 
@@ -792,7 +816,8 @@ def restore_root_key(paths: LeadPaths, offered: bytes) -> str:
     _fleet, ca, _registry = _loaded(paths)
     if not pki.root_key_matches(ca, offered):
         raise Refusal("The key offered is not this fleet's root key; nothing was written.")
-    pki.write_private(paths.root_key, offered)
+    # The key alone, whatever text came around it in the copy.
+    pki.write_private(paths.root_key, pki.key_pem(pki.load_key(offered)))
     return "The root key is back on this lead (mode 0600)."
 
 

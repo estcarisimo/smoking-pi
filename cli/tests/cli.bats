@@ -128,8 +128,10 @@ case "$*" in
     *"python -m fleet.admin"*)
         case "$*" in *-root-key*) cat >> "$DOCKER_LOG.stdin" ;; esac
         printf '%b' "${STUB_FLEET_ADMIN_OUT:-}"; printf '%b' "${STUB_FLEET_ADMIN_ERR:-}" >&2
-        # An --apply call alone can fail: STUB_FLEET_ADMIN_APPLY_RC.
+        # An --apply call alone can fail: STUB_FLEET_ADMIN_APPLY_RC; a
+        # --confirm call alone: STUB_FLEET_ADMIN_CONFIRM_RC.
         case "$*" in *" --apply"*) exit "${STUB_FLEET_ADMIN_APPLY_RC:-${STUB_FLEET_ADMIN_RC:-0}}" ;; esac
+        case "$*" in *" --confirm "*) exit "${STUB_FLEET_ADMIN_CONFIRM_RC:-${STUB_FLEET_ADMIN_RC:-0}}" ;; esac
         exit "${STUB_FLEET_ADMIN_RC:-0}" ;;
     *"exec -T postgres pg_dumpall"*) echo "-- dump" ;;
     # Quick tunnels: labeled ones as "page name" (STUB_TUNNELS), every
@@ -6151,7 +6153,11 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     export FLEET_TMPFS_CHECK=off
     key="$BATS_TEST_TMPDIR/root-key.pem"
     export STUB_FLEET_ADMIN_OUT='-----BEGIN PRIVATE KEY-----\nMIGHAgEA\n-----END PRIVATE KEY-----\n'
-    run "$CLI" fleet ca offline-root "$key"
+    # Run from a terminal, stdin stays open: no admin call that is not
+    # given the key may read it. A FIFO opened read-write never ends, so
+    # the stub's read of it would wait, and timeout fails the test.
+    mkfifo "$BATS_TEST_TMPDIR/open-stdin"
+    run bash -c "timeout 20 '$CLI' fleet ca offline-root '$key' <> '$BATS_TEST_TMPDIR/open-stdin'"
     [ "$status" -eq 0 ]
     [ "$(stat -c %a "$key")" = 600 ]
     grep -q 'BEGIN PRIVATE KEY' "$key"
@@ -6168,6 +6174,175 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     [ ! -e "$BATS_TEST_TMPDIR/other.pem" ]
     run "$CLI" fleet ca bogus
     [ "$status" -eq 2 ]
+}
+
+@test "fleet ca export-root: the key to a pipe, never a terminal, and still on the lead" {
+    export STUB_FLEET_ADMIN_OUT='-----BEGIN PRIVATE KEY-----\nROOTKEYBODY\n-----END PRIVATE KEY-----\n'
+    # The lead service is down: never through a one-off container, whose
+    # stdout Docker logs to the disk.
+    run bash -c "'$CLI' fleet ca export-root > /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not running"* ]]
+    if grep -q 'export-root-key' "$DOCKER_LOG"; then false; fi
+    export STUB_FLEET_LEAD_ID=abc123
+    # stdout is the key alone: what a password manager stores is exactly it.
+    run bash -c "'$CLI' fleet ca export-root 2>/dev/null"
+    [ "$status" -eq 0 ]
+    [ "$output" = "$(printf -- '-----BEGIN PRIVATE KEY-----\nROOTKEYBODY\n-----END PRIVATE KEY-----')" ]
+    compose_calls | grep -q 'fleet.admin ca export-root-key'
+    # Exported only: nothing removed, and the next step said (on stderr).
+    if compose_calls | grep -q 'remove-root-key'; then false; fi
+    compose_calls | grep -q 'exec -T fleet-lead python -m fleet.admin ca export-root-key'
+    if compose_calls | grep -q 'run --rm.*export-root-key'; then false; fi
+    run bash -c "'$CLI' fleet ca export-root 2>&1 >/dev/null"
+    [[ "$output" == *"still on this lead"* ]]
+    [[ "$output" == *"fleet ca remove-root -"* ]]
+    [[ "$output" != *"ROOTKEYBODY"* ]]
+    # On a terminal: refused before the lead is asked.
+    : > "$DOCKER_LOG"
+    run on_a_tty "$CLI fleet ca export-root" ""
+    [[ "$output" == *"never to a terminal"* ]]
+    [[ "$output" != *"ROOTKEYBODY"* ]]
+    if grep -q 'export-root-key' "$DOCKER_LOG"; then false; fi
+    # No argument (it writes no file).
+    run bash -c "'$CLI' fleet ca export-root /media/usb/key.pem > /dev/null"
+    [ "$status" -eq 2 ]
+    # On a lead without it (taken offline, or a standby): the lead refuses.
+    export STUB_FLEET_ADMIN_OUT='' STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_ERR='The root key is not on this lead (it was taken offline).\n'
+    run bash -c "'$CLI' fleet ca export-root > /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not on this lead"* ]]
+    [[ "$output" != *"still on this lead"* ]]
+}
+
+@test "fleet ca remove-root -: the stored copy comes back on stdin, and only the lead's check removes the key" {
+    printf -- '-----BEGIN PRIVATE KEY-----\nROOTKEYBODY\n-----END PRIVATE KEY-----\n' > "$BATS_TEST_TMPDIR/stored.pem"
+    run bash -c "'$CLI' fleet ca remove-root - < '$BATS_TEST_TMPDIR/stored.pem'"
+    [ "$status" -eq 0 ]
+    compose_calls | grep -q 'fleet.admin ca remove-root-key'
+    grep -q 'ROOTKEYBODY' "$DOCKER_LOG.stdin"
+    # Never an argument, never on the screen.
+    if grep -q 'ROOTKEYBODY' "$DOCKER_LOG"; then false; fi
+    [[ "$output" != *"ROOTKEYBODY"* ]]
+    [[ "$output" == *"the only one now"* ]]
+    # A FILE works the same way.
+    rm -f "$DOCKER_LOG.stdin"
+    run "$CLI" fleet ca remove-root "$BATS_TEST_TMPDIR/stored.pem"
+    [ "$status" -eq 0 ]
+    grep -q 'ROOTKEYBODY' "$DOCKER_LOG.stdin"
+    # Empty stdin (an empty item; a password manager that printed nothing):
+    # refused before the lead is asked.
+    : > "$DOCKER_LOG"
+    run bash -c "printf '\n  \n' | '$CLI' fleet ca remove-root -"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Nothing came on standard input"* ]]
+    if grep -q 'remove-root-key' "$DOCKER_LOG"; then false; fi
+    # A terminal: a key is never typed or pasted.
+    run on_a_tty "$CLI fleet ca remove-root -" ""
+    [[ "$output" == *"never typed or pasted"* ]]
+    # Over the size cap: refused whole, never cut to fit.
+    run bash -c "{ cat '$BATS_TEST_TMPDIR/stored.pem'; head -c 20000 /dev/zero | tr '\\0' '#'; } | '$CLI' fleet ca remove-root -"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not one key"* ]]
+    if grep -q 'remove-root-key' "$DOCKER_LOG"; then false; fi
+    # The wrong key, or a copy with other text in it: the lead refuses, the
+    # command says the key is still there.
+    export STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_ERR='The key offered is not this fleet'"'"'s root key; nothing was removed.\n'
+    run bash -c "'$CLI' fleet ca remove-root - < '$BATS_TEST_TMPDIR/stored.pem'"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"nothing was removed"* ]]
+    [[ "$output" == *"still on the lead"* ]]
+    [[ "$output" != *"the only one now"* ]]
+    run "$CLI" fleet ca remove-root
+    [ "$status" -eq 2 ]
+    # offline-root writes a file: - is not one, and it says where to go.
+    run "$CLI" fleet ca offline-root -
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"fleet ca export-root"* ]]
+    [ ! -e ./- ]
+}
+
+@test "fleet ca restore-root -: the key on stdin, refused on a terminal, empty, wrong or on a standby" {
+    printf -- '-----BEGIN PRIVATE KEY-----\nROOTKEYBODY\n-----END PRIVATE KEY-----\n' > "$BATS_TEST_TMPDIR/stored.pem"
+    export STUB_FLEET_ADMIN_OUT='The root key is back on this lead (mode 0600).\n'
+    run bash -c "'$CLI' fleet ca restore-root - < '$BATS_TEST_TMPDIR/stored.pem'"
+    [ "$status" -eq 0 ]
+    compose_calls | grep -q 'fleet.admin ca restore-root-key'
+    grep -q 'ROOTKEYBODY' "$DOCKER_LOG.stdin"
+    if grep -q 'ROOTKEYBODY' "$DOCKER_LOG"; then false; fi
+    : > "$DOCKER_LOG"
+    run bash -c "'$CLI' fleet ca restore-root - < /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Nothing came on standard input"* ]]
+    run on_a_tty "$CLI fleet ca restore-root -" ""
+    [[ "$output" == *"never typed or pasted"* ]]
+    if grep -q 'restore-root-key' "$DOCKER_LOG"; then false; fi
+    export STUB_FLEET_ADMIN_OUT='' STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_ERR='This lead is a standby: it never holds the root key. Nothing was written.\n'
+    run bash -c "'$CLI' fleet ca restore-root - < '$BATS_TEST_TMPDIR/stored.pem'"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"standby"* ]]
+    export STUB_FLEET_ADMIN_ERR='The key offered is not this fleet'"'"'s root key; nothing was written.\n'
+    run bash -c "'$CLI' fleet ca restore-root - < '$BATS_TEST_TMPDIR/stored.pem'"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"nothing was written"* ]]
+}
+
+@test "fleet lead approve --root-key -: the key on stdin, signed only for the id and key the person compared" {
+    export STUB_FLEET_ADMIN_OUT='{"token_id": "ab12cd34", "lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "lead_name": "Staging", "urls": ["https://192.0.2.20:8443"], "requested_at": "2027-01-15T08:00:00Z", "key_sha256": "ff00", "root_key_online": false, "approved": false}\n'
+    shown='1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a:ff00'
+    printf -- '-----BEGIN PRIVATE KEY-----\nROOTKEYBODY\n-----END PRIVATE KEY-----\n' > "$BATS_TEST_TMPDIR/stored.pem"
+    # The look (no key): it shows the request and the exact line to sign it.
+    run "$CLI" fleet lead approve Staging
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"--root-key - --confirm $shown"* ]]
+    # No --confirm: stdin is the key, no prompt can be answered, and --yes
+    # is not enough (it would sign whatever this run finds).
+    for extra in "" "--yes"; do
+        run bash -c "'$CLI' fleet lead approve Staging --root-key - $extra < '$BATS_TEST_TMPDIR/stored.pem'"
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"key SHA-256: ff00"* ]]
+        [[ "$output" == *"--confirm $shown"* ]]
+    done
+    if grep -q -- '--confirm' "$DOCKER_LOG"; then false; fi
+    if grep -qs 'ROOTKEYBODY' "$DOCKER_LOG.stdin"; then false; fi
+    # The request changed since the look: nothing signed.
+    run bash -c "'$CLI' fleet lead approve Staging --root-key - --confirm 1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a:ee11 < '$BATS_TEST_TMPDIR/stored.pem'"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not the one you compared"* ]]
+    if grep -q -- '--confirm' "$DOCKER_LOG"; then false; fi
+    # Empty stdin and a terminal: refused before the lead is asked.
+    : > "$DOCKER_LOG"
+    run bash -c "'$CLI' fleet lead approve Staging --root-key - --confirm $shown < /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Nothing came on standard input"* ]]
+    run on_a_tty "$CLI fleet lead approve Staging --root-key - --confirm $shown" ""
+    [[ "$output" == *"never typed or pasted"* ]]
+    if grep -q 'lead-approve' "$DOCKER_LOG"; then false; fi
+    # With what was compared: the key reaches the signing call alone; the
+    # call that shows the request does not swallow it.
+    rm -f "$DOCKER_LOG.stdin"
+    run bash -c "'$CLI' fleet lead approve Staging --root-key - --confirm $shown < '$BATS_TEST_TMPDIR/stored.pem'"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Approved."* ]]
+    compose_calls | grep -q "fleet.admin lead-approve Staging --confirm $shown --root-key-stdin"
+    [ "$(grep -c 'ROOTKEYBODY' "$DOCKER_LOG.stdin")" -eq 1 ]
+    if grep -q 'ROOTKEYBODY' "$DOCKER_LOG"; then false; fi
+    [[ "$output" != *"ROOTKEYBODY"* ]]
+    # The wrong key: the look succeeds, the signing call is refused by the
+    # lead, and the command says nothing was approved.
+    export STUB_FLEET_ADMIN_CONFIRM_RC=1 STUB_FLEET_ADMIN_ERR='The key offered is not this fleet'"'"'s root key; nothing was signed.\n'
+    : > "$DOCKER_LOG"
+    run bash -c "'$CLI' fleet lead approve Staging --root-key - --confirm $shown < '$BATS_TEST_TMPDIR/stored.pem'"
+    [ "$status" -eq 1 ]
+    compose_calls | grep -q "lead-approve Staging --confirm $shown --root-key-stdin"
+    [[ "$output" == *"nothing was signed"* ]]
+    [[ "$output" != *"Approved."* ]]
+    # A key exported into the environment never reaches a child: FLEET_KEY
+    # is the command's own.
+    unset STUB_FLEET_ADMIN_CONFIRM_RC STUB_FLEET_ADMIN_ERR
+    rm -f "$DOCKER_LOG.stdin"
+    run bash -c "export FLEET_KEY=inherited; '$CLI' fleet lead approve Staging --root-key - --confirm $shown < '$BATS_TEST_TMPDIR/stored.pem'"
+    [ "$status" -eq 0 ]
 }
 
 @test "fleet status shows the lead's role and lead list" {
