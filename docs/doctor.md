@@ -489,7 +489,10 @@ promote --old-lead-gone` ([When the lead is lost](fleet.md#when-the-lead-is-lost
 a restart or an upgrade of the lead stays well under both. After that
 command, the new lead warns until the old lead has said it stepped down (or
 was removed), and lists the probes it adopted; a lead that stepped down
-says so, and what to run on the active lead. On any lead it warns when the
+says so, and what to run on the active lead. When two leads that both
+served resolved by themselves ([Two leads serve](fleet.md#two-leads-serve)),
+the one that stepped down says why, and the one that kept the role warns
+while what the other had and it lacks is not yet applied or dismissed. On any lead it warns when the
 lead's signing certificate has less than 90 days left. A lead of v2.58.0 or older reports no role, and
 the check skips. What to do
 for each result: [The doctor's Fleet warnings](fleet.md#the-doctors-fleet-warnings).

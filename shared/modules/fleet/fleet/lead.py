@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 
-from . import pki, protocol, roster, runner, settings, statefile, status
+from . import differences, pki, protocol, roster, runner, settings, statefile, status
 from . import store as store_mod
 from .directory import Directory
 from .layout import LeadPaths, lead_paths
@@ -134,6 +134,13 @@ def lead_facts(paths: LeadPaths, ca: pki.CA | None, registry: Registry | None,
                     and roster.reported_lead(n) not in (None, lead_state.lead_id))
             except Exception:  # a locked registry must not stop the status
                 out["nodes_ahead"] = out["nodes_other_list"] = None
+            if lead_state.role == "active":
+                # What leads that stepped down to this one had that it does
+                # not: shown, never applied (fleet/differences.py).
+                try:
+                    out["differences"] = differences.pending(paths, registry)
+                except Exception:  # a locked registry must not stop the status
+                    out["differences"] = None
             if ca is not None:
                 # Whether a certificate the old lead issued may still be
                 # adopted here, until when, or why not (service._adopt).

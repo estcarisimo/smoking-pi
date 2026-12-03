@@ -1200,6 +1200,24 @@ class RevokedNode:
     revoked_at: str = spec("time", "When it was revoked there.")
 
 
+#: The states a node of a registry can be in (fleet/registry.py STATES).
+NODE_STATES = ("active", "revoked", "left", "conflict")
+#: The most nodes a lead that steps down sends of its registry
+#: (LeadStateRequest.registry): more would not fit in MAX_BODY_BYTES.
+REGISTRY_DIGEST_MAX = 1024
+
+
+@dataclass(frozen=True, kw_only=True)
+class RegistryEntry:
+    """One node of the registry of a lead that steps down, as it stood
+    then. Display only: the lead that receives it applies nothing of it."""
+
+    node_id: str = spec("uuid", "The node.")
+    state: str = spec("token", "Its state there.", values=NODE_STATES)
+    node_name: str = spec("name", "Its name there.")
+    site_name: str = spec("name", "Its site's name there.", required=False)
+
+
 @dataclass(frozen=True, kw_only=True)
 class LeadStateRequest:
     """``POST /fleet/lead/state``, over mTLS with the caller's lead client
@@ -1220,8 +1238,82 @@ class LeadStateRequest:
                           "caller (the new lead applies those made after its copy; a "
                           "revocation only ever adds a restriction).",
                           of=Spec("object", "", of=RevokedNode), required=False, max=4096)
+    published_epoch: int = spec(
+        "int", "With stepped_down: the epoch of the last lead list the caller published "
+        "before it stepped down. The lead it stepped down to publishes once above it (at "
+        "most 8 above its own), so probes still holding the caller's list take its "
+        "own. Added without a version bump.", min=1, max=2**53, required=False)
+    registry: tuple = spec(
+        "list", "With stepped_down: every node of the caller's registry, as it stood when "
+        f"it stepped down (at most {REGISTRY_DIGEST_MAX}; none when it has more). The lead "
+        "that receives it, when it confirms the step-down, compares it with its own and "
+        "keeps the differences to show (`fleet status`, the doctor); it applies none. An "
+        "entry that does not validate is dropped and counted, never stored or shown; a "
+        "list of more entries is not looked at (said so). Added without a version bump: "
+        "an older lead ignores it.",
+        of=Spec("object", "", of=RegistryEntry), required=False, max=REGISTRY_DIGEST_MAX)
+    # Local only (no Spec, never sent): what from_wire() dropped from ``registry``.
+    registry_malformed: int = field(default=0)
+    registry_refused: str | None = field(default=None)
 
     _validate = _check_range
+
+    @classmethod
+    def from_wire(cls, data: Any) -> "LeadStateRequest":
+        """decode() for everything but ``registry``, whose entries are checked
+        one by one: one that does not validate is dropped and counted
+        (``registry_malformed``), the rest kept; a ``registry`` that is not a
+        list, or has more than REGISTRY_DIGEST_MAX entries, is not looked at
+        (``registry_refused``). Raises ValidationError only for the rest."""
+        if not isinstance(data, dict):
+            raise ValidationError(["body: must be a JSON object"])
+        raw = data.get("registry")
+        base = decode(_LeadStateEnvelope, {k: v for k, v in data.items() if k != "registry"})
+        kept: list = []
+        malformed, refused = 0, None
+        if raw is None:
+            pass
+        elif not isinstance(raw, list):
+            refused = "not_a_list"
+        elif len(raw) > REGISTRY_DIGEST_MAX:
+            refused = "too_many"
+        else:
+            for item in raw:
+                entry = registry_entry(item)
+                if entry is None:
+                    malformed += 1
+                else:
+                    kept.append(entry)
+        return cls(**{f.name: getattr(base, f.name) for f in dataclasses.fields(base)},
+                   registry=tuple(kept), registry_malformed=malformed,
+                   registry_refused=refused)
+
+
+@dataclass(frozen=True, kw_only=True)
+class _LeadStateEnvelope:
+    protocol: int = _protocol_field()
+    protocol_min: int = _protocol_min_field()
+    lead_id: str = spec("uuid", "")
+    held_epoch: int = spec("int", "", min=0, max=2**53)
+    stepped_down: bool = spec("bool", "")
+    revoked: tuple = spec("list", "", of=Spec("object", "", of=RevokedNode), required=False,
+                          max=4096)
+    published_epoch: int = spec("int", "", min=1, max=2**53, required=False)
+
+    _validate = _check_range
+
+
+def registry_entry(item: Any) -> "RegistryEntry | None":
+    """One received ``registry`` entry, or None when any of it does not
+    validate (the id a lowercase UUID, the state one of NODE_STATES, the
+    names :func:`valid_name`). Never raises."""
+    if not isinstance(item, dict):
+        return None
+    out: list[str] = []
+    entry = _decode_into(RegistryEntry, item, "", out)
+    if out or entry is None or entry.state not in NODE_STATES:
+        return None
+    return entry
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1238,6 +1330,14 @@ class LeadStateResponse:
                                          of=LeadEndpoints)
     leads: tuple = spec("list", "Its roster.", of=Spec("object", "", of=RosterEntry),
                         max=16)
+    active_since_epoch: int = spec(
+        "int", "Sent by an active lead that knows it: the lead list epoch at which its "
+        "current term as the active lead began (its first setup, the planned move to it, "
+        "or its `fleet lead promote --old-lead-gone`). Two active leads that each list the "
+        "other retired compare it: the one whose term began lower (then, at equal epochs, "
+        "the lower lead id) steps down. Absent: the comparison is not made (a lead of an "
+        "older release, or whose term began before this field existed). Added without a "
+        "version bump.", min=1, max=2**53, required=False)
 
 
 #: Error code -> HTTP status.
@@ -1350,7 +1450,8 @@ REFERENCE: tuple[type, ...] = (
     Revoked, RepointStore, SetLeadEndpoints, RenewNow, StartSeed,
     RenewRequest, RenewResponse, LeaveRequest, LeaveResponse,
     LeadJoinString, LeadEnrollRequest, LeadEnrollResponse, RosterEntry,
-    LeadHandoverRequest, LeadStateRequest, RevokedNode, LeadStateResponse, ErrorResponse,
+    LeadHandoverRequest, LeadStateRequest, RevokedNode, RegistryEntry, LeadStateResponse,
+    ErrorResponse,
 )
 
 _KIND_TEXT = {

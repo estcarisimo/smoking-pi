@@ -355,7 +355,9 @@ with the probes that reported it: `fleet status` says `TWO LEADS:`, and
 the doctor fails for a day after the last such report (in memory: a
 restart of the lead clears it until the next report; when each lead keeps
 its own probes, nothing reports it, and the lasting sign is the old lead's
-unconfirmed step-down). That is two leads
+unconfirmed step-down; when both leads run this release and know their
+terms, the lead whose term began earlier steps down by itself: "Two
+leads that each list the other retired" below). That is two leads
 serving, or one probe repeating a claim (a probe can spend the budget in
 30 minutes on a healthy fleet): [Two leads serve](fleet.md#two-leads-serve)
 says how to tell and what to do. Only the lead that receives such reports
@@ -905,7 +907,15 @@ record's budget of 3 (above).
   - It steps down when the answer's list is newer, or when the answer's
     roster names it `retired`, whatever the epochs (it was restored from an
     older backup, or a probe made it catch up above the new lead). A lead
-    never steps down to a lead that is `retired` in its own roster.
+    never steps down to a lead that is `retired` in its own roster, except
+    by the rule below.
+  - With the notice it also sends `published_epoch` (the last list it
+    published) and `registry` (its registry digest, below). The new lead,
+    when it confirms the step-down, publishes its own list once at
+    `published_epoch` + 1 when that is not below its own and at most 8
+    above it (`roster.above_stepped_down`; once per confirmed step-down,
+    so it spends nothing of the budget), so probes still holding the old
+    lead's list take its own at their next report.
 - The other way, when the leads cannot reach each other: a probe holding
   the new list supersedes it (fleet/service.py `_ahead`). That includes a
   probe whose certificate the new lead renewed: an unknown certificate
@@ -915,6 +925,79 @@ record's budget of 3 (above).
   buckets. The probe moves on, and the new lead's history copy for that
   probe (`seed_hints`: from when it joined, minus `FLEET_STORE_SEED_DAYS`)
   covers it from the probe's own disk (tested).
+
+**Two leads that each list the other retired** (`stepdown.verdict`,
+`roster.resolve_order`):
+- Every lead becomes active in one atomic write of `fleet.json`, which
+  now also records `active_since: {epoch, promoted_at}`: the lead list
+  epoch its term begins at (the first list at its first setup, the
+  handover's list for a planned move, the new epoch of `--old-lead-gone`),
+  bound to that write's `promoted_at` (null at first setup). A record whose
+  `promoted_at` is not `fleet.json`'s (a later promote by a release that
+  does not write it) counts as none; a step-down removes it. The value
+  never changes during the term.
+- An active lead answers `POST /fleet/lead/state` with
+  `active_since_epoch` when it has such a record (`LeadStateResponse`).
+- The rule acts only in the deadlock above: the asking lead lists the
+  answering one `retired` (it replaced it), the answer's roster lists the
+  asking one `retired`, the answer is `serving`, `role: active`, its list
+  names itself, and both leads know their term. Then the lead with the
+  lower `(active_since_epoch, lead_id)` steps down to the other
+  (`roster.step_down` with `rule`, which checks the order again), and the
+  other keeps serving and logs it once. A lead that took the role from
+  another held a list naming that other active, so its term begins above
+  that one's: the later term keeps the role. Both leads compare the same
+  two values, written once per term, so exactly one of them is lower: the
+  two never both step down, whatever the order of their asks and answers
+  (`tests/test_two_leads.py` takes both answers before either acts, in
+  both orders), and a restart reloads the same values.
+- Outside the deadlock nothing changes: the epoch rule above applies, and
+  a lead that replaced the other, without both terms known, stops its
+  check there as before. A lead of v2.60.0 or older sends no
+  `active_since_epoch` and does not apply the rule; a lead whose term began
+  on such a release has no record. Either way neither steps down, and
+  [Two leads serve](fleet.md#two-leads-serve)'s steps apply.
+- The lead that steps down must reach the other: it is its own ask that
+  steps it down. The record says why: `stepped_down` gains `rule: {own,
+  theirs}`, `from_epoch` (its epoch before), `term` (the nodes it enrolled,
+  and those an operator revoked, since its `promoted_at`, at most 64 each,
+  the rest counted) and `digest` (`sent`, or `too_many`/`too_large` when its
+  registry did not fit). `fleet status` and the doctor show it.
+- On the lead that kept the role, the confirmation drops the step-down
+  from `unplanned.unconfirmed` and the `replaced_publishing` record for that
+  lead: `TWO LEADS:` and the doctor's failure go.
+
+**What the lead that stepped down had** (`fleet/differences.py`):
+- `LeadStateRequest.registry`: with `stepped_down`, every node of its
+  registry (`RegistryEntry`: id, state, name, site), at most 1024; with
+  more, none (said in its record). The answering lead reads it only when
+  it confirms that step-down: the same mTLS lead client certificate, from
+  a lead it awaits (`roster.awaits`), as the revocations beside it.
+- Each entry is validated on its own (`protocol.registry_entry`: a
+  lowercase UUID, a state of `active`, `revoked`, `left` or `conflict`,
+  names that `protocol.valid_name` takes); one that is not is dropped and
+  counted, never stored, logged or shown. A list of more than 1024 entries
+  is not looked at, and said so.
+- Compared with this lead's registry, the differences go to
+  `lead/differences.json` (no secret), one record per lead (at most 16),
+  each kind at most 128 entries with the rest counted: `unknown_here`
+  (active there, unknown here: it enrolled there and is refused here, so it
+  joins again), `state_there` (revoked or left there, active here; one
+  already in `unplanned.revocations_pending` is not listed twice),
+  `named_there` (another name or site there). Nothing of it is applied:
+  the registry, roster and epoch never change from it.
+- `fleet status` (`DIFFERS:`, with the command for each), `lead_facts`
+  `differences`, and the doctor (a warning) show what is left. An entry
+  goes by itself once this registry agrees (the node is known here, no
+  longer active here, or named and filed as there); `smoking-pi fleet lead
+  dismiss-differences [LEAD]` (`admin.dismiss_differences`) drops the rest,
+  and touches no registry entry and no store. The file is read with every
+  value validated again.
+- Measurements: the lead that stepped down keeps its buckets (only its
+  write tokens go, as for any step-down). A probe known to both leads is
+  asked by the lead that kept the role for its history over the time it
+  reported to the other (`start_seed`, tested); a probe enrolled only on
+  the other must join again, and nothing copies its data from that time.
 
 **A lead's name** (`fleet lead name [LEAD] NEW_NAME`, `admin.lead_name`,
 `roster.rename_lead`):
@@ -2155,6 +2238,8 @@ One lead of the fleet's roster, as a standby receives it (enrollment, registry c
 | `held_epoch` | integer | yes | The epoch of the lead list the caller holds. (0..9007199254740992) |
 | `stepped_down` | boolean | yes | The caller has just stepped down (it was replaced while away). |
 | `revoked` | list of `RevokedNode` | no | With stepped_down: the nodes an operator revoked on the caller (the new lead applies those made after its copy; a revocation only ever adds a restriction). (0..4096 items) |
+| `published_epoch` | integer | no | With stepped_down: the epoch of the last lead list the caller published before it stepped down. The lead it stepped down to publishes once above it (at most 8 above its own), so probes still holding the caller's list take its own. Added without a version bump. (1..9007199254740992) |
+| `registry` | list of `RegistryEntry` | no | With stepped_down: every node of the caller's registry, as it stood when it stepped down (at most 1024; none when it has more). The lead that receives it, when it confirms the step-down, compares it with its own and keeps the differences to show (`fleet status`, the doctor); it applies none. An entry that does not validate is dropped and counted, never stored or shown; a list of more entries is not looked at (said so). Added without a version bump: an older lead ignores it. (0..1024 items) |
 
 #### RevokedNode
 
@@ -2164,6 +2249,17 @@ A node an operator revoked on the lead that sends it.
 | --- | --- | --- | --- |
 | `node_id` | UUID | yes | The node. |
 | `revoked_at` | time | yes | When it was revoked there. |
+
+#### RegistryEntry
+
+One node of the registry of a lead that steps down, as it stood then. Display only: the lead that receives it applies nothing of it.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `node_id` | UUID | yes | The node. |
+| `state` | token | yes | Its state there. (known: `active`, `revoked`, `left`, `conflict`) |
+| `node_name` | name | yes | Its name there. |
+| `site_name` | name | no | Its site's name there. |
 
 #### LeadStateResponse
 
@@ -2177,6 +2273,7 @@ What the answering lead knows: its role, whether it serves, the lead list it hol
 | `serving` | boolean | yes | It serves probes now. |
 | `lead_endpoints` | `LeadEndpoints` | yes | The lead list it holds. |
 | `leads` | list of `RosterEntry` | yes | Its roster. (0..16 items) |
+| `active_since_epoch` | integer | no | Sent by an active lead that knows it: the lead list epoch at which its current term as the active lead began (its first setup, the planned move to it, or its `fleet lead promote --old-lead-gone`). Two active leads that each list the other retired compare it: the one whose term began lower (then, at equal epochs, the lower lead id) steps down. Absent: the comparison is not made (a lead of an older release, or whose term began before this field existed). Added without a version bump. (1..9007199254740992) |
 
 #### ErrorResponse
 

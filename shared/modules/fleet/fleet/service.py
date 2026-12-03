@@ -37,7 +37,7 @@ from urllib.parse import parse_qs
 
 from cryptography import x509
 
-from . import pki, protocol, roster
+from . import differences, pki, protocol, roster
 from . import registry as registry_mod
 from .registry import Registry
 from .store import Store
@@ -794,11 +794,40 @@ class LeadService:
                           _version=version)
         if req.stepped_down and self.paths is not None and roster.awaits(self.lead, lead_id):
             pending = self._old_revocations(lead_id, req.revoked or ())
-            roster.confirm_stepped_down(self.paths, self.lead, lead_id, pending)
+            if req.registry or req.registry_malformed or req.registry_refused:
+                self._differences(lead_id, req, [p["node_id"] for p in pending])
+            if roster.confirm_stepped_down(self.paths, self.lead, lead_id, pending) and \
+                    req.published_epoch is not None:
+                roster.above_stepped_down(self.paths, self.lead, self.registry,
+                                          req.published_epoch, self.lead_urls, lead_id)
+        active = self.lead.role == "active"
         return 200, protocol.LeadStateResponse(
             protocol=version, lead_id=self.lead.lead_id, role=self.lead.role,
             serving=self.lead.serving, lead_endpoints=self.endpoints,
-            leads=tuple(roster_entry(e) for e in self._roster_out()))
+            leads=tuple(roster_entry(e) for e in self._roster_out()),
+            active_since_epoch=self.lead.active_since if active else None)
+
+    def _differences(self, lead_id: str, req, pending_ids: list[str]) -> None:
+        """What the lead that stepped down had that this one does not, from
+        its registry digest: kept to show, never applied
+        (fleet/differences.py). Its pending revocations are not listed
+        twice."""
+        rec = differences.compare(self.registry, lead_id, self._server_time(),
+                                  req.registry, req.registry_malformed,
+                                  req.registry_refused, skip_state=pending_ids)
+        differences.keep(self.paths, rec)
+        counts = {k: len(rec[k]) + rec[k + "_not_listed"] for k in differences.KINDS}
+        if any(counts.values()) or rec["malformed"] or rec["refused"]:
+            log.warning("lead %s stepped down and had what this lead does not: %d probe(s) "
+                        "unknown here (they must join again), %d revoked or left there but "
+                        "active here, %d named differently there; %d entr%s not shown "
+                        "(malformed)%s. Nothing of it is applied: smoking-pi fleet status "
+                        "lists them with the commands", lead_id, counts["unknown_here"],
+                        counts["state_there"], counts["named_there"], rec["malformed"],
+                        "y" if rec["malformed"] == 1 else "ies",
+                        "; its registry was not looked at (more entries than "
+                        f"{protocol.REGISTRY_DIGEST_MAX}, or not a list)"
+                        if rec["refused"] else "")
 
     def _old_revocations(self, lead_id: str, revoked) -> list[dict]:
         """The old lead (replaced without it, now stepped down) sends the

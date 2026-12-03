@@ -19,6 +19,13 @@ new lead copies each probe's history from the probe.
 A probe that holds the new lead's list and reaches this lead also makes it
 stop serving (superseded, fleet/service.py): that is the other way it
 learns, when the leads cannot reach each other.
+
+Two active leads that each list the other retired (a planned move X -> Y,
+Y lost, X back by --old-lead-gone, Y returns; or takeovers both ways) never
+step down by the rule above. Between them, the lead whose term began at
+the lower lead list epoch (``active_since_epoch``; then the lower lead id)
+steps down: :func:`verdict`. A lead without that value, or a peer that
+does not send it (an older release), changes nothing.
 """
 
 from __future__ import annotations
@@ -54,11 +61,90 @@ def _ask(transport: Transport, url: str, tls: Tls, request) -> protocol.LeadStat
         return None
 
 
-def _request(state: roster.LeadState, stepped_down: bool = False, revoked: tuple = ()):
+def _request(state: roster.LeadState, stepped_down: bool = False, revoked: tuple = (),
+             registry: tuple = (), published: int | None = None):
     return protocol.LeadStateRequest(
         protocol=protocol.PROTOCOL_MAX, protocol_min=protocol.PROTOCOL_MIN,
         lead_id=state.lead_id, held_epoch=state.endpoints.epoch, stepped_down=stepped_down,
-        revoked=revoked)
+        revoked=revoked, registry=registry, published_epoch=published)
+
+
+#: How many nodes of each kind the record of a step-down lists (term_list);
+#: the count of any beyond is kept.
+TERM_LIST_MAX = 64
+
+
+def verdict(state: roster.LeadState, entry: dict,
+            answer: protocol.LeadStateResponse) -> str | None:
+    """What this active lead does with another lead's answer: ``newer``
+    (that lead took the role while this one was away: step down, as since
+    the start), ``rule`` (two leads serve and each lists the other retired:
+    this one's term began lower, roster.resolve_order: step down to it),
+    ``keep`` (the same deadlock, and this one's term began higher: it keeps
+    serving; the other steps down when it asks), ``stop`` (this lead
+    replaced that one, outside that deadlock or without both terms known:
+    nothing, and the check ends, as it did before this rule) or None
+    (that lead does not lead: the next one). A pure function of the
+    two leads' fixed facts, so two leads deciding at once never both step
+    down."""
+    if not (answer.serving and answer.role == "active"
+            and answer.lead_id == entry["lead_id"]
+            and answer.lead_endpoints.lead_id == answer.lead_id):
+        return None
+    retired_there = any(x.lead_id == state.lead_id and x.role == "retired"
+                        for x in answer.leads)
+    theirs = next((e for e in state.roster if e["lead_id"] == answer.lead_id), None)
+    if theirs is not None and theirs["role"] == "retired":
+        # This lead replaced that one: never the epoch rule (an old lead
+        # caught up above must not take the role back that way). Only the
+        # deadlock, and only when both know when their terms began;
+        # otherwise ``stop``: as before this rule, the check ends here.
+        if (not retired_there or state.active_since is None
+                or answer.active_since_epoch is None):
+            return "stop"
+        mine = roster.resolve_order(state.active_since, state.lead_id)
+        other = roster.resolve_order(answer.active_since_epoch, answer.lead_id)
+        return "rule" if mine < other else "keep"
+    if answer.lead_endpoints.epoch > state.endpoints.epoch or retired_there:
+        return "newer"
+    return None
+
+
+def term_list(registry: Registry, state: roster.LeadState) -> dict:
+    """What this lead did during its term as the active lead (since its
+    ``promoted_at``; its whole registry for a lead that never took the role
+    over): the nodes it enrolled and those an operator revoked here. Kept
+    in the step-down's record (`fleet status`, the doctor), so it is known
+    on this side even when the other lead cannot take the registry digest
+    (an older release)."""
+    since = state.promoted_at or 0
+    enrolled, revoked = [], []
+    for n in registry.nodes():
+        if int(n.get("enrolled_at") or 0) >= since:
+            enrolled.append({"node_id": n["node_id"], "node_name": n["node_name"],
+                             "state": n["state"]})
+        if (n.get("state") == "revoked" and n.get("state_reason") == "operator"
+                and int(n.get("state_at") or 0) >= since):
+            revoked.append({"node_id": n["node_id"], "node_name": n["node_name"]})
+    return {"since": roster._rfc(since) if since else None,
+            "enrolled": enrolled[:TERM_LIST_MAX],
+            "enrolled_not_listed": max(len(enrolled) - TERM_LIST_MAX, 0),
+            "revoked": revoked[:TERM_LIST_MAX],
+            "revoked_not_listed": max(len(revoked) - TERM_LIST_MAX, 0)}
+
+
+def _digest(registry: Registry) -> tuple | None:
+    """Every node of this registry, as LeadStateRequest.registry sends it;
+    None when there are more than REGISTRY_DIGEST_MAX (then none is sent,
+    and the record says so). An entry the other lead cannot validate is
+    dropped and counted there."""
+    nodes = registry.nodes()
+    if len(nodes) > protocol.REGISTRY_DIGEST_MAX:
+        return None
+    return tuple(protocol.RegistryEntry(node_id=n["node_id"], state=n["state"],
+                                        node_name=n["node_name"],
+                                        site_name=n.get("site_name"))
+                 for n in nodes)
 
 
 def _revoked_here(registry: Registry) -> tuple:
@@ -94,26 +180,60 @@ def check_once(paths: LeadPaths, state: roster.LeadState, ca: pki.CA, registry: 
             answer = _ask(transport, url, tls, _request(state))
             if answer is None:
                 continue
-            retired_there = any(x.lead_id == state.lead_id and x.role == "retired"
-                                for x in answer.leads)
-            if not (answer.serving and answer.role == "active"
-                    and answer.lead_id == e["lead_id"]
-                    and answer.lead_endpoints.lead_id == answer.lead_id
-                    and (answer.lead_endpoints.epoch > state.endpoints.epoch
-                         or retired_there)):
+            what = verdict(state, e, answer)
+            if what == "keep":
+                if roster._once(state, answer.lead_id, -answer.active_since_epoch):
+                    log.error("lead %s also serves as this fleet's lead, and each lead lists "
+                              "the other retired; this lead's term began later (lead list "
+                              "epoch %d, the other's %d): it keeps the role, and the other "
+                              "steps down when it asks (docs/fleet.md, \"Two leads serve\")",
+                              answer.lead_id, state.active_since, answer.active_since_epoch)
+                return None
+            if what == "stop":
+                return None
+            if what is None:
                 break  # this lead answered and does not lead: the next one
+            before = state.endpoints.epoch
+            term = term_list(registry, state)
             leads = [protocol.encode(x) for x in answer.leads]
             if not roster.step_down(paths, state, leads,
                                     protocol.encode(answer.lead_endpoints), answer.lead_id,
-                                    protocol.now_rfc3339()):
+                                    protocol.now_rfc3339(),
+                                    rule={"theirs": answer.active_since_epoch}
+                                    if what == "rule" else None, term=term):
                 return None
             _retire_here(registry, store)
             # Tell the new lead (it warns until then); a lost answer is
             # harmless: it keeps warning, and the doctor says what to do.
-            _ask(transport, url, tls, _request(state, stepped_down=True,
-                                               revoked=_revoked_here(registry)))
+            _tell(paths, state, transport, url, tls, registry, before)
             return answer.lead_id
     return None
+
+
+def _tell(paths: LeadPaths, state: roster.LeadState, transport: Transport, url: str,
+          tls: Tls, registry: Registry, before: int) -> None:
+    """The ``stepped_down`` notice: the revocations made here and this
+    registry's digest (when it fits), with the epoch this lead published
+    before it stepped down (``published_epoch``: the new lead publishes
+    above it, so probes still holding this lead's list take the new
+    lead's)."""
+    revoked = _revoked_here(registry)
+    digest = _digest(registry)
+    request = _request(state, stepped_down=True, revoked=revoked, registry=digest or (),
+                       published=before)
+    sent = "sent"
+    if digest is None:
+        sent = "too_many"
+    elif len(protocol.encode_json(request).encode()) > protocol.MAX_BODY_BYTES:
+        request = _request(state, stepped_down=True, revoked=revoked, published=before)
+        sent = "too_large"
+    if sent != "sent":
+        log.warning("this lead's registry is too large to send to the lead it stepped down "
+                    "to (%s): compare 'smoking-pi fleet nodes' on both leads",
+                    "more than %d nodes" % protocol.REGISTRY_DIGEST_MAX
+                    if sent == "too_many" else "over the request size limit")
+    roster.note_digest(paths, state, sent)
+    _ask(transport, url, tls, request)
 
 
 def _retire_here(registry: Registry, store) -> None:

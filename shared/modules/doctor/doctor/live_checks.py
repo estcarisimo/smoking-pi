@@ -1135,6 +1135,25 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
         return result(name, [], f"standby lead, lead list epoch {epoch}, registry copied "
                                 f"{copy.get('taken_at')}")
     stepped = lead.get("stepped_down")
+    if isinstance(stepped, dict) and isinstance(stepped.get("rule"), dict):
+        rule, term = stepped["rule"], stepped.get("term") or {}
+        did = []
+        if isinstance(term, dict):
+            enrolled = len(term.get("enrolled") or []) + int(term.get("enrolled_not_listed") or 0)
+            revoked = len(term.get("revoked") or []) + int(term.get("revoked_not_listed") or 0)
+            did = [f"{enrolled} probe(s) enrolled", f"{revoked} revoked"]
+        return result(name, [Finding(
+            f"this lead stepped down by itself at {stepped.get('at')}: it and lead "
+            f"{stepped.get('lead_id')} both served as the fleet's lead, each listing the other "
+            f"retired, and that lead's term began later (lead list epoch {rule.get('theirs')}, "
+            f"this lead's {rule.get('own')}). It serves no probe and keeps its registry and "
+            "stores"
+            + (f"; during its term here: {', '.join(did)} (smoking-pi fleet status lists them)"
+               if did else "")
+            + ". smoking-pi fleet status on the other lead says what it lacks of them. On the "
+            "active lead: sudo smoking-pi fleet lead standby NAME makes this one a standby "
+            "again, or sudo smoking-pi fleet lead remove NAME takes it out (docs/fleet.md, "
+            "\"Two leads serve\")")], "", status=Status.WARN)
     if isinstance(stepped, dict):
         return result(name, [Finding(
             f"this lead stepped down at {stepped.get('at')}: lead {stepped.get('lead_id')} "
@@ -1186,6 +1205,32 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
             "this lead took the role from, still active here. They are not applied by "
             "themselves (only you can tell whether the old lead's word is good). To apply "
             f"them: {lines} (docs/fleet.md, \"When the lead is lost\")")], "",
+            status=Status.WARN)
+    differs = [d for d in lead.get("differences") or [] if isinstance(d, dict)]
+    if role == "active" and differs:
+        parts = []
+        for d in differs[:4]:
+            n = {k: len(d.get(k) or []) + int(d.get(k + "_not_listed") or 0)
+                 for k in ("unknown_here", "state_there", "named_there")}
+            lines = [f"sudo smoking-pi fleet revoke {e.get('node_id')}"
+                     for e in (d.get("state_there") or [])[:4] if isinstance(e, dict)]
+            parts.append(
+                f"lead {d.get('lead_id')} (stepped down at {d.get('at')}): "
+                f"{n['unknown_here']} probe(s) enrolled there and unknown here (each must join "
+                f"again: smoking-pi fleet token, then fleet join on it), {n['state_there']} "
+                f"revoked or left there but active here"
+                + (f" ({'; '.join(lines)})" if lines else "")
+                + f", {n['named_there']} named differently there (smoking-pi fleet label)"
+                + (f", {d['malformed']} entr{'y' if d['malformed'] == 1 else 'ies'} not "
+                   "shown: malformed" if d.get("malformed") else "")
+                + ("; its registry was not looked at (too many entries): compare smoking-pi "
+                   "fleet nodes on both" if d.get("refused") else ""))
+        return result(name, [Finding(
+            "a lead that stepped down to this one had what this lead does not; nothing of it "
+            "was applied (only you can tell whether that lead's word is good): "
+            + "; ".join(parts) + ". smoking-pi fleet status lists each with its command; each "
+            "goes by itself once this lead agrees, the rest with sudo smoking-pi fleet lead "
+            "dismiss-differences (docs/fleet.md, \"Two leads serve\")")], "",
             status=Status.WARN)
     ahead = lead.get("nodes_ahead") or 0
     last = lead.get("catch_up_refused_last")

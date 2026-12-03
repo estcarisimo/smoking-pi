@@ -161,6 +161,7 @@ def promote(cfg: settings.Settings, paths: LeadPaths, transport: Transport,
     out = dict(fleet, leads=new_roster, lead_list=protocol.encode(new_list),
                promoted_at=protocol.now_rfc3339(), handover_from=old_id or None)
     out.setdefault("led_at", out["promoted_at"])
+    out["active_since"] = roster.term_start(new_list.epoch, out["promoted_at"])
     for gone in ("superseded", "retired_at"):
         out.pop(gone, None)
     # The commit point: one atomic write. Before it this lead is what it was
@@ -502,7 +503,8 @@ def promote_unplanned(cfg: settings.Settings, paths: LeadPaths, transport: Trans
     out = dict(fleet, leads=new_roster, lead_list=protocol.encode(new_list), promoted_at=at,
                handover_from=gone["lead_id"],
                unplanned={"at": at, "from_lead_id": gone["lead_id"], "as_of": as_of or None,
-                          "unconfirmed": [gone["lead_id"]]})
+                          "unconfirmed": [gone["lead_id"]]},
+               active_since=roster.term_start(epoch, at))
     out.setdefault("led_at", at)
     for drop in ("superseded", "retired_at", "stepped_down"):
         out.pop(drop, None)

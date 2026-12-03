@@ -202,6 +202,11 @@ class LeadState:
     #: fleet.json's ``promoted_at``: when this lead took the role (planned or
     #: not), as a time; None for a lead that never took it over.
     promoted_at: float | None = None
+    #: fleet.json's ``active_since``: the lead list epoch at which this
+    #: lead's current term as the active lead began (term_start). None when
+    #: it has none for this term (it began on an older release): then it
+    #: never takes part in resolving two leads (resolve_order).
+    active_since: int | None = None
     #: fleet.json's ``removed``: the active lead said this lead was removed.
     removed: dict | None = None
     #: Lead ids `fleet lead remove` took out (fleet.json ``removed_leads``):
@@ -230,7 +235,8 @@ class LeadState:
                 "removed": dict(self.removed) if self.removed else None,
                 "replaced_publishing": dict(self.replaced_publishing)
                 if self.replaced_publishing else None,
-                "pinned": bool(self.endpoints.lead_intermediates)}
+                "pinned": bool(self.endpoints.lead_intermediates),
+                "active_since": self.active_since}
 
 
 def _write(paths, fleet: dict) -> None:
@@ -251,6 +257,7 @@ def ensure(paths, fleet: dict, registry, lead_id: str, urls: tuple[str, ...],
     legacy = registry.legacy_epoch()
     migrated_from = legacy if "lead_list" not in fleet else None
     base = max(held_epoch, legacy)
+    founding = roster is None
     if roster is None:
         roster = [{"lead_id": lead_id, "role": "active", "urls": list(urls),
                    "intermediate_sha256": intermediate_sha256}]
@@ -283,6 +290,9 @@ def ensure(paths, fleet: dict, registry, lead_id: str, urls: tuple[str, ...],
     if endpoints.epoch > EPOCH_MAX:
         raise RosterError()
     new = dict(fleet, leads=roster, lead_list=protocol.encode(endpoints))
+    if founding and publishes and "promoted_at" not in fleet:
+        # A lead's first setup: its term begins with its first list.
+        new["active_since"] = term_start(endpoints.epoch, None)
     if new != fleet:
         _write(paths, new)
     if publishes:
@@ -302,7 +312,8 @@ def ensure(paths, fleet: dict, registry, lead_id: str, urls: tuple[str, ...],
                     if isinstance(fleet.get("promoted_at"), str) else None)
     except ValueError:
         promoted = None
-    return LeadState(lead_id=lead_id, role=role, endpoints=endpoints,
+    return LeadState(active_since=active_since_of(new) if role == "active" else None,
+                     lead_id=lead_id, role=role, endpoints=endpoints,
                      superseded=superseded, migrated_from=migrated_from,
                      roster_ids=frozenset(e["lead_id"] for e in roster), roster=roster,
                      unplanned=unplanned, stepped_down=stepped, promoted_at=promoted,
@@ -311,6 +322,41 @@ def ensure(paths, fleet: dict, registry, lead_id: str, urls: tuple[str, ...],
                      removed_ids=frozenset(str(r.get("lead_id")) for r in
                                            fleet.get("removed_leads") or []
                                            if isinstance(r, dict)))
+
+
+def term_start(epoch: int, promoted_at: str | None) -> dict:
+    """fleet.json's ``active_since``, written in the same write that makes a
+    lead active: the lead list epoch its term begins at, and the
+    ``promoted_at`` of that write (None at first setup), which binds it to
+    this term: a later promote by a release that does not write it changes
+    ``promoted_at``, and the record no longer counts (active_since_of)."""
+    return {"epoch": int(epoch), "promoted_at": promoted_at}
+
+
+def active_since_of(fleet: dict) -> int | None:
+    """The epoch this lead's current term began at, or None: no record, a
+    malformed one, or one from an earlier term (its ``promoted_at`` is not
+    fleet.json's)."""
+    rec = fleet.get("active_since")
+    if not isinstance(rec, dict):
+        return None
+    epoch = rec.get("epoch")
+    if type(epoch) is not int or not 1 <= epoch <= EPOCH_MAX:
+        return None
+    if rec.get("promoted_at") != fleet.get("promoted_at"):
+        return None
+    return epoch
+
+
+def resolve_order(since: int, lead_id: str) -> tuple[int, str]:
+    """Two active leads that each list the other retired (two leads serve:
+    docs/fleet.md, "Two leads serve"): the one with the lower order steps
+    down. A term that began at a lower epoch began earlier (a lead that
+    took the role from another held a list naming that other active, so
+    its own term begins above that one's); at equal epochs, the lower lead
+    id. Both leads compute it from the same two fixed values, so exactly
+    one is lower."""
+    return (since, lead_id)
 
 
 def _urls_taken(roster: list[dict], urls) -> bool:
@@ -415,14 +461,20 @@ def handover(paths, state: LeadState, registry, new_lead_id: str,
 
 
 def step_down(paths, state: LeadState, leads: list, lead_list: dict, by_lead: str,
-              at: str) -> bool:
+              at: str, rule: dict | None = None, term: dict | None = None) -> bool:
     """This lead serves, and another lead of its roster answers that it is
     the active one with a newer list (it took the role while this one was
     away: `fleet lead promote --old-lead-gone`). This lead takes that
     roster and list, in which it is retired, and records ``stepped_down``:
     from then on it serves no probe, like a lead that handed over. True
     when it stepped down. Fails closed like supersede: it stops serving in
-    memory even when fleet.json cannot be written."""
+    memory even when fleet.json cannot be written.
+
+    With ``rule`` (two active leads that each list the other retired, and
+    this one's term began lower: stepdown.verdict): the same, to a lead
+    this one lists retired, which is otherwise refused; ``rule`` (both
+    terms' epochs) and ``term`` (what this lead did during its term,
+    stepdown.term_list) are kept in the record, for `fleet status`."""
     with state._lock:
         # An active lead, serving or superseded (a probe already said it was
         # replaced: stepping down tells it by whom, and what it is now).
@@ -443,12 +495,25 @@ def step_down(paths, state: LeadState, leads: list, lead_list: dict, by_lead: st
         # old lead whose epoch a probe pushed up must not take the role back
         # this way; it steps down to this one instead.
         theirs = next((e for e in state.roster if e["lead_id"] == by_lead), None)
+        if rule is not None:
+            # Only in the deadlock the rule is for: each lists the other
+            # retired, and this one's term began lower.
+            replaced = (me_there is not None and me_there["role"] == "retired"
+                        and theirs is not None and theirs["role"] == "retired"
+                        and state.active_since is not None
+                        and resolve_order(state.active_since, state.lead_id)
+                        < resolve_order(int(rule.get("theirs") or 0), by_lead))
         if (not replaced or new_list.lead_id != by_lead or theirs is None
-                or theirs["role"] == "retired"
+                or (theirs["role"] == "retired" and rule is None)
                 or by_lead not in state.roster_ids or by_lead == state.lead_id
                 or not any(e["lead_id"] == by_lead and e["role"] == "active" for e in fresh)):
             return False
-        record = {"at": at, "epoch": new_list.epoch, "lead_id": by_lead}
+        record = {"at": at, "epoch": new_list.epoch, "lead_id": by_lead,
+                  "from_epoch": state.endpoints.epoch}
+        if rule is not None:
+            record["rule"] = {"own": state.active_since, "theirs": int(rule["theirs"])}
+        if term is not None:
+            record["term"] = term
         me = next((e for e in fresh if e["lead_id"] == state.lead_id), None)
         read = statefile.read_object(paths.fleet)
         saved = False
@@ -456,7 +521,8 @@ def step_down(paths, state: LeadState, leads: list, lead_list: dict, by_lead: st
             try:
                 out = dict(read, leads=fresh, lead_list=protocol.encode(new_list),
                            stepped_down=record, retired_at=at)
-                for gone in ("unplanned", "promoted_at", "handover_from", "superseded"):
+                for gone in ("unplanned", "promoted_at", "handover_from", "superseded",
+                             "active_since"):
                     out.pop(gone, None)
                 _write(paths, out)
                 saved = True
@@ -469,12 +535,37 @@ def step_down(paths, state: LeadState, leads: list, lead_list: dict, by_lead: st
         state.role = me["role"] if me else "unlisted"
         state.endpoints, state.roster = new_list, fresh
         state.roster_ids = frozenset(e["lead_id"] for e in fresh)
-        state.stepped_down, state.unplanned = record, None
-        log.error("lead %s took the lead role while this lead was away (lead list epoch %d, "
-                  "above this lead's): this lead stepped down, serves no probe, and keeps "
-                  "what it received meanwhile (docs/fleet.md, \"When the lead is lost\")",
-                  by_lead, new_list.epoch)
+        state.stepped_down, state.unplanned, state.active_since = record, None, None
+        if rule is not None:
+            log.error("lead %s also serves as this fleet's lead, and each lead lists the "
+                      "other retired; its term began at lead list epoch %d, this lead's at "
+                      "%d: this lead stepped down by itself, serves no probe, and keeps what "
+                      "it received meanwhile (docs/fleet.md, \"Two leads serve\")",
+                      by_lead, record["rule"]["theirs"], record["rule"]["own"])
+        else:
+            log.error("lead %s took the lead role while this lead was away (lead list epoch "
+                      "%d, above this lead's): this lead stepped down, serves no probe, and "
+                      "keeps what it received meanwhile (docs/fleet.md, \"When the lead is "
+                      "lost\")", by_lead, new_list.epoch)
         return True
+
+
+def note_digest(paths, state: LeadState, sent: str) -> None:
+    """After a step-down: whether this lead's registry digest went with the
+    notice (``sent``), or why not (``too_many``, ``too_large``), in the
+    step-down's record. Best effort: the record without it says nothing
+    about the digest."""
+    with state._lock:
+        if not state.stepped_down:
+            return
+        state.stepped_down = dict(state.stepped_down, digest=sent)
+        read = statefile.read_object(paths.fleet)
+        if not isinstance(read, dict) or not isinstance(read.get("stepped_down"), dict):
+            return
+        try:
+            _write(paths, dict(read, stepped_down=dict(read["stepped_down"], digest=sent)))
+        except OSError:
+            pass
 
 
 def awaits(state: LeadState, lead_id: str) -> bool:
@@ -507,6 +598,8 @@ def confirm_stepped_down(paths, state: LeadState, lead_id: str,
         except OSError:
             return False
         state.unplanned = dict(record)
+        if (state.replaced_publishing or {}).get("lead_id") == lead_id:
+            state.replaced_publishing = None  # that lead serves no more: not two leads
         log.warning("lead %s confirmed it stepped down%s", lead_id,
                     f"; it reports {len(pending)} revocation(s) made there after the copy, "
                     "not applied here (fleet nodes lists the commands)" if pending else "")
@@ -872,6 +965,40 @@ def catch_up(paths, state: LeadState, registry, seen: int, urls: tuple[str, ...]
                         "(an older backup restored here?); publishing it again at epoch %d",
                         node_id, seen, new.epoch)
         return "done"
+
+
+def above_stepped_down(paths, state: LeadState, registry, seen: int, urls: tuple[str, ...],
+                       lead_id: str) -> bool:
+    """A lead this one awaited said it stepped down, and that the last list
+    it published was at ``seen`` (``published_epoch``): when that is not
+    below this lead's own, publish this lead's list once at ``seen + 1``,
+    so probes still holding that lead's list take this one's. Once per
+    confirmed step-down (the caller confirms it in the same request, and a
+    lead confirmed is awaited no more), so it spends no move of the budget
+    (MOVES_ABOVE_MAX); bounded like a probe's report of a replaced lead's
+    list (RETIRED_AHEAD_MAX above, never into EPOCH_LIMIT): further above
+    is left to `fleet lead catch-up`. True when it moved."""
+    with state._lock:
+        own = state.endpoints.epoch
+        if (not state.serving or seen < own or seen - own > RETIRED_AHEAD_MAX
+                or seen + 1 > EPOCH_LIMIT):
+            return False
+        read = statefile.read_object(paths.fleet)
+        if not isinstance(read, dict):
+            return False
+        new = _with_epoch(state.endpoints, seen + 1)
+        try:
+            _write(paths, dict(read, lead_list=protocol.encode(new)))
+        except OSError as err:
+            log.error("could not write fleet.json to publish above lead %s's last list (%s)",
+                      lead_id, type(err).__name__)
+            return False
+        state.endpoints = new
+        registry.mirror_epoch(new.epoch, urls, new.lead_mode)
+        log.warning("lead %s stepped down after publishing lead list epoch %d; this lead "
+                    "publishes its own at epoch %d, so probes holding that lead's list take "
+                    "this one's", lead_id, seen, new.epoch)
+        return True
 
 
 def catch_up_to(paths, registry, lead_id: str, epoch: int, urls: tuple[str, ...]) -> int:

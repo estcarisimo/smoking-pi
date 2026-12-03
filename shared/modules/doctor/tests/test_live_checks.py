@@ -1422,6 +1422,51 @@ def test_a_replaced_lead_still_publishing_fails_and_says_what_to_do():
         res.findings[0].message
 
 
+def test_once_two_leads_resolved_the_fail_clears_and_differences_warn():
+    """The winner, after the other stepped down by itself: no replaced lead
+    publishing any more (the record went when it confirmed), no lead
+    awaited: no FAIL. What the other had is a WARN with the commands; when
+    nothing differs, OK."""
+    at = "2027-01-15T08:00:00Z"
+    lead = {"role": "active", "epoch": 12, "superseded": None, "nodes_ahead": 0,
+            "replaced_publishing": None,
+            "unplanned": {"at": at, "as_of": at, "unconfirmed": []},
+            "differences": [{
+                "lead_id": "0ca55c2b-0000-4000-8000-000000000001", "at": at,
+                "unknown_here": [{"node_id": "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d",
+                                  "node_name": "Garage Pi", "site_name": None}],
+                "unknown_here_not_listed": 0,
+                "state_there": [{"node_id": "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e",
+                                 "node_name": "Attic Pi", "state": "revoked"}],
+                "state_there_not_listed": 0, "named_there": [], "named_there_not_listed": 1,
+                "malformed": 2, "refused": None}]}
+    res = live_checks.check_fleet_lead_role(_lead(lead), now=lambda: live_checks._epoch(at))
+    msg = res.findings[0].message
+    assert res.status == Status.WARN and "Two leads serve this fleet" not in msg
+    assert "1 probe(s) enrolled there and unknown here" in msg and "must join again" in msg
+    assert "sudo smoking-pi fleet revoke 2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e" in msg
+    assert "1 named differently there" in msg and "2 entries not shown: malformed" in msg
+    assert "fleet lead dismiss-differences" in msg and "nothing of it was applied" in msg
+    res = live_checks.check_fleet_lead_role(_lead(dict(lead, differences=[])),
+                                            now=lambda: live_checks._epoch(at))
+    assert res.status == Status.OK
+
+
+def test_a_lead_that_stepped_down_by_the_rule_says_why():
+    lead = {"role": "retired", "epoch": 12, "superseded": None,
+            "stepped_down": {"at": "2027-01-15T08:00:00Z", "epoch": 12,
+                             "lead_id": "0ca55c2b-0000-4000-8000-000000000001",
+                             "rule": {"own": 4, "theirs": 5},
+                             "term": {"enrolled": [{"node_id": "x", "node_name": "a"}],
+                                      "enrolled_not_listed": 0, "revoked": [],
+                                      "revoked_not_listed": 0}}}
+    res = live_checks.check_fleet_lead_role(_lead(lead))
+    msg = res.findings[0].message
+    assert res.status == Status.WARN and "stepped down by itself" in msg
+    assert "lead list epoch 5, this lead's 4" in msg and "1 probe(s) enrolled" in msg
+    assert "Two leads serve" in msg
+
+
 def test_probes_on_another_leads_list_at_this_epoch_warn():
     res = live_checks.check_fleet_lead_role(_lead({"role": "active", "epoch": 5,
                                                    "superseded": None, "nodes_ahead": 0,

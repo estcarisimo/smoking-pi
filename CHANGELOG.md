@@ -28,6 +28,38 @@ version gets a matching GitHub release and git tag.
 
 ### Fixed
 
+- **Two leads that both serve now settle it themselves: the later term
+  keeps the role.** After a planned move X → Y, with Y lost and X taking
+  the role back with `fleet lead promote --old-lead-gone`, Y returning
+  still believed it led; the same after `--old-lead-gone` in both
+  directions. Each listed the other as retired, and a lead never steps
+  down to a lead it lists retired, so both kept serving until a person
+  noticed `TWO LEADS:` or the doctor's failure and stopped one. Meanwhile
+  each lead enrolled, revoked and renamed probes the other never heard of,
+  and the probes were split between them. Now every lead records the lead
+  list version at which its term as the active lead began (first setup,
+  planned move or `--old-lead-gone`) and sends it to the other leads
+  (`active_since_epoch`, an optional field). In that deadlock alone the
+  lead whose term began lower steps down by itself (at equal versions,
+  the lower lead id). Both compare the same two fixed values, so exactly
+  one steps down, whatever the order. The one that kept the role publishes
+  once above the other's last list, and `TWO LEADS:` and the doctor's
+  failure go. The one that stepped down says why in `fleet status`, lists
+  the probes it enrolled and revoked during its term, and sends its
+  registry. The lead that kept the role compares that registry with its
+  own and lists, never applies, what differs: under `DIFFERS:` in `fleet
+  status`, with a doctor warning and the command for each line:
+  - probes enrolled there, which must join again (their data from that
+    time stays in the other lead's store);
+  - probes revoked there;
+  - probes named differently there.
+
+  Each line goes once the lead agrees; `smoking-pi fleet lead
+  dismiss-differences` drops the rest and touches no measurement. With a
+  lead of v2.60.0, or one whose term began before this release, nothing
+  changes from before: the docs' steps for "Two leads serve" still apply.
+  Standalone installs are not touched.
+
 - **A probe left on the old lead's list after an unplanned takeover now
   takes the new lead's.** `fleet lead promote --old-lead-gone` gives the
   new lead its copy's list version + 1; if the old lead had changed its

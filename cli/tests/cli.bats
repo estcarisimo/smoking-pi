@@ -6031,6 +6031,63 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     [ "$status" -eq 2 ]
 }
 
+@test "fleet lead dismiss-differences shows what goes, asks, and applies nothing else" {
+    export STUB_FLEET_ADMIN_OUT='{"dismissed": 0, "leads": ["0ca55c2b-0000-4000-8000-000000000001"], "preview": true}\n'
+    # Not on a terminal and no --yes: said what goes, nothing dismissed.
+    run bash -c "'$CLI' fleet lead dismiss-differences < /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"What lead(s) 0ca55c2b had that this lead does not"* ]]
+    [[ "$output" == *"no probe, revocation, name or measurement changes"* ]]
+    [[ "$output" == *"--yes"* ]]
+    if grep -q -- 'dismiss-differences.*--apply' "$DOCKER_LOG"; then false; fi
+    # One lead's, with --yes: the lead applies the dismissal; nothing restarts.
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead dismiss-differences 0ca55c2b --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Dismissed."* ]]
+    grep -q -- 'fleet.admin dismiss-differences --lead 0ca55c2b --apply' "$DOCKER_LOG"
+    if compose_calls | grep -q 'stop fleet-lead'; then false; fi
+    # Nothing pending: said so, nothing applied.
+    : > "$DOCKER_LOG"
+    export STUB_FLEET_ADMIN_OUT='{"dismissed": 0, "leads": [], "preview": true}\n'
+    run "$CLI" fleet lead dismiss-differences --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Nothing to dismiss"* ]]
+    if grep -q -- '--apply' "$DOCKER_LOG"; then false; fi
+    run "$CLI" fleet lead dismiss-differences a b
+    [ "$status" -eq 2 ]
+}
+
+@test "fleet status after two leads resolved: why one stepped down, what the other lacks" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    base='"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001"'
+    # The lead that stepped down says to whom and why, and what it did in its term.
+    down='"stepped_down": {"at": "2027-01-15T08:00:00Z", "epoch": 6, "lead_id": "0ca55c2b-0000-4000-8000-000000000001", "rule": {"own": 4, "theirs": 5}, "digest": "sent", "term": {"since": "2027-01-10T08:00:00Z", "enrolled": [{"node_id": "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d", "node_name": "Garage Pi", "state": "active"}], "enrolled_not_listed": 0, "revoked": [], "revoked_not_listed": 0}}'
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"retired\", \"epoch\": 6, $down}}"
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"stepped down: at 2027-01-15T08:00:00Z, to lead 0ca55c2b: both served as the fleet's lead"* ]]
+    [[ "$output" == *"its term began at lead list epoch 5, this lead's at 4"* ]]
+    [[ "$output" == *"this lead enrolled 1 probe(s) (Garage Pi (7a8b9c0d)) and revoked 0"* ]]
+    [[ "$output" != *"TWO LEADS"* ]]
+    # The lead that kept the role: no TWO LEADS once resolved; the
+    # differences, each with its command, a name with a quote quoted.
+    diff='"differences": [{"lead_id": "9e8d7c6b-5a49-4382-a716-151413121110", "at": "2027-01-15T08:00:00Z", "unknown_here": [{"node_id": "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d", "node_name": "Garage Pi", "site_name": null}], "unknown_here_not_listed": 0, "state_there": [{"node_id": "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e", "node_name": "Attic Pi", "state": "revoked"}], "state_there_not_listed": 0, "named_there": [{"node_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "node_name": "O'"'"'Brien Pi", "site_name": null, "here_name": "Kitchen Pi", "here_site": "Home"}], "named_there_not_listed": 2, "malformed": 3, "refused": null}]'
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"active\", \"epoch\": 7, \"nodes_ahead\": 0, \"replaced_publishing\": null, $diff}}"
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"TWO LEADS"* ]]
+    [[ "$output" == *"DIFFERS:    lead 9e8d7c6b stepped down to this one at 2027-01-15T08:00:00Z"* ]]
+    [[ "$output" == *"unknown here: Garage Pi (7a8b9c0d), enrolled on 9e8d7c6b: it must join again"* ]]
+    [[ "$output" == *"revoked there: Attic Pi (2b3c4d5e), active here: sudo smoking-pi fleet revoke 2b3c4d5e"* ]]
+    [[ "$output" == *"sudo smoking-pi fleet label 6f1c2a3b --name 'O'\"'\"'Brien Pi'"* ]]
+    [[ "$output" == *"and 2 more not listed"* ]]
+    [[ "$output" == *"3 entries not shown: malformed"* ]]
+    [[ "$output" == *"sudo smoking-pi fleet lead dismiss-differences 9e8d7c6b"* ]]
+    run bash -c "'$CLI' fleet status --json 2>/dev/null"
+    echo "$output" | python3 -c 'import json,sys; d=json.load(sys.stdin)["lead"]; assert d["differences"][0]["malformed"] == 3, d'
+}
+
 @test "fleet ca offline-root refuses a RAM-backed path: the only copy would vanish at reboot" {
     export STUB_FLEET_ADMIN_OUT='-----BEGIN PRIVATE KEY-----\nMIGHAgEA\n-----END PRIVATE KEY-----\n'
     for f in /dev/shm/fleet-root.pem /run/fleet-root.pem /tmp/fleet-root-$$.pem; do
