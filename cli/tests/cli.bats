@@ -5825,6 +5825,35 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     [[ "$output" == *"fleet lead leave"* ]]
 }
 
+@test "fleet status on a standby: its store is not used, and its list is as of the status time" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.20:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "at": 1800000000, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {}, "role": "standby", "epoch": 6, "copy": {"state": "ok", "taken_at": "2027-01-15T07:58:27Z", "from": "https://lead.example:8443", "nodes": 1}, "store": {"state": "not_used", "detail": "a standby serves no probe and asks no store; once promoted (fleet lead promote) it keeps the probes'"'"' data in this Pi'"'"'s InfluxDB"}}}'
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"lead list:  epoch 6 as of 2027-01-15T08:00:00Z (this status is written every minute; the list changes at each copy below; 'smoking-pi fleet lead list' reads it now); this lead is standby"* ]]
+    [[ "$output" == *"store:      not used: a standby serves no probe and asks no store"* ]]
+    [[ "$output" != *"unreachable"* ]]
+    # The time is the status file's own top-level "at", never the copy's.
+    run bash -c "'$CLI' fleet status --json | python3 -c 'import json,sys; assert json.load(sys.stdin)[\"lead\"][\"as_of\"] == 1800000000'"
+    [ "$status" -eq 0 ]
+}
+
+@test "fleet lead list on a standby counts the probes from its copy, with that copy's time" {
+    local leads='"leads": [{"lead_id": "aaaaaaaa-0000-4000-8000-000000000001", "name": "Production", "role": "active", "urls": ["https://lead.example:8443"], "this_lead": false, "intermediate_not_after": "2031-11-27T00:00:00Z", "snapshot_at": null}, {"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Staging", "role": "standby", "urls": ["https://192.0.2.20:8443"], "this_lead": true, "intermediate_not_after": "2031-12-01T00:00:00Z", "snapshot_at": null}], "waiting": []'
+    export STUB_FLEET_ADMIN_OUT='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "epoch": 7, "superseded": null, '"$leads"', "probes": {"source": "copy", "active": 1, "on_epoch": 1, "epoch": 7, "as_of": "2027-01-15T08:08:27Z"}}\n'
+    run "$CLI" fleet lead list
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"lead list epoch 7 (as of this lead's copy of the active lead's records, taken 2027-01-15T08:08:27Z)"* ]]
+    [[ "$output" == *"probes:  1 of 1 held lead list epoch 7 when this lead's copy of the active lead's records was taken (2027-01-15T08:08:27Z); now: 'smoking-pi fleet lead list' on the active lead"* ]]
+    [[ "$output" != *"hold the current lead list"* ]]
+    export STUB_FLEET_ADMIN_OUT='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "epoch": 7, "superseded": null, '"$leads"', "probes": {"source": "none", "active": 0, "on_epoch": 0, "epoch": null, "as_of": null}}\n'
+    run "$CLI" fleet lead list
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Fleet 0b1e2f3a-0000-4000-8000-000000000001: lead list epoch 7"* ]]
+    [[ "$output" != *"as of"* ]]
+    [[ "$output" == *"probes:  this lead serves none and holds no copy of the active lead's records to count from"* ]]
+}
+
 @test "fleet lead promote: refused unless this Pi is a standby or a retired lead" {
     for out in '' '{"state": "none"}\n' '{"state": "lead", "role": "unlisted"}\n'; do
         export STUB_FLEET_ADMIN_OUT="$out"

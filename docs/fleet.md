@@ -835,6 +835,14 @@ Fleet 0b1e2f3a-…: lead list epoch 4
   probes:  2 of 2 hold the current lead list
 ```
 
+Only the active lead knows which list each probe holds (a probe reports it
+to the lead it heartbeats). On a standby, the epoch and the probe count
+come from its last copy of the active lead's records and say so: `lead list
+epoch 7 (as of this lead's copy of the active lead's records, taken …)`,
+`probes:  1 of 1 held lead list epoch 7 when this lead's copy … was taken`.
+Before its first copy, a standby counts nothing and says to ask the active
+lead.
+
 A lead joined with `fleet lead join` has the name it was given. A fleet's
 first lead has none (`fleet init` names the fleet, not its lead), so
 every message names it `lead` and the first 8 characters of its id, with
@@ -886,9 +894,16 @@ also a probe of the fleet, both roles:
 ```text
   role:       probe and standby lead: its agent reports and sends its data to the active lead like any probe; its lead service serves no probe, and keeps a copy of the active lead's registry
   lead:       standby of fleet 0b1e2f3a-… (Home fleet) on port 8443: it tells probes where the active lead is
-  lead list:  epoch 4; this lead is standby: it serves no probe, and tells each where the lead is
+  lead list:  epoch 4 as of 2027-01-15T08:12:00Z (this status is written every minute; the list changes at each copy below; 'smoking-pi fleet lead list' reads it now); this lead is standby: it serves no probe, and tells each where the lead is
   copy:       the active lead's registry (2 node(s)), taken 2027-01-15T08:10:00Z from https://192.168.1.10:8443; again every 10 minutes
+  store:      not used: a standby serves no probe and asks no store; once promoted (fleet lead promote) it keeps the probes' data in this Pi's InfluxDB
 ```
+
+A standby takes a new lead list (a lead named, added or removed) only with
+its next successful copy (every 10 minutes), and `fleet status` shows what its
+Fleet service wrote at its last minute. So just after a copy, `fleet lead
+list` (which reads the list itself) can show the next epoch a minute before
+`fleet status` does.
 
 On such a Pi, `FLEET_LEAD_URLS` now holds **its own** lead addresses (as
 it does on any lead); its agent goes on using the list the active lead gave
@@ -1627,8 +1642,10 @@ when you approve one ([A second lead](#a-second-lead)). With the key on the
 lead, `fleet lead approve` uses it there; with it offline, `fleet lead
 approve NAME --root-key FILE` reads the file, signs, and writes nothing of
 it on the lead. Bring the file to the lead itself (a USB stick plugged into
-it): never copy the key over the network. Taking it offline has not been
-tried on a real Pi yet
+it): never copy the key over the network. Taking it offline, approving with
+`--root-key`, the refusals and restoring it have been tried on a real Pi at
+the admin-command level; the `smoking-pi fleet ca offline-root FILE` command
+itself has not
 ([What has and has not been tried](#what-has-and-has-not-been-tried)).
 
 **After a move** ([Moving the lead](#moving-the-lead)) the root key stays
@@ -2081,6 +2098,13 @@ lead's InfluxDB down for 90 seconds, with nothing lost; `fleet leave`
 sending its queue and then removing everything; all four Fleet dashboards
 with real data from both.
 
+**Tried** on a real Pi at the admin-command level (a throwaway fleet on the
+staging Pi, v2.61.0 images, 2026-12-03): taking the root key offline;
+approving a second lead with `--root-key`; the refusals (a wrong key file
+when taking the key off the lead, when approving and when restoring;
+restoring on a standby); restoring the key. Data kept flowing throughout,
+and the lead restarted without the key.
+
 **Not tried yet:**
 
 - the install's Fleet screen on a real Pi;
@@ -2091,10 +2115,10 @@ with real data from both.
 - a lead with `FLEET_LEAD_MODE=dedicated`, and a lead with no probe of its
   own;
 - a real certificate renewal (60 days after joining);
-- taking the root key offline and restoring it;
+- the `smoking-pi fleet ca offline-root FILE` command itself (its refusal
+  of a tmpfs, its flush to the disk, a real USB stick) on a real install;
 - a standby lead on a real Pi (tested in-process with two real leads, and
-  the commands with a stubbed Docker), and approving one with the root key
-  offline;
+  the commands with a stubbed Docker);
 - moving the lead role between two real Pis, and back (tested in-process
   with two real leads and a probe, and the command with a stubbed Docker);
 - taking the role without the old lead, its return and step-down, and a

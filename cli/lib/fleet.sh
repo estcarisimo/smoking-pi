@@ -202,6 +202,10 @@ if "lead" in role:
         if isinstance(facts.get("differences"), list) else None,
         # The store nodes replicate to (fleet/store.py facts; no secret).
         "store": facts.get("store") if isinstance(facts.get("store"), dict) else None,
+        # When the lead service wrote these facts (every minute, fleet/lead.py
+        # housekeeping): a standby's list changes only at its registry copy,
+        # so a status read just after a copy may still show the one before.
+        "as_of": lead.get("at") if isinstance(lead.get("at"), (int, float)) else None,
         "port": int(e["FLEET_PORT"]) if e["FLEET_PORT"].isdigit() else e["FLEET_PORT"],
         "problems": [str(p) for p in lead.get("problems") or []],
     }
@@ -441,8 +445,13 @@ if lead is not None:
               f"{sup.get('lead_id')}, above this lead's {lead['epoch']}; this lead serves no "
               "probe (docs/fleet.md, \"The doctor's Fleet warnings\")")
     elif state == "serving" and lead["role"] and lead["role"] != "active":
-        print(f"  lead list:  epoch {lead['epoch']}; this lead is {lead['role']}: it serves no "
-              "probe, and tells each where the lead is")
+        as_of = (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(lead["as_of"]))
+                 if lead.get("as_of") else None)
+        print(f"  lead list:  epoch {lead['epoch']}"
+              + (f" as of {as_of} (this status is written every minute; the list changes "
+                 f"at each copy below; '{cli} fleet lead list' reads it now)" if as_of else "")
+              + f"; this lead is {lead['role']}: it serves no probe, and tells each where "
+              "the lead is")
         down = lead.get("stepped_down") or {}
         rule = down.get("rule") if isinstance(down.get("rule"), dict) else None
         if down and lead["role"] == "retired":
@@ -620,6 +629,8 @@ if lead is not None:
                 print("  directory:  written every minute for the Fleet views (Grafana, folder Fleet)")
             elif directory.get("state") == "starting":
                 print("  directory:  starting (first write within a minute)")
+        elif store.get("state") == "not_used":
+            print(f"  store:      not used: {store.get('detail')}")
         elif store.get("state") == "off":
             print("  store:      none: this lead runs ClickHouse, and Fleet's data plane is "
                   "InfluxDB (nodes enroll and heartbeat; no data is collected)")
@@ -1995,7 +2006,13 @@ fleet_lead_list() {
 import json, os
 d = json.loads(os.environ["FLEET_OUT"])
 cli = os.environ["FLEET_CLI"]
-print(f"Fleet {d['fleet_id']}: lead list epoch {d['epoch']}")
+p = d["probes"]
+src = p.get("source", "registry")
+# A lead that serves no probe holds the list its last registry copy carried
+# (fleet/standby.py): said with that copy's time, so it is not read as now.
+copied = (f" (as of this lead's copy of the active lead's records, taken {p['as_of']})"
+          if src == "copy" and p.get("epoch") == d["epoch"] and p.get("as_of") else "")
+print(f"Fleet {d['fleet_id']}: lead list epoch {d['epoch']}{copied}")
 if d.get("superseded"):
     print("  THIS LEAD WAS REPLACED: it serves no probe (docs/fleet.md, \"The doctor's Fleet warnings\")")
 for e in d["leads"]:
@@ -2011,9 +2028,19 @@ for w in d["waiting"]:
             "approved": "approved, waiting for it to fetch its certificate"}.get(
                 w["state"], f"lead join string not used yet (expires {w['expires_at']})")
     print(f"  request  {w['lead_name'] or w['token_id']}: {what}")
-p = d["probes"]
-if p["active"]:
-    print(f"  probes:  {p['on_epoch']} of {p['active']} hold the current lead list")
+if src == "registry":
+    if p["active"]:
+        print(f"  probes:  {p['on_epoch']} of {p['active']} hold the current lead list")
+elif src == "copy":
+    # Probes report their list to the lead they heartbeat: this lead's own
+    # registry does not see them, the active lead's copy does (as of then).
+    if p["active"]:
+        print(f"  probes:  {p['on_epoch']} of {p['active']} held lead list epoch "
+              f"{p.get('epoch')} when this lead's copy of the active lead's records was "
+              f"taken ({p.get('as_of') or '?'}); now: '{cli} fleet lead list' on the active lead")
+else:
+    print(f"  probes:  this lead serves none and holds no copy of the active lead's records "
+          f"to count from: '{cli} fleet lead list' on the active lead")
 PY
 }
 
