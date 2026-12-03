@@ -1248,7 +1248,9 @@ covers leads that cannot reach each other. Its `fleet status` and the
 doctor say "stepped down". It steps down even when it was restored from a
 backup older than the takeover, or when a probe made it catch up above
 the new lead's epoch: the new lead's roster names it retired, and that
-decides. The new lead never steps down to a lead it replaced, and probes
+decides. The new lead never steps down to a lead it replaced (unless
+that lead also lists it retired and its term began later: [Two leads
+serve](#two-leads-serve)), and probes
 that still hold the old lead's higher list make the new lead catch up
 above it (at most 8 above, three times per takeover: further above, the
 doctor warns and `sudo smoking-pi fleet lead catch-up` does it). The
@@ -1704,10 +1706,12 @@ The doctor also checks that the lead is the fleet's current one
 | --- | --- | --- |
 | `ok … active lead, lead list epoch 3` | this lead serves the fleet | nothing |
 | warning: `2 probe(s) hold a lead list newer than this lead's` | probes hold a list this lead never published: it was restored from an older backup, or another lead replaced it | `smoking-pi fleet nodes --json` shows each probe's `lead_epoch`. If this lead was restored from a backup: [A lead restored from an older backup](#a-lead-restored-from-an-older-backup) |
-| failure: `the lead this one replaced (…) is still publishing lead lists` | this lead took the role without the old one, already published above that lead's lists three times, and a probe brought one again within the last day: two leads serve, or that probe is the problem | see [Two leads serve](#two-leads-serve) |
+| failure: `the lead this one replaced (…) is still publishing lead lists` | this lead took the role without the old one, already published above that lead's lists three times, and a probe brought one again within the last day: two leads serve, or that probe is the problem. It goes once that lead says it stepped down (by itself, when both leads run this release) | see [Two leads serve](#two-leads-serve) |
 | warning: `2 probe(s) hold another lead's lead list at this lead's own epoch` | probes hold a list, at the same version as this lead's, that another lead published. A list from the lead this one replaced with `fleet lead promote --old-lead-gone` is replaced by itself at the probe's next report, at most once in 10 minutes, so the warning goes; one that stays is from another lead | `smoking-pi fleet lead list` on each lead: if two leads each say they are active, see [When the lead is lost](#when-the-lead-is-lost) |
 | warning: `at …, probe … claimed this lead's own lead list at epoch …, far above` | within the last day, a probe reported this lead's list more than 64 versions ahead, which a restored backup rarely explains; the lead did not act on it | look at that probe (`smoking-pi fleet status` there; `smoking-pi logs fleet-lead` has every such report), and revoke it if you do not trust it. If this lead really was restored from a backup that old: [A lead restored from an older backup](#a-lead-restored-from-an-older-backup). The warning goes after a day without another such report |
 | failure: `this lead was replaced` | a probe reported a newer list from another lead of this fleet: this lead refuses every probe and collects no data | another lead took the role while this one was away ([When the lead is lost](#when-the-lead-is-lost)). On the active lead, `sudo smoking-pi fleet lead remove NAME` takes this one out; then `sudo smoking-pi disable fleet-lead` here. To keep it, restart it once (`sudo smoking-pi up`): it asks the active lead, steps down (the warning below), and `fleet lead standby NAME` there makes it a standby |
+| warning: `this lead stepped down by itself at …` | this lead and another both served, each listing the other retired, and the other's term began later: this one stepped down ([Two leads serve](#two-leads-serve)); it serves no probe and keeps its registry and stores | `smoking-pi fleet status` on the other lead lists what it lacks. On the active lead: `sudo smoking-pi fleet lead standby NAME` (a standby again) or `sudo smoking-pi fleet lead remove NAME` |
+| warning: `a lead that stepped down to this one had what this lead does not` | after two leads resolved: probes enrolled there (unknown here), revoked or named differently there; nothing of it was applied | `smoking-pi fleet status` lists each with its command; a probe unknown here joins again. Each line goes once this lead agrees; the rest: `sudo smoking-pi fleet lead dismiss-differences` |
 | warning: `this lead stepped down at …` | another lead took the role while this one was away; this one serves no probe and keeps what it received | on the active lead: `sudo smoking-pi fleet lead standby NAME` (a standby again) or `sudo smoking-pi fleet lead remove NAME` |
 | warning: `this lead took the role without the old lead … have not said they stepped down` | after `fleet lead promote --old-lead-gone`; lists the probes it adopted | nothing while the old lead is off. Started again, it normally steps down by itself and the warning goes; if it is running and still serves, see [Two leads serve](#two-leads-serve); gone for good: `sudo smoking-pi fleet lead remove NAME` |
 | warning: `the active lead said this lead was removed from the fleet` | `fleet lead remove` took this standby (or retired lead) out; it learned so when it next reached the active lead, and refuses every promotion | `sudo smoking-pi fleet lead leave` here turns it off and deletes its lead state |
@@ -1731,7 +1735,87 @@ nothing, or only probes holding a newer list. When each lead keeps its own
 probes, no probe brings either lead the other's list, and nothing reports
 it: the lasting sign is then the warning on the lead that took the role,
 that the old lead "has not said it stepped down" while that lead is
-known to be running. Nothing settles it by itself today.
+known to be running.
+
+**What resolves by itself.** When the two leads each list the other as
+retired (a planned move X → Y, Y lost, X takes the role back with
+`--old-lead-gone`, Y returns; or `--old-lead-gone` in both directions),
+the lead whose term as the fleet's lead began **later** keeps the role and
+the other steps down by itself, within a minute of reaching it. "Later" is
+the lead list version at which each term began (its first setup, the
+planned move to it, or its `--old-lead-gone`), never a clock: a lead that
+took the role from another held a list naming that other as the lead, so
+its own term begins above that one's. At equal versions, the lower lead id
+steps down: that says nothing of what you meant, so after `--old-lead-gone`
+on both leads from records that end at the same list, check which one kept
+the role (`smoking-pi fleet status` on both) and use the planned move if it
+is not the one you wanted. Both leads compare the same two fixed numbers,
+so exactly one steps down, never both. A lead steps down this way only to
+a lead whose claim is plausible (a term no later than its own list, a list
+no more than 8 versions above its own) and never to the lead it took the
+role from and still awaits. The claim is that lead's word: whoever holds a
+retired lead's key can make it, so remove retired leads you do not keep as
+standbys (`sudo smoking-pi fleet lead remove NAME`). Then:
+
+- `smoking-pi fleet status` on the lead that stepped down says so, to
+  whom and why ("stepped down: ... its term began at lead list epoch 5,
+  this lead's at 4"), and lists the probes it enrolled and revoked during
+  its term. It serves no probe, and keeps its registry and its stores.
+- On the lead that kept the role, `TWO LEADS:` and the doctor's failure
+  go once the other says it stepped down. It publishes its list once above
+  the other's last one, so the probes that held the other's list take its
+  own at their next report.
+- What the other lead had that this one lacks, by its own report (not
+  verified: check each line before running its command), is listed, never
+  applied,
+  under `DIFFERS:` in `smoking-pi fleet status` on the lead that kept the
+  role, each line with its command, and the doctor warns while any is
+  left:
+  - a probe **enrolled on the other lead** while both served is unknown
+    here and refused: it must **join again** (`smoking-pi fleet token`
+    here, then `smoking-pi fleet join` on that probe). Its measurements
+    from that time are in the other lead's store, which is kept, not
+    deleted; nothing copies them here;
+  - a probe revoked (or that left) there and still active here: `sudo
+    smoking-pi fleet revoke PROBE` applies it;
+  - a probe named or filed under a site differently there: `sudo smoking-pi
+    fleet label PROBE --name NAME` takes that name.
+
+  A line goes by itself once this lead agrees (the probe joined, was
+  revoked, was renamed here). `sudo smoking-pi fleet lead dismiss-differences
+  [LEAD]` drops the rest once you compared; it changes no probe and no
+  measurement. A probe known to both leads keeps all its data: the lead
+  that kept the role asks it for its history over the time it reported to
+  the other (as when [an old lead comes back](#when-the-lead-is-lost)),
+  and the other lead keeps what it received.
+
+**What still needs you.** Nothing resolves by itself when:
+
+- either lead runs v2.60.0 or older, or took its role before this release
+  (it does not know when its term began);
+- the lead that should step down cannot reach the other one (it is its own
+  question to the other that steps it down);
+- the other lead's list is more than 8 versions above this lead's, or its
+  claimed term is above its own list: neither is what a lead that took the
+  role from this one's records publishes;
+- the lead that should step down took the role from the other without it
+  and still waits for it to say it stepped down: it never steps down to
+  that lead.
+
+Each lead that sees such a case says so: `smoking-pi fleet status` shows
+`TWO LEADS:` with the reason, the doctor fails, and the log says it once.
+The lead that keeps the role shows `TWO LEADS:` too, saying the other steps
+down when it next asks; the doctor fails if that has not happened within
+10 minutes. Then the steps below apply.
+
+A lead that stepped down tells the other, and sends it again until it gets
+an answer (at most an hour apart, across restarts); its `fleet status`
+says `NOT DELIVERED YET` meanwhile, and the other keeps warning. A probe
+that replicated to the lead that stepped down is moved back to the other's
+store at its first report there once 5 minutes have passed since that lead
+last gave it a token (at once, if they already have); until then its
+writes are held and stay queued in its InfluxDB, and then go to the lead
+that kept the role.
 
 First, **one probe alone** reporting it while the other lead's Pi is
 verifiably off (powered down, its lead service disabled) is not two
@@ -1819,6 +1903,20 @@ On the lead, `fleet nodes` shows `active (silent)` and **Fleet – Nodes**
 3. If it reaches the lead but is refused: the `refused:` line, or the
    agent's state, below.
 
+Only the lead the probe's list names as current can stop it. Another lead
+in its list (a standby, a retired lead, or a lead back from away that does
+not know this probe's renewed certificate) that refuses it stops nothing:
+the probe says so on its `failing:` line ("… refused this node, but is not
+the lead its list names as current, so that stops nothing") and tries its
+current lead again at its usual pace, and everything resumes when that
+lead answers. Before this release such a refusal stopped the probe's
+reports and data for 6 hours, which after two leads served was the usual
+sequence: the lead that took the role renews its probes, misses one of a
+probe's reports, and the probe tries the old lead, which does not know
+that certificate. A lead of this release also answers such a certificate,
+issued by another lead of its roster while it led, with where the lead is,
+never with `unauthenticated`.
+
 ### A probe sends nothing
 
 A probe can report in every minute, measure as usual, and still send the
@@ -1871,7 +1969,7 @@ queue that does not move.
 
 | You see | Likely cause | What to do |
 | --- | --- | --- |
-| `agent: stopped` | the lead answered something that means stop (the `stopped:` line says what) | look at the lead; the probe tries again after 6 hours or when its service restarts |
+| `agent: stopped` | the current lead answered something that means stop (the `stopped:` line says what); another lead's refusal never stops the probe | look at the lead; the probe tries again after 6 hours or when its service restarts |
 | `agent: revoked` | the lead revoked this probe | `smoking-pi fleet leave`; to come back, a new join string |
 | `agent: cert_expired` | the certificate expired while the lead was away | `smoking-pi fleet leave --force`, then a new join |
 | `agent: state_corrupt` or `identity_mismatch` | [Two installations, one node id](#two-installations-one-node-id) | `smoking-pi fleet leave --force`, then a new join |

@@ -93,6 +93,12 @@ class LeadPaths:
         return self.root / "lead" / "fleet.json"
 
     @property
+    def differences(self) -> Path:
+        """What leads that stepped down had that this one does not, to show
+        (fleet/differences.py). No secret."""
+        return self.root / "lead" / "differences.json"
+
+    @property
     def root_cert(self) -> Path:
         return self.root / "lead" / "ca" / "root.pem"
 

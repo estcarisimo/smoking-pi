@@ -37,7 +37,7 @@ from urllib.parse import parse_qs
 
 from cryptography import x509
 
-from . import pki, protocol, roster
+from . import differences, pki, protocol, roster
 from . import registry as registry_mod
 from .registry import Registry
 from .store import Store
@@ -357,6 +357,14 @@ class LeadService:
                           _version=version) from None
         if record is None:
             record = self._adopt(cert, node_id)
+        if record is None and self._another_leads(cert, node_id):
+            # Issued by another lead of this roster, which this lead has no
+            # record of (that lead renewed it while this one was away, or
+            # leads now): not this lead's to refuse. Where the lead is, as
+            # to any probe this lead does not serve; never 'unauthenticated',
+            # which would stop the probe for hours (fleet/agent.py).
+            raise Refused("not_current_lead", "client certificate issued by another lead "
+                          "of this roster", lead_endpoints=self.endpoints, _version=version)
         if record is None:
             raise Refused("unauthenticated", "client certificate not issued here",
                           _version=version)
@@ -366,6 +374,40 @@ class LeadService:
         if record.not_after <= self.clock():
             raise Refused("unauthenticated", "client certificate expired", _version=version)
         return record, cert
+
+    def _another_leads(self, cert: x509.Certificate, node_id: str) -> bool:
+        """Whether ``cert`` is a node certificate for ``node_id``, unexpired,
+        issued during this lead's own term (after its ``promoted_at``; any
+        time for a lead that never took the role over) by the intermediate
+        of another lead of this roster, itself issued by this fleet's root:
+        another lead was issuing while this one led, so two leads served.
+        One issued at or before (an old lead's: _adopt's side of the same
+        boundary, which takes one issued at or before the takeover) is
+        refused 'unauthenticated' as before when not adopted: that node
+        joins again. Never for a node this lead holds revoked, left or in
+        conflict: that node is refused as before, whoever issued its
+        certificate."""
+        if pki.node_id_of(cert) != node_id or pki.not_after(cert).timestamp() <= self.clock():
+            return False
+        issued = (cert.not_valid_before_utc + pki.BACKDATE).timestamp()
+        if issued <= (self.lead.promoted_at or 0):
+            return False
+        node = self.registry.node(node_id)
+        if node is not None and node["state"] != "active":
+            # Revoked, left, or in conflict (two installations) here: refused
+            # as before, whoever issued its certificate. Only a node this lead
+            # holds active, or does not know, is pointed to the lead.
+            return False
+        for e in self.lead.roster:
+            if e["lead_id"] == self.lead.lead_id or not e.get("intermediate_pem"):
+                continue
+            try:
+                inter = pki.load_cert(e["intermediate_pem"])
+            except ValueError:
+                continue
+            if pki.verify_issued_by(inter, self.ca.root) and pki.verify_issued_by(cert, inter):
+                return True
+        return False
 
     def _adopt(self, cert: x509.Certificate, node_id: str):
         """A certificate this lead has no record of, issued by a retired lead
@@ -792,13 +834,52 @@ class LeadService:
         if lead_id != req.lead_id:
             raise Refused("unauthenticated", "state: the certificate names another lead",
                           _version=version)
-        if req.stepped_down and self.paths is not None and roster.awaits(self.lead, lead_id):
-            pending = self._old_revocations(lead_id, req.revoked or ())
-            roster.confirm_stepped_down(self.paths, self.lead, lead_id, pending)
+        confirmed = kept = None
+        if req.stepped_down and self.paths is not None:
+            if roster.awaits(self.lead, lead_id):
+                pending = self._old_revocations(lead_id, req.revoked or ())
+                if req.registry or req.registry_malformed or req.registry_refused:
+                    self._differences(lead_id, req, [p["node_id"] for p in pending])
+                if roster.confirm_stepped_down(self.paths, self.lead, lead_id, pending) and \
+                        req.published_epoch is not None:
+                    roster.above_stepped_down(self.paths, self.lead, self.registry,
+                                              req.published_epoch, self.lead_urls, lead_id)
+            # Said back, so the caller stops sending it (stepdown.retry_notice):
+            # confirmed now or earlier, or never awaited here. Nothing in the
+            # answer changes this lead.
+            record = self.lead.unplanned or {}
+            confirmed = (record.get("from_lead_id") == lead_id
+                         and lead_id not in (record.get("unconfirmed") or []))
+            kept = confirmed and differences.kept_for(self.paths, lead_id)
+        active = self.lead.role == "active"
         return 200, protocol.LeadStateResponse(
             protocol=version, lead_id=self.lead.lead_id, role=self.lead.role,
             serving=self.lead.serving, lead_endpoints=self.endpoints,
-            leads=tuple(roster_entry(e) for e in self._roster_out()))
+            leads=tuple(roster_entry(e) for e in self._roster_out()),
+            active_since_epoch=self.lead.active_since if active else None,
+            stepped_down_confirmed=confirmed, registry_kept=kept)
+
+    def _differences(self, lead_id: str, req, pending_ids: list[str]) -> None:
+        """What the lead that stepped down had that this one does not, from
+        its registry digest: kept to show, never applied
+        (fleet/differences.py). Its pending revocations are not listed
+        twice."""
+        rec = differences.compare(self.registry, lead_id, self._server_time(),
+                                  req.registry, req.registry_malformed,
+                                  req.registry_refused, skip_state=pending_ids)
+        differences.keep(self.paths, rec)
+        counts = {k: len(rec[k]) + rec[k + "_not_listed"] for k in differences.KINDS}
+        if any(counts.values()) or rec["malformed"] or rec["refused"]:
+            log.warning("lead %s stepped down and had what this lead does not: %d probe(s) "
+                        "unknown here (they must join again), %d revoked or left there but "
+                        "active here, %d named differently there; %d entr%s not shown "
+                        "(malformed)%s. Nothing of it is applied: smoking-pi fleet status "
+                        "lists them with the commands", lead_id, counts["unknown_here"],
+                        counts["state_there"], counts["named_there"], rec["malformed"],
+                        "y" if rec["malformed"] == 1 else "ies",
+                        "; its registry was not looked at (more entries than "
+                        f"{protocol.REGISTRY_DIGEST_MAX}, or not a list)"
+                        if rec["refused"] else "")
 
     def _old_revocations(self, lead_id: str, revoked) -> list[dict]:
         """The old lead (replaced without it, now stepped down) sends the
@@ -858,7 +939,8 @@ class LeadService:
         try:
             record, cert = self._client(environ, req.node_id, version)
         except Refused as r:
-            if r.code == "unauthenticated" and self._renewed_by_newer_lead(environ, req):
+            if (r.code in ("unauthenticated", "not_current_lead")
+                    and self._renewed_by_newer_lead(environ, req)):
                 # A probe the lead that replaced this one renewed: it holds
                 # that lead's newer list. This lead stops serving (421).
                 self._ahead(req)
@@ -906,7 +988,8 @@ class LeadService:
             # role moved): a certificate from this lead's own.
             directives.append(protocol.RenewNow(id=directive_id()))
         if self.store is not None:
-            directives.extend(self.store.on_heartbeat(req.node_id, req, directive_id))
+            directives.extend(self.store.on_heartbeat(req.node_id, req, directive_id,
+                                                      node.get("reported_store_id")))
         return 200, protocol.HeartbeatResponse(
             protocol=version, server_time=self._server_time(),
             next_heartbeat=self.heartbeat_interval, directives=tuple(directives))

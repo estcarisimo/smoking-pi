@@ -30,7 +30,7 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 
-from . import pki, protocol, roster, settings, statefile
+from . import differences, pki, protocol, roster, settings, statefile
 from . import store as store_mod
 from .directory import DATA_TEXT as _DATA_TEXT
 from .influx import InfluxError
@@ -594,6 +594,33 @@ def label(paths: LeadPaths, ref: str, name: str | None, site: str | None,
     return (f"Node {node['node_id']}: " + ", ".join(parts)
             + (". Set on this lead, they win over what the node proposes."
                if name is not None or site is not None else "."))
+
+
+def dismiss_differences(paths: LeadPaths, ref: str | None, apply: bool = False) -> dict:
+    """`smoking-pi fleet lead dismiss-differences [LEAD]`: drop what leads
+    that stepped down had that this one does not (fleet/differences.py),
+    once a person compared it: all of it, or one lead's (``ref``, a prefix
+    of its id). Without ``apply``: what would go, nothing written. Never
+    touches the registry, a store or any measurement."""
+    _fleet, _ca, registry = _loaded(paths)
+    pending = differences.pending(paths, registry)
+    if ref is not None:
+        if not re.fullmatch(r"[0-9a-f-]{4,36}", ref):
+            raise Refusal("LEAD: the start of a lead id (4 or more of 0-9 a-f), as "
+                          "'smoking-pi fleet status' prints it.")
+        pending = [r for r in pending if r["lead_id"].startswith(ref)]
+        if len({r["lead_id"] for r in pending}) > 1:
+            raise Refusal("That matches more than one lead: give more of its id.")
+    ids = [r["lead_id"] for r in pending]
+    if not apply or not ids:
+        return {"dismissed": 0, "leads": ids, "preview": not apply}
+    try:
+        gone = sum(differences.dismiss(paths, i) for i in ids)
+    except OSError:
+        raise Refusal("Could not write this lead's list of differences (the disk may be full "
+                      "or read-only): nothing was dismissed. Nothing else is touched by this "
+                      "command.") from None
+    return {"dismissed": gone, "leads": ids, "preview": False}
 
 
 def catch_up(paths: LeadPaths, cfg: settings.Settings, confirm: str | None = None) -> dict:
@@ -1175,6 +1202,9 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("lead-self")
     cu = sub.add_parser("catch-up")
     cu.add_argument("--confirm")
+    dd_ = sub.add_parser("dismiss-differences")
+    dd_.add_argument("--lead")
+    dd_.add_argument("--apply", action="store_true")
     c = sub.add_parser("ca")
     c.add_argument("action", choices=("status", "export-root-key", "remove-root-key",
                                       "restore-root-key"))
@@ -1231,6 +1261,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(lead_list(paths), indent=1))
         elif args.command == "catch-up":
             print(json.dumps(catch_up(paths, cfg, args.confirm)))
+        elif args.command == "dismiss-differences":
+            print(json.dumps(dismiss_differences(paths, args.lead, args.apply)))
         elif args.command == "delete-data":
             print(json.dumps(delete_data(paths, cfg, args.node, args.confirm)))
         elif args.action == "status":

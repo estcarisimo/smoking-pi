@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 
-from . import pki, protocol, roster, runner, settings, statefile, status
+from . import differences, pki, protocol, roster, runner, settings, statefile, status
 from . import store as store_mod
 from .directory import Directory
 from .layout import LeadPaths, lead_paths
@@ -134,6 +134,13 @@ def lead_facts(paths: LeadPaths, ca: pki.CA | None, registry: Registry | None,
                     and roster.reported_lead(n) not in (None, lead_state.lead_id))
             except Exception:  # a locked registry must not stop the status
                 out["nodes_ahead"] = out["nodes_other_list"] = None
+            if lead_state.role == "active":
+                # What leads that stepped down to this one had that it does
+                # not: shown, never applied (fleet/differences.py).
+                try:
+                    out["differences"] = differences.pending(paths, registry)
+                except Exception:  # a locked registry must not stop the status
+                    out["differences"] = None
             if ca is not None:
                 # Whether a certificate the old lead issued may still be
                 # adopted here, until when, or why not (service._adopt).
@@ -385,11 +392,12 @@ def start_workers(service, paths: LeadPaths, cfg: settings.Settings, fleet, ca: 
     run("fleet-housekeeping", housekeeping,
         (report, paths, ca, fleet.lead_id, hosts, registry, threading.Event()),
         {"store": store, "lead_state": service.lead, "copy": copy})
-    if service.lead.role == "active":
+    if service.lead.role == "active" or roster.notice_pending(service.lead):
         # It asks the other leads who leads, at start and every minute: a
         # lead that comes back after another took the role without it steps
         # down by itself (fleet/stepdown.py); so does one a probe already
-        # superseded.
+        # superseded. A lead that stepped down and has no answer to its
+        # notice yet sends it again (stepdown.retry_notice).
         run("fleet-stepdown", stepdown.check_loop,
             (paths, service.lead, ca, registry, threading.Event()),
             {"own_urls": tuple(cfg.lead_urls), "store": store})

@@ -910,11 +910,17 @@ def test_adoption_is_bounded_in_time_and_once_per_node(world):
         late = p.cert
     finally:
         pki._now = real_now
-    assert beat(late) == 401 and l2.registry.adopted() == {}
+    # Neither adopted nor served. Issued by another lead of the roster during
+    # this lead's term (two leads issuing): answered where the lead is (421),
+    # not 'unauthenticated', which would stop a probe for hours.
+    assert beat(late) == 421 and l2.registry.adopted() == {}
     # After the window: not adopted (the window is the takeover + 90 days).
     saved = l2.lead.promoted_at
     l2.lead.promoted_at = saved - service_mod.ADOPT_WINDOW - 1
-    assert beat(first) == 401 and l2.registry.adopted() == {}
+    # (The takeover moved back, so the certificate now reads as issued by the
+    # old lead during this lead's term: not adopted, answered where the lead
+    # is, as just above.)
+    assert beat(first) == 421 and l2.registry.adopted() == {}
     l2.lead.promoted_at = saved
     # Within it: the first is adopted; the second, for the same node, is not.
     assert beat(first) == 200 and N_RENEWED in l2.registry.adopted()
@@ -1183,7 +1189,8 @@ def test_a_removed_lead_cannot_run_the_unplanned_promote(world):
 def test_a_rename_the_standby_had_not_copied_is_lost_in_a_takeover(world):
     """L1 is renamed (epoch N+1), and dies before L2's next copy (L2 holds
     N). L2 takes the role at its own N+1, without the name; L1 comes back,
-    steps down, and both leads hold L2's list. The name is lost: run `fleet
+    steps down, and both leads hold L2's lists (L2 one above L1's N+1,
+    which L1 said it published). The name is lost: run `fleet
     lead name` again on the new lead. (The probes that took L1's N+1:
     test_probes_on_the_old_leads_list_at_the_new_leads_epoch_take_the_new_one.)"""
     w, clock = world, world["clock"]
@@ -1206,7 +1213,10 @@ def test_a_rename_the_standby_had_not_copied_is_lost_in_a_takeover(world):
     assert not l1.lead.serving and l1.lead.role == "retired"
     assert l2.lead.serving
     f1, f2 = fleet_json(apaths), fleet_json(spaths)
-    assert f1["lead_list"] == f2["lead_list"]  # one list, the new lead's
+    # L1 published N+1 too, and said so when it stepped down: L2 publishes
+    # once above it, so probes holding L1's N+1 take L2's N+2.
+    assert f1["lead_list"]["lead_id"] == f2["lead_list"]["lead_id"] == l2.lead.lead_id
+    assert (f1["lead_list"]["epoch"], f2["lead_list"]["epoch"]) == (n + 1, n + 2)
     assert [e["lead_id"] for e in f2["leads"] if e["role"] == "active"] == [
         l2.lead.lead_id]
     # The name did not survive: L2 never copied it, and L1 took L2's roster.
@@ -1530,20 +1540,6 @@ def test_two_leads_that_each_list_the_other_retired_move_the_epoch_once(world):
     for p in w["probes"].values():
         p.settle({LEAD_URL: l1})
     assert l1.endpoints.epoch == n + 4 and l2.endpoints.epoch == n + 1
-
-
-def test_in_that_state_neither_lead_steps_down(world):
-    """Pre-existing, reported with the review of #506 and not changed here:
-    each lead's step-down refuses a lead it lists as retired (so that an
-    old lead caught up above the new one never takes the role back), and
-    here each lists the other so. Both keep serving until a person acts."""
-    w = world
-    _n, l1, l2 = _mutual_retired(w)
-    assert stepdown.check_once(w["paths"][LEAD_URL], l1.lead, l1.ca, l1.registry,
-                               Wsgi(**{STANDBY_URL: l2}), (LEAD_URL,), l1.store) is None
-    assert stepdown.check_once(w["paths"][STANDBY_URL], l2.lead, l2.ca, l2.registry,
-                               Wsgi(**{LEAD_URL: l1}), (STANDBY_URL,), l2.store) is None
-    assert l1.lead.serving and l2.lead.serving
 
 
 def test_each_cause_has_its_own_limit_and_says_which_it_is(world, monkeypatch):

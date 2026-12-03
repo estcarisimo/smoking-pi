@@ -189,6 +189,17 @@ if "lead" in role:
         # The lead this one replaced still publishes: two leads serve (roster.catch_up).
         "replaced_publishing": facts.get("replaced_publishing")
         if isinstance(facts.get("replaced_publishing"), dict) else None,
+        # Other leads that also serve, each listing this one retired, as its
+        # last check saw them, and why it does not resolve (fleet/stepdown.py).
+        "two_leads": facts.get("two_leads") if isinstance(facts.get("two_leads"), list)
+        else None,
+        # This lead stepped down by itself: to whom, and why (fleet/roster.py step_down).
+        "stepped_down": facts.get("stepped_down")
+        if isinstance(facts.get("stepped_down"), dict) else None,
+        # What leads that stepped down to this one had that it does not
+        # (fleet/differences.py): shown, never applied.
+        "differences": facts.get("differences")
+        if isinstance(facts.get("differences"), list) else None,
         # The store nodes replicate to (fleet/store.py facts; no secret).
         "store": facts.get("store") if isinstance(facts.get("store"), dict) else None,
         "port": int(e["FLEET_PORT"]) if e["FLEET_PORT"].isdigit() else e["FLEET_PORT"],
@@ -432,6 +443,56 @@ if lead is not None:
     elif state == "serving" and lead["role"] and lead["role"] != "active":
         print(f"  lead list:  epoch {lead['epoch']}; this lead is {lead['role']}: it serves no "
               "probe, and tells each where the lead is")
+        down = lead.get("stepped_down") or {}
+        rule = down.get("rule") if isinstance(down.get("rule"), dict) else None
+        if down and lead["role"] == "retired":
+            to = str(down.get("lead_id") or "?")[:8]
+            if rule:
+                print(f"  stepped down: at {down.get('at')}, to lead {to}: both served as the "
+                      f"fleet's lead, each listing the other retired, and its term began at "
+                      f"lead list epoch {rule.get('theirs')}, this lead's at {rule.get('own')} "
+                      "(the later term keeps the role; docs/fleet.md, \"Two leads serve\")")
+            else:
+                print(f"  stepped down: at {down.get('at')}, to lead {to}, which took the role "
+                      "while this lead was away (docs/fleet.md, \"When the lead is lost\")")
+            term = down.get("term") if isinstance(down.get("term"), dict) else {}
+            enrolled = [e for e in term.get("enrolled") or [] if isinstance(e, dict)]
+            revoked = [e for e in term.get("revoked") or [] if isinstance(e, dict)]
+            more_e = int(term.get("enrolled_not_listed") or 0)
+            more_r = int(term.get("revoked_not_listed") or 0)
+            if enrolled or revoked or more_e or more_r:
+                def names(items):
+                    return ", ".join(f"{e.get('node_name')} ({str(e.get('node_id'))[:8]})"
+                                     for e in items[:8]) + (" ..." if len(items) > 8 else "")
+                print(f"  its term:   since {term.get('since') or 'its first setup'}, this lead "
+                      f"enrolled {len(enrolled) + more_e} probe(s)"
+                      + (f" ({names(enrolled)})" if enrolled else "")
+                      + f" and revoked {len(revoked) + more_r}"
+                      + (f" ({names(revoked)})" if revoked else "")
+                      + ". Its registry and stores are kept here.")
+            notice, digest = down.get("notice"), down.get("digest")
+            if notice == "pending":
+                print(f"  notice:     NOT DELIVERED YET: lead {to} has not answered that this lead "
+                      "stepped down (it keeps warning until it does); this lead sends it again, "
+                      "every few minutes, at most an hour apart")
+            elif notice == "older_release":
+                print(f"  notice:     delivered; lead {to} runs an older release: it compared "
+                      f"nothing. Compare '{cli} fleet nodes' on both leads")
+            elif notice == "lead_gone":
+                print(f"  notice:     not delivered: lead {to} is no longer in this lead's roster. "
+                      f"Compare '{cli} fleet nodes' on the leads")
+            elif notice == "not_awaited":
+                print(f"  notice:     delivered; lead {to} was not waiting for this lead and took "
+                      f"none of it. Compare '{cli} fleet nodes' on both leads")
+            elif notice == "confirmed":
+                if digest == "kept":
+                    print(f"  notice:     confirmed; '{cli} fleet status' on lead {to} lists what "
+                          "it lacks of this lead's records (DIFFERS)")
+                else:
+                    print(f"  notice:     confirmed; this lead's registry "
+                          + ("was too large to send" if digest in ("too_many", "too_large")
+                             else "was not compared there")
+                          + f": compare '{cli} fleet nodes' on both leads")
         copy = lead["copy"] or {}
         if copy.get("state") == "ok":
             print(f"  copy:       the active lead's registry ({copy.get('nodes')} node(s)), taken "
@@ -466,6 +527,72 @@ if lead is not None:
                   f"one: on the other, sudo {cli} disable fleet-lead; then here, sudo {cli} "
                   f"fleet lead remove {both.get('lead_id', '?')[:8]} (docs/fleet.md, \"Two "
                   "leads serve\")")
+        why_text = {
+            "no_term_here": "this lead's term began before this release, so it does not know when",
+            "no_term_there": "the other lead does not say when its term began (an older release, "
+                             "or a term begun before it)",
+            "term_above_list": "the other lead claims a term above its own lead list",
+            "list_far_above": "the other lead's list is more than 8 versions above this lead's",
+            "awaited": "the other lead is the one this lead took the role from, and it has not "
+                       "said it stepped down",
+            "refused": "its answer did not pass this lead's checks (its log says which)",
+        }
+        for t in lead.get("two_leads") or []:
+            if not isinstance(t, dict):
+                continue
+            other_id = str(t.get("lead_id") or "?")[:8]
+            if t.get("why") == "keep":
+                print(f"  TWO LEADS:  lead {other_id} also serves as this fleet's lead (seen since "
+                      f"{t.get('since')}); its term began earlier (lead list epoch "
+                      f"{t.get('theirs')}, this lead's {t.get('own')}), so it steps down by "
+                      "itself when it next asks this lead (each lead asks every minute). If this "
+                      "line stays, see docs/fleet.md, \"Two leads serve\"")
+            else:
+                print(f"  TWO LEADS:  lead {other_id} also serves as this fleet's lead (seen since "
+                      f"{t.get('since')}), and it does not resolve by itself: "
+                      f"{why_text.get(t.get('why'), t.get('why'))}. Keep one: on the other, "
+                      f"sudo {cli} disable fleet-lead; then here, sudo {cli} fleet lead remove "
+                      f"{other_id} (docs/fleet.md, \"Two leads serve\")")
+        for d in lead.get("differences") or []:
+            if not isinstance(d, dict):
+                continue
+            who = str(d.get("lead_id") or "?")[:8]
+            print(f"  DIFFERS:    lead {who} stepped down to this one at {d.get('at') or '?'}; "
+                  "by its own report, not verified here, it had what this lead does not. "
+                  "Nothing of it was applied; check each line before running its command:")
+            for e in d.get("unknown_here") or []:
+                print(f"    unknown here: {e.get('node_name')} ({str(e.get('node_id'))[:8]}), "
+                      f"enrolled on {who}: it must join again ({cli} fleet token, then "
+                      f"{cli} fleet join on that probe)")
+            for e in d.get("state_there") or []:
+                print(f"    {e.get('state')} there: {e.get('node_name')} "
+                      f"({str(e.get('node_id'))[:8]}), active here: sudo {cli} fleet revoke "
+                      f"{str(e.get('node_id'))[:8]}")
+            for e in d.get("named_there") or []:
+                import shlex
+                name_, site_ = str(e.get("node_name")), e.get("site_name")
+                new_site = bool(site_) and site_ != e.get("here_site")
+                site = f" --site {shlex.quote(str(site_))}" if new_site else ""
+                text = (f"    named there: {e.get('here_name')} ({str(e.get('node_id'))[:8]}) is "
+                        f"'{name_}' on {who}" + (f", site '{site_}'" if new_site else ""))
+                if name_.startswith("-") or (new_site and str(site_).startswith("-")):
+                    # A value that reads as an option: no command to paste.
+                    print(text + f": a name starting with '-' is not one {cli} fleet label takes")
+                else:
+                    print(text + f": to take it, sudo {cli} fleet label "
+                          f"{str(e.get('node_id'))[:8]} --name {shlex.quote(name_)}{site}")
+            more = sum(int(d.get(k + "_not_listed") or 0)
+                       for k in ("unknown_here", "state_there", "named_there"))
+            if more:
+                print(f"    and {more} more not listed ('{cli} fleet nodes' on both leads)")
+            if d.get("malformed"):
+                print(f"    {d['malformed']} entr{'y' if d['malformed'] == 1 else 'ies'} not "
+                      "shown: malformed")
+            if d.get("refused"):
+                print(f"    its registry was not looked at (more entries than allowed): "
+                      f"compare '{cli} fleet nodes' on both leads")
+            print(f"    Each line goes by itself once this lead agrees; the rest: sudo {cli} "
+                  f"fleet lead dismiss-differences {who}")
     store = lead["store"]
     if state == "serving" and store:
         kept = (f"{store.get('retention_days')} days" if store.get("retention_days")
@@ -1278,8 +1405,9 @@ fleet_lead() {
         standby) fleet_lead_standby "$@" ;;
         name) fleet_lead_name "$@" ;;
         catch-up) fleet_lead_catch_up "$@" ;;
+        dismiss-differences) fleet_lead_dismiss_differences "$@" ;;
         ""|-h|--help) command_help fleet ;;
-        *) echo "unknown fleet lead command: $action (one of: token, join, approve, remove, standby, name, list, leave, promote, catch-up)" >&2; return 2 ;;
+        *) echo "unknown fleet lead command: $action (one of: token, join, approve, remove, standby, name, list, leave, promote, catch-up, dismiss-differences)" >&2; return 2 ;;
     esac
 }
 
@@ -2023,6 +2151,42 @@ for n in json.loads(os.environ["FLEET_ABOUT"])["nodes"]:
 
 # fleet label NODE [--name NAME] [--site SITE] [--reset]: the lead's own
 # labels for a node, which win over what the node calls itself.
+# fleet lead dismiss-differences [LEAD] [--yes]: on the active lead, drop
+# what leads that stepped down to it had that it does not ('fleet status',
+# DIFFERS), once a person compared it: all of it, or one lead's. Nothing of
+# it was ever applied; this touches no registry entry and no measurement.
+fleet_lead_dismiss_differences() {
+    local ref="" yes=0 about args=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --yes) yes=1; shift ;;
+            -h|--help) command_help fleet; return 0 ;;
+            -*) echo "unknown option $1" >&2; return 2 ;;
+            *) [ -z "$ref" ] || { echo "one LEAD only" >&2; return 2; }
+               ref="$1"; shift ;;
+        esac
+    done
+    [ -z "$ref" ] || args=(--lead "$ref")
+    about="$(fleet_admin dismiss-differences ${args[@]+"${args[@]}"})" || return 1
+    local leads
+    leads="$(FLEET_ABOUT="$about" python3 -c '
+import json, os
+print(" ".join(i[:8] for i in json.loads(os.environ["FLEET_ABOUT"]).get("leads") or []))
+' 2>/dev/null)" || leads=""
+    if [ -z "$leads" ]; then
+        echo "Nothing to dismiss: no lead that stepped down had anything this lead lacks."
+        return 0
+    fi
+    echo "What lead(s) $leads had that this lead does not ('$(cli_name) fleet status', DIFFERS)"
+    echo "is dropped from the list. Nothing of it was applied, and nothing is applied now:"
+    echo "no probe, revocation, name or measurement changes."
+    if [ "$yes" -ne 1 ]; then
+        fleet_confirm_typed dismiss "the word" || return 1
+    fi
+    fleet_admin dismiss-differences ${args[@]+"${args[@]}"} --apply >/dev/null || return 1
+    echo "Dismissed."
+}
+
 fleet_label() {
     local node="" args=()
     while [ $# -gt 0 ]; do

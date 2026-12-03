@@ -133,6 +133,11 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      restored from an older backup), or another lead's at its
                      epoch: publish one above it (asks first; the lead's Fleet
                      service restarts). Never while another lead still serves.
+  fleet lead dismiss-differences [LEAD] [--yes]
+                     On the active lead: drop what a lead that stepped down to
+                     it had and it lacks ('fleet status', DIFFERS), once
+                     compared. Nothing of it was or is applied; no measurement
+                     is touched. Asks first.
   tunnel [status | start [--yes] | stop]
                      Cloudflare quick tunnels: public trycloudflare.com URLs
                      for the web pages, no account needed. Anyone with a URL

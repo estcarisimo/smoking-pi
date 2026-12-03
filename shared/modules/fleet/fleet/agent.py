@@ -241,6 +241,22 @@ def _data_facts(store: dict | None) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def _same_url(a: str, b: str) -> bool:
+    from urllib.parse import urlsplit
+
+    def norm(u: str) -> tuple:
+        # Scheme and host in any case, the scheme's default port written or
+        # not, a trailing slash or not: lenient only toward the same lead.
+        p = urlsplit(u.strip())
+        scheme = p.scheme.lower()
+        port = p.port or {"https": 443, "http": 80}.get(scheme)
+        return (scheme, (p.hostname or "").lower(), port, p.path.rstrip("/"))
+    try:
+        return norm(a) == norm(b)
+    except ValueError:
+        return a.rstrip("/") == b.rstrip("/")
+
+
 @dataclass
 class Outcome:
     """How one exchange with the leads ended."""
@@ -253,6 +269,9 @@ class Outcome:
     #: Leads refused because their certificate is not one the lead list
     #: names (transport ``not_pinned``): said in `fleet status`.
     not_pinned: tuple = ()
+    #: Leads, not the current one, whose refusal was not acted on (their
+    #: URL and code): said in `fleet status`.
+    refused_by: tuple = ()
 
 
 class Agent:
@@ -480,6 +499,7 @@ class Agent:
         renegotiated = False
         restarts = 0
         unpinned: list[str] = []
+        refused_by: list[str] = []
         i = 0
         while i < len(leads):
             url = leads[i]
@@ -503,6 +523,20 @@ class Agent:
             except LeadError as err:
                 code, body = err.code, err.body
                 action = protocol.agent_action(code)
+                if action == "stop" and not self._is_current(url):
+                    # A lead the list does not name as the current one (a
+                    # standby, a retired lead, a lead back from away that
+                    # does not know this node's renewed certificate): its
+                    # word stops nothing. The next lead is tried, and the
+                    # node keeps its normal cadence; only the current lead
+                    # stops it (docs/fleet.md, "A probe went silent").
+                    refused_by.append(f"{url} ('{code}')")
+                    self._say(f"refused:{url}:{code}",
+                              "lead %s answered '%s', but it is not the lead this node's "
+                              "list names as current: its answer stops nothing; the next "
+                              "lead is tried", url, code, level=logging.WARNING)
+                    i += 1
+                    continue
                 if code == "revoked":
                     return Outcome("revoked", url=url, code=code)
                 if action == "next_lead":
@@ -522,7 +556,16 @@ class Agent:
                 else:
                     return Outcome("stop", url=url, code=code)
             i += 1
-        return Outcome("unreachable", not_pinned=tuple(unpinned))
+        return Outcome("unreachable", not_pinned=tuple(unpinned), refused_by=tuple(refused_by))
+
+    def _is_current(self, url: str) -> bool:
+        """Whether ``url`` is the lead this node's held list names as current,
+        compared as URLs: scheme and host in any case, a trailing slash or
+        not. (The list's URLs are the ones lead_order tries, so they match
+        as written; this only keeps a case or slash from turning the
+        current lead's refusal into 'another lead's'.)"""
+        held = self.local.endpoints if self.local is not None else None
+        return held is not None and _same_url(url, held.current)
 
     def _take_endpoints(self, new: protocol.LeadEndpoints) -> bool:
         """Replace the lead list durably if ``new`` has a higher epoch."""
@@ -597,6 +640,12 @@ class Agent:
                 f"{', '.join(out.not_pinned)} presented a certificate the lead list does not "
                 "name (a former lead, or something else at its address); the probe keeps "
                 "trying the others (docs/fleet.md, \"A probe went silent\")")
+        elif out.refused_by:
+            self.last_error = (
+                f"{what}: no lead answered; {', '.join(out.refused_by)} refused this node, "
+                "but is not the lead its list names as current, so that stops nothing: the "
+                "probe keeps trying, and resumes as soon as its current lead answers "
+                "(docs/fleet.md, \"A probe went silent\")")
         else:
             self.last_error = f"{what}: no lead answered"
         self.next_attempt = now + delay

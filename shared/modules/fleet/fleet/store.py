@@ -62,6 +62,11 @@ DEFAULT_SEED_DAYS = 30
 #: A node that does not report this store gets a new token at most this
 #: often (it may be applying the last one; a lost one is replaced).
 REISSUE_SECONDS = 15 * 60
+#: A node that applied this store and has since moved to another (another
+#: lead repointed it, as while two leads served) gets a new token sooner,
+#: but at most this often: a probe going back and forth between two serving
+#: leads is not given a token, and its replication repointed, at each turn.
+MOVED_REISSUE_SECONDS = 5 * 60
 
 #: The history seed's rate limit, bytes per second (60 days of a node at
 #: the real 300 s step are about 0.3-0.4 GiB: under two hours).
@@ -355,7 +360,7 @@ class Store:
         return row, token
 
     def _repoint(self, node_id: str, reported: str | None, capable: bool,
-                 new_id: Callable[[], str]) -> list:
+                 new_id: Callable[[], str], moved: bool = False) -> list:
         """A ``repoint_store`` when the node needs one and it is due: the
         decision and the token under one lock, on a row read inside it, so
         two heartbeats of one node at once issue one token."""
@@ -364,7 +369,7 @@ class Store:
         now = int(self.clock())
         with self._lock:
             row = self.registry.node_store(node_id)
-            if row is not None and not self._needs_repoint(row, reported, now):
+            if row is not None and not self._needs_repoint(row, reported, now, moved):
                 return []
             directive = new_id()
             issued = self._issue_locked(node_id, "repoint", directive)
@@ -377,18 +382,27 @@ class Store:
             bucket_id=row["bucket_id"], bucket_name=row["bucket_name"], write_token=token,
             ca_pem=self.root_pem, max_queue_bytes=self.cfg.queue_bytes))]
 
-    def _needs_repoint(self, row: dict, reported: str | None, now: int) -> bool:
+    def _needs_repoint(self, row: dict, reported: str | None, now: int,
+                       moved: bool = False) -> bool:
         """Whether a node needs a new token for this store now. It does when
         it holds none that writes here (its row closed, as after a move back,
         or no token): at once, whatever store id it reports, since the row's
         token time may be from an earlier term. It does when it reports
-        another store: at most every REISSUE_SECONDS."""
+        another store, once REISSUE_SECONDS have passed since its last token
+        here (time to apply that one); or, when it ``moved`` (its last
+        heartbeat here reported this store, so it had applied it, and this
+        one reports another: another lead repointed it meanwhile, as while
+        two leads served), once MOVED_REISSUE_SECONDS have passed since that
+        token. A node back within those 5 minutes waits until they pass;
+        meanwhile its writes are held (the forwarder answers its InfluxDB
+        429) and stay queued, then go here with the new token."""
         if row["closed_at"] is not None or row["auth_id"] is None:
             return True
         if reported == self.store_id():
             return False
+        wait = MOVED_REISSUE_SECONDS if moved else REISSUE_SECONDS
         return (row["token_issued_at"] is None
-                or now - int(row["token_issued_at"]) >= REISSUE_SECONDS)
+                or now - int(row["token_issued_at"]) >= wait)
 
     def for_enroll(self, node_id: str) -> protocol.StoreDescriptor | None:
         """``EnrollResponse.store``: None for the lead itself, without a
@@ -406,11 +420,13 @@ class Store:
     # -- heartbeats ----------------------------------------------------------
 
     def on_heartbeat(self, node_id: str, req: protocol.HeartbeatRequest,
-                     new_id: Callable[[], str]) -> list:
+                     new_id: Callable[[], str], previous: str | None = None) -> list:
         """The store directives for this heartbeat (already recorded): a
         ``repoint_store`` with a fresh token when the node does not report
-        this store, and a ``start_seed`` once it does. Never raises for
-        InfluxDB: a failed round sends nothing and the next one retries."""
+        this store, and a ``start_seed`` once it does. ``previous``: the
+        store id its last heartbeat here reported (_needs_repoint). Never
+        raises for InfluxDB: a failed round sends nothing and the next one
+        retries."""
         if self.is_lead_self(node_id) or not self.ready():
             return []
         store_id = self.store_id()
@@ -429,7 +445,8 @@ class Store:
                 # Not replicating here, or holding no token that writes here
                 # (whatever store id it reports): a repoint, when due.
                 return self._repoint(node_id, req.store_id,
-                                     "replication" in req.inventory.capabilities, new_id)
+                                     "replication" in req.inventory.capabilities, new_id,
+                                     moved=previous == store_id)
         except InfluxError as err:
             log.warning("store for node %s not ready: InfluxDB failed (%s); retried at its "
                         "next heartbeat", node_id, type(err).__name__)
