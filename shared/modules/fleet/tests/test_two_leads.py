@@ -936,3 +936,26 @@ def test_dismiss_on_a_disk_it_cannot_write_says_so(world, monkeypatch):
     monkeypatch.setattr(differences.statefile, "write_object", full)
     with pytest.raises(admin.Refusal, match="nothing was dismissed"):
         admin.dismiss_differences(w["paths"][LEAD_URL], None, apply=True)
+
+
+# -- staging of #507 (c7d35df): the returning lead never answers 'unauthenticated' ----
+
+
+def test_a_lead_back_from_away_answers_where_the_lead_is_to_a_certificate_the_other_renewed(
+        world):
+    """L1 took the role back and renewed a probe's certificate; L2, back and
+    serving before it steps down, has no record of that certificate. It
+    answers 421 with its list (an older one: the probe keeps its own and
+    tries its next lead), never 'unauthenticated', which stopped the agent
+    for 6 hours. A certificate L2 never could have known of another kind
+    (another fleet's, expired) is still refused."""
+    w = world
+    n, l1, l2 = _mutual_retired(w)
+    late = w["probes"][N_LATE]
+    late.settle({LEAD_URL: l1}, beats=2)  # renewed by L1 (renew_now)
+    status, out = call(l2, "POST", "/fleet/heartbeat",
+                       dict(_hb(late), lead_id=late.list["lead_id"]), cert_pem=late.cert)
+    assert status == 421 and out["code"] == "not_current_lead"
+    assert out["lead_endpoints"]["lead_id"] == l2.lead.lead_id
+    assert out["lead_endpoints"]["epoch"] < late.epoch  # the probe keeps its own list
+    assert l2.lead.serving  # nothing more: L2 steps down by its own ask

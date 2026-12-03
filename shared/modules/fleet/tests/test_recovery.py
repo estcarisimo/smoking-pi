@@ -910,11 +910,17 @@ def test_adoption_is_bounded_in_time_and_once_per_node(world):
         late = p.cert
     finally:
         pki._now = real_now
-    assert beat(late) == 401 and l2.registry.adopted() == {}
+    # Neither adopted nor served. Issued by another lead of the roster during
+    # this lead's term (two leads issuing): answered where the lead is (421),
+    # not 'unauthenticated', which would stop a probe for hours.
+    assert beat(late) == 421 and l2.registry.adopted() == {}
     # After the window: not adopted (the window is the takeover + 90 days).
     saved = l2.lead.promoted_at
     l2.lead.promoted_at = saved - service_mod.ADOPT_WINDOW - 1
-    assert beat(first) == 401 and l2.registry.adopted() == {}
+    # (The takeover moved back, so the certificate now reads as issued by the
+    # old lead during this lead's term: not adopted, answered where the lead
+    # is, as just above.)
+    assert beat(first) == 421 and l2.registry.adopted() == {}
     l2.lead.promoted_at = saved
     # Within it: the first is adopted; the second, for the same node, is not.
     assert beat(first) == 200 and N_RENEWED in l2.registry.adopted()

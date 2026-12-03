@@ -1084,13 +1084,28 @@ record's budget of 3 (above).
   dismiss-differences [LEAD]` (`admin.dismiss_differences`) drops the rest,
   and touches no registry entry and no store. The file is read with every
   value validated again.
+- A lead that has no record of a probe's certificate, which was issued by
+  the intermediate of another lead of its roster, under this fleet's root,
+  during this lead's own term (after its `promoted_at`), unexpired, answers
+  `not_current_lead` with its list (`LeadService._another_leads`), never
+  `unauthenticated`: another lead was issuing while this one led, so that
+  certificate is the other lead's to judge. Its list is older than the
+  probe's, so the probe keeps its own and tries its next lead. Nothing is
+  served for it. A certificate an old lead issued before this lead's term
+  (past adoption, `_adopt`) is still `unauthenticated`: that probe joins
+  again. Found on staging: before this, the lead back from away answered
+  `unauthenticated`, and the probe stopped for 6 hours.
 - Measurements: the lead that stepped down keeps its buckets (only its
   write tokens go, as for any step-down). A probe it repointed to its store
   while both served writes there no more: its replication holds what it
   cannot send (the lead refuses it), and the lead that kept the role
   repoints it at its next heartbeat when that probe's previous heartbeat
   there reported its store (it had applied it, and moved away since);
-  otherwise at most `REISSUE_SECONDS` (15 min) after its last token. The
+  otherwise at most `REISSUE_SECONDS` (15 min) after its last token. That
+  is a probe whose certificate both leads accept (one neither renewed while
+  both served) that failed over to the other lead and was repointed there;
+  one the lead that kept the role renewed is not served by the other (421,
+  above), so it is never repointed away. The
   repoint updates the replication in place, so what was queued meanwhile
   goes to the lead that kept the role (fleet/dataplane.py; tested up to the
   repoint and the next write). A probe known to both leads is
@@ -1235,7 +1250,7 @@ agent exit or restart in a loop:
 | --- | --- | --- |
 | `not_enrolled` | not in a fleet (idle) | `fleet join` |
 | `enrolled` | heartbeats going (or retrying while the lead is away) | nothing |
-| `stopped` | the lead answered something the protocol says to stop on (`unauthenticated`, `duplicate_node`, `bad_request`…); the agent tries again after 6 hours or when it restarts | look at the lead |
+| `stopped` | the lead its list names as current answered something the protocol says to stop on (`unauthenticated`, `duplicate_node`, `bad_request`…); the agent tries again after 6 hours or when it restarts. The same answer from any other lead of its list (or of `FLEET_LEAD_URLS`) is that lead's word only: the agent tries the next lead and keeps its usual pace (`Agent.exchange`, `refused_by` in the `failing:` line), so a stale lead cannot silence a probe, and a refusal by the current lead still stops it. A `revoked` directive in an answered heartbeat still applies, from whichever lead answered | look at the lead |
 | `revoked` | the lead revoked the node; nothing is sent again, not even after a restart | `fleet leave` |
 | `cert_expired` | the certificate expired while the lead was away ([When the lead is away](#when-the-lead-is-away)) | `fleet leave --force`, then a new join |
 | `state_corrupt` | the enrollment or its credentials cannot be used | `fleet leave --force`, then a new join |

@@ -1901,6 +1901,20 @@ On the lead, `fleet nodes` shows `active (silent)` and **Fleet – Nodes**
 3. If it reaches the lead but is refused: the `refused:` line, or the
    agent's state, below.
 
+Only the lead the probe's list names as current can stop it. Another lead
+in its list (a standby, a retired lead, or a lead back from away that does
+not know this probe's renewed certificate) that refuses it stops nothing:
+the probe says so on its `failing:` line ("… refused this node, but is not
+the lead its list names as current, so that stops nothing") and tries its
+current lead again at its usual pace, and everything resumes when that
+lead answers. Before this release such a refusal stopped the probe's
+reports and data for 6 hours, which after two leads served was the usual
+sequence: the lead that took the role renews its probes, misses one of a
+probe's reports, and the probe tries the old lead, which does not know
+that certificate. A lead of this release also answers such a certificate,
+issued by another lead of its roster while it led, with where the lead is,
+never with `unauthenticated`.
+
 ### A probe sends nothing
 
 A probe can report in every minute, measure as usual, and still send the
@@ -1953,7 +1967,7 @@ queue that does not move.
 
 | You see | Likely cause | What to do |
 | --- | --- | --- |
-| `agent: stopped` | the lead answered something that means stop (the `stopped:` line says what) | look at the lead; the probe tries again after 6 hours or when its service restarts |
+| `agent: stopped` | the current lead answered something that means stop (the `stopped:` line says what); another lead's refusal never stops the probe | look at the lead; the probe tries again after 6 hours or when its service restarts |
 | `agent: revoked` | the lead revoked this probe | `smoking-pi fleet leave`; to come back, a new join string |
 | `agent: cert_expired` | the certificate expired while the lead was away | `smoking-pi fleet leave --force`, then a new join |
 | `agent: state_corrupt` or `identity_mismatch` | [Two installations, one node id](#two-installations-one-node-id) | `smoking-pi fleet leave --force`, then a new join |

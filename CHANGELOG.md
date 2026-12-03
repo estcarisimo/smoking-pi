@@ -77,6 +77,22 @@ version gets a matching GitHub release and git tag.
   changes from before: the docs' steps for "Two leads serve" still apply.
   Standalone installs are not touched.
 
+- **A lead that is not a probe's current lead can no longer silence it
+  for 6 hours.** After two leads served (or after any `--old-lead-gone`
+  whose old lead came back), the lead that took the role renews its
+  probes' certificates; when it missed one heartbeat, the probe tried the
+  next lead of its list, the old one, which did not know that certificate
+  and answered `unauthenticated`. The agent then sent nothing, neither
+  reports nor data, for 6 hours, though its lead answered again seconds
+  later; its measurements waited in its queue. Found on the staging Pis.
+  Now only the lead the probe's list names as current can stop it: another
+  lead's refusal is logged, shown on the `failing:` line, and the probe
+  tries its current lead again at its usual pace. A refusal, or a
+  revocation, by the current lead stops it as before. And a lead answers a
+  certificate another lead of its roster issued while it led with where
+  the lead is, never `unauthenticated`, so probes of older releases are not
+  stopped by it either.
+
 - **A probe left on the old lead's list after an unplanned takeover now
   takes the new lead's.** `fleet lead promote --old-lead-gone` gives the
   new lead its copy's list version + 1; if the old lead had changed its

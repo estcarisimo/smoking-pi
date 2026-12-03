@@ -357,6 +357,14 @@ class LeadService:
                           _version=version) from None
         if record is None:
             record = self._adopt(cert, node_id)
+        if record is None and self._another_leads(cert, node_id):
+            # Issued by another lead of this roster, which this lead has no
+            # record of (that lead renewed it while this one was away, or
+            # leads now): not this lead's to refuse. Where the lead is, as
+            # to any probe this lead does not serve; never 'unauthenticated',
+            # which would stop the probe for hours (fleet/agent.py).
+            raise Refused("not_current_lead", "client certificate issued by another lead "
+                          "of this roster", lead_endpoints=self.endpoints, _version=version)
         if record is None:
             raise Refused("unauthenticated", "client certificate not issued here",
                           _version=version)
@@ -366,6 +374,30 @@ class LeadService:
         if record.not_after <= self.clock():
             raise Refused("unauthenticated", "client certificate expired", _version=version)
         return record, cert
+
+    def _another_leads(self, cert: x509.Certificate, node_id: str) -> bool:
+        """Whether ``cert`` is a node certificate for ``node_id``, unexpired,
+        issued during this lead's own term (after its ``promoted_at``; any
+        time for a lead that never took the role over) by the intermediate
+        of another lead of this roster, itself issued by this fleet's root:
+        another lead was issuing while this one led, so two leads served.
+        One issued before (an old lead's, past adoption: service._adopt) is
+        refused 'unauthenticated' as before: that node joins again."""
+        if pki.node_id_of(cert) != node_id or pki.not_after(cert).timestamp() <= self.clock():
+            return False
+        issued = (cert.not_valid_before_utc + pki.BACKDATE).timestamp()
+        if issued < (self.lead.promoted_at or 0):
+            return False
+        for e in self.lead.roster:
+            if e["lead_id"] == self.lead.lead_id or not e.get("intermediate_pem"):
+                continue
+            try:
+                inter = pki.load_cert(e["intermediate_pem"])
+            except ValueError:
+                continue
+            if pki.verify_issued_by(inter, self.ca.root) and pki.verify_issued_by(cert, inter):
+                return True
+        return False
 
     def _adopt(self, cert: x509.Certificate, node_id: str):
         """A certificate this lead has no record of, issued by a retired lead
@@ -897,7 +929,8 @@ class LeadService:
         try:
             record, cert = self._client(environ, req.node_id, version)
         except Refused as r:
-            if r.code == "unauthenticated" and self._renewed_by_newer_lead(environ, req):
+            if (r.code in ("unauthenticated", "not_current_lead")
+                    and self._renewed_by_newer_lead(environ, req)):
                 # A probe the lead that replaced this one renewed: it holds
                 # that lead's newer list. This lead stops serving (421).
                 self._ahead(req)
