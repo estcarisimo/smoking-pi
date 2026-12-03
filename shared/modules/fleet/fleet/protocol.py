@@ -1338,6 +1338,16 @@ class LeadStateResponse:
         "the lower lead id) steps down. Absent: the comparison is not made (a lead of an "
         "older release, or whose term began before this field existed). Added without a "
         "version bump.", min=1, max=2**53, required=False)
+    stepped_down_confirmed: bool = spec(
+        "bool", "Answering a request with stepped_down: true when this lead took the role "
+        "from the caller without it and now holds its step-down as confirmed (now or "
+        "earlier); false when it does not (it was not waiting for the caller). Absent "
+        "from an older release, which says nothing either way. Added without a version "
+        "bump.", required=False)
+    registry_kept: bool = spec(
+        "bool", "With stepped_down_confirmed: whether this lead compared the caller's "
+        "registry digest and keeps what differs (`fleet status`, DIFFERS). Added without a "
+        "version bump.", required=False)
 
 
 #: Error code -> HTTP status.

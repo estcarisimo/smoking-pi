@@ -192,6 +192,11 @@ class LeadState:
     #: spent (MOVES_ABOVE_MAX): that lead still publishes, two leads serve.
     #: In memory: the next such report after a restart sets it again.
     replaced_publishing: dict | None = None
+    #: Other leads that also serve, each listing this one retired, as the
+    #: last step-down check saw them (stepdown._note_two_leads): why it
+    #: does not resolve, or ``keep`` (the other should step down). In
+    #: memory: the next check sets it again.
+    two_leads: list | None = None
     #: fleet.json's ``unplanned``: this lead took the role without the old
     #: one (`fleet lead promote --old-lead-gone`): when, from which lead, the
     #: copy's time, and the leads not yet confirmed stepped down.
@@ -236,6 +241,7 @@ class LeadState:
                 "replaced_publishing": dict(self.replaced_publishing)
                 if self.replaced_publishing else None,
                 "pinned": bool(self.endpoints.lead_intermediates),
+                "two_leads": [dict(t) for t in self.two_leads or []],
                 "active_since": self.active_since}
 
 
@@ -528,8 +534,24 @@ def step_down(paths, state: LeadState, leads: list, lead_list: dict, by_lead: st
                 or by_lead not in state.roster_ids or by_lead == state.lead_id
                 or not any(e["lead_id"] == by_lead and e["role"] == "active" for e in fresh)):
             return False
+        if rule is not None:
+            # The other lead's roster is its word. Every lead keeps its
+            # intermediate for good (nothing renews it), so one that gives
+            # a lead this one knows another pin is refused; and this lead
+            # keeps its own entry as it holds it (its URLs and certificate),
+            # taking only its new role.
+            known = {e["lead_id"]: e for e in state.roster}
+            if any(e["lead_id"] in known and e.get("intermediate_sha256")
+                   != known[e["lead_id"]].get("intermediate_sha256") for e in fresh):
+                log.error("lead %s answered with a roster that gives a lead this one knows "
+                          "another signing certificate: not stepping down to it", by_lead)
+                return False
+            mine = known.get(state.lead_id)
+            if mine is not None:
+                fresh = [dict(mine, role=e["role"]) if e["lead_id"] == state.lead_id else e
+                         for e in fresh]
         record = {"at": at, "epoch": new_list.epoch, "lead_id": by_lead,
-                  "from_epoch": state.endpoints.epoch}
+                  "from_epoch": state.endpoints.epoch, "notice": "pending"}
         if rule is not None:
             record["rule"] = {"own": state.active_since, "theirs": int(rule["theirs"])}
         if term is not None:
@@ -570,22 +592,31 @@ def step_down(paths, state: LeadState, leads: list, lead_list: dict, by_lead: st
         return True
 
 
-def note_digest(paths, state: LeadState, sent: str) -> None:
-    """After a step-down: whether this lead's registry digest went with the
-    notice (``sent``), or why not (``too_many``, ``too_large``), in the
-    step-down's record. Best effort: the record without it says nothing
-    about the digest."""
+def note_notice(paths, state: LeadState, **fields) -> None:
+    """After a step-down: how its notice to the new lead went (``notice``:
+    ``pending`` until an answer, then ``confirmed``, ``not_awaited``, or
+    ``older_release``) and what became of this registry's digest
+    (``digest``: ``sent``, ``kept``, ``not_kept``, ``too_many``,
+    ``too_large``, ``not_taken``), in the step-down's record, in memory and
+    in fleet.json. Best effort on disk: the next start retries a notice the
+    file still says is pending, which costs one more notice."""
     with state._lock:
         if not state.stepped_down:
             return
-        state.stepped_down = dict(state.stepped_down, digest=sent)
+        state.stepped_down = dict(state.stepped_down, **fields)
         read = statefile.read_object(paths.fleet)
         if not isinstance(read, dict) or not isinstance(read.get("stepped_down"), dict):
             return
         try:
-            _write(paths, dict(read, stepped_down=dict(read["stepped_down"], digest=sent)))
+            _write(paths, dict(read, stepped_down=dict(read["stepped_down"], **fields)))
         except OSError:
             pass
+
+
+def notice_pending(state: LeadState) -> bool:
+    """Whether this lead stepped down and has not had an answer to its
+    notice yet (records of older releases have no ``notice``: never)."""
+    return bool(state.stepped_down) and state.stepped_down.get("notice") == "pending"
 
 
 def awaits(state: LeadState, lead_id: str) -> bool:

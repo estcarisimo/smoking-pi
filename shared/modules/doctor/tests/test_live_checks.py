@@ -1467,6 +1467,42 @@ def test_a_lead_that_stepped_down_by_the_rule_says_why():
     assert "Two leads serve" in msg
 
 
+def test_two_leads_that_do_not_resolve_fail_and_say_why():
+    at = "2027-01-15T08:00:00Z"
+    t0 = live_checks._epoch(at)
+    base = {"role": "active", "epoch": 12, "superseded": None, "nodes_ahead": 0}
+    refused = dict(base, two_leads=[{"lead_id": "0ca55c2b-0000-4000-8000-000000000001",
+                                     "why": "list_far_above", "since": at, "own": 5,
+                                     "theirs": 21}])
+    res = live_checks.check_fleet_lead_role(_lead(refused), now=lambda: t0 + 60)
+    msg = res.findings[0].message
+    assert res.status == Status.FAIL and "does not resolve by itself" in msg
+    assert "more than 8 versions above" in msg and "fleet lead remove" in msg
+    # The lead that keeps the role: nothing for 10 minutes (the other steps
+    # down when it asks), then a failure (it does not).
+    keep = dict(base, two_leads=[{"lead_id": "0ca55c2b-0000-4000-8000-000000000001",
+                                  "why": "keep", "since": at, "own": 6, "theirs": 5}])
+    assert live_checks.check_fleet_lead_role(_lead(keep), now=lambda: t0 + 60).status == \
+        Status.OK
+    res = live_checks.check_fleet_lead_role(
+        _lead(keep), now=lambda: t0 + live_checks.FLEET_TWO_LEADS_KEEP + 1)
+    assert res.status == Status.FAIL and "has not stepped down in 10 minutes" in \
+        res.findings[0].message
+    # Resolved: the line is gone.
+    assert live_checks.check_fleet_lead_role(_lead(dict(base, two_leads=[])),
+                                             now=lambda: t0).status == Status.OK
+
+
+def test_a_lead_that_stepped_down_says_when_its_notice_is_not_delivered():
+    lead = {"role": "retired", "epoch": 12, "superseded": None,
+            "stepped_down": {"at": "2027-01-15T08:00:00Z", "epoch": 12, "notice": "pending",
+                             "lead_id": "0ca55c2b-0000-4000-8000-000000000001",
+                             "rule": {"own": 4, "theirs": 5}}}
+    res = live_checks.check_fleet_lead_role(_lead(lead))
+    assert res.status == Status.WARN and "has not yet been able to tell that lead" in \
+        res.findings[0].message
+
+
 def test_probes_on_another_leads_list_at_this_epoch_warn():
     res = live_checks.check_fleet_lead_role(_lead({"role": "active", "epoch": 5,
                                                    "superseded": None, "nodes_ahead": 0,

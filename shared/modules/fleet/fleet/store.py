@@ -355,7 +355,7 @@ class Store:
         return row, token
 
     def _repoint(self, node_id: str, reported: str | None, capable: bool,
-                 new_id: Callable[[], str]) -> list:
+                 new_id: Callable[[], str], moved: bool = False) -> list:
         """A ``repoint_store`` when the node needs one and it is due: the
         decision and the token under one lock, on a row read inside it, so
         two heartbeats of one node at once issue one token."""
@@ -364,7 +364,7 @@ class Store:
         now = int(self.clock())
         with self._lock:
             row = self.registry.node_store(node_id)
-            if row is not None and not self._needs_repoint(row, reported, now):
+            if row is not None and not self._needs_repoint(row, reported, now, moved):
                 return []
             directive = new_id()
             issued = self._issue_locked(node_id, "repoint", directive)
@@ -377,16 +377,23 @@ class Store:
             bucket_id=row["bucket_id"], bucket_name=row["bucket_name"], write_token=token,
             ca_pem=self.root_pem, max_queue_bytes=self.cfg.queue_bytes))]
 
-    def _needs_repoint(self, row: dict, reported: str | None, now: int) -> bool:
+    def _needs_repoint(self, row: dict, reported: str | None, now: int,
+                       moved: bool = False) -> bool:
         """Whether a node needs a new token for this store now. It does when
         it holds none that writes here (its row closed, as after a move back,
         or no token): at once, whatever store id it reports, since the row's
         token time may be from an earlier term. It does when it reports
-        another store: at most every REISSUE_SECONDS."""
+        another store: at most every REISSUE_SECONDS, which leaves a node
+        time to apply the last one; but at once when it ``moved``: its last
+        heartbeat here reported this store (it had applied it) and this one
+        another (another lead repointed it meanwhile, as while two leads
+        served), so its writes are not held up to REISSUE_SECONDS."""
         if row["closed_at"] is not None or row["auth_id"] is None:
             return True
         if reported == self.store_id():
             return False
+        if moved:
+            return True
         return (row["token_issued_at"] is None
                 or now - int(row["token_issued_at"]) >= REISSUE_SECONDS)
 
@@ -406,11 +413,13 @@ class Store:
     # -- heartbeats ----------------------------------------------------------
 
     def on_heartbeat(self, node_id: str, req: protocol.HeartbeatRequest,
-                     new_id: Callable[[], str]) -> list:
+                     new_id: Callable[[], str], previous: str | None = None) -> list:
         """The store directives for this heartbeat (already recorded): a
         ``repoint_store`` with a fresh token when the node does not report
-        this store, and a ``start_seed`` once it does. Never raises for
-        InfluxDB: a failed round sends nothing and the next one retries."""
+        this store, and a ``start_seed`` once it does. ``previous``: the
+        store id its last heartbeat here reported (_needs_repoint). Never
+        raises for InfluxDB: a failed round sends nothing and the next one
+        retries."""
         if self.is_lead_self(node_id) or not self.ready():
             return []
         store_id = self.store_id()
@@ -429,7 +438,8 @@ class Store:
                 # Not replicating here, or holding no token that writes here
                 # (whatever store id it reports): a repoint, when due.
                 return self._repoint(node_id, req.store_id,
-                                     "replication" in req.inventory.capabilities, new_id)
+                                     "replication" in req.inventory.capabilities, new_id,
+                                     moved=previous == store_id)
         except InfluxError as err:
             log.warning("store for node %s not ready: InfluxDB failed (%s); retried at its "
                         "next heartbeat", node_id, type(err).__name__)

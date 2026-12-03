@@ -1789,12 +1789,31 @@ standbys (`sudo smoking-pi fleet lead remove NAME`). Then:
   the other (as when [an old lead comes back](#when-the-lead-is-lost)),
   and the other lead keeps what it received.
 
-**What still needs you.** Nothing resolves by itself when either lead runs
-v2.60.0 or older, or took its role before this release (it does not know
-when its term began), or when the lead that should step down cannot reach
-the other one (it is its own question to the other that steps it down).
-`fleet status` and the doctor then say what they said before, and the steps
-below apply.
+**What still needs you.** Nothing resolves by itself when:
+
+- either lead runs v2.60.0 or older, or took its role before this release
+  (it does not know when its term began);
+- the lead that should step down cannot reach the other one (it is its own
+  question to the other that steps it down);
+- the other lead's list is more than 8 versions above this lead's, or its
+  claimed term is above its own list: neither is what a lead that took the
+  role from this one's records publishes;
+- the lead that should step down took the role from the other without it
+  and still waits for it to say it stepped down: it never steps down to
+  that lead.
+
+Each lead that sees such a case says so: `smoking-pi fleet status` shows
+`TWO LEADS:` with the reason, the doctor fails, and the log says it once.
+The lead that keeps the role shows `TWO LEADS:` too, saying the other steps
+down when it next asks; the doctor fails if that has not happened within
+10 minutes. Then the steps below apply.
+
+A lead that stepped down tells the other, and sends it again until it gets
+an answer (at most an hour apart, across restarts); its `fleet status`
+says `NOT DELIVERED YET` meanwhile, and the other keeps warning. A probe
+that replicated to the lead that stepped down is moved back to the other's
+store at its next report there, and what its InfluxDB queued meanwhile
+goes with it.
 
 First, **one probe alone** reporting it while the other lead's Pi is
 verifiably off (powered down, its lead service disabled) is not two

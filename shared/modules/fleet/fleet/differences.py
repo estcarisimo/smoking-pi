@@ -188,6 +188,11 @@ def pending(paths: LeadPaths, registry) -> list[dict]:
     return out
 
 
+def kept_for(paths: LeadPaths, lead_id: str) -> bool:
+    """Whether a record for that lead is on disk (its digest was compared)."""
+    return lead_id in _read(paths)["leads"]
+
+
 def dismiss(paths: LeadPaths, lead_id: str | None = None) -> int:
     """Drop the records (all, or one lead's). Returns how many went. Never
     touches the registry or a store."""

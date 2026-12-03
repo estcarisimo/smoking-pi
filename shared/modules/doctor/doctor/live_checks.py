@@ -1042,6 +1042,22 @@ def check_fleet_probe_sending(docker: Docker | None = None) -> CheckResult:
                             "bytes waiting)")
 
 
+#: A lead that should step down to this one asks every minute: one that has
+#: not after this long likely cannot reach this lead (the doctor fails).
+FLEET_TWO_LEADS_KEEP = 10 * 60
+#: Why two leads that each list the other retired do not resolve by
+#: themselves (fleet/stepdown.py UNRESOLVED_TEXT).
+FLEET_TWO_LEADS_WHY = {
+    "no_term_here": "this lead's term began before this release, so it does not know when",
+    "no_term_there": "the other lead does not say when its term began (an older release, or "
+                     "a term begun before it)",
+    "term_above_list": "the other lead claims a term above its own lead list",
+    "list_far_above": "the other lead's list is more than 8 versions above this lead's",
+    "awaited": "the other lead is the one this lead took the role from, and it has not said "
+               "it stepped down",
+}
+
+
 def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckResult:
     """A fleet lead that still runs is the fleet's current one.
 
@@ -1150,8 +1166,15 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
             "stores"
             + (f"; during its term here: {', '.join(did)} (smoking-pi fleet status lists them)"
                if did else "")
-            + ". smoking-pi fleet status on the other lead says what it lacks of them. On the "
-            "active lead: sudo smoking-pi fleet lead standby NAME makes this one a standby "
+            + (". It has not yet been able to tell that lead (it keeps trying, at most an "
+               "hour apart); until then that lead keeps warning" if stepped.get("notice")
+               == "pending" else
+               ". smoking-pi fleet status on the other lead says what it lacks of them"
+               if stepped.get("digest") == "kept" else
+               ". That lead did not compare this lead's records: compare smoking-pi fleet "
+               "nodes on both")
+            + ". On the active lead: sudo smoking-pi fleet lead standby NAME makes this one a "
+            "standby "
             "again, or sudo smoking-pi fleet lead remove NAME takes it out (docs/fleet.md, "
             "\"Two leads serve\")")], "", status=Status.WARN)
     if isinstance(stepped, dict):
@@ -1162,6 +1185,23 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
             "smoking-pi fleet lead standby NAME makes it a standby again, or sudo smoking-pi "
             "fleet lead remove NAME takes it out (docs/fleet.md, \"When the lead is lost\")")],
             "", status=Status.WARN)
+    two = [t for t in lead.get("two_leads") or [] if isinstance(t, dict)]
+    stuck = [t for t in two if t.get("why") != "keep"
+             or (_epoch(t.get("since") or "") is not None
+                 and now() - _epoch(t.get("since")) > FLEET_TWO_LEADS_KEEP)]
+    if role == "active" and stuck:
+        t = stuck[0]
+        why = FLEET_TWO_LEADS_WHY.get(t.get("why"), str(t.get("why")))
+        return result(name, [Finding(
+            f"lead {t.get('lead_id')} also serves as this fleet's lead (seen since "
+            f"{t.get('since')}), and each lead lists the other retired: two leads serve this "
+            "fleet"
+            + (f", and it does not resolve by itself: {why}" if t.get("why") != "keep" else
+               f"; its term began earlier, but it has not stepped down in "
+               f"{FLEET_TWO_LEADS_KEEP // 60} minutes (it may not reach this lead)")
+            + ". Keep one lead: on the other, sudo smoking-pi disable fleet-lead; then on the "
+            "one you keep, sudo smoking-pi fleet lead remove OTHER (docs/fleet.md, \"Two "
+            "leads serve\")")], "", status=Status.FAIL)
     both = lead.get("replaced_publishing")
     both_at = _epoch(both.get("at")) if isinstance(both, dict) and both.get("at") else None
     if (role == "active" and both_at is not None

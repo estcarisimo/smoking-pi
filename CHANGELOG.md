@@ -62,7 +62,17 @@ version gets a matching GitHub release and git tag.
   role from and still awaits. Within them, whoever holds a retired lead's
   key can make the active lead step down, which v2.60.0 never allowed; the
   docs say so, and that removing a retired lead you do not keep takes it
-  away. With a
+  away. A lead that steps down by this rule keeps its own entry as it held
+  it, and refuses a roster that gives a lead it knows another certificate.
+  When the deadlock is seen but cannot be decided (a lead of an older
+  release, a claim out of bounds, the lead it awaits), `fleet status` says
+  `TWO LEADS:` with the reason and the doctor fails. The step-down notice
+  is sent again until the other lead answers, and `fleet status` says when
+  it is not delivered yet. A probe that replicated to the lead that stepped
+  down is repointed at its next report to the other lead instead of up to
+  15 minutes later, and what it queued meanwhile follows. Also for every
+  lead, with or without the rule: an answer from a lead listed retired no
+  longer ends the check of the other leads (on v2.60.0 it did). With a
   lead of v2.60.0, or one whose term began before this release, nothing
   changes from before: the docs' steps for "Two leads serve" still apply.
   Standalone installs are not touched.

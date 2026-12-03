@@ -6062,7 +6062,7 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
     base='"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001"'
     # The lead that stepped down says to whom and why, and what it did in its term.
-    down='"stepped_down": {"at": "2027-01-15T08:00:00Z", "epoch": 6, "lead_id": "0ca55c2b-0000-4000-8000-000000000001", "rule": {"own": 4, "theirs": 5}, "digest": "sent", "term": {"since": "2027-01-10T08:00:00Z", "enrolled": [{"node_id": "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d", "node_name": "Garage Pi", "state": "active"}], "enrolled_not_listed": 0, "revoked": [], "revoked_not_listed": 0}}'
+    down='"stepped_down": {"at": "2027-01-15T08:00:00Z", "epoch": 6, "lead_id": "0ca55c2b-0000-4000-8000-000000000001", "rule": {"own": 4, "theirs": 5}, "notice": "pending", "term": {"since": "2027-01-10T08:00:00Z", "enrolled": [{"node_id": "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d", "node_name": "Garage Pi", "state": "active"}], "enrolled_not_listed": 0, "revoked": [], "revoked_not_listed": 0}}'
     export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"retired\", \"epoch\": 6, $down}}"
     run "$CLI" fleet status
     [ "$status" -eq 0 ]
@@ -6070,6 +6070,18 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     [[ "$output" == *"its term began at lead list epoch 5, this lead's at 4"* ]]
     [[ "$output" == *"this lead enrolled 1 probe(s) (Garage Pi (7a8b9c0d)) and revoked 0"* ]]
     [[ "$output" != *"TWO LEADS"* ]]
+    [[ "$output" == *"notice:     NOT DELIVERED YET: lead 0ca55c2b has not answered"* ]]
+    # Delivered to a lead of an older release: it compared nothing.
+    export STUB_FLEET_LEAD="${STUB_FLEET_LEAD/\"notice\": \"pending\"/\"notice\": \"older_release\", \"digest\": \"not_taken\"}"
+    run "$CLI" fleet status
+    [[ "$output" == *"notice:     delivered; lead 0ca55c2b runs an older release: it compared nothing"* ]]
+    # Two leads that do not resolve, and the one that keeps the role meanwhile.
+    two='"two_leads": [{"lead_id": "9e8d7c6b-5a49-4382-a716-151413121110", "why": "awaited", "since": "2027-01-15T08:00:00Z", "own": 5, "theirs": 6}, {"lead_id": "1a2b3c4d-5a49-4382-a716-151413121110", "why": "keep", "since": "2027-01-15T08:00:00Z", "own": 7, "theirs": 5}]'
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"active\", \"epoch\": 7, \"nodes_ahead\": 0, $two}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"TWO LEADS:  lead 9e8d7c6b also serves as this fleet's lead (seen since 2027-01-15T08:00:00Z), and it does not resolve by itself: the other lead is the one this lead took the role from"* ]]
+    [[ "$output" == *"sudo smoking-pi fleet lead remove 9e8d7c6b"* ]]
+    [[ "$output" == *"TWO LEADS:  lead 1a2b3c4d also serves as this fleet's lead (seen since 2027-01-15T08:00:00Z); its term began earlier (lead list epoch 5, this lead's 7), so it steps down by itself"* ]]
     # The lead that kept the role: no TWO LEADS once resolved; the
     # differences, each with its command, a name with a quote quoted.
     diff='"differences": [{"lead_id": "9e8d7c6b-5a49-4382-a716-151413121110", "at": "2027-01-15T08:00:00Z", "unknown_here": [{"node_id": "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d", "node_name": "Garage Pi", "site_name": null}], "unknown_here_not_listed": 0, "state_there": [{"node_id": "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e", "node_name": "Attic Pi", "state": "revoked"}], "state_there_not_listed": 0, "named_there": [{"node_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "node_name": "O'"'"'Brien Pi", "site_name": null, "here_name": "Kitchen Pi", "here_site": "Home"}, {"node_id": "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f", "node_name": "-rf Pi", "site_name": null, "here_name": "Den Pi", "here_site": "Home"}], "named_there_not_listed": 2, "malformed": 3, "refused": null}]'

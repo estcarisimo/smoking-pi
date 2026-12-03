@@ -88,7 +88,7 @@ def test_planned_move_lost_taken_back_and_back_one_steps_down(world, first):
     rec = fleet_json(w["paths"][STANDBY_URL])["stepped_down"]
     assert rec["lead_id"] == l1.lead.lead_id
     assert rec["rule"] == {"own": n, "theirs": n + 1}
-    assert rec["from_epoch"] == n + 1 and rec["digest"] == "sent"
+    assert rec["from_epoch"] == n + 1 and (rec["notice"], rec["digest"]) == ("confirmed", "kept")
     assert "active_since" not in fleet_json(w["paths"][STANDBY_URL])
     # The winner heard it: no longer awaited, and above L2's last list.
     assert l1.lead.unplanned["unconfirmed"] == []
@@ -465,38 +465,113 @@ def _claiming(**changes):
     return hook
 
 
-def test_a_retired_leads_claim_is_bounded(world):
-    """L1 (term N+1, the legitimate winner) asks L2, whose answer claims a
-    term far above. Refused: a term above its own list; a list more than
-    RETIRED_AHEAD_MAX above L1's; and, within both, a lead L1 took the role
-    from without it and still awaits. L1 keeps serving each time."""
+@pytest.mark.parametrize("since_d, list_d, awaited, why", [
+    (2**53, 4, False, "term_above_list"),  # the first review's: far above
+    (5, 4, False, "term_above_list"),      # a term above its own list, within +8
+    (9, 9, False, "list_far_above"),       # its list one past RETIRED_AHEAD_MAX
+    (2, 2, True, "awaited"),               # the lead L1 took the role from, awaited
+])
+def test_a_retired_leads_claim_is_bounded_and_a_refusal_is_said(world, since_d, list_d,
+                                                                awaited, why):
+    """L1 (the legitimate winner) asks L2, whose answer claims a term
+    ``since_d`` above L1's list, its list ``list_d`` above. Each bound on
+    its own (L1 no longer awaits L2 except in the last case): L1 keeps
+    serving, and says that two leads serve and why it does not resolve
+    (``two_leads``, for `fleet status` and the doctor)."""
     w = world
     n, l1, l2 = _mutual_retired(w)
+    if not awaited:
+        l1.lead.unplanned = dict(l1.lead.unplanned, unconfirmed=[])
     own = l1.endpoints.epoch
-    for hook in (_claiming(active_since_epoch=2**53),
-                 _claiming(active_since_epoch=own + 9, epoch=own + 9),
-                 _claiming(active_since_epoch=own + 2, epoch=own + 2)):
-        t = Rewrite(answer=hook, **{STANDBY_URL: l2})
-        assert _check(w, LEAD_URL, STANDBY_URL, l2, t) is None
-        assert l1.lead.serving
-    assert not l1.lead.stepped_down
+    since = since_d if since_d == 2**53 else own + since_d
+    t = Rewrite(answer=_claiming(active_since_epoch=since, epoch=own + list_d),
+                **{STANDBY_URL: l2})
+    assert _check(w, LEAD_URL, STANDBY_URL, l2, t) is None
+    assert l1.lead.serving and not l1.lead.stepped_down
+    told = _facts(w, LEAD_URL)["two_leads"]
+    assert [(x["lead_id"], x["why"]) for x in told] == [(l2.lead.lead_id, why)]
+    assert why in stepdown.UNRESOLVED_TEXT
+    # Gone once that lead no longer serves as active.
+    t = Rewrite(answer=_claiming(serving=False, role="retired"), **{STANDBY_URL: l2})
+    assert _check(w, LEAD_URL, STANDBY_URL, l2, t) is None
+    assert _facts(w, LEAD_URL)["two_leads"] == []
+
+
+def test_the_last_admitted_list_is_eight_above(world):
+    """The boundary: L2's list exactly RETIRED_AHEAD_MAX above L1's, its term
+    at its list, L1 not awaiting it: admitted (the residual, below)."""
+    w = world
+    n, l1, l2 = _mutual_retired(w)
+    l1.lead.unplanned = dict(l1.lead.unplanned, unconfirmed=[])
+    own = l1.endpoints.epoch
+    top = own + roster.RETIRED_AHEAD_MAX
+    t = Rewrite(answer=_claiming(active_since_epoch=top, epoch=top), **{STANDBY_URL: l2})
+    assert _check(w, LEAD_URL, STANDBY_URL, l2, t) == l2.lead.lead_id
+
+
+def test_the_winner_that_keeps_the_role_says_so_and_the_loser_that_cannot_too(world):
+    """L1 asks first: it keeps the role and says another serves (``keep``).
+    L2, given an answer as from an older release, cannot resolve and says
+    why. Both lines go once L2 stepped down."""
+    w = world
+    n, l1, l2 = _mutual_retired(w)
+    assert _check(w, LEAD_URL, STANDBY_URL, l2) is None
+    assert [x["why"] for x in _facts(w, LEAD_URL)["two_leads"]] == ["keep"]
+    t = Rewrite(answer=_old_release, **{LEAD_URL: l1})
+    assert _check(w, STANDBY_URL, LEAD_URL, l1, t) is None
+    assert [x["why"] for x in _facts(w, STANDBY_URL)["two_leads"]] == ["no_term_there"]
+    assert _check(w, STANDBY_URL, LEAD_URL, l1) == l1.lead.lead_id
+    assert _check(w, LEAD_URL, STANDBY_URL, l2) is None
+    assert _facts(w, LEAD_URL)["two_leads"] == []
 
 
 def test_the_residual_a_confirmed_retired_leads_key_can_still_claim_a_later_term(world):
     """What remains, said in docs/fleet-reference.md: once L1 awaits L2 no
     more, an answer in L2's name claiming a term within the bounds (at or
-    below its list, its list at most 8 above L1's) makes L1 step down. The
-    answer is that lead's word: whoever holds its key can send it, as its
-    own `--old-lead-gone` would. `fleet lead remove` of a retired lead takes
-    that away (a removed lead is refused)."""
+    below its list, its list at most 8 above L1's) makes L1 step down,
+    from one forged answer. The answer is that lead's word: whoever holds
+    its key can send it, as its own `--old-lead-gone` would. L1 keeps its
+    own entry as it held it (a rewritten URL for it is not taken).
+    `fleet lead remove` of a retired lead takes that away."""
     w = world
     n, l1, l2 = _mutual_retired(w)
     l1.lead.unplanned = dict(l1.lead.unplanned, unconfirmed=[])
     own = l1.endpoints.epoch
-    t = Rewrite(answer=_claiming(active_since_epoch=own + 2, epoch=own + 2),
-                **{STANDBY_URL: l2})
+    mine = next(e for e in l1.lead.roster if e["lead_id"] == l1.lead.lead_id)
+
+    def forged(url, data):
+        data = _claiming(active_since_epoch=own + 2, epoch=own + 2)(url, data)
+        data["leads"] = [dict(x, urls=["https://evil.example:1"])
+                         if x["lead_id"] == l1.lead.lead_id else x for x in data["leads"]]
+        return data
+
+    t = Rewrite(answer=forged, **{STANDBY_URL: l2})
     assert _check(w, LEAD_URL, STANDBY_URL, l2, t) == l2.lead.lead_id
     assert not l1.lead.serving
+    rec = fleet_json(w["paths"][LEAD_URL])["stepped_down"]
+    assert (rec["epoch"], rec["from_epoch"]) == (own + 2, own)
+    kept = next(e for e in fleet_json(w["paths"][LEAD_URL])["leads"]
+                if e["lead_id"] == l1.lead.lead_id)
+    assert kept["urls"] == mine["urls"] and kept["role"] == "retired"
+
+
+def test_a_roster_that_changes_a_known_leads_certificate_is_refused(world):
+    """The other lead's roster gives L1 another signing certificate: L1
+    does not step down to it."""
+    w = world
+    n, l1, l2 = _mutual_retired(w)
+    l1.lead.unplanned = dict(l1.lead.unplanned, unconfirmed=[])
+    own = l1.endpoints.epoch
+
+    def forged(url, data):
+        data = _claiming(active_since_epoch=own + 2, epoch=own + 2)(url, data)
+        data["leads"] = [dict(x, intermediate_sha256="0" * 64)
+                         if x["lead_id"] == l1.lead.lead_id else x for x in data["leads"]]
+        return data
+
+    t = Rewrite(answer=forged, **{STANDBY_URL: l2})
+    assert _check(w, LEAD_URL, STANDBY_URL, l2, t) is None
+    assert l1.lead.serving
 
 
 # -- three leads ---------------------------------------------------------------------
@@ -691,3 +766,173 @@ def test_a_rename_of_the_lead_keeps_its_term(world):
     admin.lead_name(w["paths"][LEAD_URL], None, "Production", apply=True)
     l1 = _start(w, LEAD_URL)
     assert l1.lead.active_since == since and l1.endpoints.epoch > since
+
+
+# -- review 2 of #507: the notice is retried until answered ---------------------------
+
+
+class Lossy(Rewrite):
+    """Rewrite that loses the first ``lose`` step-down notices (no answer)."""
+
+    def __init__(self, lose, **leads):
+        super().__init__(**leads)
+        self.lose, self.notices = lose, 0
+
+    def request(self, method, url, body, tls):
+        from fleet.transport import TransportError
+        if body and json.loads(body).get("stepped_down"):
+            self.notices += 1
+            if self.notices <= self.lose:
+                raise TransportError("timeout")
+        return super().request(method, url, body, tls)
+
+
+def test_a_lost_notice_stays_pending_and_is_sent_again_across_a_restart(world):
+    """The first notice and the next try are lost: the loser records it
+    pending (not sent), the winner still awaits and shows no differences.
+    After the loser restarts it sends again, from its retired role, until
+    the winner answers: confirmed, compared, published above."""
+    w = world
+    n, l1, l2 = _mutual_retired(w)
+    spaths = w["paths"][STANDBY_URL]
+    enroll(l2, spaths, node_id=N_NEW, instance=_instance(N_NEW), name="Garage Pi")
+    l2 = _start(w, STANDBY_URL)
+    t = Lossy(2, **{LEAD_URL: l1})
+    assert _check(w, STANDBY_URL, LEAD_URL, l1, t) == l1.lead.lead_id
+    rec = fleet_json(spaths)["stepped_down"]
+    assert rec["notice"] == "pending" and "digest" not in rec
+    assert l1.lead.unplanned["unconfirmed"] == [l2.lead.lead_id]
+    assert _facts(w, LEAD_URL)["differences"] == [] and l1.endpoints.epoch == n + 1
+    assert not stepdown.retry_notice(spaths, l2.lead, l2.ca, l2.registry, t)  # lost again
+    l2 = _start(w, STANDBY_URL)  # restarted: retired, the notice still pending
+    assert l2.lead.role == "retired" and roster.notice_pending(l2.lead)
+    assert stepdown.retry_notice(spaths, l2.lead, l2.ca, l2.registry, t)
+    rec = fleet_json(spaths)["stepped_down"]
+    assert (rec["notice"], rec["digest"]) == ("confirmed", "kept")
+    assert l1.lead.unplanned["unconfirmed"] == [] and l1.endpoints.epoch == n + 2
+    assert [e["node_id"] for e in _facts(w, LEAD_URL)["differences"][0]["unknown_here"]] \
+        == [N_NEW]
+    assert not roster.notice_pending(l2.lead)
+    assert t.notices == 3
+
+
+def test_the_loop_keeps_retrying_a_pending_notice_and_stops_once_answered(world):
+    """check_loop on the retired loser: one try per wait, doubling, until
+    the winner answers; then it ends."""
+    w = world
+    _n, l1, l2 = _mutual_retired(w)
+    t = Lossy(3, **{LEAD_URL: l1})
+    assert _check(w, STANDBY_URL, LEAD_URL, l1, t) == l1.lead.lead_id
+    waits = []
+
+    class Stop:
+        def wait(self, seconds):
+            waits.append(seconds)
+            return False
+
+    stepdown.check_loop(w["paths"][STANDBY_URL], l2.lead, l2.ca, l2.registry, Stop(),
+                        transport=t, every=60)
+    assert waits == [120, 240] and t.notices == 4
+    assert fleet_json(w["paths"][STANDBY_URL])["stepped_down"]["notice"] == "confirmed"
+
+
+def test_a_winner_of_an_older_release_answers_and_the_loser_says_it_compared_nothing(world):
+    """The winner answers as v2.60.0 does (no stepped_down_confirmed): the
+    loser stops sending, and its record says the other lead neither
+    confirmed it nor took its registry (compare `fleet nodes`)."""
+    w = world
+    _n, l1, l2 = _mutual_retired(w)
+
+    def old(url, data):
+        return {k: v for k, v in data.items()
+                if k not in ("stepped_down_confirmed", "registry_kept")}
+
+    class OldWinner(Rewrite):
+        def request(self, method, url, body, tls):
+            status, out = Wsgi.request(self, method, url, body, tls)
+            if status == 200:
+                out = json.dumps(old(url, json.loads(out))).encode()
+            return status, out
+
+    t = OldWinner(**{LEAD_URL: l1})
+    assert _check(w, STANDBY_URL, LEAD_URL, l1, t) == l1.lead.lead_id
+    rec = fleet_json(w["paths"][STANDBY_URL])["stepped_down"]
+    assert (rec["notice"], rec["digest"]) == ("older_release", "not_taken")
+    assert not roster.notice_pending(l2.lead)
+
+
+# -- review 2: one retired, old-release lead no longer ends the scan ------------------
+
+
+def test_a_retired_lead_answering_first_no_longer_ends_the_scan(world):
+    """The old lead comes back after a standby took the role without it
+    (that standby listed as a standby in its roster). A third lead Z,
+    listed retired and first, answers as an older release in the deadlock:
+    on v2.60.0 the scan ended there and the old lead kept serving; now it
+    goes on, asks the new lead, and steps down to it."""
+    from test_recovery import _copy, _die, _gone_promote
+    w = world
+    _copy(w)
+    l1_dead = _die(w, LEAD_URL)
+    name = _gone_promote(w, STANDBY_URL, None)["fleet_name"]
+    _gone_promote(w, STANDBY_URL, name)
+    l2 = _start(w, STANDBY_URL)
+    l1 = _start(w, LEAD_URL)
+    assert l1.lead.serving and l1_dead is not l1
+    z_id, z_url = str(uuid.uuid4()), "https://z.example:8443"
+    me = next(e for e in l1.lead.roster if e["lead_id"] == l2.lead.lead_id)
+    l1.lead.roster = [dict(me, lead_id=z_id, role="retired", urls=[z_url]), *l1.lead.roster]
+    l1.lead.roster_ids = frozenset(e["lead_id"] for e in l1.lead.roster)
+
+    def as_z(url, data):
+        if not url.startswith(z_url):
+            return data
+        leads = [dict(x, role="retired") if x["lead_id"] == l1.lead.lead_id else x
+                 for x in data["leads"]]
+        data = {k: v for k, v in data.items() if k != "active_since_epoch"}
+        return dict(data, lead_id=z_id, leads=leads,
+                    lead_endpoints=dict(data["lead_endpoints"], lead_id=z_id))
+
+    t = Rewrite(answer=as_z, **{z_url: l2, STANDBY_URL: l2})
+    assert _check_all(w, LEAD_URL, t) == l2.lead.lead_id
+    assert not l1.lead.serving
+
+
+# -- staging (8c8578c): a probe back from the loser's store is repointed at once ------
+
+
+def test_a_probe_repointed_to_the_losers_store_comes_back_at_its_next_heartbeat(world):
+    """The probe replicated to L1 (token issued at the takeover), went to
+    L2 while both served (L2 repointed it), and comes back once L2 steps
+    down: L1 repoints it at its next heartbeat, not REISSUE_SECONDS after
+    its token, and its queue moves with it (in place, fleet/dataplane.py)."""
+    w, clock = world, world["clock"]
+    _n, l1, l2 = _mutual_retired(w)
+    late = w["probes"][N_LATE]
+    late.renew = lambda _service: None  # keeps the certificate both leads accept
+    late.settle({LEAD_URL: l1}, beats=2)
+    assert late.store["store_id"] == l1.store.store_id()
+    clock.advance(60)
+    late.settle({STANDBY_URL: l2}, beats=2)
+    assert late.store["store_id"] == l2.store.store_id()
+    clock.advance(60)
+    assert _check(w, STANDBY_URL, LEAD_URL, l1) == l1.lead.lead_id
+    late.settle(w["leads"], beats=1)
+    assert late.served_by == LEAD_URL
+    assert late.store["store_id"] == l1.store.store_id()
+    assert late.write(w["leads"]) == 204
+
+
+def test_dismiss_on_a_disk_it_cannot_write_says_so(world, monkeypatch):
+    w = world
+    _n, l1, l2 = _mutual_retired(w)
+    enroll(l2, w["paths"][STANDBY_URL], node_id=N_NEW, instance=_instance(N_NEW))
+    _start(w, STANDBY_URL)
+    assert _check(w, STANDBY_URL, LEAD_URL, l1) == l1.lead.lead_id
+
+    def full(*_a, **_k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(differences.statefile, "write_object", full)
+    with pytest.raises(admin.Refusal, match="nothing was dismissed"):
+        admin.dismiss_differences(w["paths"][LEAD_URL], None, apply=True)

@@ -792,20 +792,30 @@ class LeadService:
         if lead_id != req.lead_id:
             raise Refused("unauthenticated", "state: the certificate names another lead",
                           _version=version)
-        if req.stepped_down and self.paths is not None and roster.awaits(self.lead, lead_id):
-            pending = self._old_revocations(lead_id, req.revoked or ())
-            if req.registry or req.registry_malformed or req.registry_refused:
-                self._differences(lead_id, req, [p["node_id"] for p in pending])
-            if roster.confirm_stepped_down(self.paths, self.lead, lead_id, pending) and \
-                    req.published_epoch is not None:
-                roster.above_stepped_down(self.paths, self.lead, self.registry,
-                                          req.published_epoch, self.lead_urls, lead_id)
+        confirmed = kept = None
+        if req.stepped_down and self.paths is not None:
+            if roster.awaits(self.lead, lead_id):
+                pending = self._old_revocations(lead_id, req.revoked or ())
+                if req.registry or req.registry_malformed or req.registry_refused:
+                    self._differences(lead_id, req, [p["node_id"] for p in pending])
+                if roster.confirm_stepped_down(self.paths, self.lead, lead_id, pending) and \
+                        req.published_epoch is not None:
+                    roster.above_stepped_down(self.paths, self.lead, self.registry,
+                                              req.published_epoch, self.lead_urls, lead_id)
+            # Said back, so the caller stops sending it (stepdown.retry_notice):
+            # confirmed now or earlier, or never awaited here. Nothing in the
+            # answer changes this lead.
+            record = self.lead.unplanned or {}
+            confirmed = (record.get("from_lead_id") == lead_id
+                         and lead_id not in (record.get("unconfirmed") or []))
+            kept = confirmed and differences.kept_for(self.paths, lead_id)
         active = self.lead.role == "active"
         return 200, protocol.LeadStateResponse(
             protocol=version, lead_id=self.lead.lead_id, role=self.lead.role,
             serving=self.lead.serving, lead_endpoints=self.endpoints,
             leads=tuple(roster_entry(e) for e in self._roster_out()),
-            active_since_epoch=self.lead.active_since if active else None)
+            active_since_epoch=self.lead.active_since if active else None,
+            stepped_down_confirmed=confirmed, registry_kept=kept)
 
     def _differences(self, lead_id: str, req, pending_ids: list[str]) -> None:
         """What the lead that stepped down had that this one does not, from
@@ -935,7 +945,8 @@ class LeadService:
             # role moved): a certificate from this lead's own.
             directives.append(protocol.RenewNow(id=directive_id()))
         if self.store is not None:
-            directives.extend(self.store.on_heartbeat(req.node_id, req, directive_id))
+            directives.extend(self.store.on_heartbeat(req.node_id, req, directive_id,
+                                                      node.get("reported_store_id")))
         return 200, protocol.HeartbeatResponse(
             protocol=version, server_time=self._server_time(),
             next_heartbeat=self.heartbeat_interval, directives=tuple(directives))

@@ -392,11 +392,12 @@ def start_workers(service, paths: LeadPaths, cfg: settings.Settings, fleet, ca: 
     run("fleet-housekeeping", housekeeping,
         (report, paths, ca, fleet.lead_id, hosts, registry, threading.Event()),
         {"store": store, "lead_state": service.lead, "copy": copy})
-    if service.lead.role == "active":
+    if service.lead.role == "active" or roster.notice_pending(service.lead):
         # It asks the other leads who leads, at start and every minute: a
         # lead that comes back after another took the role without it steps
         # down by itself (fleet/stepdown.py); so does one a probe already
-        # superseded.
+        # superseded. A lead that stepped down and has no answer to its
+        # notice yet sends it again (stepdown.retry_notice).
         run("fleet-stepdown", stepdown.check_loop,
             (paths, service.lead, ca, registry, threading.Event()),
             {"own_urls": tuple(cfg.lead_urls), "store": store})

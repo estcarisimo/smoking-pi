@@ -614,7 +614,12 @@ def dismiss_differences(paths: LeadPaths, ref: str | None, apply: bool = False) 
     ids = [r["lead_id"] for r in pending]
     if not apply or not ids:
         return {"dismissed": 0, "leads": ids, "preview": not apply}
-    gone = sum(differences.dismiss(paths, i) for i in ids)
+    try:
+        gone = sum(differences.dismiss(paths, i) for i in ids)
+    except OSError:
+        raise Refusal("Could not write this lead's list of differences (the disk may be full "
+                      "or read-only): nothing was dismissed. Nothing else is touched by this "
+                      "command.") from None
     return {"dismissed": gone, "leads": ids, "preview": False}
 
 

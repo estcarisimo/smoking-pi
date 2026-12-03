@@ -81,9 +81,10 @@ def verdict(state: roster.LeadState, entry: dict,
     the start), ``rule`` (two leads serve and each lists the other retired:
     this one's term began lower, roster.resolve_order: step down to it),
     ``keep`` (the same deadlock, and this one's term began higher: it keeps
-    serving; the other steps down when it asks), ``stop`` (this lead
-    replaced that one, outside that deadlock, without both terms known, or
-    the answer fails a bound below: nothing, as before this rule) or None
+    serving; the other steps down when it asks), ``refused`` (the same
+    deadlock, which the rule cannot decide: :func:`unresolved` says why),
+    ``stop`` (this lead replaced that one, outside that deadlock: nothing,
+    as before this rule) or None
     (that lead does not lead). On any but a step-down, the check goes on
     to the next lead. A pure function of the two leads' fixed facts, so
     two leads deciding at once never both step down.
@@ -110,16 +111,59 @@ def verdict(state: roster.LeadState, entry: dict,
         # caught up above must not take the role back that way). Only the
         # deadlock, and only when both know when their terms began;
         # otherwise ``stop``: as before this rule, the check ends here.
-        if (not retired_there or state.active_since is None
-                or answer.active_since_epoch is None
-                or not roster.rule_admits(state, answer.lead_id, answer.active_since_epoch,
-                                          answer.lead_endpoints.epoch)):
+        if not retired_there:
             return "stop"
+        if unresolved(state, answer) is not None:
+            return "refused"
         mine = roster.resolve_order(state.active_since, state.lead_id)
         other = roster.resolve_order(answer.active_since_epoch, answer.lead_id)
         return "rule" if mine < other else "keep"
     if answer.lead_endpoints.epoch > state.endpoints.epoch or retired_there:
         return "newer"
+    return None
+
+
+#: Why two leads that each list the other retired do not resolve by
+#: themselves (unresolved), as the log, `fleet status` and the doctor say it.
+UNRESOLVED_TEXT = {
+    "no_term_here": "this lead's term began before this release, so it does not know when",
+    "no_term_there": "the other lead does not say when its term began: an older release, "
+                     "or a term begun before this one",
+    "term_above_list": "the other lead claims a term that began above its own lead list, "
+                       "which no lead does",
+    "list_far_above": "the other lead's list is more than 8 versions above this lead's, "
+                      "more than a lead that took the role from this one's records publishes",
+    "awaited": "the other lead is the one this lead took the role from without it, and "
+               "it has not said it stepped down: this lead never steps down to it",
+}
+
+
+def unresolved(state: roster.LeadState, answer: protocol.LeadStateResponse) -> str | None:
+    """In the deadlock (each lists the other retired, both serve), why the
+    rule cannot decide it, or None when it can: ``no_term_here`` (this
+    lead's term began before this release), ``no_term_there`` (the other
+    sends none: an older release, or a term begun before it),
+    ``term_above_list`` (the other's term above its own list),
+    ``list_far_above`` (its list more than RETIRED_AHEAD_MAX above this
+    lead's), ``awaited`` (the lead this one took the role from without it
+    and still awaits). Each is two leads serving that only a person can
+    settle: check_once records it (``two_leads``). The bounds are checked
+    only when this lead's term began lower (it would step down): one whose
+    term began later keeps the role whatever the other claims."""
+    if state.active_since is None:
+        return "no_term_here"
+    since = answer.active_since_epoch
+    if since is None:
+        return "no_term_there"
+    if (roster.resolve_order(state.active_since, state.lead_id)
+            > roster.resolve_order(since, answer.lead_id)):
+        return None  # this lead keeps the role: the bounds guard only a step-down
+    if since < 1 or since > answer.lead_endpoints.epoch:
+        return "term_above_list"
+    if answer.lead_endpoints.epoch - state.endpoints.epoch > roster.RETIRED_AHEAD_MAX:
+        return "list_far_above"
+    if answer.lead_id in ((state.unplanned or {}).get("unconfirmed") or []):
+        return "awaited"
     return None
 
 
@@ -186,6 +230,26 @@ def check_once(paths: LeadPaths, state: roster.LeadState, ca: pki.CA, registry: 
     tls = Tls(root=paths.root_cert, chain=paths.lead_client, key=paths.lead_client,
               pins=tuple(e["intermediate_sha256"] for e in state.roster))
     mine = {u.rstrip("/") for u in own_urls}
+    seen: dict[str, dict] = {}
+    try:
+        return _scan(paths, state, registry, transport, others, mine, tls, store, seen)
+    finally:
+        _note_two_leads(state, seen)
+
+
+def _note_two_leads(state: roster.LeadState, seen: dict[str, dict]) -> None:
+    """What this check saw of other leads that also serve, each listing
+    this one retired (``LeadState.two_leads``, for `fleet status` and the
+    doctor): replaced at each check, so it goes once that lead stops
+    serving, steps down, or this one does. ``since``: when it was first
+    seen, kept across checks."""
+    with state._lock:
+        before = {t["lead_id"]: t for t in state.two_leads or []}
+        state.two_leads = [dict(t, since=(before.get(k) or {}).get("since", t["since"]))
+                           for k, t in sorted(seen.items())] if state.role == "active" else []
+
+
+def _scan(paths, state, registry, transport, others, mine, tls, store, seen):
     for e in others:
         for url in e["urls"]:
             if url.rstrip("/") in mine:
@@ -194,13 +258,26 @@ def check_once(paths: LeadPaths, state: roster.LeadState, ca: pki.CA, registry: 
             if answer is None:
                 continue
             what = verdict(state, e, answer)
-            if what == "keep":
-                if roster._once(state, answer.lead_id, -answer.active_since_epoch):
-                    log.error("lead %s also serves as this fleet's lead, and each lead lists "
-                              "the other retired; this lead's term began later (lead list "
-                              "epoch %d, the other's %d): it keeps the role, and the other "
-                              "steps down when it asks (docs/fleet.md, \"Two leads serve\")",
-                              answer.lead_id, state.active_since, answer.active_since_epoch)
+            if what in ("keep", "refused"):
+                why = "keep" if what == "keep" else unresolved(state, answer)
+                seen[answer.lead_id] = {
+                    "lead_id": answer.lead_id, "why": why, "since": protocol.now_rfc3339(),
+                    "own": state.active_since, "theirs": answer.active_since_epoch,
+                    "own_epoch": state.endpoints.epoch,
+                    "their_epoch": answer.lead_endpoints.epoch}
+                if roster._once(state, answer.lead_id, hash(why) % 10**9):
+                    if what == "keep":
+                        log.error("lead %s also serves as this fleet's lead, and each lead "
+                                  "lists the other retired; this lead's term began later "
+                                  "(lead list epoch %d, the other's %d): it keeps the role, "
+                                  "and the other steps down when it asks (docs/fleet.md, "
+                                  "\"Two leads serve\")", answer.lead_id, state.active_since,
+                                  answer.active_since_epoch)
+                    else:
+                        log.error("lead %s also serves as this fleet's lead, and each lead "
+                                  "lists the other retired; this does not resolve by itself "
+                                  "(%s): two leads serve until a person acts (docs/fleet.md, "
+                                  "\"Two leads serve\")", answer.lead_id, UNRESOLVED_TEXT[why])
                 break  # the next lead: another may still be the one to step down to
             if what in ("stop", None):
                 break  # this lead answered and is not one to step down to: the next one
@@ -212,22 +289,26 @@ def check_once(paths: LeadPaths, state: roster.LeadState, ca: pki.CA, registry: 
                                     protocol.now_rfc3339(),
                                     rule={"theirs": answer.active_since_epoch}
                                     if what == "rule" else None, term=term):
-                return None
+                break  # refused (step_down logs why): the next lead
             _retire_here(registry, store)
             # Tell the new lead (it warns until then); a lost answer is
             # harmless: it keeps warning, and the doctor says what to do.
-            _tell(paths, state, transport, url, tls, registry, before)
+            if not _tell(paths, state, transport, url, tls, registry, before):
+                log.warning("lead %s did not answer this lead's step-down notice; it is sent "
+                            "again until it does (it keeps warning meanwhile)", answer.lead_id)
             return answer.lead_id
     return None
 
 
 def _tell(paths: LeadPaths, state: roster.LeadState, transport: Transport, url: str,
-          tls: Tls, registry: Registry, before: int) -> None:
+          tls: Tls, registry: Registry, before: int) -> bool:
     """The ``stepped_down`` notice: the revocations made here and this
     registry's digest (when it fits), with the epoch this lead published
     before it stepped down (``published_epoch``: the new lead publishes
     above it, so probes still holding this lead's list take the new
-    lead's)."""
+    lead's). The record says what became of it, only from an answer: no
+    answer leaves it ``pending``, and the notice is sent again
+    (retry_notice). True when the new lead answered."""
     revoked = _revoked_here(registry)
     digest = _digest(registry)
     request = _request(state, stepped_down=True, revoked=revoked, registry=digest or (),
@@ -238,13 +319,54 @@ def _tell(paths: LeadPaths, state: roster.LeadState, transport: Transport, url: 
     elif len(protocol.encode_json(request).encode()) > protocol.MAX_BODY_BYTES:
         request = _request(state, stepped_down=True, revoked=revoked, published=before)
         sent = "too_large"
-    if sent != "sent":
+    if sent != "sent" and roster._once(state, "notice-digest", 0):
         log.warning("this lead's registry is too large to send to the lead it stepped down "
                     "to (%s): compare 'smoking-pi fleet nodes' on both leads",
                     "more than %d nodes" % protocol.REGISTRY_DIGEST_MAX
                     if sent == "too_many" else "over the request size limit")
-    roster.note_digest(paths, state, sent)
-    _ask(transport, url, tls, request)
+    answer = _ask(transport, url, tls, request)
+    if answer is None:
+        return False
+    if answer.stepped_down_confirmed is None:
+        # An older release: it confirms a lead it awaits, says nothing, and
+        # never compares a digest.
+        notice, kept = "older_release", "not_taken"
+    elif answer.stepped_down_confirmed:
+        notice = "confirmed"
+        kept = sent if sent != "sent" else ("kept" if answer.registry_kept else "not_kept")
+    else:
+        notice, kept = "not_awaited", "not_taken" if sent == "sent" else sent
+    roster.note_notice(paths, state, notice=notice, digest=kept)
+    if notice != "confirmed":
+        log.warning("lead %s answered this lead's step-down notice but %s: compare "
+                    "'smoking-pi fleet nodes' on both leads (docs/fleet.md, \"Two leads "
+                    "serve\")", answer.lead_id,
+                    "runs an older release, which neither confirms it nor compares this "
+                    "lead's registry" if notice == "older_release" else
+                    "was not waiting for this lead, so it took none of it")
+    return True
+
+
+def retry_notice(paths: LeadPaths, state: roster.LeadState, ca: pki.CA, registry: Registry,
+                 transport: Transport) -> bool:
+    """A lead that stepped down and has no answer to its notice yet (lost,
+    the new lead unreachable, this lead restarted before it was sent):
+    send it again to the lead it stepped down to, at each of its URLs.
+    True once that lead answered."""
+    if not roster.notice_pending(state):
+        return True
+    rec = state.stepped_down or {}
+    entry = next((e for e in state.roster if e["lead_id"] == rec.get("lead_id")), None)
+    if entry is None:
+        return False
+    pki.ensure_lead_client(paths, ca, state.lead_id)
+    tls = Tls(root=paths.root_cert, chain=paths.lead_client, key=paths.lead_client,
+              pins=tuple(e["intermediate_sha256"] for e in state.roster))
+    before = int(rec.get("from_epoch") or state.endpoints.epoch)
+    for url in entry["urls"]:
+        if _tell(paths, state, transport, url, tls, registry, before):
+            return True
+    return False
 
 
 def _retire_here(registry: Registry, store) -> None:
@@ -264,17 +386,30 @@ def _retire_here(registry: Registry, store) -> None:
                     "closes them", type(err).__name__)
 
 
+#: The longest wait between two tries of a step-down notice with no answer.
+NOTICE_RETRY_MAX = 3600
+
+
 def check_loop(paths: LeadPaths, state: roster.LeadState, ca: pki.CA, registry: Registry,
                stop: threading.Event, own_urls: tuple[str, ...] = (), store=None,
                transport: Transport | None = None, every: float = CHECK_SECONDS) -> None:
-    """In a serving lead's process: check_once at start and every ``every``
-    seconds while it is the active lead (serving or superseded). Never raises."""
+    """In a lead's process: check_once at start and every ``every`` seconds
+    while it is the active lead (serving or superseded); then, once it
+    stepped down, its notice again until the new lead answers (retry_notice:
+    ``every``, doubling, at most NOTICE_RETRY_MAX apart; the record keeps it
+    pending across restarts). Never raises."""
     transport = transport or HttpsTransport(timeout=TIMEOUT_SECONDS)
+    tries = 0
     while True:
+        wait = every
         try:
             if state.role == "active":
                 check_once(paths, state, ca, registry, transport, own_urls, store)
+            elif roster.notice_pending(state):
+                if not retry_notice(paths, state, ca, registry, transport):
+                    tries += 1
+                    wait = min(every * 2 ** min(tries, 12), NOTICE_RETRY_MAX)
         except Exception as err:  # the check must never stop the lead
             log.warning("asking the other leads failed (%s)", type(err).__name__)
-        if state.role != "active" or stop.wait(every):
+        if (state.role != "active" and not roster.notice_pending(state)) or stop.wait(wait):
             return

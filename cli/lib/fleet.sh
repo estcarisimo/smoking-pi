@@ -189,6 +189,10 @@ if "lead" in role:
         # The lead this one replaced still publishes: two leads serve (roster.catch_up).
         "replaced_publishing": facts.get("replaced_publishing")
         if isinstance(facts.get("replaced_publishing"), dict) else None,
+        # Other leads that also serve, each listing this one retired, as its
+        # last check saw them, and why it does not resolve (fleet/stepdown.py).
+        "two_leads": facts.get("two_leads") if isinstance(facts.get("two_leads"), list)
+        else None,
         # This lead stepped down by itself: to whom, and why (fleet/roster.py step_down).
         "stepped_down": facts.get("stepped_down")
         if isinstance(facts.get("stepped_down"), dict) else None,
@@ -465,11 +469,27 @@ if lead is not None:
                       + (f" ({names(enrolled)})" if enrolled else "")
                       + f" and revoked {len(revoked) + more_r}"
                       + (f" ({names(revoked)})" if revoked else "")
-                      + f". Its registry and stores are kept here. 'fleet status' on lead {to} "
-                      "lists what it lacks of them"
-                      + (" (this lead's registry was too large to send: compare "
-                         f"'{cli} fleet nodes' on both)" if down.get("digest") in
-                         ("too_many", "too_large") else ""))
+                      + ". Its registry and stores are kept here.")
+            notice, digest = down.get("notice"), down.get("digest")
+            if notice == "pending":
+                print(f"  notice:     NOT DELIVERED YET: lead {to} has not answered that this lead "
+                      "stepped down (it keeps warning until it does); this lead sends it again, "
+                      "every few minutes, at most an hour apart")
+            elif notice == "older_release":
+                print(f"  notice:     delivered; lead {to} runs an older release: it compared "
+                      f"nothing. Compare '{cli} fleet nodes' on both leads")
+            elif notice == "not_awaited":
+                print(f"  notice:     delivered; lead {to} was not waiting for this lead and took "
+                      f"none of it. Compare '{cli} fleet nodes' on both leads")
+            elif notice == "confirmed":
+                if digest == "kept":
+                    print(f"  notice:     confirmed; '{cli} fleet status' on lead {to} lists what "
+                          "it lacks of this lead's records (DIFFERS)")
+                else:
+                    print(f"  notice:     confirmed; this lead's registry "
+                          + ("was too large to send" if digest in ("too_many", "too_large")
+                             else "was not compared there")
+                          + f": compare '{cli} fleet nodes' on both leads")
         copy = lead["copy"] or {}
         if copy.get("state") == "ok":
             print(f"  copy:       the active lead's registry ({copy.get('nodes')} node(s)), taken "
@@ -504,6 +524,31 @@ if lead is not None:
                   f"one: on the other, sudo {cli} disable fleet-lead; then here, sudo {cli} "
                   f"fleet lead remove {both.get('lead_id', '?')[:8]} (docs/fleet.md, \"Two "
                   "leads serve\")")
+        why_text = {
+            "no_term_here": "this lead's term began before this release, so it does not know when",
+            "no_term_there": "the other lead does not say when its term began (an older release, "
+                             "or a term begun before it)",
+            "term_above_list": "the other lead claims a term above its own lead list",
+            "list_far_above": "the other lead's list is more than 8 versions above this lead's",
+            "awaited": "the other lead is the one this lead took the role from, and it has not "
+                       "said it stepped down",
+        }
+        for t in lead.get("two_leads") or []:
+            if not isinstance(t, dict):
+                continue
+            other_id = str(t.get("lead_id") or "?")[:8]
+            if t.get("why") == "keep":
+                print(f"  TWO LEADS:  lead {other_id} also serves as this fleet's lead (seen since "
+                      f"{t.get('since')}); its term began earlier (lead list epoch "
+                      f"{t.get('theirs')}, this lead's {t.get('own')}), so it steps down by "
+                      "itself when it next asks this lead (each lead asks every minute). If this "
+                      "line stays, see docs/fleet.md, \"Two leads serve\"")
+            else:
+                print(f"  TWO LEADS:  lead {other_id} also serves as this fleet's lead (seen since "
+                      f"{t.get('since')}), and it does not resolve by itself: "
+                      f"{why_text.get(t.get('why'), t.get('why'))}. Keep one: on the other, "
+                      f"sudo {cli} disable fleet-lead; then here, sudo {cli} fleet lead remove "
+                      f"{other_id} (docs/fleet.md, \"Two leads serve\")")
         for d in lead.get("differences") or []:
             if not isinstance(d, dict):
                 continue
