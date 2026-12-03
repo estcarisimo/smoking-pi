@@ -82,11 +82,22 @@ def verdict(state: roster.LeadState, entry: dict,
     this one's term began lower, roster.resolve_order: step down to it),
     ``keep`` (the same deadlock, and this one's term began higher: it keeps
     serving; the other steps down when it asks), ``stop`` (this lead
-    replaced that one, outside that deadlock or without both terms known:
-    nothing, and the check ends, as it did before this rule) or None
-    (that lead does not lead: the next one). A pure function of the
-    two leads' fixed facts, so two leads deciding at once never both step
-    down."""
+    replaced that one, outside that deadlock, without both terms known, or
+    the answer fails a bound below: nothing, as before this rule) or None
+    (that lead does not lead). On any but a step-down, the check goes on
+    to the next lead. A pure function of the two leads' fixed facts, so
+    two leads deciding at once never both step down.
+
+    The other lead's term is its own word (nothing in the answer is signed
+    or pinned beyond its lead certificate), so a lead it names is stepped
+    down to only when (rule_admits): its term began at or below its own
+    list's epoch; that list is at most RETIRED_AHEAD_MAX above this lead's
+    (a lead that took the role from this one's lineage started from a list
+    it knew); and it is not the lead this one took the role from without
+    it and still awaits (``unplanned.unconfirmed``: the lead most likely
+    lost, its key with it). What a holder of another retired lead's key
+    can still do: docs/fleet-reference.md, "Two leads that each list the
+    other retired"."""
     if not (answer.serving and answer.role == "active"
             and answer.lead_id == entry["lead_id"]
             and answer.lead_endpoints.lead_id == answer.lead_id):
@@ -100,7 +111,9 @@ def verdict(state: roster.LeadState, entry: dict,
         # deadlock, and only when both know when their terms began;
         # otherwise ``stop``: as before this rule, the check ends here.
         if (not retired_there or state.active_since is None
-                or answer.active_since_epoch is None):
+                or answer.active_since_epoch is None
+                or not roster.rule_admits(state, answer.lead_id, answer.active_since_epoch,
+                                          answer.lead_endpoints.epoch)):
             return "stop"
         mine = roster.resolve_order(state.active_since, state.lead_id)
         other = roster.resolve_order(answer.active_since_epoch, answer.lead_id)
@@ -188,11 +201,9 @@ def check_once(paths: LeadPaths, state: roster.LeadState, ca: pki.CA, registry: 
                               "epoch %d, the other's %d): it keeps the role, and the other "
                               "steps down when it asks (docs/fleet.md, \"Two leads serve\")",
                               answer.lead_id, state.active_since, answer.active_since_epoch)
-                return None
-            if what == "stop":
-                return None
-            if what is None:
-                break  # this lead answered and does not lead: the next one
+                break  # the next lead: another may still be the one to step down to
+            if what in ("stop", None):
+                break  # this lead answered and is not one to step down to: the next one
             before = state.endpoints.epoch
             term = term_list(registry, state)
             leads = [protocol.encode(x) for x in answer.leads]

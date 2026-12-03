@@ -55,7 +55,14 @@ version gets a matching GitHub release and git tag.
   - probes named differently there.
 
   Each line goes once the lead agrees; `smoking-pi fleet lead
-  dismiss-differences` drops the rest and touches no measurement. With a
+  dismiss-differences` drops the rest and touches no measurement. The
+  other lead's term is its word, so a lead steps down to one it lists
+  retired only within bounds: a term no later than that lead's own list, a
+  list at most 8 versions above its own, and never the lead it took the
+  role from and still awaits. Within them, whoever holds a retired lead's
+  key can make the active lead step down, which v2.60.0 never allowed; the
+  docs say so, and that removing a retired lead you do not keep takes it
+  away. With a
   lead of v2.60.0, or one whose term began before this release, nothing
   changes from before: the docs' steps for "Two leads serve" still apply.
   Standalone installs are not touched.

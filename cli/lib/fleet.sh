@@ -509,7 +509,8 @@ if lead is not None:
                 continue
             who = str(d.get("lead_id") or "?")[:8]
             print(f"  DIFFERS:    lead {who} stepped down to this one at {d.get('at') or '?'}; "
-                  "it had what this lead does not. Nothing of it was applied:")
+                  "by its own report, not verified here, it had what this lead does not. "
+                  "Nothing of it was applied; check each line before running its command:")
             for e in d.get("unknown_here") or []:
                 print(f"    unknown here: {e.get('node_name')} ({str(e.get('node_id'))[:8]}), "
                       f"enrolled on {who}: it must join again ({cli} fleet token, then "
@@ -520,14 +521,17 @@ if lead is not None:
                       f"{str(e.get('node_id'))[:8]}")
             for e in d.get("named_there") or []:
                 import shlex
-                site = (f" --site {shlex.quote(str(e.get('site_name')))}"
-                        if e.get("site_name") and e.get("site_name") != e.get("here_site")
-                        else "")
-                print(f"    named there: {e.get('here_name')} ({str(e.get('node_id'))[:8]}) is "
-                      f"'{e.get('node_name')}' on {who}"
-                      + (f", site '{e.get('site_name')}'" if site else "")
-                      + f": to take it, sudo {cli} fleet label {str(e.get('node_id'))[:8]} "
-                      f"--name {shlex.quote(str(e.get('node_name')))}{site}")
+                name_, site_ = str(e.get("node_name")), e.get("site_name")
+                new_site = bool(site_) and site_ != e.get("here_site")
+                site = f" --site {shlex.quote(str(site_))}" if new_site else ""
+                text = (f"    named there: {e.get('here_name')} ({str(e.get('node_id'))[:8]}) is "
+                        f"'{name_}' on {who}" + (f", site '{site_}'" if new_site else ""))
+                if name_.startswith("-") or (new_site and str(site_).startswith("-")):
+                    # A value that reads as an option: no command to paste.
+                    print(text + f": a name starting with '-' is not one {cli} fleet label takes")
+                else:
+                    print(text + f": to take it, sudo {cli} fleet label "
+                          f"{str(e.get('node_id'))[:8]} --name {shlex.quote(name_)}{site}")
             more = sum(int(d.get(k + "_not_listed") or 0)
                        for k in ("unknown_here", "state_there", "named_there"))
             if more:

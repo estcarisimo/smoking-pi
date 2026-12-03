@@ -29,6 +29,8 @@ at most LIST_MAX entries, the count of any beyond kept.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import logging
 from typing import Iterable
 
@@ -82,6 +84,21 @@ def compare(registry, lead_id: str, at: str, entries: Iterable, malformed: int,
     return out
 
 
+@contextlib.contextmanager
+def _locked(paths: LeadPaths):
+    """One writer at a time: the lead's service (keep) and `fleet lead
+    dismiss-differences` (dismiss, run in the same volume) both read, change
+    and write the file; without it one could lose the other's record."""
+    lock = paths.differences.with_name(paths.differences.name + ".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
 def _read(paths: LeadPaths) -> dict:
     data = statefile.read_object(paths.differences)
     if not isinstance(data, dict) or not isinstance(data.get("leads"), dict):
@@ -93,15 +110,16 @@ def keep(paths: LeadPaths, record: dict) -> None:
     """Write one lead's record (replacing that lead's earlier one). Never
     raises: a disk error is logged and the record is lost (the step-down
     record on the other lead still lists its term)."""
-    data = _read(paths)
-    leads = {k: v for k, v in data["leads"].items() if protocol.valid_uuid(k)
-             and isinstance(v, dict) and k != record["lead_id"]}
-    leads[record["lead_id"]] = record
-    if len(leads) > RECORDS_MAX:
-        newest = sorted(leads.items(), key=lambda kv: str(kv[1].get("at") or ""))
-        leads = dict(newest[-RECORDS_MAX:])
     try:
-        statefile.write_object(paths.differences, {"leads": leads})
+        with _locked(paths):
+            data = _read(paths)
+            leads = {k: v for k, v in data["leads"].items() if protocol.valid_uuid(k)
+                     and isinstance(v, dict) and k != record["lead_id"]}
+            leads[record["lead_id"]] = record
+            if len(leads) > RECORDS_MAX:
+                newest = sorted(leads.items(), key=lambda kv: str(kv[1].get("at") or ""))
+                leads = dict(newest[-RECORDS_MAX:])
+            statefile.write_object(paths.differences, {"leads": leads})
     except OSError as err:
         log.error("could not keep what lead %s had that this lead does not (%s)",
                   record["lead_id"], type(err).__name__)
@@ -173,11 +191,11 @@ def pending(paths: LeadPaths, registry) -> list[dict]:
 def dismiss(paths: LeadPaths, lead_id: str | None = None) -> int:
     """Drop the records (all, or one lead's). Returns how many went. Never
     touches the registry or a store."""
-    data = _read(paths)
-    leads = data["leads"]
-    gone = [k for k in leads if lead_id is None or k == lead_id]
-    if not gone:
-        return 0
-    statefile.write_object(paths.differences,
-                           {"leads": {k: v for k, v in leads.items() if k not in gone}})
+    with _locked(paths):
+        leads = _read(paths)["leads"]
+        gone = [k for k in leads if lead_id is None or k == lead_id]
+        if not gone:
+            return 0
+        statefile.write_object(paths.differences,
+                               {"leads": {k: v for k, v in leads.items() if k not in gone}})
     return len(gone)

@@ -6072,7 +6072,7 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     [[ "$output" != *"TWO LEADS"* ]]
     # The lead that kept the role: no TWO LEADS once resolved; the
     # differences, each with its command, a name with a quote quoted.
-    diff='"differences": [{"lead_id": "9e8d7c6b-5a49-4382-a716-151413121110", "at": "2027-01-15T08:00:00Z", "unknown_here": [{"node_id": "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d", "node_name": "Garage Pi", "site_name": null}], "unknown_here_not_listed": 0, "state_there": [{"node_id": "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e", "node_name": "Attic Pi", "state": "revoked"}], "state_there_not_listed": 0, "named_there": [{"node_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "node_name": "O'"'"'Brien Pi", "site_name": null, "here_name": "Kitchen Pi", "here_site": "Home"}], "named_there_not_listed": 2, "malformed": 3, "refused": null}]'
+    diff='"differences": [{"lead_id": "9e8d7c6b-5a49-4382-a716-151413121110", "at": "2027-01-15T08:00:00Z", "unknown_here": [{"node_id": "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d", "node_name": "Garage Pi", "site_name": null}], "unknown_here_not_listed": 0, "state_there": [{"node_id": "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e", "node_name": "Attic Pi", "state": "revoked"}], "state_there_not_listed": 0, "named_there": [{"node_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "node_name": "O'"'"'Brien Pi", "site_name": null, "here_name": "Kitchen Pi", "here_site": "Home"}, {"node_id": "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f", "node_name": "-rf Pi", "site_name": null, "here_name": "Den Pi", "here_site": "Home"}], "named_there_not_listed": 2, "malformed": 3, "refused": null}]'
     export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"active\", \"epoch\": 7, \"nodes_ahead\": 0, \"replaced_publishing\": null, $diff}}"
     run "$CLI" fleet status
     [ "$status" -eq 0 ]
@@ -6081,6 +6081,9 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     [[ "$output" == *"unknown here: Garage Pi (7a8b9c0d), enrolled on 9e8d7c6b: it must join again"* ]]
     [[ "$output" == *"revoked there: Attic Pi (2b3c4d5e), active here: sudo smoking-pi fleet revoke 2b3c4d5e"* ]]
     [[ "$output" == *"sudo smoking-pi fleet label 6f1c2a3b --name 'O'\"'\"'Brien Pi'"* ]]
+    [[ "$output" == *"by its own report, not verified here"* ]]
+    [[ "$output" == *"is '-rf Pi' on 9e8d7c6b: a name starting with '-' is not one smoking-pi fleet label takes"* ]]
+    [[ "$output" != *"--name -rf"* && "$output" != *"--name '-rf"* ]]
     [[ "$output" == *"and 2 more not listed"* ]]
     [[ "$output" == *"3 entries not shown: malformed"* ]]
     [[ "$output" == *"sudo smoking-pi fleet lead dismiss-differences 9e8d7c6b"* ]]

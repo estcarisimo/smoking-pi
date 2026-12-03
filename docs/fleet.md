@@ -1746,8 +1746,16 @@ the lead list version at which each term began (its first setup, the
 planned move to it, or its `--old-lead-gone`), never a clock: a lead that
 took the role from another held a list naming that other as the lead, so
 its own term begins above that one's. At equal versions, the lower lead id
-steps down. Both leads compare the same two fixed numbers, so exactly one
-steps down, never both. Then:
+steps down: that says nothing of what you meant, so after `--old-lead-gone`
+on both leads from records that end at the same list, check which one kept
+the role (`smoking-pi fleet status` on both) and use the planned move if it
+is not the one you wanted. Both leads compare the same two fixed numbers,
+so exactly one steps down, never both. A lead steps down this way only to
+a lead whose claim is plausible (a term no later than its own list, a list
+no more than 8 versions above its own) and never to the lead it took the
+role from and still awaits. The claim is that lead's word: whoever holds a
+retired lead's key can make it, so remove retired leads you do not keep as
+standbys (`sudo smoking-pi fleet lead remove NAME`). Then:
 
 - `smoking-pi fleet status` on the lead that stepped down says so, to
   whom and why ("stepped down: ... its term began at lead list epoch 5,
@@ -1757,7 +1765,9 @@ steps down, never both. Then:
   go once the other says it stepped down. It publishes its list once above
   the other's last one, so the probes that held the other's list take its
   own at their next report.
-- What the other lead had that this one lacks is listed, never applied,
+- What the other lead had that this one lacks, by its own report (not
+  verified: check each line before running its command), is listed, never
+  applied,
   under `DIFFERS:` in `smoking-pi fleet status` on the lead that kept the
   role, each line with its command, and the doctor warns while any is
   left:

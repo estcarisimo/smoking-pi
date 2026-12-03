@@ -359,6 +359,23 @@ def resolve_order(since: int, lead_id: str) -> tuple[int, str]:
     return (since, lead_id)
 
 
+def rule_admits(state: LeadState, lead_id: str, since: int, their_epoch: int) -> bool:
+    """Whether another lead's claim that its term began at ``since`` (its
+    list at ``their_epoch``) may make this lead step down to it, a lead it
+    lists retired (stepdown.verdict). Its term began at or below its own
+    list; its list is at most RETIRED_AHEAD_MAX above this lead's (a lead
+    that took the role from this one's lineage started from a list it
+    knew, and moves above it only a few times); and it is not the lead this
+    one took the role from without it and still awaits (that is the lead
+    most likely lost, and its key with it). Within these, the claim is that
+    lead's word: whoever holds its key can make it."""
+    if since < 1 or since > their_epoch:
+        return False
+    if their_epoch - state.endpoints.epoch > RETIRED_AHEAD_MAX:
+        return False
+    return lead_id not in ((state.unplanned or {}).get("unconfirmed") or [])
+
+
 def _urls_taken(roster: list[dict], urls) -> bool:
     have = {u.rstrip("/") for e in roster for u in e["urls"]}
     return any(u.rstrip("/") in have for u in urls)
@@ -497,12 +514,15 @@ def step_down(paths, state: LeadState, leads: list, lead_list: dict, by_lead: st
         theirs = next((e for e in state.roster if e["lead_id"] == by_lead), None)
         if rule is not None:
             # Only in the deadlock the rule is for: each lists the other
-            # retired, and this one's term began lower.
+            # retired, this one's term began lower, and the other's claim
+            # is within the bounds (rule_admits).
+            theirs_since = int(rule.get("theirs") or 0)
             replaced = (me_there is not None and me_there["role"] == "retired"
                         and theirs is not None and theirs["role"] == "retired"
                         and state.active_since is not None
+                        and rule_admits(state, by_lead, theirs_since, new_list.epoch)
                         and resolve_order(state.active_since, state.lead_id)
-                        < resolve_order(int(rule.get("theirs") or 0), by_lead))
+                        < resolve_order(theirs_since, by_lead))
         if (not replaced or new_list.lead_id != by_lead or theirs is None
                 or (theirs["role"] == "retired" and rule is None)
                 or by_lead not in state.roster_ids or by_lead == state.lead_id

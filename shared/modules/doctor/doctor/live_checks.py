@@ -1226,8 +1226,9 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
                 + ("; its registry was not looked at (too many entries): compare smoking-pi "
                    "fleet nodes on both" if d.get("refused") else ""))
         return result(name, [Finding(
-            "a lead that stepped down to this one had what this lead does not; nothing of it "
-            "was applied (only you can tell whether that lead's word is good): "
+            "a lead that stepped down to this one had, by its own report (not verified here), "
+            "what this lead does not; nothing of it was applied (only you can tell whether "
+            "that lead's word is good; check each before running its command): "
             + "; ".join(parts) + ". smoking-pi fleet status lists each with its command; each "
             "goes by itself once this lead agrees, the rest with sudo smoking-pi fleet lead "
             "dismiss-differences (docs/fleet.md, \"Two leads serve\")")], "",

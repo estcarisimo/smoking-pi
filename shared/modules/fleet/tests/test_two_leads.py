@@ -183,8 +183,13 @@ def test_the_verdict_names_exactly_one_loser_for_any_two_terms(world):
     a2 = protocol.decode(protocol.LeadStateResponse, frozen[STANDBY_URL])  # L1's answer
     e2 = next(e for e in l1.lead.roster if e["lead_id"] == l2.lead.lead_id)
     e1 = next(e for e in l2.lead.roster if e["lead_id"] == l1.lead.lead_id)
-    for s1 in (1, 2, 5, 9):
-        for s2 in (1, 2, 5, 9):
+    # As if L2 had confirmed once (else L1 never steps down to it: the
+    # bounds, test_a_retired_leads_claim_is_bounded), and terms within both
+    # lists (a term begins at or below its own list).
+    l1.lead.unplanned = dict(l1.lead.unplanned, unconfirmed=[])
+    top = min(a1.lead_endpoints.epoch, a2.lead_endpoints.epoch)
+    for s1 in sorted({1, 2, top - 1, top}):
+        for s2 in sorted({1, 2, top - 1, top}):
             l1.lead.active_since, l2.lead.active_since = s1, s2
             v1 = stepdown.verdict(l1.lead, e2, dataclasses.replace(a1, active_since_epoch=s2))
             v2 = stepdown.verdict(l2.lead, e1, dataclasses.replace(a2, active_since_epoch=s1))
@@ -194,7 +199,7 @@ def test_the_verdict_names_exactly_one_loser_for_any_two_terms(world):
             else:
                 assert (v1 == "rule") == (l1.lead.lead_id < l2.lead.lead_id)
     # The one told keep: step_down refuses it all the same.
-    l1.lead.active_since, l2.lead.active_since = 9, 1
+    l1.lead.active_since, l2.lead.active_since = top, 1
     assert not roster.step_down(w["paths"][LEAD_URL], l1.lead,
                                 [protocol.encode(x) for x in a1.leads],
                                 protocol.encode(a1.lead_endpoints), l2.lead.lead_id,
@@ -445,3 +450,244 @@ def test_the_dismiss_command_previews_takes_one_lead_and_touches_no_registry(wor
     assert admin.dismiss_differences(apaths, other[:8], apply=True) == {
         "dismissed": 1, "leads": [other], "preview": False}
     assert _facts(w, LEAD_URL)["differences"] == [] and l1.registry.nodes() == before
+
+
+# -- review of #507: a retired lead's claim is bounded ------------------------------
+
+
+def _claiming(**changes):
+    """An answer hook: the other lead's answer, with its claim changed."""
+    def hook(_url, data):
+        out = dict(data, **{k: v for k, v in changes.items() if k != "epoch"})
+        if "epoch" in changes:
+            out["lead_endpoints"] = dict(data["lead_endpoints"], epoch=changes["epoch"])
+        return out
+    return hook
+
+
+def test_a_retired_leads_claim_is_bounded(world):
+    """L1 (term N+1, the legitimate winner) asks L2, whose answer claims a
+    term far above. Refused: a term above its own list; a list more than
+    RETIRED_AHEAD_MAX above L1's; and, within both, a lead L1 took the role
+    from without it and still awaits. L1 keeps serving each time."""
+    w = world
+    n, l1, l2 = _mutual_retired(w)
+    own = l1.endpoints.epoch
+    for hook in (_claiming(active_since_epoch=2**53),
+                 _claiming(active_since_epoch=own + 9, epoch=own + 9),
+                 _claiming(active_since_epoch=own + 2, epoch=own + 2)):
+        t = Rewrite(answer=hook, **{STANDBY_URL: l2})
+        assert _check(w, LEAD_URL, STANDBY_URL, l2, t) is None
+        assert l1.lead.serving
+    assert not l1.lead.stepped_down
+
+
+def test_the_residual_a_confirmed_retired_leads_key_can_still_claim_a_later_term(world):
+    """What remains, said in docs/fleet-reference.md: once L1 awaits L2 no
+    more, an answer in L2's name claiming a term within the bounds (at or
+    below its list, its list at most 8 above L1's) makes L1 step down. The
+    answer is that lead's word: whoever holds its key can send it, as its
+    own `--old-lead-gone` would. `fleet lead remove` of a retired lead takes
+    that away (a removed lead is refused)."""
+    w = world
+    n, l1, l2 = _mutual_retired(w)
+    l1.lead.unplanned = dict(l1.lead.unplanned, unconfirmed=[])
+    own = l1.endpoints.epoch
+    t = Rewrite(answer=_claiming(active_since_epoch=own + 2, epoch=own + 2),
+                **{STANDBY_URL: l2})
+    assert _check(w, LEAD_URL, STANDBY_URL, l2, t) == l2.lead.lead_id
+    assert not l1.lead.serving
+
+
+# -- three leads ---------------------------------------------------------------------
+
+THIRD_URL = "https://third.example:8443"
+
+
+def _with_third(w, tmp_path):
+    """A third lead joins as a standby before the deadlock is made."""
+    from fakeinflux import FakeInflux
+    from test_standby import run_join, token
+    apaths = w["paths"][LEAD_URL]
+    tpaths, result, *_ = run_join(tmp_path / "third", apaths, w["leads"][LEAD_URL],
+                                  token(apaths, name="Third"), name="Third",
+                                  urls=(THIRD_URL,))
+    w["paths"][THIRD_URL], w["fakes"][THIRD_URL] = tpaths, FakeInflux()
+    return result["lead_id"]
+
+
+def _check_all(w, url, transport):
+    svc = w["leads"][url]
+    return stepdown.check_once(w["paths"][url], svc.lead, svc.ca, svc.registry, transport,
+                               (url,), svc.store)
+
+
+def test_three_leads_a_standby_third_never_stops_the_resolution(world, tmp_path):
+    """L3 a standby (it answers, and leads nothing). Every lead asks the
+    other two, in every order: L2 alone steps down, to L1; L1 and L3 keep
+    their roles. Never two, never all."""
+    w = world
+    l3_id = _with_third(w, tmp_path)
+    n, l1, l2 = _mutual_retired(w)
+    l3 = _start(w, THIRD_URL)
+    assert l3.lead.role == "standby"
+    every = {LEAD_URL: l1, STANDBY_URL: l2, THIRD_URL: l3}
+    for url in (LEAD_URL, THIRD_URL, STANDBY_URL, LEAD_URL, THIRD_URL):
+        _check_all(w, url, Wsgi(**{u: s for u, s in every.items() if u != url}))
+    assert [l1.lead.serving, l2.lead.serving] == [True, False]
+    assert l2.lead.stepped_down["lead_id"] == l1.lead.lead_id
+    assert l3.lead.role == "standby" and l3_id not in (l1.lead.lead_id, l2.lead.lead_id)
+
+
+@pytest.mark.parametrize("z_role", ["retired", "standby"])
+def test_a_first_lead_that_keeps_or_does_not_lead_never_ends_the_scan(world, z_role):
+    """L2 lists a third lead Z first. Z, listed retired, answers active with
+    a term below L2's (``keep``); or Z, listed standby, answers that it is a
+    standby (nothing). Either way L2 asks L1 next, and steps down to it."""
+    w = world
+    n, l1, l2 = _mutual_retired(w)
+    z_id, z_url = str(uuid.uuid4()), "https://z.example:8443"
+    me = next(e for e in l2.lead.roster if e["lead_id"] == l1.lead.lead_id)
+    l2.lead.roster = [dict(me, lead_id=z_id, role=z_role, urls=[z_url]), *l2.lead.roster]
+    l2.lead.roster_ids = frozenset(e["lead_id"] for e in l2.lead.roster)
+
+    def as_z(url, data):
+        if not url.startswith(z_url):
+            return data
+        leads = [dict(x, role="retired") if x["lead_id"] == l2.lead.lead_id else x
+                 for x in data["leads"]]
+        return dict(data, lead_id=z_id, leads=leads, active_since_epoch=1,
+                    role="active" if z_role == "retired" else "standby",
+                    serving=z_role == "retired",
+                    lead_endpoints=dict(data["lead_endpoints"], lead_id=z_id))
+
+    t = Rewrite(answer=as_z, **{z_url: l1, LEAD_URL: l1})
+    assert _check_all(w, STANDBY_URL, t) == l1.lead.lead_id
+    assert [c[1].split("/fleet")[0] for c in t.calls][:2] == [z_url, LEAD_URL]
+
+
+def test_a_restart_between_the_ask_and_the_step_down(world, tmp_path):
+    """With a third lead in the roster: L1 restarts right after it answered
+    L2's ask. L2 steps down all the same, and the restarted L1 hears it:
+    no longer awaiting, above L2's last list, on disk."""
+    w = world
+    _with_third(w, tmp_path)
+    n, l1, l2 = _mutual_retired(w)
+    l3 = _start(w, THIRD_URL)
+    holder = {}
+
+    def restart_after(url, data):
+        if url.startswith(LEAD_URL) and "done" not in holder:
+            holder["done"] = True
+            t.leads[LEAD_URL] = _start(w, LEAD_URL)
+        return data
+
+    t = Rewrite(answer=restart_after, **{LEAD_URL: l1, THIRD_URL: l3})
+    assert _check_all(w, STANDBY_URL, t) == l1.lead.lead_id
+    l1 = w["leads"][LEAD_URL]
+    assert l1 is t.leads[LEAD_URL] and l1.lead.unplanned["unconfirmed"] == []
+    assert l1.endpoints.epoch == n + 2
+    assert fleet_json(w["paths"][LEAD_URL])["lead_list"]["epoch"] == n + 2
+
+
+# -- the notice: too large, replayed --------------------------------------------------
+
+
+def test_a_registry_over_the_body_limit_goes_without_its_digest_and_says_so(world,
+                                                                            monkeypatch):
+    w = world
+    _n, l1, l2 = _mutual_retired(w)
+    sent = {}
+
+    def keep_notice(body):
+        sent["body"] = body
+        return body
+
+    monkeypatch.setattr(protocol, "MAX_BODY_BYTES", 600)
+    t = Rewrite(notice=keep_notice, **{LEAD_URL: l1})
+    assert _check(w, STANDBY_URL, LEAD_URL, l1, t) == l1.lead.lead_id
+    assert fleet_json(w["paths"][STANDBY_URL])["stepped_down"]["digest"] == "too_large"
+    assert sent["body"]["registry"] == [] and sent["body"]["stepped_down"] is True
+    assert l1.lead.unplanned["unconfirmed"] == []  # the notice itself got through
+    assert _facts(w, LEAD_URL)["differences"] == []
+
+
+def test_a_replayed_notice_moves_nothing_more(world):
+    """The step-down notice sent again, five times, with the winner and the
+    loser restarted between: the winner moved once (on disk), confirms
+    nothing again, and keeps one record of differences."""
+    w = world
+    n, l1, l2 = _mutual_retired(w)
+    spaths = w["paths"][STANDBY_URL]
+    enroll(l2, spaths, node_id=N_NEW, instance=_instance(N_NEW), name="Garage Pi")
+    l2 = _start(w, STANDBY_URL)
+    sent = {}
+    t = Rewrite(notice=lambda b: sent.setdefault("body", b), **{LEAD_URL: l1})
+    assert _check(w, STANDBY_URL, LEAD_URL, l1, t) == l1.lead.lead_id
+    for i in range(5):
+        if i == 2:
+            l1, l2 = _start(w, LEAD_URL), _start(w, STANDBY_URL)
+        status, _out = Wsgi(**{LEAD_URL: l1}).request(
+            "POST", LEAD_URL + protocol.LEAD_STATE_PATH, json.dumps(sent["body"]).encode(),
+            _tls(w, STANDBY_URL, l2))
+        assert status == 200
+        assert l1.endpoints.epoch == n + 2
+    assert fleet_json(w["paths"][LEAD_URL])["lead_list"]["epoch"] == n + 2
+    assert len(_facts(w, LEAD_URL)["differences"]) == 1
+
+
+# -- revocations: after the records the winner led from, and before ------------------
+
+
+def _as_of(l1):
+    return protocol.parse_time(l1.lead.unplanned["as_of"]).timestamp()
+
+
+def test_a_revocation_made_there_after_the_takeover_records_is_pending_listed_once(world):
+    """Pinned clock: L2 revokes after the records L1 took the role from.
+    It reaches L1 as a pending revocation (fleet revoke), not under
+    DIFFERS too."""
+    w = world
+    _n, l1, l2 = _mutual_retired(w)
+    l2.registry.clock = lambda: _as_of(l1) + 60
+    assert l2.registry.set_state(N_RENEWED, "revoked", "operator")
+    assert _check(w, STANDBY_URL, LEAD_URL, l1) == l1.lead.lead_id
+    assert [a["node_id"] for a in l1.lead.unplanned["revocations_pending"]] == [N_RENEWED]
+    rec = _facts(w, LEAD_URL)["differences"]
+    assert all(e["node_id"] != N_RENEWED for r in rec for e in r["state_there"])
+    assert _facts(w, LEAD_URL)["revocations_pending"][0]["node_id"] == N_RENEWED
+
+
+def test_a_revocation_before_the_takeover_records_and_a_leave_are_listed_under_differs(
+        world):
+    """Pinned clock: L2's revocation dated before L1's records (so not a
+    pending one), and a probe that left on L2: both under DIFFERS
+    (``state_there``, revoked and left), active on L1, nothing applied;
+    each line goes once L1 revokes it."""
+    w = world
+    _n, l1, l2 = _mutual_retired(w)
+    l2.registry.clock = lambda: _as_of(l1) - 60
+    assert l2.registry.set_state(N_RENEWED, "revoked", "operator")
+    l2.registry.clock = lambda: _as_of(l1) + 60
+    assert l2.registry.set_state(NODE, "left", "node")
+    assert _check(w, STANDBY_URL, LEAD_URL, l1) == l1.lead.lead_id
+    assert not l1.lead.unplanned.get("revocations_pending")
+    rec = _facts(w, LEAD_URL)["differences"][0]
+    assert sorted((e["node_id"], e["state"]) for e in rec["state_there"]) == sorted(
+        [(N_RENEWED, "revoked"), (NODE, "left")])
+    assert {n: l1.registry.node(n)["state"] for n in (NODE, N_RENEWED)} == {
+        NODE: "active", N_RENEWED: "active"}
+    # What the CLI reads of each line (cli/lib/fleet.sh, DIFFERS).
+    assert all(set(e) >= {"node_id", "node_name", "state"} for e in rec["state_there"])
+    l1.registry.set_state(N_RENEWED, "revoked", "operator")
+    rec = _facts(w, LEAD_URL)["differences"][0]
+    assert [e["node_id"] for e in rec["state_there"]] == [NODE]
+
+
+def test_a_rename_of_the_lead_keeps_its_term(world):
+    """`fleet lead name` moves the list one up; the term does not move."""
+    w = world
+    since = w["leads"][LEAD_URL].lead.active_since
+    admin.lead_name(w["paths"][LEAD_URL], None, "Production", apply=True)
+    l1 = _start(w, LEAD_URL)
+    assert l1.lead.active_since == since and l1.endpoints.epoch > since

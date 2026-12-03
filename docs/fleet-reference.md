@@ -951,9 +951,52 @@ record's budget of 3 (above).
   two never both step down, whatever the order of their asks and answers
   (`tests/test_two_leads.py` takes both answers before either acts, in
   both orders), and a restart reloads the same values.
+- The other lead's term is its own word: nothing in the answer is signed
+  or pinned beyond its lead client certificate. So a lead steps down to a
+  lead it lists retired only within bounds (`roster.rule_admits`, checked
+  by `verdict` and again by `step_down`): that lead's term began at or
+  below its own list's epoch; that list is at most `RETIRED_AHEAD_MAX` (8)
+  above this lead's (a lead that took the role from this one's lineage
+  started from a list it knew); and it is not the lead this one took the
+  role from without it and still awaits (`unplanned.unconfirmed`: the lead
+  most likely lost, and its key with it).
+- **What a holder of a retired lead's key can still do, compared with
+  v2.60.0:** with the key of a lead that is in this lead's roster as
+  `retired` and that this lead does not await (one that handed over to it,
+  or that already said it stepped down), and a way to answer at that
+  lead's address, it can claim a term within those bounds and **make this
+  active lead step down** to it. This lead then takes that lead's roster
+  and list, and its probes follow. On v2.60.0 the same key could not make
+  an active lead step down at all; it could only serve the probes that
+  could not reach the active lead and tried its address, as the last one
+  in their list. This is what that lead's own `fleet lead promote
+  --old-lead-gone` does when its owner runs it, and an answer cannot tell
+  the two apart. It is loud: the lead that stepped down records and logs
+  to whom and why, and the doctor warns on it. To take that power away
+  from a retired lead you do not keep as a standby, remove it on the
+  active lead (`sudo smoking-pi fleet lead remove NAME`): a removed lead is
+  refused (`lead_removed`) and never in the roster.
+- Equal term epochs are decided by lead id, which says nothing of anyone's
+  intent: `--old-lead-gone` run on both leads, each from records ending at
+  the same list, begins both terms at the same epoch, and the lead with
+  the higher id keeps the role. Check which one did (`fleet status` on
+  both) and, if it is not the one you meant, move the role with the
+  planned move.
+- On any answer but a step-down (another lead keeps the role, does not
+  lead, or fails a bound) the check goes on to the next lead of the
+  roster: one lead never keeps this one from reaching the lead it must
+  step down to.
+- A step-down notice sent again (lost answers, a replay) changes nothing
+  more: the lead it goes to confirms a lead only while it awaits it, so it
+  publishes above that lead's list once, written to `fleet.json`, and keeps
+  one record of differences per lead. A takeover's record awaits one lead
+  (the one it took the role from), so one confirmation per takeover. When
+  the awaiting lead's `unplanned` record is replaced between the ask and
+  the notice (it stepped down or handed over meanwhile, then took the role
+  again), the notice is not confirmed, and it keeps warning as before.
 - Outside the deadlock nothing changes: the epoch rule above applies, and
-  a lead that replaced the other, without both terms known, stops its
-  check there as before. A lead of v2.60.0 or older sends no
+  a lead that replaced the other, without both terms known, steps down to
+  it never, as before. A lead of v2.60.0 or older sends no
   `active_since_epoch` and does not apply the rule; a lead whose term began
   on such a release has no record. Either way neither steps down, and
   [Two leads serve](fleet.md#two-leads-serve)'s steps apply.
@@ -979,13 +1022,18 @@ record's budget of 3 (above).
   counted, never stored, logged or shown. A list of more than 1024 entries
   is not looked at, and said so.
 - Compared with this lead's registry, the differences go to
-  `lead/differences.json` (no secret), one record per lead (at most 16),
+  `lead/differences.json` (no secret; read, changed and written under a
+  file lock, `differences.json.lock`, so the service and `fleet lead
+  dismiss-differences` never lose each other's record), one record per lead (at most 16),
   each kind at most 128 entries with the rest counted: `unknown_here`
   (active there, unknown here: it enrolled there and is refused here, so it
   joins again), `state_there` (revoked or left there, active here; one
   already in `unplanned.revocations_pending` is not listed twice),
   `named_there` (another name or site there). Nothing of it is applied:
-  the registry, roster and epoch never change from it.
+  the registry, roster and epoch never change from it. It is that lead's
+  word: whoever holds its key chooses which real probes appear there, and
+  `fleet status` and the doctor say so beside the commands. A name that
+  starts with `-` gets no command (`fleet label` takes none such).
 - `fleet status` (`DIFFERS:`, with the command for each), `lead_facts`
   `differences`, and the doctor (a warning) show what is left. An entry
   goes by itself once this registry agrees (the node is known here, no
