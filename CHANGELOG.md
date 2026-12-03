@@ -69,8 +69,8 @@ version gets a matching GitHub release and git tag.
   `TWO LEADS:` with the reason and the doctor fails. The step-down notice
   is sent again until the other lead answers, and `fleet status` says when
   it is not delivered yet. A probe that replicated to the lead that stepped
-  down is repointed at its next report to the other lead instead of up to
-  15 minutes later, and what it queued meanwhile follows. Also for every
+  down is repointed at most 5 minutes after the other lead's last token
+  for it instead of up to 15, and what it queued meanwhile follows. Also for every
   lead, with or without the rule: an answer from a lead listed retired no
   longer ends the check of the other leads (on v2.60.0 it did). With a
   lead of v2.60.0, or one whose term began before this release, nothing
@@ -91,7 +91,8 @@ version gets a matching GitHub release and git tag.
   revocation, by the current lead stops it as before. And a lead answers a
   certificate another lead of its roster issued while it led with where
   the lead is, never `unauthenticated`, so probes of older releases are not
-  stopped by it either.
+  stopped by it either; a node it holds revoked or left is refused as
+  before.
 
 - **A probe left on the old lead's list after an unplanned takeover now
   takes the new lead's.** `fleet lead promote --old-lead-gone` gives the

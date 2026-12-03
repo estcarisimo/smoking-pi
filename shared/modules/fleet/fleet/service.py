@@ -381,12 +381,18 @@ class LeadService:
         time for a lead that never took the role over) by the intermediate
         of another lead of this roster, itself issued by this fleet's root:
         another lead was issuing while this one led, so two leads served.
-        One issued before (an old lead's, past adoption: service._adopt) is
-        refused 'unauthenticated' as before: that node joins again."""
+        One issued at or before (an old lead's: _adopt's side of the same
+        boundary, which takes one issued at or before the takeover) is
+        refused 'unauthenticated' as before when not adopted: that node
+        joins again. Never for a node this lead holds revoked or left: that
+        node is refused as before, whoever issued its certificate."""
         if pki.node_id_of(cert) != node_id or pki.not_after(cert).timestamp() <= self.clock():
             return False
         issued = (cert.not_valid_before_utc + pki.BACKDATE).timestamp()
-        if issued < (self.lead.promoted_at or 0):
+        if issued <= (self.lead.promoted_at or 0):
+            return False
+        node = self.registry.node(node_id)
+        if node is not None and node["state"] in ("revoked", "left"):
             return False
         for e in self.lead.roster:
             if e["lead_id"] == self.lead.lead_id or not e.get("intermediate_pem"):

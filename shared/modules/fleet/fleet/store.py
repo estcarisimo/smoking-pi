@@ -62,6 +62,11 @@ DEFAULT_SEED_DAYS = 30
 #: A node that does not report this store gets a new token at most this
 #: often (it may be applying the last one; a lost one is replaced).
 REISSUE_SECONDS = 15 * 60
+#: A node that applied this store and has since moved to another (another
+#: lead repointed it, as while two leads served) gets a new token sooner,
+#: but at most this often: a probe going back and forth between two serving
+#: leads is not given a token, and its replication repointed, at each turn.
+MOVED_REISSUE_SECONDS = 5 * 60
 
 #: The history seed's rate limit, bytes per second (60 days of a node at
 #: the real 300 s step are about 0.3-0.4 GiB: under two hours).
@@ -387,15 +392,15 @@ class Store:
         time to apply the last one; but at once when it ``moved``: its last
         heartbeat here reported this store (it had applied it) and this one
         another (another lead repointed it meanwhile, as while two leads
-        served), so its writes are not held up to REISSUE_SECONDS."""
+        served): then after MOVED_REISSUE_SECONDS, so its writes are held
+        that long at most, not REISSUE_SECONDS."""
         if row["closed_at"] is not None or row["auth_id"] is None:
             return True
         if reported == self.store_id():
             return False
-        if moved:
-            return True
+        wait = MOVED_REISSUE_SECONDS if moved else REISSUE_SECONDS
         return (row["token_issued_at"] is None
-                or now - int(row["token_issued_at"]) >= REISSUE_SECONDS)
+                or now - int(row["token_issued_at"]) >= wait)
 
     def for_enroll(self, node_id: str) -> protocol.StoreDescriptor | None:
         """``EnrollResponse.store``: None for the lead itself, without a

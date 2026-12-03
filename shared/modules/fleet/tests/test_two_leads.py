@@ -904,8 +904,9 @@ def test_a_retired_lead_answering_first_no_longer_ends_the_scan(world):
 def test_a_probe_repointed_to_the_losers_store_comes_back_at_its_next_heartbeat(world):
     """The probe replicated to L1 (token issued at the takeover), went to
     L2 while both served (L2 repointed it), and comes back once L2 steps
-    down: L1 repoints it at its next heartbeat, not REISSUE_SECONDS after
-    its token, and its queue moves with it (in place, fleet/dataplane.py)."""
+    down: L1 repoints it MOVED_REISSUE_SECONDS (5 min) after its token at
+    most, not REISSUE_SECONDS (15), and its queue moves with it (in place,
+    fleet/dataplane.py)."""
     w, clock = world, world["clock"]
     _n, l1, l2 = _mutual_retired(w)
     late = w["probes"][N_LATE]
@@ -917,10 +918,32 @@ def test_a_probe_repointed_to_the_losers_store_comes_back_at_its_next_heartbeat(
     assert late.store["store_id"] == l2.store.store_id()
     clock.advance(60)
     assert _check(w, STANDBY_URL, LEAD_URL, l1) == l1.lead.lead_id
+    from fleet import store as store_mod
+    clock.advance(store_mod.MOVED_REISSUE_SECONDS - 120)  # 5 min after L1's token
     late.settle(w["leads"], beats=1)
     assert late.served_by == LEAD_URL
     assert late.store["store_id"] == l1.store.store_id()
     assert late.write(w["leads"]) == 204
+
+
+def test_a_probe_going_back_and_forth_gets_a_token_at_most_every_five_minutes(world):
+    """Both leads serve, and a probe (a certificate both accept) reaches
+    each in turn, one minute apart, for 20 minutes: each lead repoints it
+    at most once per MOVED_REISSUE_SECONDS, not at every turn."""
+    from fleet import store as store_mod
+    w, clock = world, world["clock"]
+    _n, l1, l2 = _mutual_retired(w)
+    late = w["probes"][N_LATE]
+    late.renew = lambda _service: None
+    repoints = {LEAD_URL: 0, STANDBY_URL: 0}
+    for i in range(20):
+        url, svc = (LEAD_URL, l1) if i % 2 == 0 else (STANDBY_URL, l2)
+        kinds = late.beat({url: svc})
+        repoints[url] += kinds.count("repoint_store")
+        clock.advance(60)
+    assert store_mod.MOVED_REISSUE_SECONDS == 5 * 60
+    most = 20 * 60 // (5 * 60) + 1
+    assert all(1 <= n <= most for n in repoints.values()), repoints
 
 
 def test_dismiss_on_a_disk_it_cannot_write_says_so(world, monkeypatch):
@@ -941,21 +964,214 @@ def test_dismiss_on_a_disk_it_cannot_write_says_so(world, monkeypatch):
 # -- staging of #507 (c7d35df): the returning lead never answers 'unauthenticated' ----
 
 
-def test_a_lead_back_from_away_answers_where_the_lead_is_to_a_certificate_the_other_renewed(
-        world):
-    """L1 took the role back and renewed a probe's certificate; L2, back and
-    serving before it steps down, has no record of that certificate. It
-    answers 421 with its list (an older one: the probe keeps its own and
-    tries its next lead), never 'unauthenticated', which stopped the agent
-    for 6 hours. A certificate L2 never could have known of another kind
-    (another fleet's, expired) is still refused."""
-    w = world
+
+
+def _pinned_now(monkeypatch, when: float):
+    """Certificates are issued at ``when`` (pki._now)."""
+    import datetime as _dt
+
+    from fleet import pki
+    monkeypatch.setattr(pki, "_now", lambda: _dt.datetime.fromtimestamp(
+        int(when), _dt.timezone.utc))
+
+
+def _renewed_by_l1(w, monkeypatch, at):
+    """N_LATE's certificate renewed by L1, issued at ``at(l2)`` exactly."""
     n, l1, l2 = _mutual_retired(w)
     late = w["probes"][N_LATE]
-    late.settle({LEAD_URL: l1}, beats=2)  # renewed by L1 (renew_now)
-    status, out = call(l2, "POST", "/fleet/heartbeat",
-                       dict(_hb(late), lead_id=late.list["lead_id"]), cert_pem=late.cert)
+    with monkeypatch.context() as m:
+        _pinned_now(m, at(l2))
+        late.settle({LEAD_URL: l1}, beats=2)  # renew_now: renewed by L1
+    return n, l1, l2, late
+
+
+def _beat_l2(l2, late, node=N_LATE, cert=None):
+    body = dict(heartbeat_body(node, _instance(node), epoch=late.epoch),
+                lead_id=late.list["lead_id"])
+    return call(l2, "POST", "/fleet/heartbeat", body, cert_pem=cert or late.cert)
+
+
+def test_a_lead_back_from_away_answers_where_the_lead_is_to_a_certificate_the_other_renewed(
+        world, monkeypatch):
+    """L1 took the role back and renewed a probe's certificate, issued (time
+    pinned) a minute after L2's term began; L2, back and serving before it
+    steps down, has no record of it. It answers 421 with its list (an older
+    one: the probe keeps its own and tries its next lead), never
+    'unauthenticated', which stopped the agent for 6 hours."""
+    w = world
+    n, l1, l2, late = _renewed_by_l1(w, monkeypatch, lambda l2: l2.lead.promoted_at + 60)
+    status, out = _beat_l2(l2, late)
     assert status == 421 and out["code"] == "not_current_lead"
     assert out["lead_endpoints"]["lead_id"] == l2.lead.lead_id
     assert out["lead_endpoints"]["epoch"] < late.epoch  # the probe keeps its own list
-    assert l2.lead.serving  # nothing more: L2 steps down by its own ask
+    assert l2.lead.serving and l2.registry.adopted() == {}
+
+
+def test_a_certificate_issued_in_the_very_second_the_term_began_is_adoptions(world,
+                                                                             monkeypatch):
+    """The boundary, decided on purpose: _adopt considers a retired lead's
+    certificate issued at or before the takeover, so one issued at exactly
+    L2's promoted_at is on that side: never "another lead's" (421), one
+    second later it is. What adoption then does is its own rule (once per
+    node, not once renewed here: test_recovery's adoption tests); here it
+    is never the softer answer."""
+    from cryptography import x509
+
+    from fleet import pki
+    w = world
+    n, l1, l2, late = _renewed_by_l1(w, monkeypatch, lambda l2: l2.lead.promoted_at)
+    cert = x509.load_pem_x509_certificate(late.cert.encode())
+    assert (cert.not_valid_before_utc + pki.BACKDATE).timestamp() == l2.lead.promoted_at
+    assert not l2._another_leads(cert, N_LATE)
+    l2.lead.promoted_at -= 1  # the same certificate, one second after the term began
+    assert l2._another_leads(cert, N_LATE)
+    l2.lead.promoted_at += 1
+    assert _beat_l2(l2, late)[0] != 421
+
+
+def test_a_node_this_lead_holds_revoked_or_left_gets_no_softer_answer(world, monkeypatch):
+    """Revoked (or left) on L2, presenting a certificate L1 issued during
+    L2's term: refused as on v2.60.0 ('unauthenticated'), never 421."""
+    w = world
+    n, l1, l2, late = _renewed_by_l1(w, monkeypatch, lambda l2: l2.lead.promoted_at + 60)
+    for state in ("revoked", "left"):
+        l2.registry.set_state(N_LATE, state, "operator" if state == "revoked" else "node")
+        status, out = _beat_l2(l2, late)
+        assert status == 401 and out["code"] == "unauthenticated", state
+
+
+def test_only_a_roster_leads_certificate_for_that_node_gets_the_softer_answer(
+        world, monkeypatch, tmp_path):
+    """Still 'unauthenticated': a certificate from another fleet; one from an
+    intermediate in the roster that this fleet's root did not issue; one for
+    another node than the one heartbeating; one L2's own intermediate issued
+    that L2 has no record of."""
+    from leadkit import csr_pem, make_lead
+
+    from fleet import pki
+    w = world
+    n, l1, l2, late = _renewed_by_l1(w, monkeypatch, lambda l2: l2.lead.promoted_at + 60)
+    _p, other = make_lead(tmp_path / "other-fleet")
+    _k, csr = csr_pem()
+    with monkeypatch.context() as m:
+        _pinned_now(m, l2.lead.promoted_at + 60)
+        foreign = pki.cert_pem(other.ca.sign_node(pki.load_node_csr(csr, N_LATE), N_LATE))
+        own = pki.cert_pem(l2.ca.sign_node(pki.load_node_csr(csr, N_LATE), N_LATE))
+    assert _beat_l2(l2, late, cert=foreign)[0] == 401
+    # Its intermediate put in L2's roster as a retired lead: not this root's.
+    entry = next(e for e in l2.lead.roster if e["lead_id"] == l1.lead.lead_id)
+    l2.lead.roster = [*l2.lead.roster, dict(
+        entry, lead_id=str(uuid.uuid4()), urls=["https://other.example:8443"],
+        intermediate_pem=pki.cert_pem(other.ca.intermediate))]
+    assert _beat_l2(l2, late, cert=foreign)[0] == 401
+    # L1's certificate for N_LATE, presented for another node.
+    assert _beat_l2(l2, late, node=NODE)[0] == 401
+    # L2's own intermediate, a certificate it has no record of.
+    assert _beat_l2(l2, late, cert=own)[0] == 401
+    # And the real one still gets where the lead is.
+    assert _beat_l2(l2, late)[0] == 421
+
+
+# -- review 3 of #507 ------------------------------------------------------------
+
+
+def test_a_refused_step_down_is_said_like_any_unresolved_case(world):
+    """The rule says step down, and step_down refuses the answer (a roster
+    that gives a known lead another certificate): recorded as ``refused`` in
+    two_leads, logged once."""
+    w = world
+    n, l1, l2 = _mutual_retired(w)
+    l1.lead.unplanned = dict(l1.lead.unplanned, unconfirmed=[])
+    own = l1.endpoints.epoch
+
+    def forged(url, data):
+        data = _claiming(active_since_epoch=own + 2, epoch=own + 2)(url, data)
+        data["leads"] = [dict(x, intermediate_sha256="0" * 64)
+                         if x["lead_id"] == l1.lead.lead_id else x for x in data["leads"]]
+        return data
+
+    for _ in range(3):
+        t = Rewrite(answer=forged, **{STANDBY_URL: l2})
+        assert _check(w, LEAD_URL, STANDBY_URL, l2, t) is None
+    assert [x["why"] for x in _facts(w, LEAD_URL)["two_leads"]] == ["refused"]
+    assert "refused" in stepdown.UNRESOLVED_TEXT
+
+
+def test_a_notice_to_a_lead_no_longer_in_the_roster_stops_with_a_record(world):
+    w = world
+    _n, l1, l2 = _mutual_retired(w)
+    t = Lossy(1, **{LEAD_URL: l1})
+    assert _check(w, STANDBY_URL, LEAD_URL, l1, t) == l1.lead.lead_id
+    assert roster.notice_pending(l2.lead)
+    l2.lead.roster = [e for e in l2.lead.roster if e["lead_id"] != l1.lead.lead_id]
+    assert stepdown.retry_notice(w["paths"][STANDBY_URL], l2.lead, l2.ca, l2.registry, t)
+    assert not roster.notice_pending(l2.lead)
+    assert fleet_json(w["paths"][STANDBY_URL])["stepped_down"]["notice"] == "lead_gone"
+
+
+def test_a_check_that_fails_early_clears_what_an_earlier_one_saw(world, monkeypatch):
+    from fleet import pki
+    w = world
+    _n, l1, l2 = _mutual_retired(w)
+    assert _check(w, LEAD_URL, STANDBY_URL, l2) is None
+    assert _facts(w, LEAD_URL)["two_leads"]
+
+    def broken(*_a, **_k):
+        raise OSError("disk")
+
+    monkeypatch.setattr(pki, "ensure_lead_client", broken)
+    with pytest.raises(OSError):
+        _check(w, LEAD_URL, STANDBY_URL, l2)
+    assert _facts(w, LEAD_URL)["two_leads"] == []
+
+
+def test_the_current_lead_is_matched_as_a_url():
+    from fleet.agent import _same_url
+    assert _same_url("https://Lead.Example:8443/", "https://lead.example:8443")
+    assert _same_url("HTTPS://lead.example:8443", "https://lead.example:8443/")
+    assert not _same_url("https://lead.example:8444", "https://lead.example:8443")
+    assert not _same_url("https://lead2.example:8443", "https://lead.example:8443")
+
+
+def test_three_leads_each_retiring_the_others_one_keeps_and_each_pair_has_one_loser(world):
+    """The real verdict over three active leads that each list the other
+    two retired, for every assignment of term epochs (ties included) and
+    lead ids: in each pair exactly one is told ``rule`` and the other
+    ``keep``; the lead with the highest (term, id) is never told to step
+    down (never all), and every other lead is told so by it (it resolves)."""
+    import itertools
+    w = world
+    _n, l1, l2 = _mutual_retired(w)
+    a = protocol.decode(protocol.LeadStateResponse, _answers(w, l1, l2)[LEAD_URL])
+    base = l1.endpoints.epoch
+    ids = sorted(str(uuid.uuid4()) for _ in range(3))
+    proto_entry = next(e for e in l1.lead.roster if e["lead_id"] == l1.lead.lead_id)
+
+    def entry(i, role):
+        return dict(proto_entry, lead_id=ids[i], role=role, urls=[f"https://l{i}.example"])
+
+    for terms in itertools.product((base - 1, base), repeat=3):
+        states, answers = [], []
+        for i in range(3):
+            st = dataclasses.replace(
+                l1.lead, lead_id=ids[i], active_since=terms[i], unplanned=None,
+                roster=[entry(j, "active" if j == i else "retired") for j in range(3)])
+            states.append(st)
+            answers.append(dataclasses.replace(
+                a, lead_id=ids[i], active_since_epoch=terms[i],
+                lead_endpoints=dataclasses.replace(a.lead_endpoints, lead_id=ids[i],
+                                                   epoch=base),
+                leads=tuple(protocol.decode(protocol.RosterEntry, protocol.encode(
+                    protocol.decode(protocol.RosterEntry, {
+                        k: v for k, v in entry(j, "active" if j == i else "retired").items()
+                        if k in {f.name for f in dataclasses.fields(protocol.RosterEntry)}})))
+                    for j in range(3))))
+        told = {}
+        for i, j in itertools.permutations(range(3), 2):
+            e = next(x for x in states[i].roster if x["lead_id"] == ids[j])
+            told[(i, j)] = stepdown.verdict(states[i], e, answers[j])
+        for i, j in itertools.combinations(range(3), 2):
+            assert sorted([told[(i, j)], told[(j, i)]]) == ["keep", "rule"], (terms, i, j)
+        top = max(range(3), key=lambda k: (terms[k], ids[k]))
+        assert all(told[(top, j)] == "keep" for j in range(3) if j != top)
+        assert all(told[(j, top)] == "rule" for j in range(3) if j != top)

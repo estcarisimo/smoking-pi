@@ -1055,6 +1055,8 @@ FLEET_TWO_LEADS_WHY = {
     "list_far_above": "the other lead's list is more than 8 versions above this lead's",
     "awaited": "the other lead is the one this lead took the role from, and it has not said "
                "it stepped down",
+    "refused": "its answer did not pass this lead's checks (smoking-pi logs fleet-lead says "
+               "which)",
 }
 
 

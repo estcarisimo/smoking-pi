@@ -997,8 +997,10 @@ record's budget of 3 (above).
   (`stepdown.unresolved`, `LeadState.two_leads`, replaced at each check):
   the deadlock seen, but this lead's term unknown (`no_term_here`), the
   other's unknown (`no_term_there`), a term above the other's own list
-  (`term_above_list`), its list more than 8 above (`list_far_above`), or
-  the other is the lead this one awaits (`awaited`). The bounds apply only
+  (`term_above_list`), its list more than 8 above (`list_far_above`),
+  the other is the lead this one awaits (`awaited`), or `step_down`
+  refused its answer (`refused`: a roster giving a lead it knows another
+  signing certificate, or none; logged once). The bounds apply only
   to the lead whose term began lower (the one that would step down): the
   other keeps the role whatever it is told (`keep`). Logged once,
   `fleet status` says `TWO LEADS:` with the reason, and the doctor fails;
@@ -1027,7 +1029,9 @@ record's budget of 3 (above).
   again (`stepdown.retry_notice` in its check loop, which now also runs on
   a retired lead with a pending notice): every minute, doubling, at most
   an hour apart, across restarts. `fleet status` on it says `NOT DELIVERED
-  YET`, and the doctor says so. The new lead keeps warning meanwhile.
+  YET`, and the doctor says so. The new lead keeps warning meanwhile. When
+  that lead is no longer in this lead's roster (removed meanwhile), the
+  tries stop and the record says `lead_gone`.
 - A step-down notice sent again (lost answers, a replay) changes nothing
   more: the lead it goes to confirms a lead only while it awaits it, so it
   publishes above that lead's list once, written to `fleet.json`, and keeps
@@ -1086,7 +1090,10 @@ record's budget of 3 (above).
   value validated again.
 - A lead that has no record of a probe's certificate, which was issued by
   the intermediate of another lead of its roster, under this fleet's root,
-  during this lead's own term (after its `promoted_at`), unexpired, answers
+  during this lead's own term (strictly after its `promoted_at`; one issued
+  in that very second is on `_adopt`'s side, which considers a certificate
+  issued at or before the takeover), unexpired, for a node it does not hold
+  revoked or left (such a node is refused as before), answers
   `not_current_lead` with its list (`LeadService._another_leads`), never
   `unauthenticated`: another lead was issuing while this one led, so that
   certificate is the other lead's to judge. Its list is older than the
@@ -1099,9 +1106,11 @@ record's budget of 3 (above).
   write tokens go, as for any step-down). A probe it repointed to its store
   while both served writes there no more: its replication holds what it
   cannot send (the lead refuses it), and the lead that kept the role
-  repoints it at its next heartbeat when that probe's previous heartbeat
-  there reported its store (it had applied it, and moved away since);
-  otherwise at most `REISSUE_SECONDS` (15 min) after its last token. That
+  repoints it when that probe's previous heartbeat there reported its
+  store (it had applied it, and moved away since) at most
+  `MOVED_REISSUE_SECONDS` (5 min) after its last token, so a probe going
+  back and forth between two serving leads is not repointed at every turn;
+  otherwise at most `REISSUE_SECONDS` (15 min) after it. That
   is a probe whose certificate both leads accept (one neither renewed while
   both served) that failed over to the other lead and was repointed there;
   one the lead that kept the role renewed is not served by the other (421,

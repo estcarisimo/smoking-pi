@@ -6075,6 +6075,9 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     export STUB_FLEET_LEAD="${STUB_FLEET_LEAD/\"notice\": \"pending\"/\"notice\": \"older_release\", \"digest\": \"not_taken\"}"
     run "$CLI" fleet status
     [[ "$output" == *"notice:     delivered; lead 0ca55c2b runs an older release: it compared nothing"* ]]
+    export STUB_FLEET_LEAD="${STUB_FLEET_LEAD/\"notice\": \"older_release\"/\"notice\": \"lead_gone\"}"
+    run "$CLI" fleet status
+    [[ "$output" == *"notice:     not delivered: lead 0ca55c2b is no longer in this lead's roster"* ]]
     # Two leads that do not resolve, and the one that keeps the role meanwhile.
     two='"two_leads": [{"lead_id": "9e8d7c6b-5a49-4382-a716-151413121110", "why": "awaited", "since": "2027-01-15T08:00:00Z", "own": 5, "theirs": 6}, {"lead_id": "1a2b3c4d-5a49-4382-a716-151413121110", "why": "keep", "since": "2027-01-15T08:00:00Z", "own": 7, "theirs": 5}]'
     export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"active\", \"epoch\": 7, \"nodes_ahead\": 0, $two}}"

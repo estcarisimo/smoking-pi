@@ -543,8 +543,10 @@ def step_down(paths, state: LeadState, leads: list, lead_list: dict, by_lead: st
             known = {e["lead_id"]: e for e in state.roster}
             if any(e["lead_id"] in known and e.get("intermediate_sha256")
                    != known[e["lead_id"]].get("intermediate_sha256") for e in fresh):
-                log.error("lead %s answered with a roster that gives a lead this one knows "
-                          "another signing certificate: not stepping down to it", by_lead)
+                if _once(state, by_lead, -2):
+                    log.error("lead %s answered with a roster that gives a lead this one "
+                              "knows another signing certificate (or none): not stepping "
+                              "down to it", by_lead)
                 return False
             mine = known.get(state.lead_id)
             if mine is not None:
@@ -595,7 +597,7 @@ def step_down(paths, state: LeadState, leads: list, lead_list: dict, by_lead: st
 def note_notice(paths, state: LeadState, **fields) -> None:
     """After a step-down: how its notice to the new lead went (``notice``:
     ``pending`` until an answer, then ``confirmed``, ``not_awaited``, or
-    ``older_release``) and what became of this registry's digest
+    ``older_release``; ``lead_gone`` when that lead left the roster first) and what became of this registry's digest
     (``digest``: ``sent``, ``kept``, ``not_kept``, ``too_many``,
     ``too_large``, ``not_taken``), in the step-down's record, in memory and
     in fleet.json. Best effort on disk: the next start retries a notice the

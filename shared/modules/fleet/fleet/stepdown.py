@@ -135,6 +135,9 @@ UNRESOLVED_TEXT = {
                       "more than a lead that took the role from this one's records publishes",
     "awaited": "the other lead is the one this lead took the role from without it, and "
                "it has not said it stepped down: this lead never steps down to it",
+    "refused": "its answer did not pass this lead's checks (a roster that gives a lead "
+               "this one knows another signing certificate, or none): this lead's log "
+               "says which",
 }
 
 
@@ -221,19 +224,21 @@ def check_once(paths: LeadPaths, state: roster.LeadState, ca: pki.CA, registry: 
     """Ask each other lead once; step down when one leads with a newer list.
     Returns the lead id this lead stepped down for, or None. Also on an
     active lead that a probe already superseded: it learns by whom."""
-    if state.role != "active":
-        return None
-    others = [e for e in state.roster if e["lead_id"] != state.lead_id]
-    if not others:
-        return None
-    pki.ensure_lead_client(paths, ca, state.lead_id)
-    tls = Tls(root=paths.root_cert, chain=paths.lead_client, key=paths.lead_client,
-              pins=tuple(e["intermediate_sha256"] for e in state.roster))
-    mine = {u.rstrip("/") for u in own_urls}
     seen: dict[str, dict] = {}
     try:
+        if state.role != "active":
+            return None
+        others = [e for e in state.roster if e["lead_id"] != state.lead_id]
+        if not others:
+            return None
+        pki.ensure_lead_client(paths, ca, state.lead_id)
+        tls = Tls(root=paths.root_cert, chain=paths.lead_client, key=paths.lead_client,
+                  pins=tuple(e["intermediate_sha256"] for e in state.roster))
+        mine = {u.rstrip("/") for u in own_urls}
         return _scan(paths, state, registry, transport, others, mine, tls, store, seen)
     finally:
+        # Every way out, a failure included: what this check saw, nothing
+        # older (a check that saw nothing clears the record).
         _note_two_leads(state, seen)
 
 
@@ -289,7 +294,16 @@ def _scan(paths, state, registry, transport, others, mine, tls, store, seen):
                                     protocol.now_rfc3339(),
                                     rule={"theirs": answer.active_since_epoch}
                                     if what == "rule" else None, term=term):
-                break  # refused (step_down logs why): the next lead
+                if what == "rule":
+                    # The rule says step down, and step_down refused the
+                    # answer (it logs why, once): two leads serve still.
+                    seen[answer.lead_id] = {
+                        "lead_id": answer.lead_id, "why": "refused",
+                        "since": protocol.now_rfc3339(), "own": state.active_since,
+                        "theirs": answer.active_since_epoch,
+                        "own_epoch": state.endpoints.epoch,
+                        "their_epoch": answer.lead_endpoints.epoch}
+                break  # refused: the next lead
             _retire_here(registry, store)
             # Tell the new lead (it warns until then); a lost answer is
             # harmless: it keeps warning, and the doctor says what to do.
@@ -358,7 +372,13 @@ def retry_notice(paths: LeadPaths, state: roster.LeadState, ca: pki.CA, registry
     rec = state.stepped_down or {}
     entry = next((e for e in state.roster if e["lead_id"] == rec.get("lead_id")), None)
     if entry is None:
-        return False
+        # That lead is no longer in this lead's roster (removed since): no
+        # one to tell. Recorded, and the tries stop.
+        roster.note_notice(paths, state, notice="lead_gone")
+        log.warning("lead %s, which this lead stepped down to, is no longer in its roster: "
+                    "the step-down notice is not sent again; compare 'smoking-pi fleet "
+                    "nodes' on the leads", rec.get("lead_id"))
+        return True
     pki.ensure_lead_client(paths, ca, state.lead_id)
     tls = Tls(root=paths.root_cert, chain=paths.lead_client, key=paths.lead_client,
               pins=tuple(e["intermediate_sha256"] for e in state.roster))

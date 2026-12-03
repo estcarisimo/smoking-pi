@@ -241,6 +241,18 @@ def _data_facts(store: dict | None) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def _same_url(a: str, b: str) -> bool:
+    from urllib.parse import urlsplit
+
+    def norm(u: str) -> tuple:
+        p = urlsplit(u.strip())
+        return (p.scheme.lower(), (p.hostname or "").lower(), p.port, p.path.rstrip("/"))
+    try:
+        return norm(a) == norm(b)
+    except ValueError:
+        return a.rstrip("/") == b.rstrip("/")
+
+
 @dataclass
 class Outcome:
     """How one exchange with the leads ended."""
@@ -543,9 +555,13 @@ class Agent:
         return Outcome("unreachable", not_pinned=tuple(unpinned), refused_by=tuple(refused_by))
 
     def _is_current(self, url: str) -> bool:
-        """Whether ``url`` is the lead this node's held list names as current."""
+        """Whether ``url`` is the lead this node's held list names as current,
+        compared as URLs: scheme and host in any case, a trailing slash or
+        not. (The list's URLs are the ones lead_order tries, so they match
+        as written; this only keeps a case or slash from turning the
+        current lead's refusal into 'another lead's'.)"""
         held = self.local.endpoints if self.local is not None else None
-        return held is not None and url.rstrip("/") == held.current.rstrip("/")
+        return held is not None and _same_url(url, held.current)
 
     def _take_endpoints(self, new: protocol.LeadEndpoints) -> bool:
         """Replace the lead list durably if ``new`` has a higher epoch."""
