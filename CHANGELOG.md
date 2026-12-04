@@ -9,6 +9,19 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.62.1] — 2026-12-04
+
+This release is what the first install outside a house turned up: a wired
+Ubuntu 26.04 server, joined to the fleet as a probe at a second site. Pro
+did not start there, because the compose files mounted `/etc/timezone`,
+which that system does not ship; the mount is gone (no container read it),
+and the command removes the empty directory Docker may have left in its
+place. `smoking-pi doctor --live` failed that healthy host over two
+dashboards it had no data for by design; a host that never measured through
+Wi-Fi, and a profile that is off, are now reported as not applicable, while
+a Wi-Fi host whose radio vanished still fails. Ubuntu 26.04 joins the hosts
+each release is installed on.
+
 ### Fixed
 
 - **Pro installs on a host without `/etc/timezone` (Ubuntu 26.04).** The Pro compose file
