@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import tempfile
 
 import pytest
 
@@ -83,8 +84,15 @@ def _dash(uid, panels=(), variables=(), annotations=(), **extra):
             "annotations": {"list": list(annotations)}, **extra}
 
 
+# A sysfs with a wireless interface: the tests that are not about Wi-Fi
+# never depend on the machine they run on, and send no history query.
+_WIFI_SYS_NET = pathlib.Path(tempfile.mkdtemp()) / "net"
+(_WIFI_SYS_NET / "wlan0" / "phy80211").mkdir(parents=True)
+
+
 def _run(grafana, **kwargs):
     kwargs.setdefault("timezone", "America/Chicago")
+    kwargs.setdefault("sys_net", _WIFI_SYS_NET)
     return dq.check_dashboard_queries_run(grafana=grafana, **kwargs)
 
 
@@ -881,3 +889,45 @@ def test_the_shipped_wifi_and_topology_dashboards(tmp_path, wireless, profiles, 
         assert res.status is Status.FAIL
         assert any("$interface" in m for m in fails)
         assert any("$focus" in m for m in fails)
+
+
+# A radio whose driver dropped has no phy80211 either: the history decides.
+
+def test_a_wifi_host_whose_radio_vanished_still_fails(tmp_path):
+    g = _wifi_and_paths()
+    g.answers = {"schema.measurements": ["latency", "wifi_link"], **g.answers}
+    res = _run(g, repo=_Root(), env_file=_env(tmp_path, "influxdb"),
+               sys_net=_sys_net(tmp_path, wireless=False))
+    assert res.status is Status.FAIL
+    fails = [f for f in res.findings if "offers no value" in f.message]
+    assert [f.where for f in fails] == ["Wi-Fi Link"]
+    assert "no wireless interface" not in res.summary
+    sent = [q for q in g.queries if "schema.measurements" in q]
+    assert sent and 'bucket: "smokeping", start: 1970-01-01T00:00:00Z' in sent[0]
+
+
+def test_a_wired_host_that_never_wrote_wifi_is_excused(tmp_path):
+    g = _wifi_and_paths()
+    g.answers = {"schema.measurements": ["latency", "host_uplink"], **g.answers}
+    res = _run(g, repo=_Root(), env_file=_env(tmp_path, "influxdb"),
+               sys_net=_sys_net(tmp_path, wireless=False))
+    assert res.status is Status.OK, res.findings
+    assert "Wi-Fi Link (no wireless interface on this host)" in res.summary
+
+
+@pytest.mark.parametrize("answer", ["compile error", "timeout"])
+def test_an_unreadable_history_excuses_nothing(tmp_path, answer):
+    g = _wifi_and_paths()
+    g.answers = {"schema.measurements": answer, **g.answers}
+    res = _run(g, repo=_Root(), env_file=_env(tmp_path, "influxdb"),
+               sys_net=_sys_net(tmp_path, wireless=False))
+    assert res.status is Status.FAIL
+    assert any(f.where == "Wi-Fi Link" and "offers no value" in f.message
+               for f in res.findings)
+
+
+def test_a_host_with_wifi_sends_no_history_query(tmp_path):
+    g = _wifi_and_paths()
+    _run(g, repo=_Root(), env_file=_env(tmp_path, "influxdb"),
+         sys_net=_sys_net(tmp_path, wireless=True))
+    assert not any("schema.measurements" in q for q in g.queries)

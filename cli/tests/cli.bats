@@ -7311,8 +7311,25 @@ STUB
     rm "$SMOKING_PI_HOST_ETC/localtime"
     run "$CLI" up
     [ "$status" -eq 1 ]
+    [[ "$output" == *"localtime is missing"* ]]
     [[ "$output" == *"timedatectl set-timezone"* ]]
     if grep -q ' up -d' "$DOCKER_LOG"; then false; fi
+    # A link to no zone file is refused too, and said as such.
+    ln -s /usr/share/zoneinfo/No/Such_Zone "$SMOKING_PI_HOST_ETC/localtime"
+    run "$CLI" up
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"points to /usr/share/zoneinfo/No/Such_Zone, which does not exist"* ]]
+    [[ "$output" == *"timedatectl set-timezone"* ]]
+    if grep -q ' up -d' "$DOCKER_LOG"; then false; fi
+}
+
+@test "an /etc/timezone directory up cannot remove is not a note at every start without a terminal" {
+    mkdir "$SMOKING_PI_HOST_ETC/timezone"
+    printf '#!/bin/sh\nexit 1\n' > "$BATS_TEST_TMPDIR/bin/rmdir"; chmod +x "$BATS_TEST_TMPDIR/bin/rmdir"
+    run "$CLI" up
+    [ "$status" -eq 0 ]
+    [ -d "$SMOKING_PI_HOST_ETC/timezone" ]
+    [[ "$output" != *"sudo rmdir"* ]]
 }
 
 @test "install whose setup fails exits 1, says the install did not finish, and enables nothing" {

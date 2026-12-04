@@ -70,8 +70,16 @@ PROFILE_WRITERS = {
     "inference": "shared/modules/inference",
 }
 # Written only from a wireless interface (smokeping-exporters/wifi_link.py:
-# with none, the collector records the uplink and nothing else).
+# with none, the collector records the uplink and nothing else). No
+# phy80211 interface right now is not enough to excuse them: a radio whose
+# driver dropped (a brcmfmac reload, a deaf radio) looks the same, and that
+# is the failure this check must keep catching. So they are excused only
+# when the history agrees -- the bucket has never held one of them (nothing
+# expires there) -- and kept when that cannot be read.
 WIRELESS_MEASUREMENTS = frozenset({"wifi_link"})
+_EVER_WRITTEN_FLUX = (
+    'import "influxdata/influxdb/schema"\n'
+    'schema.measurements(bucket: "{bucket}", start: 1970-01-01T00:00:00Z)')
 SYS_NET = pathlib.Path("/sys/class/net")
 
 # Datasource uids that are Grafana itself, not a backend to query.
@@ -203,6 +211,32 @@ def absent_by_design(repo, env: dict[str, str],
         for measurement in WIRELESS_MEASUREMENTS:
             absent[measurement] = "no wireless interface on this host"
     return absent
+
+
+def _ever_written(run: _Run, bucket: str, now_ms: int) -> set[str] | None:
+    """Every measurement the InfluxDB bucket has ever held, or None when it
+    cannot be read (no InfluxDB datasource, an error, no answer)."""
+    uid = next((u for u, t in run.ds_type.items() if t == "influxdb"), None)
+    if uid is None:
+        return None
+    query = {"refId": "history", "datasource": {"uid": uid}, "format": "table",
+             "query": _EVER_WRITTEN_FLUX.format(bucket=bucket)}
+    outcome, detail = _attempt(run, query, 0, now_ms)
+    if outcome != "ok":
+        return None
+    return set(_first_column(detail))
+
+
+def _confirm_wireless_absent(run: _Run, absent: dict[str, str], bucket: str,
+                             now_ms: int) -> None:
+    """Keep the wireless excuse only for a host that never wrote Wi-Fi data."""
+    excused = WIRELESS_MEASUREMENTS & absent.keys()
+    if not excused:
+        return
+    history = _ever_written(run, bucket, now_ms)
+    if history is None or excused & history:
+        for measurement in excused:
+            del absent[measurement]
 
 
 def _query_text(node) -> str:
@@ -917,6 +951,8 @@ def _check_all(run: _Run, repo, env, started, now, timezone, budget,
     user_dashboards = 0
     now_ms = int(now() * 1000)
     timezone = timezone or host_timezone()
+    absent = dict(absent or {})
+    _confirm_wireless_absent(run, absent, env.get("INFLUX_BUCKET") or "smokeping", now_ms)
     for item in listing:
         if not isinstance(item, dict) or not item.get("uid"):
             continue

@@ -456,7 +456,11 @@ not failed: when every measurement a variable reads is one nothing writes
 here by design, the variable's emptiness is said in the summary instead.
 Two kinds of writer are absent by design: the Wi-Fi collector on a host
 with no wireless interface (`wifi_link`; the check looks for a `phy80211`
-interface in `/sys/class/net`, as the collector does), and a module whose
+interface in `/sys/class/net`, as the collector does, **and** asks InfluxDB
+whether the bucket has ever held a `wifi_link` point: a Pi whose radio
+driver dropped has no `phy80211` either, and since nothing expires there,
+its history still says it is a Wi-Fi host, so it keeps failing; a history
+that cannot be read excuses nothing), and a module whose
 Compose profile is off in the env file's `COMPOSE_PROFILES` (`pathmeter`
 and `inference`, both off by default; their measurement names are read
 from the modules' source). Panels that read only such measurements are not

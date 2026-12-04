@@ -51,7 +51,10 @@ version gets a matching GitHub release and git tag.
   of false alarm that teaches people to ignore it. A variable that offers
   no value now fails only when what it reads should exist: when every
   measurement it names is written only by the Wi-Fi collector on a host
-  with no `phy80211` interface, or by a module whose Compose profile is off
+  with no `phy80211` interface whose InfluxDB bucket has never held a
+  `wifi_link` point (a Pi whose radio driver dropped has no `phy80211`
+  either, but its history says Wi-Fi, so it still fails; a history that
+  cannot be read excuses nothing), or by a module whose Compose profile is off
   in `COMPOSE_PROFILES` (`pathmeter`, `inference`; their measurement names
   come from the modules' source), the dashboard is named in the summary as
   not applicable here, and panels reading only those measurements are not

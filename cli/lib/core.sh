@@ -106,13 +106,24 @@ host_ready() {
     if [ -d "$tzpath" ] && [ ! -L "$tzpath" ] && [ -z "$(ls -A "$tzpath" 2>/dev/null)" ]; then
         if rmdir "$tzpath" 2>/dev/null; then
             echo "Removed $tzpath: an empty directory Docker made for an older Smoking Pi's mount (the zone is in /etc/localtime)."
-        else
+        elif [ -t 2 ]; then
+            # Said to a person only: harmless to the stack, so not a line in
+            # the boot unit's journal at every start.
             echo "note: $tzpath is an empty directory an older Smoking Pi's Docker mount left; it is harmless to the stack. To remove it: sudo rmdir $tzpath" >&2
         fi
     fi
     # /etc/localtime is still mounted: it is how every container keeps the
     # host's local time. Missing, Docker would make it a directory too.
+    # -e follows the link: a link to no zone file counts as missing, which
+    # is what Docker would see too.
     if [ ! -e "$HOST_ETC/localtime" ]; then
+        if [ -L "$HOST_ETC/localtime" ]; then
+            echo "$HOST_ETC/localtime points to $(readlink "$HOST_ETC/localtime"), which does not exist: the containers" >&2
+            echo "take the local time from it, and Docker would create it as a directory. Set the time zone" >&2
+            echo "first, then run this again:" >&2
+            echo "  sudo timedatectl set-timezone UTC   (or your zone: timedatectl list-timezones)" >&2
+            return 1
+        fi
         echo "$HOST_ETC/localtime is missing: the containers take the local time from it, and Docker would" >&2
         echo "create it as a directory. Set the time zone first, then run this again:" >&2
         echo "  sudo timedatectl set-timezone UTC   (or your zone: timedatectl list-timezones)" >&2
