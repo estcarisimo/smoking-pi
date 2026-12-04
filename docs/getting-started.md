@@ -167,10 +167,8 @@ it is installed, `--edition`/`--database`/`--profiles` flags if you prefer,
 `--yes` for nothing at all), then generates every password and API token, detects your
 time zone (`timedatectl`, else the zone `/etc/localtime` points to: set it
 first with `sudo timedatectl set-timezone <zone>` if it is wrong) and starts
-the containers. Then it checks that every service is running — an install
-that could not start one stops there, says which, and exits with an error
-instead of saying it is installed — sets up each optional service you
-picked, enables the service that starts Smoking Pi at boot, and prints
+the containers. Then it sets up each optional service you picked, enables
+the service that starts Smoking Pi at boot, and prints
 what to open. The passwords are never printed; the end of this step says
 how to read them.
 

@@ -194,43 +194,19 @@ install_fleet_join_string() {
     esac
 }
 
-# `up` answering 0 is not the stack running: a container can fail right
-# after its start, or crash-loop. Every service the enabled profiles define
-# must be running before the install says it is installed; a container that
-# restarts once while its database comes up gets a minute to settle.
-# Prints what is not running and returns 1.
-install_running() {
-    local want have svc missing=() tries=0
-    want="$(compose config --services 2>/dev/null)" || want=""
-    if [ -z "$want" ]; then
-        echo "warning: Compose could not list the services; not checked that they are running" >&2
-        return 0
-    fi
-    while :; do
-        have="$(compose ps --status running --services 2>/dev/null)" || have=""
-        missing=()
-        while read -r svc; do
-            [ -n "$svc" ] || continue
-            grep -Fqx "$svc" <<<"$have" || missing+=("$svc")
-        done <<<"$want"
-        [ "${#missing[@]}" -gt 0 ] || return 0
-        tries=$((tries + 1))
-        [ "$tries" -lt 12 ] || break
-        sleep 5
-    done
-    echo >&2
-    echo "The install did not finish: not running: ${missing[*]}." >&2
-    echo "Why: $(cli_name) logs ${missing[0]}   (and $(cli_name) status). Once it is fixed," >&2
-    echo "'$(cli_name) up' starts the rest; the settings and passwords are already written." >&2
-    echo "Nothing was enabled at boot." >&2
-    return 1
-}
-
+# A step of the install that failed: say that the install stopped, and what
+# is already in place, after the step's own error (Docker's last line read
+# as the whole story).
 install_failed() {
     echo >&2
     echo "The install did not finish: $1 (the error is above)." >&2
     echo "Once it is fixed, '$(cli_name) up' starts the stack; the settings and passwords" >&2
-    echo "are already written. Nothing was enabled at boot." >&2
+    echo "are already written." >&2
+    # `up` does not enable the unit (a person may have disabled it on
+    # purpose), so an install that stopped here must say how.
+    if [ "${SMOKING_PI_PACKAGED:-0}" = 1 ]; then
+        echo "Nothing was enabled at boot: after that, sudo systemctl enable smoking-pi" >&2
+    fi
     exit 1
 }
 
@@ -454,7 +430,6 @@ cmd_install() {
         ( cd "$EDITION_DIR" && SMOKING_PI_INSTALL=1 ./setup.sh ) \
             || install_failed "setting up the $edition edition failed"
     fi
-    install_running || exit 1
     # Fleet, as answered: the same commands a person runs later (fleet init,
     # fleet join), in a subshell so that whatever they do, an interruption
     # included, the install goes on: the stack is measuring either way. A

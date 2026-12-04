@@ -11,18 +11,16 @@ version gets a matching GitHub release and git tag.
 
 ### Fixed
 
-- **Pro installs on a host without `/etc/timezone` (Ubuntu 26.04), and an
-  install that cannot start its services says so.** The Pro compose file
+- **Pro installs on a host without `/etc/timezone` (Ubuntu 26.04).** The Pro compose file
   bind-mounted `/etc/timezone` into six services. Ubuntu 26.04 no longer
   ships that file (only the `/etc/localtime` link), so Docker created it on
   the host as an empty directory and every container whose image has the
   file refused to start (`error mounting "/etc/timezone" ... not a
   directory`). The first install on such a host, a wired amd64 server on
   v2.62.0 from the apt repository, ended with three services of fourteen
-  running, the boot unit not enabled, a stray directory in the host's
-  `/etc`, and the install's status reported as success. Cost: Smoking Pi
-  could not be installed on the current Ubuntu LTS at all, and had to be
-  repaired by hand.
+  running, the boot unit not enabled and a stray directory in the host's
+  `/etc`. Cost: Smoking Pi could not be installed on the current Ubuntu LTS
+  at all, and had to be repaired by hand.
 
   No container reads `/etc/timezone`: each of the six already gets the zone
   from `TZ` and the `/etc/localtime` mount, which stay, so an existing
@@ -38,15 +36,11 @@ version gets a matching GitHub release and git tag.
   default now falls back to the zone `/etc/localtime` points to, not UTC,
   where neither `timedatectl` nor `/etc/timezone` answers.
 
-  `smoking-pi install` now checks, after the stack is up, that every
-  service of the enabled profiles is running (a minute to settle), and
-  stops with a non-zero status naming the ones that are not, before it
-  enables the boot unit or prints "Installed". A failed setup step says
-  "The install did not finish" instead of ending on the step's own error.
-  How the v2.62.0 run came to report 0 is not reproduced here: with a stub
-  Docker, a failing `compose up` already made `install` exit 1, and real
-  Compose exits 1 on that mount error; the new check also covers containers
-  that start and then stop.
+  An install whose setup step fails now ends on "The install did not
+  finish" (it already exited 1, after Docker's error), and on a package
+  install names `sudo systemctl enable smoking-pi`: the unit is enabled only
+  by an install that finishes, and a later `smoking-pi up` does not enable
+  it, so on that server the boot service stayed off until enabled by hand.
 
 - **`doctor --live` no longer fails a healthy host for dashboards whose
   data cannot exist there.** On the wired server, `dashboard-queries-run`

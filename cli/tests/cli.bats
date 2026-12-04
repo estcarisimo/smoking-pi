@@ -67,9 +67,7 @@ case "$*" in
     # The project's containers, "service name" per line (STUB_CONTAINERS,
     # \n-separated; unset = none).
     *"ps -a --filter label=com.docker.compose.project=pro "*) printf '%b' "${STUB_CONTAINERS:-}" ;;
-    # The running services (STUB_RUNNING, \n-separated; unset = all three
-    # `config --services` lists).
-    *"ps --status running --services"*) printf '%b' "${STUB_RUNNING-postgres\ngrafana\nsmokeping\n}" ;;
+    *"ps --status running --services"*) printf 'postgres\n' ;;
     # The mdns service's status (STUB_MDNS; unset = not running).
     *"exec -T mdns python status.py --json"*) [ -n "${STUB_MDNS:-}" ] || exit 1; printf '%b' "$STUB_MDNS" ;;
     # The fleet agent's status (STUB_FLEET_AGENT; unset = not running).
@@ -3354,7 +3352,6 @@ stub_clone() {
 }
 
 @test "no command: version, edition, how many services run, where to open it, the common commands" {
-    export STUB_RUNNING='postgres\n'
     run "$CLI"
     [ "$status" -eq 0 ]
     [[ "$output" == *"smoking-pi 9.9.9"* ]]
@@ -7318,7 +7315,7 @@ STUB
     if grep -q ' up -d' "$DOCKER_LOG"; then false; fi
 }
 
-@test "install whose setup fails exits 1, says so, and neither says installed nor enables the unit" {
+@test "install whose setup fails exits 1, says the install did not finish, and enables nothing" {
     rm -f "$SMOKING_PI_ENV_FILE"
     export SMOKING_PI_DEFAULTS="$BATS_TEST_TMPDIR/defaults"
     printf 'SMOKING_PI_PACKAGED=1\n' > "$SMOKING_PI_DEFAULTS"
@@ -7330,28 +7327,7 @@ STUB
     [[ "$output" == *"The install did not finish"* ]]
     [[ "$output" != *"Installed:"* ]]
     if grep -q 'systemctl enable' "$DOCKER_LOG"; then false; fi
+    # A later `up` does not enable the unit: the message says how.
+    [[ "$output" == *"sudo systemctl enable smoking-pi"* ]]
 }
 
-@test "install whose up answers 0 with a service not running exits 1 and names it" {
-    rm -f "$SMOKING_PI_ENV_FILE"
-    export SMOKING_PI_DEFAULTS="$BATS_TEST_TMPDIR/defaults"
-    printf 'SMOKING_PI_PACKAGED=1\n' > "$SMOKING_PI_DEFAULTS"
-    printf '#!/bin/sh\necho "systemctl $*" >> "%s"\n' "$DOCKER_LOG" > "$BATS_TEST_TMPDIR/bin/systemctl"
-    export STUB_RUNNING='postgres\n'
-    run "$CLI" install --yes --edition pro
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"not running: grafana smokeping"* ]]
-    [[ "$output" == *"sudo smoking-pi logs grafana"* ]]
-    [[ "$output" != *"Installed:"* ]]
-    if grep -q 'systemctl enable' "$DOCKER_LOG"; then false; fi
-    # It waited for a restart to settle before saying so.
-    grep -q '^sleep 5' "$DOCKER_LOG"
-}
-
-@test "install whose services are all running finishes as before" {
-    rm -f "$SMOKING_PI_ENV_FILE"
-    run "$CLI" install --yes --edition pro
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"Installed: the pro edition"* ]]
-    if grep -q '^sleep 5' "$DOCKER_LOG"; then false; fi
-}
