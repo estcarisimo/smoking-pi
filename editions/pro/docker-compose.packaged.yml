@@ -28,23 +28,19 @@ services:
       - ./custom-cont-init.d:/custom-cont-init.d:ro
       - dns-observer-state:/dns-observer:ro
       - /etc/localtime:/etc/localtime:ro
-      - /etc/timezone:/etc/timezone:ro
   grafana:
     volumes: !override
       - grafana-data:/var/lib/grafana
       - /etc/localtime:/etc/localtime:ro
-      - /etc/timezone:/etc/timezone:ro
   web-admin:
     volumes: !override
       - ${SMOKING_PI_CONFIG_DIR:-./config-manager/config}:/app/config
       - alerter-state:/var/lib/alerter:ro
       - /etc/localtime:/etc/localtime:ro
-      - /etc/timezone:/etc/timezone:ro
   postgres:
     volumes: !override
       - postgres-data:/var/lib/postgresql/data
       - /etc/localtime:/etc/localtime:ro
-      - /etc/timezone:/etc/timezone:ro
   clickhouse:
     # The init SQL never runs anyway (docs/clickhouse.md: Docker seeds the
     # volume from the image first; the exporter creates the schema).

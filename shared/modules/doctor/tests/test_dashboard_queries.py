@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import tempfile
 
 import pytest
 
@@ -83,8 +84,15 @@ def _dash(uid, panels=(), variables=(), annotations=(), **extra):
             "annotations": {"list": list(annotations)}, **extra}
 
 
+# A sysfs with a wireless interface: the tests that are not about Wi-Fi
+# never depend on the machine they run on, and send no history query.
+_WIFI_SYS_NET = pathlib.Path(tempfile.mkdtemp()) / "net"
+(_WIFI_SYS_NET / "wlan0" / "phy80211").mkdir(parents=True)
+
+
 def _run(grafana, **kwargs):
     kwargs.setdefault("timezone", "America/Chicago")
+    kwargs.setdefault("sys_net", _WIFI_SYS_NET)
     return dq.check_dashboard_queries_run(grafana=grafana, **kwargs)
 
 
@@ -751,3 +759,175 @@ def test_a_standalone_overview_on_a_pi_that_stopped_still_fails():
     res = _run(g)
     assert res.status is Status.FAIL
     assert not any(_PROBE in q for q in g.queries)
+
+
+# ── absent by design: no wireless interface, a profile that is off ──────
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
+
+
+class _Root:
+    root = REPO_ROOT
+
+
+def _wifi_and_paths():
+    wifi_var = {"type": "query", "name": "interface", "datasource": {"uid": "influxdb"},
+                "query": 'v1.tagValues(predicate: (r) => r._measurement == "wifi_link", '
+                         'tag: "interface")'}
+    focus_var = {"type": "query", "name": "focus", "datasource": {"uid": "influxdb"},
+                 "query": 'schema.tagValues(tag: "target", predicate: (r) => '
+                          'r._measurement == "path_trace")'}
+    wifi = _dash("wifi", [
+        _panel("Signal", 'r._measurement == "wifi_link" and r.interface == "${interface}"'),
+        _panel("Roams", 'r._measurement == "wifi_link" and r._field == "roams"'),
+    ], [wifi_var], title="Wi-Fi Link")
+    topo = _dash("topo", [_panel("AS map", 'r._measurement == "path_hop" and "${focus}"')],
+                 [focus_var], title="Internet Topology (experimental)")
+    return FakeGrafana({"wifi": wifi, "topo": topo},
+                       {"wifi_link": [], "path_trace": [], "path_hop": []})
+
+
+def _env(tmp_path, profiles):
+    path = tmp_path / "env"
+    path.write_text(f"COMPOSE_PROFILES={profiles}\n")
+    return path
+
+
+def _sys_net(tmp_path, wireless):
+    net = tmp_path / "net"
+    (net / "eth0").mkdir(parents=True)
+    if wireless:
+        (net / "wlan0" / "phy80211").mkdir(parents=True)
+    return net
+
+
+def test_a_wired_host_without_pathmeter_is_not_a_failure(tmp_path):
+    # The first install on a wired server (v2.62.0): "27 ok, 0 warn, 1 fail"
+    # for two dashboards whose data cannot exist there.
+    res = _run(_wifi_and_paths(), repo=_Root(), env_file=_env(tmp_path, "influxdb,alerts"),
+               sys_net=_sys_net(tmp_path, wireless=False))
+    assert res.status is Status.OK, res.findings
+    assert "not applicable here: Internet Topology (experimental) (the pathmeter " \
+           "profile is off), Wi-Fi Link (no wireless interface on this host)" in res.summary
+    # 'Roams' reads only wifi_link: empty by design, so not listed either.
+    assert "empty panel" not in res.summary
+
+
+def test_the_same_variables_fail_where_their_data_should_exist(tmp_path):
+    res = _run(_wifi_and_paths(), repo=_Root(),
+               env_file=_env(tmp_path, "influxdb,pathmeter"),
+               sys_net=_sys_net(tmp_path, wireless=True))
+    assert res.status is Status.FAIL
+    messages = sorted(f.message for f in res.findings if res.status is Status.FAIL)
+    assert any("variable $interface offers no value" in m for m in messages)
+    assert any("variable $focus offers no value" in m for m in messages)
+    assert "not applicable" not in res.summary
+
+
+def test_only_what_is_absent_is_excused(tmp_path):
+    # Wireless here, pathmeter off: Wi-Fi Link must have data, the topology
+    # need not.
+    res = _run(_wifi_and_paths(), repo=_Root(), env_file=_env(tmp_path, "influxdb"),
+               sys_net=_sys_net(tmp_path, wireless=True))
+    assert res.status is Status.FAIL
+    fails = [f for f in res.findings if "offers no value" in f.message]
+    assert [f.where for f in fails] == ["Wi-Fi Link"]
+    assert "Internet Topology (experimental) (the pathmeter profile is off)" in res.summary
+
+
+def test_without_the_profiles_nothing_is_excused_by_profile(tmp_path):
+    # No env file: which profiles are on is unknown, so a missing
+    # path_trace is still a failure.
+    res = _run(_wifi_and_paths(), repo=_Root(), sys_net=_sys_net(tmp_path, wireless=True))
+    assert res.status is Status.FAIL
+    assert len([f for f in res.findings if "offers no value" in f.message]) == 2
+
+
+def test_a_variable_reading_a_present_measurement_too_still_fails(tmp_path):
+    var = {"type": "query", "name": "t", "datasource": {"uid": "influxdb"},
+           "query": 'r._measurement == "wifi_link" or r._measurement == "latency" mixed'}
+    g = FakeGrafana({"m": _dash("m", [], [var])}, {"mixed": []})
+    res = _run(g, repo=_Root(), env_file=_env(tmp_path, "influxdb"),
+               sys_net=_sys_net(tmp_path, wireless=False))
+    assert res.status is Status.FAIL
+
+
+def test_profile_writers_name_the_compose_profiles_and_their_measurements():
+    import yaml
+
+    compose = yaml.safe_load((REPO_ROOT / "editions/pro/docker-compose.yml").read_text())
+    profiles = {p for svc in compose["services"].values() for p in svc.get("profiles") or []}
+    for profile, path in dq.PROFILE_WRITERS.items():
+        assert profile in profiles, profile
+        assert dq.sources.exporter_vocabulary(REPO_ROOT / path).measurements, path
+    absent = dq.absent_by_design(_Root(), {"COMPOSE_PROFILES": "influxdb"},
+                                 pathlib.Path("/nonexistent"))
+    assert {"path_trace", "path_hop", "wifi_link"} <= absent.keys()
+    assert "latency" not in absent
+
+
+@pytest.mark.parametrize("wireless, profiles, status", [
+    (False, "influxdb", Status.OK),
+    (True, "influxdb,pathmeter", Status.FAIL),
+])
+def test_the_shipped_wifi_and_topology_dashboards(tmp_path, wireless, profiles, status):
+    tree = REPO_ROOT / "shared/modules/grafana/provisioning/dashboards"
+    dashboards = {}
+    for rel in ("Network/wifi_link.json", "Advanced/internet_topology.json"):
+        data = json.loads((tree / rel).read_text())
+        dashboards[data["uid"]] = data
+    g = FakeGrafana(dashboards, {"wifi_link": [], "path_trace": [], "path_hop": []})
+    res = _run(g, repo=_Root(), env_file=_env(tmp_path, profiles),
+               sys_net=_sys_net(tmp_path, wireless=wireless))
+    fails = [f.message for f in res.findings if "offers no value" in f.message]
+    if status is Status.OK:
+        assert not fails, res.findings
+        assert "Wi-Fi Link (no wireless interface" in res.summary
+        assert "Internet Topology (experimental) (the pathmeter profile is off)" \
+            in res.summary
+    else:
+        assert res.status is Status.FAIL
+        assert any("$interface" in m for m in fails)
+        assert any("$focus" in m for m in fails)
+
+
+# A radio whose driver dropped has no phy80211 either: the history decides.
+
+def test_a_wifi_host_whose_radio_vanished_still_fails(tmp_path):
+    g = _wifi_and_paths()
+    g.answers = {"schema.measurements": ["latency", "wifi_link"], **g.answers}
+    res = _run(g, repo=_Root(), env_file=_env(tmp_path, "influxdb"),
+               sys_net=_sys_net(tmp_path, wireless=False))
+    assert res.status is Status.FAIL
+    fails = [f for f in res.findings if "offers no value" in f.message]
+    assert [f.where for f in fails] == ["Wi-Fi Link"]
+    assert "no wireless interface" not in res.summary
+    sent = [q for q in g.queries if "schema.measurements" in q]
+    assert sent and 'bucket: "smokeping", start: 1970-01-01T00:00:00Z' in sent[0]
+
+
+def test_a_wired_host_that_never_wrote_wifi_is_excused(tmp_path):
+    g = _wifi_and_paths()
+    g.answers = {"schema.measurements": ["latency", "host_uplink"], **g.answers}
+    res = _run(g, repo=_Root(), env_file=_env(tmp_path, "influxdb"),
+               sys_net=_sys_net(tmp_path, wireless=False))
+    assert res.status is Status.OK, res.findings
+    assert "Wi-Fi Link (no wireless interface on this host)" in res.summary
+
+
+@pytest.mark.parametrize("answer", ["compile error", "timeout"])
+def test_an_unreadable_history_excuses_nothing(tmp_path, answer):
+    g = _wifi_and_paths()
+    g.answers = {"schema.measurements": answer, **g.answers}
+    res = _run(g, repo=_Root(), env_file=_env(tmp_path, "influxdb"),
+               sys_net=_sys_net(tmp_path, wireless=False))
+    assert res.status is Status.FAIL
+    assert any(f.where == "Wi-Fi Link" and "offers no value" in f.message
+               for f in res.findings)
+
+
+def test_a_host_with_wifi_sends_no_history_query(tmp_path):
+    g = _wifi_and_paths()
+    _run(g, repo=_Root(), env_file=_env(tmp_path, "influxdb"),
+         sys_net=_sys_net(tmp_path, wireless=True))
+    assert not any("schema.measurements" in q for q in g.queries)

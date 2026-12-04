@@ -268,7 +268,7 @@ jobs:
   # Docker engine, CLI and Compose from the repositories that host has.
   # Two tiers, because GitHub only hosts Ubuntu VMs:
   #
-  #  - `host`: Ubuntu 22.04 and 24.04, amd64 and arm64, real VMs with
+  #  - `host`: Ubuntu 22.04, 24.04 and 26.04, amd64 and arm64, real VMs with
   #    systemd and a daemon. The check installs the package, then the Basic
   #    edition with the images this run published, waits for its web UI,
   #    enables and starts the unit, stops it, removes the package. Once a
@@ -296,7 +296,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04]
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-26.04]
         arch: [amd64, arm64]
         engine: [distro]
         include:

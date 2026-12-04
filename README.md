@@ -35,7 +35,7 @@ Continuous network monitoring for your home or lab, in a box. Smoking Pi wraps [
 
 You need Docker with the Compose plugin (`docker compose version`). On Raspberry Pi OS and Debian 12 install Docker from [Docker's repository](https://docs.docker.com/engine/install/debian/) first — Debian 12 ships no Compose v2.
 
-**As a package** (Raspberry Pi OS, Debian 12/13, Ubuntu 22.04/24.04 — the hosts each release is checked on, [docs/packaging.md](docs/packaging.md#supported-hosts)):
+**As a package** (Raspberry Pi OS, Debian 12/13, Ubuntu 22.04/24.04/26.04 — the hosts each release is checked on, [docs/packaging.md](docs/packaging.md#supported-hosts)):
 
 ```bash
 sudo install -d -m 0755 /etc/apt/keyrings

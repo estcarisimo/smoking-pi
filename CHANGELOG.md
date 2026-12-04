@@ -9,6 +9,66 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Pro installs on a host without `/etc/timezone` (Ubuntu 26.04).** The Pro compose file
+  bind-mounted `/etc/timezone` into six services. Ubuntu 26.04 no longer
+  ships that file (only the `/etc/localtime` link), so Docker created it on
+  the host as an empty directory and every container whose image has the
+  file refused to start (`error mounting "/etc/timezone" ... not a
+  directory`). The first install on such a host, a wired amd64 server on
+  v2.62.0 from the apt repository, ended with three services of fourteen
+  running, the boot unit not enabled and a stray directory in the host's
+  `/etc`. Cost: Smoking Pi could not be installed on the current Ubuntu LTS
+  at all, and had to be repaired by hand.
+
+  No container reads `/etc/timezone`: each of the six already gets the zone
+  from `TZ` and the `/etc/localtime` mount, which stay, so an existing
+  install keeps the same local time in every container, Grafana and the
+  alerts. The mount is gone from both compose files (a test keeps it out of
+  every edition). Before every `up` (install, upgrade, the boot unit) the
+  command removes `/etc/timezone` when it is an empty directory, the shape
+  Docker leaves and no package ships, so a re-run on that host works
+  without deleting anything by hand; a file there, or a directory with
+  anything in it, is never touched. A host with no `/etc/localtime` at all
+  is refused before Docker can make that a directory too, with the
+  `timedatectl set-timezone` line to fix it. The install's time-zone
+  default now falls back to the zone `/etc/localtime` points to, not UTC,
+  where neither `timedatectl` nor `/etc/timezone` answers.
+
+  An install whose setup step fails now ends on "The install did not
+  finish" (it already exited 1, after Docker's error), and on a package
+  install names `sudo systemctl enable smoking-pi`: the unit is enabled only
+  by an install that finishes, and a later `smoking-pi up` does not enable
+  it, so on that server the boot service stayed off until enabled by hand.
+
+- **`doctor --live` no longer fails a healthy host for dashboards whose
+  data cannot exist there.** On the wired server, `dashboard-queries-run`
+  failed on the Wi-Fi Link dashboard (`variable $interface offers no
+  value`: the host has no wireless interface) and on Internet Topology
+  (`$focus`: the `pathmeter` profile is off, its default), so a healthy
+  install read `1 fail`. Cost: a red doctor on every wired host, the kind
+  of false alarm that teaches people to ignore it. A variable that offers
+  no value now fails only when what it reads should exist: when every
+  measurement it names is written only by the Wi-Fi collector on a host
+  with no `phy80211` interface whose InfluxDB bucket has never held a
+  `wifi_link` point (a Pi whose radio driver dropped has no `phy80211`
+  either, but its history says Wi-Fi, so it still fails; a history that
+  cannot be read excuses nothing), or by a module whose Compose profile is off
+  in `COMPOSE_PROFILES` (`pathmeter`, `inference`; their measurement names
+  come from the modules' source), the dashboard is named in the summary as
+  not applicable here, and panels reading only those measurements are not
+  listed as empty. The same variable still fails on a host with Wi-Fi, or
+  with the profile on, and when the env file's profiles cannot be read.
+
+### Changed
+
+- **The release installs the package on Ubuntu 26.04 too** (amd64 and
+  arm64 VMs, GitHub's `ubuntu-26.04` runners), beside 22.04 and 24.04. That
+  job starts Basic, which never mounted `/etc/timezone`: it proves the
+  package and engine on 26.04, not the Pro fix above, which the CLI and
+  compose tests guard.
+
 ## [2.62.0] — 2026-12-03
 
 This release is what the first day of the real fleet with its root key

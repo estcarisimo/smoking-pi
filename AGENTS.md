@@ -203,7 +203,7 @@ section + the Validation section). Tags other than `vX.Y.Z`,
 triggers `release.yml` — fourteen images × two architectures to
 `ghcr.io/estcarisimo/smoking-pi/<service>:<version>` (it refuses a tag that
 disagrees with `CITATION.cff`), then the `.deb` built from the tagged tree
-and installed with each supported host's own `apt` (Ubuntu 22.04/24.04
+and installed with each supported host's own `apt` (Ubuntu 22.04/24.04/26.04
 VMs, both architectures, Basic started with the release's images; Debian
 12/13 containers, package-level — `docs/packaging.md`, *Supported hosts*).
 That same publish is the only one: `mcp-server` is in the matrix, and its

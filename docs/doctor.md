@@ -451,6 +451,29 @@ value, or only under *All*, is not caught. A variable that cannot be
 resolved is one finding, and the panels that use it are not run. If
 Grafana stops answering mid-run, the check warns with how far it got.
 
+A dashboard whose data cannot exist on this host is **not applicable**,
+not failed: when every measurement a variable reads is one nothing writes
+here by design, the variable's emptiness is said in the summary instead.
+Two kinds of writer are absent by design: the Wi-Fi collector on a host
+with no wireless interface (`wifi_link`; the check looks for a `phy80211`
+interface in `/sys/class/net`, as the collector does, **and** asks InfluxDB
+whether the bucket has ever held a `wifi_link` point: a Pi whose radio
+driver dropped has no `phy80211` either, and since nothing expires there,
+its history still says it is a Wi-Fi host, so it keeps failing; a history
+that cannot be read excuses nothing), and a module whose
+Compose profile is off in the env file's `COMPOSE_PROFILES` (`pathmeter`
+and `inference`, both off by default; their measurement names are read
+from the modules' source). Panels that read only such measurements are not
+listed as empty either. The same variable fails as before on a host with a
+wireless interface, or with the profile on: there the data should exist.
+On the first wired install (an x86 server, v2.62.0) those two dashboards
+were the one failure of a healthy stack (`variable $interface offers no
+value`, `variable $focus offers no value`); the summary now ends:
+
+```text
+...; not applicable here: Internet Topology (experimental) (the pathmeter profile is off), Wi-Fi Link (no wireless interface on this host)
+```
+
 On 2026-10-15 a hand-run audit doing the same found the DNS Wizard's *Top
 services by presence* failing on production with `pivot: specified row key
 column does not exist in table: cdn`, and the CPE dashboard opening blank

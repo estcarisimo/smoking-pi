@@ -13,6 +13,9 @@ setup() {
     printf '#!/bin/sh\nexit 1\n' > "$BATS_TEST_TMPDIR/bin/timedatectl"
     chmod +x "$BATS_TEST_TMPDIR/bin/timedatectl"
     export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+    # Nor the machine's /etc: an empty one, unless a test fills it.
+    export SMOKING_PI_HOST_ETC="$BATS_TEST_TMPDIR/etc"
+    mkdir -p "$SMOKING_PI_HOST_ETC"
 }
 
 # Every non-empty value the script put where its edition's template had an
@@ -71,4 +74,25 @@ check_edition() {
 @test "basic: runs and prints no secret (it generates none)" {
     run check_edition basic
     [ "$status" -eq 0 ]
+}
+
+@test "the zone comes from /etc/localtime on a host without /etc/timezone or timedatectl (Ubuntu 26.04)" {
+    ln -s ../usr/share/zoneinfo/America/Chicago "$SMOKING_PI_HOST_ETC/localtime"
+    run bash "$SCRIPT" --edition pro --target-dir "$REPO/editions/pro" --env-file "$BATS_TEST_TMPDIR/e"
+    [ "$status" -eq 0 ]
+    grep -qx 'TZ=America/Chicago' "$BATS_TEST_TMPDIR/e"
+}
+
+@test "an empty /etc/timezone directory (an older Docker mount's) is not read as a zone" {
+    mkdir "$SMOKING_PI_HOST_ETC/timezone"
+    ln -s /usr/share/zoneinfo/Europe/Madrid "$SMOKING_PI_HOST_ETC/localtime"
+    run bash "$SCRIPT" --edition pro --target-dir "$REPO/editions/pro" --env-file "$BATS_TEST_TMPDIR/e"
+    [ "$status" -eq 0 ]
+    grep -qx 'TZ=Europe/Madrid' "$BATS_TEST_TMPDIR/e"
+}
+
+@test "with nothing to read, the zone is UTC" {
+    run bash "$SCRIPT" --edition pro --target-dir "$REPO/editions/pro" --env-file "$BATS_TEST_TMPDIR/e"
+    [ "$status" -eq 0 ]
+    grep -qx 'TZ=UTC' "$BATS_TEST_TMPDIR/e"
 }

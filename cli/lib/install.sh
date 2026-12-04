@@ -194,6 +194,22 @@ install_fleet_join_string() {
     esac
 }
 
+# A step of the install that failed: say that the install stopped, and what
+# is already in place, after the step's own error (Docker's last line read
+# as the whole story).
+install_failed() {
+    echo >&2
+    echo "The install did not finish: $1 (the error is above)." >&2
+    echo "Once it is fixed, '$(cli_name) up' starts the stack; the settings and passwords" >&2
+    echo "are already written." >&2
+    # `up` does not enable the unit (a person may have disabled it on
+    # purpose), so an install that stopped here must say how.
+    if [ "${SMOKING_PI_PACKAGED:-0}" = 1 ]; then
+        echo "Nothing was enabled at boot: after that, sudo systemctl enable smoking-pi" >&2
+    fi
+    exit 1
+}
+
 cmd_install() {
     local edition="$SMOKING_PI_EDITION" database=influxdb profiles="" yes=0
     # Fleet (docs/fleet.md): "" (standalone, the default), lead or join, and
@@ -394,8 +410,12 @@ cmd_install() {
         mkdir -p "$(dirname "$EDITION_FILE")"
         printf '%s\n' "$edition" > "$EDITION_FILE"
     fi
+    # Before setup.sh's own `docker compose up`, which does not go through
+    # compose_up: a host without /etc/localtime stops here, not halfway.
+    host_ready || install_failed "this host is not ready"
     if [ "$edition" = pro ]; then
-        ( cd "$EDITION_DIR" && SMOKING_PI_INSTALL=1 ./setup.sh --database "$database" --env-file "$ENV_FILE" )
+        ( cd "$EDITION_DIR" && SMOKING_PI_INSTALL=1 ./setup.sh --database "$database" --env-file "$ENV_FILE" ) \
+            || install_failed "setting up the $edition edition failed"
         if [ -n "$profiles" ]; then
             # setup.sh records the backend profile; append the optional ones
             # and start them. `alerts` needs settings the env file does not
@@ -404,10 +424,11 @@ cmd_install() {
             # better: the container stays up and healthy while nothing is
             # ever delivered. So install_followups asks below, or lists them.
             sed -i "s/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=$database,$profiles/" "$ENV_FILE"
-            compose up -d
+            compose up -d || install_failed "starting the optional services failed"
         fi
     else
-        ( cd "$EDITION_DIR" && SMOKING_PI_INSTALL=1 ./setup.sh )
+        ( cd "$EDITION_DIR" && SMOKING_PI_INSTALL=1 ./setup.sh ) \
+            || install_failed "setting up the $edition edition failed"
     fi
     # Fleet, as answered: the same commands a person runs later (fleet init,
     # fleet join), in a subshell so that whatever they do, an interruption

@@ -86,7 +86,53 @@ compose_exec() {
     ( cd "$EDITION_DIR" && COMPOSE_PROFILES="$p" docker compose "${extra[@]}" "$@" 9<&- )
 }
 
+# The host's /etc, overridable so the tests never touch the real one.
+HOST_ETC="${SMOKING_PI_HOST_ETC:-/etc}"
+
+host_ready() {
+    # What the stack bind-mounts from the host's /etc must be there as a
+    # file: Docker creates a missing bind source as an empty DIRECTORY, and
+    # every container that has the file in its image then fails to start
+    # ("not a directory"). Up to v2.62.0 the Pro compose file mounted
+    # /etc/timezone, which Ubuntu 26.04 no longer ships: the first install
+    # there started three services of fourteen and left /etc/timezone an
+    # empty directory. The mount is gone (TZ and /etc/localtime carry the
+    # zone); that directory is removed here -- only when it is a real,
+    # empty directory, which no package ever puts at that path (Debian's is
+    # a one-line file) and rmdir cannot lose anything from -- so a re-run
+    # works without anyone deleting it by hand, and the host's own tools
+    # that read /etc/timezone stop failing on it.
+    local tzpath="$HOST_ETC/timezone"
+    if [ -d "$tzpath" ] && [ ! -L "$tzpath" ] && [ -z "$(ls -A "$tzpath" 2>/dev/null)" ]; then
+        if rmdir "$tzpath" 2>/dev/null; then
+            echo "Removed $tzpath: an empty directory Docker made for an older Smoking Pi's mount (the zone is in /etc/localtime)."
+        elif [ -t 2 ]; then
+            # Said to a person only: harmless to the stack, so not a line in
+            # the boot unit's journal at every start.
+            echo "note: $tzpath is an empty directory an older Smoking Pi's Docker mount left; it is harmless to the stack. To remove it: sudo rmdir $tzpath" >&2
+        fi
+    fi
+    # /etc/localtime is still mounted: it is how every container keeps the
+    # host's local time. Missing, Docker would make it a directory too.
+    # -e follows the link: a link to no zone file counts as missing, which
+    # is what Docker would see too.
+    if [ ! -e "$HOST_ETC/localtime" ]; then
+        if [ -L "$HOST_ETC/localtime" ]; then
+            echo "$HOST_ETC/localtime points to $(readlink "$HOST_ETC/localtime"), which does not exist: the containers" >&2
+            echo "take the local time from it, and Docker would create it as a directory. Set the time zone" >&2
+            echo "first, then run this again:" >&2
+            echo "  sudo timedatectl set-timezone UTC   (or your zone: timedatectl list-timezones)" >&2
+            return 1
+        fi
+        echo "$HOST_ETC/localtime is missing: the containers take the local time from it, and Docker would" >&2
+        echo "create it as a directory. Set the time zone first, then run this again:" >&2
+        echo "  sudo timedatectl set-timezone UTC   (or your zone: timedatectl list-timezones)" >&2
+        return 1
+    fi
+}
+
 compose_up() {
+    host_ready || return 1
     # `compose up`, then put right what an interrupted or raced recreate
     # left behind (repair_temp_names). The lock keeps two smoking-pi
     # commands apart; a `docker compose` typed by hand is not under it. When

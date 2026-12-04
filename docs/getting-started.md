@@ -16,7 +16,7 @@ At the end you will have:
 - optionally, an assistant you can ask *"how's my internet?"* (step 7).
 
 The guide is written for **Raspberry Pi OS (64-bit)**, the reference
-platform. Ubuntu 22.04/24.04 and Debian 12/13 work the same way and are
+platform. Ubuntu 22.04/24.04/26.04 and Debian 12/13 work the same way and are
 checked on every release; the one difference is in step 1. macOS is
 [untested](#macos).
 
@@ -165,8 +165,10 @@ sudo smoking-pi install
 This asks three questions, and a fourth on Pro (with `whiptail` menus if
 it is installed, `--edition`/`--database`/`--profiles` flags if you prefer,
 `--yes` for nothing at all), then generates every password and API token, detects your
-timezone and starts the containers. Then it sets up each optional service
-you picked, enables the service that starts Smoking Pi at boot, and prints
+time zone (`timedatectl`, else the zone `/etc/localtime` points to: set it
+first with `sudo timedatectl set-timezone <zone>` if it is wrong) and starts
+the containers. Then it sets up each optional service you picked, enables
+the service that starts Smoking Pi at boot, and prints
 what to open. The passwords are never printed; the end of this step says
 how to read them.
 
