@@ -155,6 +155,26 @@
       "targetBlank": false
     },
     {
+      "title": "Overview",
+      "type": "link",
+      "url": "/d/fleet-node-overview-v1?var-node=${node}",
+      "icon": "dashboard",
+      "tooltip": "This node's Overview",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false
+    },
+    {
+      "title": "Internet topology",
+      "type": "link",
+      "url": "/d/fleet-node-internet-topology-v1?var-node=${node}",
+      "icon": "dashboard",
+      "tooltip": "How this node reaches its destinations, from its traces",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false
+    },
+    {
       "title": "Fleet dashboards",
       "type": "dashboards",
       "tags": [

@@ -58,7 +58,8 @@ def test_generated_dashboards_are_current():
 def test_every_dashboard_is_valid_and_in_the_fleet_folder():
     dashboards = _dashboards()
     assert set(dashboards) == {"fleet_nodes.json", "fleet_compare.json",
-                               "fleet_node_overview.json", "fleet_node_target_detail.json"}
+                               "fleet_node_overview.json", "fleet_node_target_detail.json",
+                               "fleet_node_internet_topology.json"}
     uids = set()
     for name, data in dashboards.items():
         assert data["uid"].startswith("fleet-") and data["uid"].endswith("-v1"), name
@@ -88,6 +89,69 @@ def test_per_node_copies_read_the_picked_bucket_and_link_to_each_other():
             p.get("type") for p in original["panels"]]
         for link in re.findall(r"/d/([A-Za-z0-9_-]+)", text):
             assert link.startswith("fleet-"), f"{name}: links the lead's own /d/{link}"
+
+
+def test_each_copy_links_the_others_for_the_same_node():
+    """Production, 2026-12-04: Internet Topology on the lead showed only the
+    lead's own traces, and nothing led from a probe to its own. Each per-node
+    copy links the other two, carrying the node and nothing else."""
+    gen = _generator()
+    copies = {new_uid: name for _src, name, new_uid, _t in gen.COPIES.values()}
+    assert "fleet-node-internet-topology-v1" in copies
+    for own, name in copies.items():
+        links = _dashboards()[name]["links"]
+        urls = [link.get("url", "") for link in links if link["type"] == "link"]
+        assert urls[0] == "/d/fleet-nodes-v1", name
+        assert sorted(urls[1:]) == sorted(
+            f"/d/{uid}?var-node=${{node}}" for uid in copies if uid != own), name
+    overview_text = json.dumps(_dashboards()["fleet_node_overview.json"])
+    assert "/d/fleet-node-internet-topology-v1?var-node=${node}" in overview_text
+
+
+def test_a_node_without_traces_is_told_its_path_meter_is_off():
+    """flame (pathmeter off) has no path_trace: every panel that reads the
+    traces says the node traced nothing and names the command to run on the
+    node itself, not on the lead. Panel 3 (destinations by their network)
+    reads the traces too, through the target picker: it is named here."""
+    topology = _dashboards()["fleet_node_internet_topology.json"]
+    reads_traces = {p["id"] for p in topology["panels"]
+                    if re.search(r"path_(trace|hop)", json.dumps(p.get("targets", [])))}
+    assert {3, 4, 5, 7, 8, 10, 11} <= reads_traces
+    told = {p["id"] for p in topology["panels"]
+            if "this node traced none" in p.get("fieldConfig", {}).get("defaults", {}).get(
+                "noValue", "")}
+    assert told == reads_traces
+    for panel in topology["panels"]:
+        if panel["id"] in told:
+            note = panel["fieldConfig"]["defaults"]["noValue"]
+            assert "smoking-pi enable pathmeter, run on the node itself" in note
+        elif panel["type"] not in ("row", "text"):
+            assert panel["fieldConfig"]["defaults"].get("noValue"), panel["title"]
+    intro = topology["panels"][0]["options"]["content"]
+    assert intro.startswith("**${node:text}**") and "smoking-pi enable pathmeter" in intro
+    assert "house" not in intro and "house" not in topology["description"]
+
+
+def test_the_path_evolution_starts_on_a_destination_the_node_traced():
+    """The standalone topology opens on the lead's uba_ar, and accepts any
+    typed value; on a node that never traced uba_ar, the copy would open the
+    path evolution on a destination that is not the node's."""
+    topology = _dashboards()["fleet_node_internet_topology.json"]
+    focus = next(v for v in topology["templating"]["list"] if v["name"] == "focus")
+    assert focus["current"] == {} and "allowCustomValue" not in focus
+    assert 'bucket: "${node}"' in focus["query"] and "path_trace" in focus["query"]
+
+
+def test_the_flux_check_fixture_traces_on_the_lead_and_one_node_only():
+    """So the topology's queries run on rows, and on a node with none."""
+    chk = _checker()
+    lines = chk.fixture_lines(1_800_000_000)
+    for bucket in (chk.LOCAL, chk.NODE_A):
+        assert any(l.startswith("path_trace,") for l in lines[bucket]), bucket
+        assert any(l.startswith("path_hop,") and "asn=" in l for l in lines[bucket]), bucket
+        assert any("trigger=episode" in l for l in lines[bucket]), bucket
+        assert any(l.startswith("target_labels,") for l in lines[bucket]), bucket
+    assert lines[chk.NODE_B] == []
 
 
 def test_the_node_picker_shows_names_and_sends_buckets():
@@ -332,7 +396,7 @@ def test_every_view_reads_the_state_the_lead_writes_and_never_relabels_it():
     assert {"id": "custom.width", "value": 110} in views["properties"]
     assert [link["title"].split(" of ")[0] for link in next(
         p["value"] for p in views["properties"] if p["id"] == "links")] == [
-        "Overview", "Target detail"]
+        "Overview", "Target detail", "Internet topology"]
 
 
 # -- a lead no node has joined (production, 2026-11-30) ---------------------------------

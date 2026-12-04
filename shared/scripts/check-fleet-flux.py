@@ -8,7 +8,7 @@ sum()). This runs, in one go:
 
 - every query the lead runs itself (fleet/directory.py: quality,
   freshness, targets), on every node bucket;
-- every query of the four Fleet dashboards (panels, annotations, and the
+- every query of the five Fleet dashboards (panels, annotations, and the
   variables, resolved in order as Grafana does), with the Compare view's
   node selection set to all nodes, one node and none.
 
@@ -20,7 +20,8 @@ Two modes:
         buckets and the lead's ``smokeping`` bucket when absent, writes a
         small fixture with the awkward cases (a lead with no queue, seed or
         last-heartbeat fields; a node with no data yet; a node whose points
-        have no ``step``; names in Spanish and Japanese), runs everything,
+        have no ``step``; names in Spanish and Japanese; hourly traces on the
+        lead and one node, none on the other), runs everything,
         and deletes the buckets it created. Then the same again on a second
         fixture: a lead that no node has joined yet (the lead's own directory
         row, nothing else: no summary, no target, no queue anywhere), what
@@ -203,6 +204,52 @@ def _node_points(P, now: int, with_step: bool) -> list[str]:
         if result:
             pt.tag("result", result)
         out.append(pt.line(at))
+    return out + _trace_points(P, now)
+
+
+#: Two traced destinations, as the path meter writes them (pathmeter/store.py):
+#: hop 01 a private address with no AS, hop 02 an AS with a name, the last
+#: hop the destination's.
+_TRACES = (("Google", "142.250.0.1", (("192.168.1.1", None, None, 1.2),
+                                      ("100.64.0.1", 64500, "EXAMPLE-ISP - Example ISP, US", 6.5),
+                                      ("142.250.0.1", 15169, "GOOGLE - Google LLC, US", 9.0))),
+           ("Quad9", "9.9.9.9", (("192.168.1.1", None, None, 1.1),
+                                 ("100.64.0.1", 64500, "EXAMPLE-ISP - Example ISP, US", 6.4),
+                                 ("9.9.9.9", 19281, "QUAD9-AS-1 - Quad9, CH", 12.0))))
+
+
+def _trace_points(P, now: int) -> list[str]:
+    """Hourly traces of the two destinations over 24 h (one path change on
+    Google), one episode round (tagged trigger=episode), and the targets'
+    labels: what Internet Topology's queries read, so they run on rows and
+    not only on an empty measurement."""
+    out = []
+    for target, dst, hops in _TRACES:
+        out.append(P("target_labels").tag("target", target).field("service", "web_search")
+                   .field("categories", "top_sites").field("label_source", "taxonomy")
+                   .field("taxonomy_version", 2).field("operator", hops[-1][2].split(" - ")[0])
+                   .field("kind", "content_network").field("asn", hops[-1][1]).line(now - 86000))
+        for k in range(0, 25):
+            at = now - k * 3600
+            episode = k == 25 // 2
+            changed = target == "Google" and k == 6
+            path = "|".join(h[0] for h in hops)
+            trace = P("path_trace").tag("target", target).tag("category", "topsites")
+            if episode:
+                trace.tag("trigger", "episode").field("episode", now - 50000)
+            out.append(trace.field("dst", dst).field("hops", len(hops)).field("reached", True)
+                       .field("path", path).field("path_hash", f"h{len(path)}")
+                       .field("as_path", " ".join(str(h[1]) for h in hops if h[1]))
+                       .field("changed", changed).field("as_changed", False)
+                       .field("dst_changed", False).field("first_hop", 1).line(at - 30))
+            for ttl, (addr, asn, name, rtt) in enumerate(hops, start=1):
+                hop = P("path_hop").tag("target", target).tag("category", "topsites")
+                if episode:
+                    hop.tag("trigger", "episode")
+                hop.tag("ttl", f"{ttl:02d}").field("addr", addr)
+                if asn:
+                    hop.field("asn", asn).field("as_name", name)
+                out.append(hop.field("rtt_ms", rtt).line(at - 30))
     return out
 
 
@@ -264,7 +311,7 @@ _VAR = re.compile(r"\$\{([A-Za-z0-9_]+)(?::([A-Za-z0-9_]+))?\}|\$([A-Za-z_][A-Za
 
 
 def substitute(text: str, values: dict[str, list[tuple[str, str]]]) -> str:
-    """Grafana's ${x}, ${x:csv|json|text|raw} and $x, for these values
+    """Grafana's ${x}, ${x:csv|json|text|regex|raw} and $x, for these values
     ((value, text) pairs; several for a multi-value variable)."""
     def one(match):
         name = match.group(1) or match.group(3)
@@ -278,6 +325,10 @@ def substitute(text: str, values: dict[str, list[tuple[str, str]]]) -> str:
             return json.dumps([v for v, _t in picked])
         if fmt == "csv":
             return ",".join(v for v, _t in picked)
+        if fmt == "regex":
+            # Grafana: one value escaped, several as an alternation.
+            escaped = [re.escape(v) for v, _t in picked]
+            return escaped[0] if len(escaped) == 1 else "(" + "|".join(escaped) + ")"
         return picked[0][0] if picked else ""
     text = _VAR.sub(one, text)
     for key, value in grafana_v().items():

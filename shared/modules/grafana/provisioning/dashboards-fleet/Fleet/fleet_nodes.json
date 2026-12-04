@@ -59,7 +59,7 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "Every node of this fleet as this lead sees it. Names and sites are this lead's (`smoking-pi fleet label`); states and data come from the node directory the lead writes every minute. **Views** (Open) offers a node's Overview, or [compare one destination across nodes](/d/fleet-compare-v1). Each node's own Grafana is unchanged and keeps its full history."
+        "content": "Every node of this fleet as this lead sees it. Names and sites are this lead's (`smoking-pi fleet label`); states and data come from the node directory the lead writes every minute. **Views** (Open) offers a node's Overview, Target detail or Internet topology, or [compare one destination across nodes](/d/fleet-compare-v1). Each node's own Grafana is unchanged and keeps its full history."
       },
       "id": 1
     },
@@ -183,7 +183,7 @@
     {
       "type": "table",
       "title": "Nodes",
-      "description": "Every node this lead knows, by the name and site it shows (yours, from smoking-pi fleet label, win over the node's). State: active, silent (no heartbeat for 5 minutes), revoked, left, conflict. Data: where its measurements stand on this lead (replicating, seeding with progress, queue full, token sent, closed (kept)). Queue: bytes waiting on the node for this lead. Newest point: age of the newest ICMP measurement in its bucket here. Latency and loss: the median and mean of the node's 5-minute summaries over the selected range (ICMP, every target but the DNS wizard's); \"no recent data\" until the node's first summary in the range. Views: Open, then that node's Overview or Target detail on this lead (a node with no data here has none). The lead's own row says \"this lead\".",
+      "description": "Every node this lead knows, by the name and site it shows (yours, from smoking-pi fleet label, win over the node's). State: active, silent (no heartbeat for 5 minutes), revoked, left, conflict. Data: where its measurements stand on this lead (replicating, seeding with progress, queue full, token sent, closed (kept)). Queue: bytes waiting on the node for this lead. Newest point: age of the newest ICMP measurement in its bucket here. Latency and loss: the median and mean of the node's 5-minute summaries over the selected range (ICMP, every target but the DNS wizard's); \"no recent data\" until the node's first summary in the range. Views: Open, then that node's Overview, Target detail or Internet topology on this lead (a node with no data here has none). The lead's own row says \"this lead\".",
       "datasource": {
         "type": "influxdb",
         "uid": "influxdb"
@@ -268,6 +268,10 @@
                   {
                     "title": "Target detail of ${__data.fields.Name}",
                     "url": "/d/fleet-node-target-detail-v1?var-node=${__data.fields.Bucket}&${__url_time_range}"
+                  },
+                  {
+                    "title": "Internet topology of ${__data.fields.Name}",
+                    "url": "/d/fleet-node-internet-topology-v1?var-node=${__data.fields.Bucket}&${__url_time_range}"
                   }
                 ]
               }

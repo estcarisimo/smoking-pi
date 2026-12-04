@@ -443,7 +443,7 @@ unchanged.
 
 | Where you look | What you see |
 | --- | --- |
-| The lead's Grafana (`http://192.168.1.10:3000`), folder **Fleet** | **Fleet – Nodes**, **Fleet – Compare**, **Fleet – Node overview**, **Fleet – Node target detail** |
+| The lead's Grafana (`http://192.168.1.10:3000`), folder **Fleet** | **Fleet – Nodes**, **Fleet – Compare**, **Fleet – Node overview**, **Fleet – Node target detail**, **Fleet – Node internet topology** |
 | Each probe's own Grafana (`http://<probe>:3000`) | exactly what it showed before it joined: its own dashboards over its own full history |
 | A Pi on its own, or a probe that is not the lead | no Fleet folder, no new datasource, no change to any dashboard |
 
@@ -476,7 +476,7 @@ own row says "this lead" and its data is its "local bucket"; Cabin is
 | **Queue on the node** | how much is waiting on the probe for the lead |
 | **Newest point** | how fresh the lead's copy is: orange past 15 minutes, red past an hour |
 | **Median latency**, **Loss** | the probe's headline over the selected range: the median across its ICMP targets, and their mean loss |
-| **Views** | **Open**: that probe's Overview or Target detail, from its copy on the lead |
+| **Views** | **Open**: that probe's Overview, Target detail or Internet topology, from its copy on the lead |
 
 Above the table, **Nodes** counts the probes by state, and **Directory
 written** says how long ago the lead last updated what this page reads
@@ -525,11 +525,20 @@ probe (the second dashed), and who measures it at which probe step.*
 
 ### One probe's own views, on the lead
 
-**Fleet – Node overview** and **Fleet – Node target detail** are the
-[Overview](public-address.md) and [Target Detail](target-detail.md) of a Pi
-on its own, for the probe picked under **Node**. They read that probe's copy
-on the lead: everything since it joined, plus the history copy. For the
-full history, open the probe's own Grafana.
+**Fleet – Node overview**, **Fleet – Node target detail** and **Fleet –
+Node internet topology** are the [Overview](public-address.md), [Target
+Detail](target-detail.md) and [Internet Topology](topology.md) of a Pi on
+its own, for the probe picked under **Node** (the lead itself is in the
+list too, reading its own data). They read that probe's copy on the lead:
+everything since it joined, plus the history copy. Each one links the other
+two for the same probe. For the full history, open the probe's own Grafana.
+
+The regular **Internet Topology** dashboard (folder Advanced) on the lead is
+the lead's own: how the lead's network reaches its destinations, never a
+probe's. A probe's topology is in **Fleet – Node internet topology**, and
+only when that probe's path meter is on (`smoking-pi enable pathmeter`, run
+on the probe): the path meter is off by default, and a probe without it
+records no traces, so its topology says so in every panel.
 
 ![Fleet – Node overview for the probe "Cabin · Lake": where it is connected, right now, and over the selected range, read from its copy on the lead](img/fleet-node-overview.png)
 

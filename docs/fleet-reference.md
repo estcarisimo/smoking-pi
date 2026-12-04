@@ -1797,11 +1797,15 @@ these lines, and a new lead's charts start empty.
 
 ### How the dashboards are generated
 
-The two are **generated** from the standalone dashboards
+The three per-node views are **generated** from the standalone dashboards
 (`shared/scripts/build-fleet-dashboards.py`), never maintained by hand: a
-change to the Overview or Target Detail reaches the lead's copies at the
-next release, and a test fails until they are regenerated. For maintainers,
-`shared/scripts/check-fleet-flux.py` runs every query of the four Fleet
+change to the Overview, Target Detail or Internet Topology reaches the
+lead's copies at the next release, and a test fails until they are
+regenerated. Every `bucket: "smokeping"` becomes the bucket the **Node**
+picker chose, links between them carry the node, and a link to any other
+standalone dashboard is dropped (it would show the lead's own data under
+the probe's name). For maintainers,
+`shared/scripts/check-fleet-flux.py` runs every query of the five Fleet
 dashboards and every query the lead runs itself against a real InfluxDB 2
 (`--fixture` on a throwaway one, twice: a fleet with probes, then a lead
 no probe has joined; read-only on a lead), since no unit test can run Flux.
