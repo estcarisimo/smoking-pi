@@ -8,7 +8,7 @@ sum()). This runs, in one go:
 
 - every query the lead runs itself (fleet/directory.py: quality,
   freshness, targets), on every node bucket;
-- every query of the four Fleet dashboards (panels, annotations, and the
+- every query of the five Fleet dashboards (panels, annotations, and the
   variables, resolved in order as Grafana does), with the Compare view's
   node selection set to all nodes, one node and none.
 
@@ -264,7 +264,7 @@ _VAR = re.compile(r"\$\{([A-Za-z0-9_]+)(?::([A-Za-z0-9_]+))?\}|\$([A-Za-z_][A-Za
 
 
 def substitute(text: str, values: dict[str, list[tuple[str, str]]]) -> str:
-    """Grafana's ${x}, ${x:csv|json|text|raw} and $x, for these values
+    """Grafana's ${x}, ${x:csv|json|text|regex|raw} and $x, for these values
     ((value, text) pairs; several for a multi-value variable)."""
     def one(match):
         name = match.group(1) or match.group(3)
@@ -278,6 +278,10 @@ def substitute(text: str, values: dict[str, list[tuple[str, str]]]) -> str:
             return json.dumps([v for v, _t in picked])
         if fmt == "csv":
             return ",".join(v for v, _t in picked)
+        if fmt == "regex":
+            # Grafana: one value escaped, several as an alternation.
+            escaped = [re.escape(v) for v, _t in picked]
+            return escaped[0] if len(escaped) == 1 else "(" + "|".join(escaped) + ")"
         return picked[0][0] if picked else ""
     text = _VAR.sub(one, text)
     for key, value in grafana_v().items():

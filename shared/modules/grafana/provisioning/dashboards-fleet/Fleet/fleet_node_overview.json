@@ -99,6 +99,26 @@
       "targetBlank": false
     },
     {
+      "title": "Target detail",
+      "type": "link",
+      "url": "/d/fleet-node-target-detail-v1?var-node=${node}",
+      "icon": "dashboard",
+      "tooltip": "One target of this node, every layer",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false
+    },
+    {
+      "title": "Internet topology",
+      "type": "link",
+      "url": "/d/fleet-node-internet-topology-v1?var-node=${node}",
+      "icon": "dashboard",
+      "tooltip": "How this node reaches its destinations, from its traces",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false
+    },
+    {
       "title": "Fleet dashboards",
       "type": "dashboards",
       "tags": [
@@ -2625,7 +2645,7 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "This is **${node:text}** as this lead stores it (its bucket here), with the panels of its own Overview.\n\n- [Target detail for this node](/d/fleet-node-target-detail-v1?var-node=${node}): one target, every layer\n- [Fleet – Nodes](/d/fleet-nodes-v1): every node, its state and its data\n- [Fleet – Compare](/d/fleet-compare-v1): one destination from every node\n\nThe node's own Grafana still has every dashboard, over its own full history; this copy shows what reached the lead (from when it joined, plus the history copy)."
+        "content": "This is **${node:text}** as this lead stores it (its bucket here), with the panels of its own Overview.\n\n- [Target detail for this node](/d/fleet-node-target-detail-v1?var-node=${node}): one target, every layer\n- [Internet topology for this node](/d/fleet-node-internet-topology-v1?var-node=${node}): how it reaches its destinations, from its traces (its path meter on)\n- [Fleet – Nodes](/d/fleet-nodes-v1): every node, its state and its data\n- [Fleet – Compare](/d/fleet-compare-v1): one destination from every node\n\nThe node's own Grafana still has every dashboard, over its own full history; this copy shows what reached the lead (from when it joined, plus the history copy)."
       }
     }
   ]

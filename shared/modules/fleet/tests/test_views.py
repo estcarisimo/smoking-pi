@@ -58,7 +58,8 @@ def test_generated_dashboards_are_current():
 def test_every_dashboard_is_valid_and_in_the_fleet_folder():
     dashboards = _dashboards()
     assert set(dashboards) == {"fleet_nodes.json", "fleet_compare.json",
-                               "fleet_node_overview.json", "fleet_node_target_detail.json"}
+                               "fleet_node_overview.json", "fleet_node_target_detail.json",
+                               "fleet_node_internet_topology.json"}
     uids = set()
     for name, data in dashboards.items():
         assert data["uid"].startswith("fleet-") and data["uid"].endswith("-v1"), name
@@ -88,6 +89,37 @@ def test_per_node_copies_read_the_picked_bucket_and_link_to_each_other():
             p.get("type") for p in original["panels"]]
         for link in re.findall(r"/d/([A-Za-z0-9_-]+)", text):
             assert link.startswith("fleet-"), f"{name}: links the lead's own /d/{link}"
+
+
+def test_each_copy_links_the_others_for_the_same_node():
+    """Production, 2026-12-04: Internet Topology on the lead showed only the
+    lead's own traces, and nothing led from a probe to its own. Each per-node
+    copy links the other two, carrying the node and nothing else."""
+    gen = _generator()
+    copies = {new_uid: name for _src, name, new_uid, _t in gen.COPIES.values()}
+    assert "fleet-node-internet-topology-v1" in copies
+    for own, name in copies.items():
+        links = _dashboards()[name]["links"]
+        urls = [link.get("url", "") for link in links if link["type"] == "link"]
+        assert urls[0] == "/d/fleet-nodes-v1", name
+        assert sorted(urls[1:]) == sorted(
+            f"/d/{uid}?var-node=${{node}}" for uid in copies if uid != own), name
+    overview_text = json.dumps(_dashboards()["fleet_node_overview.json"])
+    assert "/d/fleet-node-internet-topology-v1?var-node=${node}" in overview_text
+
+
+def test_a_node_without_traces_is_told_its_path_meter_is_off():
+    """flame (pathmeter off) has no path_trace: the topology's empty panels
+    say so, and name the node's path meter, not the lead's."""
+    topology = _dashboards()["fleet_node_internet_topology.json"]
+    for panel in topology["panels"]:
+        if panel["type"] in ("row", "text"):
+            continue
+        note = panel["fieldConfig"]["defaults"].get("noValue", "")
+        assert note, panel["title"]
+        if "path_" in json.dumps(panel.get("targets", [])):
+            assert "this node's path meter is off" in note, panel["title"]
+            assert "run on that node" in note, panel["title"]
 
 
 def test_the_node_picker_shows_names_and_sends_buckets():
@@ -332,7 +364,7 @@ def test_every_view_reads_the_state_the_lead_writes_and_never_relabels_it():
     assert {"id": "custom.width", "value": 110} in views["properties"]
     assert [link["title"].split(" of ")[0] for link in next(
         p["value"] for p in views["properties"] if p["id"] == "links")] == [
-        "Overview", "Target detail"]
+        "Overview", "Target detail", "Internet topology"]
 
 
 # -- a lead no node has joined (production, 2026-11-30) ---------------------------------
