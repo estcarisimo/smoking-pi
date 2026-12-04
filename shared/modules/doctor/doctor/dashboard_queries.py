@@ -20,6 +20,13 @@ beside the measurements.
 FAIL: a query that errors, a variable whose query errors or offers no value,
 a ``/d/<uid>`` link to a dashboard the installed Grafana does not have, a
 dashboard of the repository's tree that Grafana does not provision.
+Not a failure: a variable that offers no value because every measurement
+it reads is absent from this host by design -- Wi-Fi statistics on a host
+with no wireless interface, a writer whose Compose profile is off (all are
+off by default). Those dashboards are named in the summary as not
+applicable here, and their panels that read only such measurements are not
+listed as empty. The same variable on a host that has the interface, or
+with the profile on, still fails.
 WARN: a query that timed out, the budget running out, and panels that
 returned no rows. Many panels are empty by design (no IPv6 here, no change
 in the range, a target without DNS), so empty is listed, not failed; panels
@@ -52,6 +59,20 @@ TOTAL_BUDGET = 120.0
 MAX_DATA_POINTS = 1000
 ERROR_CHARS = 240
 EMPTY_SHOWN = 12
+
+# Modules that run only when their Compose profile is on (every one is off
+# by default): while it is off, what they write is absent by design. The
+# measurement names are read from each module's source, as the static
+# checks do; the profile is the service's in editions/pro/docker-compose.yml
+# (a test keeps the two in step).
+PROFILE_WRITERS = {
+    "pathmeter": "shared/modules/pathmeter",
+    "inference": "shared/modules/inference",
+}
+# Written only from a wireless interface (smokeping-exporters/wifi_link.py:
+# with none, the collector records the uplink and nothing else).
+WIRELESS_MEASUREMENTS = frozenset({"wifi_link"})
+SYS_NET = pathlib.Path("/sys/class/net")
 
 # Datasource uids that are Grafana itself, not a backend to query.
 _BUILTIN_DATASOURCES = {"-- Grafana --", "grafana", "-- Dashboard --", "-- Mixed --"}
@@ -150,6 +171,65 @@ def host_timezone(localtime: pathlib.Path = pathlib.Path("/etc/localtime")) -> s
         return "UTC"
     marker = "zoneinfo/"
     return target.split(marker, 1)[1] if marker in target else "UTC"
+
+
+def wireless_interfaces(sys_net: pathlib.Path = SYS_NET) -> list[str]:
+    """This host's wireless interfaces, as wifi_link.find_interfaces sees them."""
+    try:
+        return sorted(p.name for p in sys_net.iterdir() if (p / "phy80211").exists())
+    except OSError:
+        return []
+
+
+def absent_by_design(repo, env: dict[str, str],
+                     sys_net: pathlib.Path = SYS_NET) -> dict[str, str]:
+    """Measurement -> why nothing writes it on this host, by design.
+
+    Profiles are known only from the env file's COMPOSE_PROFILES: without
+    it, no profile's measurements are excused.
+    """
+    absent: dict[str, str] = {}
+    raw = env.get("COMPOSE_PROFILES")
+    root = getattr(repo, "root", None)
+    if raw is not None and root is not None:
+        on = {p.strip() for p in raw.split(",") if p.strip()}
+        for profile, path in PROFILE_WRITERS.items():
+            if profile in on:
+                continue
+            vocab = sources.exporter_vocabulary(pathlib.Path(root) / path)
+            for measurement in vocab.measurements:
+                absent[measurement] = f"the {profile} profile is off"
+    if not wireless_interfaces(sys_net):
+        for measurement in WIRELESS_MEASUREMENTS:
+            absent[measurement] = "no wireless interface on this host"
+    return absent
+
+
+def _query_text(node) -> str:
+    """The query text of a variable or a panel target, else ""."""
+    raw = node.get("query") if isinstance(node, dict) else None
+    if isinstance(raw, dict):
+        raw = raw.get("query") or raw.get("rawSql")
+    if not isinstance(raw, str) or not raw:
+        raw = node.get("rawSql") if isinstance(node, dict) else None
+    return raw if isinstance(raw, str) else ""
+
+
+def _absent_reason(texts, absent: dict[str, str]) -> str | None:
+    """Why these queries have nothing to read here, when every measurement
+    they name is absent by design; None when any of them should have data
+    (or a query names no measurement this check can read)."""
+    if not absent:
+        return None
+    reasons: list[str] = []
+    for text in texts:
+        measurements = sources.measurements_in(text)
+        if not measurements or not measurements <= absent.keys():
+            return None
+        for measurement in sorted(measurements):
+            if absent[measurement] not in reasons:
+                reasons.append(absent[measurement])
+    return "; ".join(reasons) or None
 
 
 def _epoch_ms(spec, now_ms: int) -> int:
@@ -576,7 +656,11 @@ def _node_is_silent(run: _Run, ds_uid: str, bucket: str, start_ms: int, end_ms: 
 
 
 def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
-                     fails: list, warns: list, empty: list) -> None:
+                     fails: list, warns: list, empty: list,
+                     absent: dict[str, str] | None = None,
+                     not_here: list | None = None) -> None:
+    absent = absent or {}
+    not_here = not_here if not_here is not None else []
     title = dash.get("title") or dash.get("uid") or "<untitled>"
     uid = dash.get("uid") or ""
     window = dash.get("time") or {}
@@ -659,6 +743,13 @@ def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
             continue
         if not options:
             unresolved.add(name)
+            why = _absent_reason([_query_text(variable)], absent)
+            if why:
+                # Nothing writes what it reads here, on purpose: the
+                # dashboard is not applicable, not broken.
+                if (title, why) not in not_here:
+                    not_here.append((title, why))
+                continue
             fails.append(Finding(
                 f"variable ${name} offers no value in {label}: every panel that uses it "
                 "opens empty", where=title))
@@ -723,7 +814,8 @@ def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
                 continue
             rows += _rows(detail)
         if ran and not errored and rows == 0 and not collapsed \
-                and not _has_no_value_text(panel):
+                and not _has_no_value_text(panel) \
+                and not _absent_reason([_query_text(t) for t in targets], absent):
             empty_here.append(panel_title)
         # Recorded as it grows, so a run cut short keeps what it saw.
         if empty_here and (not empty or empty[-1][0] != title):
@@ -765,6 +857,7 @@ def check_dashboard_queries_run(
     timezone: str | None = None,
     budget: float = TOTAL_BUDGET,
     timeout: float = QUERY_TIMEOUT,
+    sys_net: pathlib.Path = SYS_NET,
 ) -> CheckResult:
     """Run every provisioned dashboard's queries the way opening it would."""
     started = clock()
@@ -792,14 +885,16 @@ def check_dashboard_queries_run(
 
     run = _Run(grafana, clock, budget, timeout)
     try:
-        return _check_all(run, repo, env, started, now, timezone, budget)
+        return _check_all(run, repo, env, started, now, timezone, budget,
+                          absent_by_design(repo, env, sys_net))
     except Exception as exc:  # noqa: BLE001 -- one check must not abort --live
         return CheckResult(NAME, Status.WARN, "stopped on an unexpected error", [
             Finding(f"{type(exc).__name__} after {run.queries} queries; the other "
                     "checks are unaffected. Please report it with this line")])
 
 
-def _check_all(run: _Run, repo, env, started, now, timezone, budget) -> CheckResult:
+def _check_all(run: _Run, repo, env, started, now, timezone, budget,
+               absent: dict[str, str] | None = None) -> CheckResult:
     clock = run.clock
     try:
         status, listing = run.get("/api/search?type=dash-db&limit=5000")
@@ -816,6 +911,7 @@ def _check_all(run: _Run, repo, env, started, now, timezone, budget) -> CheckRes
     fails: list[Finding] = []
     warns: list[Finding] = []
     empty: list[tuple[str, str, list[str]]] = []
+    not_here: list[tuple[str, str]] = []
     installed = {item.get("uid") for item in listing if isinstance(item, dict)}
     provisioned: dict[str, dict] = {}
     user_dashboards = 0
@@ -863,7 +959,8 @@ def _check_all(run: _Run, repo, env, started, now, timezone, budget) -> CheckRes
     for uid, dash in sorted(provisioned.items()):
         if run.stopped:
             break
-        _check_dashboard(run, dash, now_ms, timezone, fails, warns, empty)
+        _check_dashboard(run, dash, now_ms, timezone, fails, warns, empty,
+                         absent, not_here)
 
     elapsed = clock() - started
     unchecked = len(provisioned) - run.checked
@@ -919,6 +1016,9 @@ def _check_all(run: _Run, repo, env, started, now, timezone, budget) -> CheckRes
         status = Status.OK
     if empty_count:
         summary += f"; {empty_count} empty panel(s)"
+    if not_here:
+        summary += "; not applicable here: " + ", ".join(
+            f"{title} ({why})" for title, why in not_here)
     return CheckResult(NAME, status, summary, fails + warns)
 
 

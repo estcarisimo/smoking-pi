@@ -34,6 +34,10 @@ setup() {
     export SMOKING_PI_ENV_FILE="$BATS_TEST_TMPDIR/env"
     printf 'COMPOSE_PROFILES=influxdb,mcp\nPOSTGRES_USER=smokeping\n' > "$SMOKING_PI_ENV_FILE"
     unset SMOKING_PI_PACKAGED SMOKING_PI_VERSION SMOKING_PI_CONFIG_DIR SMOKING_PI_OUTPUT_DIR SMOKING_PI_EDITION
+    # The host's /etc as the command sees it: never the real one.
+    export SMOKING_PI_HOST_ETC="$BATS_TEST_TMPDIR/etc"
+    mkdir -p "$SMOKING_PI_HOST_ETC"
+    ln -s /usr/share/zoneinfo/Etc/UTC "$SMOKING_PI_HOST_ETC/localtime"
 
     # The stub. Anything not answered here is only logged.
     mkdir -p "$BATS_TEST_TMPDIR/bin"
@@ -63,7 +67,9 @@ case "$*" in
     # The project's containers, "service name" per line (STUB_CONTAINERS,
     # \n-separated; unset = none).
     *"ps -a --filter label=com.docker.compose.project=pro "*) printf '%b' "${STUB_CONTAINERS:-}" ;;
-    *"ps --status running --services"*) printf 'postgres\n' ;;
+    # The running services (STUB_RUNNING, \n-separated; unset = all three
+    # `config --services` lists).
+    *"ps --status running --services"*) printf '%b' "${STUB_RUNNING-postgres\ngrafana\nsmokeping\n}" ;;
     # The mdns service's status (STUB_MDNS; unset = not running).
     *"exec -T mdns python status.py --json"*) [ -n "${STUB_MDNS:-}" ] || exit 1; printf '%b' "$STUB_MDNS" ;;
     # The fleet agent's status (STUB_FLEET_AGENT; unset = not running).
@@ -3348,6 +3354,7 @@ stub_clone() {
 }
 
 @test "no command: version, edition, how many services run, where to open it, the common commands" {
+    export STUB_RUNNING='postgres\n'
     run "$CLI"
     [ "$status" -eq 0 ]
     [[ "$output" == *"smoking-pi 9.9.9"* ]]
@@ -7272,4 +7279,79 @@ STUB
     [[ "$output" == *"did not stop"*"nothing was changed"* ]]
     if grep -q -- '--apply' "$DOCKER_LOG"; then false; fi
     if grep -q 'up -d --no-deps fleet-lead' "$DOCKER_LOG"; then false; fi
+}
+
+# ── a host without /etc/timezone (Ubuntu 26.04), and an install that fails ──
+
+@test "no compose file bind-mounts /etc/timezone (Docker made it a directory where it was missing)" {
+    for f in "$REPO"/editions/*/docker-compose*.yml; do
+        if grep -n '/etc/timezone' "$f"; then false; fi
+    done
+    # The local time still reaches the containers that had it.
+    grep -q '/etc/localtime:/etc/localtime:ro' "$REPO/editions/pro/docker-compose.yml"
+}
+
+@test "up removes the empty /etc/timezone directory an older mount left, and nothing else there" {
+    mkdir "$SMOKING_PI_HOST_ETC/timezone"
+    run "$CLI" up
+    [ "$status" -eq 0 ]
+    [ ! -e "$SMOKING_PI_HOST_ETC/timezone" ]
+    [[ "$output" == *"Removed $SMOKING_PI_HOST_ETC/timezone"* ]]
+    # A directory with something in it is not Docker's: kept.
+    mkdir "$SMOKING_PI_HOST_ETC/timezone"; touch "$SMOKING_PI_HOST_ETC/timezone/x"
+    run "$CLI" up
+    [ "$status" -eq 0 ]
+    [ -e "$SMOKING_PI_HOST_ETC/timezone/x" ]
+    # The real file is never touched.
+    rm -r "$SMOKING_PI_HOST_ETC/timezone"; printf 'America/Chicago\n' > "$SMOKING_PI_HOST_ETC/timezone"
+    run "$CLI" up
+    [ "$status" -eq 0 ]
+    [ "$(cat "$SMOKING_PI_HOST_ETC/timezone")" = America/Chicago ]
+    [[ "$output" != *"Removed"* ]]
+}
+
+@test "up on a host without /etc/localtime refuses before Docker makes it a directory" {
+    rm "$SMOKING_PI_HOST_ETC/localtime"
+    run "$CLI" up
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"timedatectl set-timezone"* ]]
+    if grep -q ' up -d' "$DOCKER_LOG"; then false; fi
+}
+
+@test "install whose setup fails exits 1, says so, and neither says installed nor enables the unit" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    export SMOKING_PI_DEFAULTS="$BATS_TEST_TMPDIR/defaults"
+    printf 'SMOKING_PI_PACKAGED=1\n' > "$SMOKING_PI_DEFAULTS"
+    printf '#!/bin/sh\necho "systemctl $*" >> "%s"\n' "$DOCKER_LOG" > "$BATS_TEST_TMPDIR/bin/systemctl"
+    printf '#!/bin/sh\nprintf "COMPOSE_PROFILES=influxdb\\n" > "$SMOKING_PI_ENV_FILE"\necho "Error response from daemon: not a directory" >&2\nexit 1\n' \
+        > "$STUB_HOME/editions/pro/setup.sh"
+    run "$CLI" install --yes --edition pro
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"The install did not finish"* ]]
+    [[ "$output" != *"Installed:"* ]]
+    if grep -q 'systemctl enable' "$DOCKER_LOG"; then false; fi
+}
+
+@test "install whose up answers 0 with a service not running exits 1 and names it" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    export SMOKING_PI_DEFAULTS="$BATS_TEST_TMPDIR/defaults"
+    printf 'SMOKING_PI_PACKAGED=1\n' > "$SMOKING_PI_DEFAULTS"
+    printf '#!/bin/sh\necho "systemctl $*" >> "%s"\n' "$DOCKER_LOG" > "$BATS_TEST_TMPDIR/bin/systemctl"
+    export STUB_RUNNING='postgres\n'
+    run "$CLI" install --yes --edition pro
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not running: grafana smokeping"* ]]
+    [[ "$output" == *"sudo smoking-pi logs grafana"* ]]
+    [[ "$output" != *"Installed:"* ]]
+    if grep -q 'systemctl enable' "$DOCKER_LOG"; then false; fi
+    # It waited for a restart to settle before saying so.
+    grep -q '^sleep 5' "$DOCKER_LOG"
+}
+
+@test "install whose services are all running finishes as before" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    run "$CLI" install --yes --edition pro
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Installed: the pro edition"* ]]
+    if grep -q '^sleep 5' "$DOCKER_LOG"; then false; fi
 }

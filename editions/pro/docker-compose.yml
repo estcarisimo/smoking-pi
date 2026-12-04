@@ -66,7 +66,6 @@ services:
       # dns profile is off, and the exporter then writes nothing.
       - dns-observer-state:/dns-observer:ro
       - /etc/localtime:/etc/localtime:ro
-      - /etc/timezone:/etc/timezone:ro
     environment:
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
@@ -136,7 +135,6 @@ services:
     volumes:
       - influxdb-data:/var/lib/influxdb2
       - /etc/localtime:/etc/localtime:ro
-      - /etc/timezone:/etc/timezone:ro
     # The image declares /etc/influxdb2 a VOLUME too. Left unmounted, every
     # recreate (upgrade, reboot) made a new anonymous volume and orphaned the
     # last: 18 empty ones on the staging Pi in two weeks (#321). A tmpfs
@@ -175,7 +173,6 @@ services:
       - ../../shared/modules/grafana/provisioning/dashboards-clickhouse:/etc/grafana/provisioning/dashboards-clickhouse:ro
       - ../../shared/modules/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
       - /etc/localtime:/etc/localtime:ro
-      - /etc/timezone:/etc/timezone:ro
     environment:
       # Database configuration
       TSDB_TYPE: ${TSDB_TYPE:-influxdb}  # influxdb or clickhouse
@@ -250,7 +247,6 @@ services:
       # (ledger.jsonl beside state.json), read-only as the MCP server does.
       - alerter-state:/var/lib/alerter:ro
       - /etc/localtime:/etc/localtime:ro
-      - /etc/timezone:/etc/timezone:ro
     environment:
       CONFIG_DIR: /app/config
       FLASK_ENV: production
@@ -317,7 +313,6 @@ services:
       - ${SMOKING_PI_OUTPUT_DIR:-./config-manager/output}:/app/output
       - /var/run/docker.sock:/var/run/docker.sock
       - /etc/localtime:/etc/localtime:ro
-      - /etc/timezone:/etc/timezone:ro
     environment:
       CONFIG_DIR: /app/config
       OUTPUT_DIR: /app/output
@@ -357,7 +352,6 @@ services:
       - postgres-data:/var/lib/postgresql/data
       - ../../shared/modules/postgres/init:/docker-entrypoint-initdb.d:ro
       - /etc/localtime:/etc/localtime:ro
-      - /etc/timezone:/etc/timezone:ro
     environment:
       POSTGRES_DB: smokeping_targets
       POSTGRES_USER: smokeping

@@ -194,6 +194,46 @@ install_fleet_join_string() {
     esac
 }
 
+# `up` answering 0 is not the stack running: a container can fail right
+# after its start, or crash-loop. Every service the enabled profiles define
+# must be running before the install says it is installed; a container that
+# restarts once while its database comes up gets a minute to settle.
+# Prints what is not running and returns 1.
+install_running() {
+    local want have svc missing=() tries=0
+    want="$(compose config --services 2>/dev/null)" || want=""
+    if [ -z "$want" ]; then
+        echo "warning: Compose could not list the services; not checked that they are running" >&2
+        return 0
+    fi
+    while :; do
+        have="$(compose ps --status running --services 2>/dev/null)" || have=""
+        missing=()
+        while read -r svc; do
+            [ -n "$svc" ] || continue
+            grep -Fqx "$svc" <<<"$have" || missing+=("$svc")
+        done <<<"$want"
+        [ "${#missing[@]}" -gt 0 ] || return 0
+        tries=$((tries + 1))
+        [ "$tries" -lt 12 ] || break
+        sleep 5
+    done
+    echo >&2
+    echo "The install did not finish: not running: ${missing[*]}." >&2
+    echo "Why: $(cli_name) logs ${missing[0]}   (and $(cli_name) status). Once it is fixed," >&2
+    echo "'$(cli_name) up' starts the rest; the settings and passwords are already written." >&2
+    echo "Nothing was enabled at boot." >&2
+    return 1
+}
+
+install_failed() {
+    echo >&2
+    echo "The install did not finish: $1 (the error is above)." >&2
+    echo "Once it is fixed, '$(cli_name) up' starts the stack; the settings and passwords" >&2
+    echo "are already written. Nothing was enabled at boot." >&2
+    exit 1
+}
+
 cmd_install() {
     local edition="$SMOKING_PI_EDITION" database=influxdb profiles="" yes=0
     # Fleet (docs/fleet.md): "" (standalone, the default), lead or join, and
@@ -394,8 +434,12 @@ cmd_install() {
         mkdir -p "$(dirname "$EDITION_FILE")"
         printf '%s\n' "$edition" > "$EDITION_FILE"
     fi
+    # Before setup.sh's own `docker compose up`, which does not go through
+    # compose_up: a host without /etc/localtime stops here, not halfway.
+    host_ready || install_failed "this host is not ready"
     if [ "$edition" = pro ]; then
-        ( cd "$EDITION_DIR" && SMOKING_PI_INSTALL=1 ./setup.sh --database "$database" --env-file "$ENV_FILE" )
+        ( cd "$EDITION_DIR" && SMOKING_PI_INSTALL=1 ./setup.sh --database "$database" --env-file "$ENV_FILE" ) \
+            || install_failed "setting up the $edition edition failed"
         if [ -n "$profiles" ]; then
             # setup.sh records the backend profile; append the optional ones
             # and start them. `alerts` needs settings the env file does not
@@ -404,11 +448,13 @@ cmd_install() {
             # better: the container stays up and healthy while nothing is
             # ever delivered. So install_followups asks below, or lists them.
             sed -i "s/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=$database,$profiles/" "$ENV_FILE"
-            compose up -d
+            compose up -d || install_failed "starting the optional services failed"
         fi
     else
-        ( cd "$EDITION_DIR" && SMOKING_PI_INSTALL=1 ./setup.sh )
+        ( cd "$EDITION_DIR" && SMOKING_PI_INSTALL=1 ./setup.sh ) \
+            || install_failed "setting up the $edition edition failed"
     fi
+    install_running || exit 1
     # Fleet, as answered: the same commands a person runs later (fleet init,
     # fleet join), in a subshell so that whatever they do, an interruption
     # included, the install goes on: the stack is measuring either way. A
