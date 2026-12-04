@@ -109,17 +109,49 @@ def test_each_copy_links_the_others_for_the_same_node():
 
 
 def test_a_node_without_traces_is_told_its_path_meter_is_off():
-    """flame (pathmeter off) has no path_trace: the topology's empty panels
-    say so, and name the node's path meter, not the lead's."""
+    """flame (pathmeter off) has no path_trace: every panel that reads the
+    traces says the node traced nothing and names the command to run on the
+    node itself, not on the lead. Panel 3 (destinations by their network)
+    reads the traces too, through the target picker: it is named here."""
     topology = _dashboards()["fleet_node_internet_topology.json"]
+    reads_traces = {p["id"] for p in topology["panels"]
+                    if re.search(r"path_(trace|hop)", json.dumps(p.get("targets", [])))}
+    assert {3, 4, 5, 7, 8, 10, 11} <= reads_traces
+    told = {p["id"] for p in topology["panels"]
+            if "this node traced none" in p.get("fieldConfig", {}).get("defaults", {}).get(
+                "noValue", "")}
+    assert told == reads_traces
     for panel in topology["panels"]:
-        if panel["type"] in ("row", "text"):
-            continue
-        note = panel["fieldConfig"]["defaults"].get("noValue", "")
-        assert note, panel["title"]
-        if "path_" in json.dumps(panel.get("targets", [])):
-            assert "this node's path meter is off" in note, panel["title"]
-            assert "run on that node" in note, panel["title"]
+        if panel["id"] in told:
+            note = panel["fieldConfig"]["defaults"]["noValue"]
+            assert "smoking-pi enable pathmeter, run on the node itself" in note
+        elif panel["type"] not in ("row", "text"):
+            assert panel["fieldConfig"]["defaults"].get("noValue"), panel["title"]
+    intro = topology["panels"][0]["options"]["content"]
+    assert intro.startswith("**${node:text}**") and "smoking-pi enable pathmeter" in intro
+    assert "house" not in intro and "house" not in topology["description"]
+
+
+def test_the_path_evolution_starts_on_a_destination_the_node_traced():
+    """The standalone topology opens on the lead's uba_ar, and accepts any
+    typed value; on a node that never traced uba_ar, the copy would open the
+    path evolution on a destination that is not the node's."""
+    topology = _dashboards()["fleet_node_internet_topology.json"]
+    focus = next(v for v in topology["templating"]["list"] if v["name"] == "focus")
+    assert focus["current"] == {} and "allowCustomValue" not in focus
+    assert 'bucket: "${node}"' in focus["query"] and "path_trace" in focus["query"]
+
+
+def test_the_flux_check_fixture_traces_on_the_lead_and_one_node_only():
+    """So the topology's queries run on rows, and on a node with none."""
+    chk = _checker()
+    lines = chk.fixture_lines(1_800_000_000)
+    for bucket in (chk.LOCAL, chk.NODE_A):
+        assert any(l.startswith("path_trace,") for l in lines[bucket]), bucket
+        assert any(l.startswith("path_hop,") and "asn=" in l for l in lines[bucket]), bucket
+        assert any("trigger=episode" in l for l in lines[bucket]), bucket
+        assert any(l.startswith("target_labels,") for l in lines[bucket]), bucket
+    assert lines[chk.NODE_B] == []
 
 
 def test_the_node_picker_shows_names_and_sends_buckets():

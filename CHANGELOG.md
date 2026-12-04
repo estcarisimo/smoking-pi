@@ -12,30 +12,33 @@ version gets a matching GitHub release and git tag.
 ### Added
 
 - **Fleet – Node internet topology: a probe's own Internet Topology, on the
-  lead.** The lead's Internet Topology (folder Advanced) reads only the
-  lead's own bucket, and no Fleet view had one: with the fleet at two sites
-  for the first time (2026-12-04), opening Internet Topology on the lead to
-  look at a probe showed the lead's own traces, never the probe's, and
-  nothing said why. The probe's traces were on the lead all along (the
-  staging probe's 702 traces of the last 24 h were in its node bucket),
-  reachable only one target at a time from Fleet – Node target detail's
-  Path row. Cost: a probe's path, the networks it crosses, and how its path
-  changes were invisible from the lead, the one place that holds every
-  site.
+  lead.** The lead's Internet Topology (folder Advanced) reads only the lead's
+  own bucket, and no Fleet view had one: with the fleet at two sites for the
+  first time (2026-12-04), opening Internet Topology on the lead to look at a
+  probe showed the lead's own traces, never the probe's, and nothing said why.
+  The probe's traces were on the lead all along (measured on production on
+  2026-12-04: 702 traces of the staging probe in the last 24 h, in its node
+  bucket), reachable only one target at a time from Fleet – Node target
+  detail's Path row. Cost: a probe's path, the networks it crosses, and how
+  its path changes were invisible from the lead, the one place that holds
+  every site.
 
   A fifth Fleet dashboard, generated from the standalone Internet Topology
-  like the node Overview and Target detail (`shared/scripts/build-fleet-dashboards.py`):
-  pick a node under **Node** (the lead itself is in the list) and every
-  query reads that node's bucket. Fleet – Nodes → **Open** offers it next to
-  the Overview and Target detail, and the three per-node views link each
-  other for the same node. A node whose path meter is off (it is off by
-  default, and the second site's probe has it off) records no traces: every
-  path panel says so and names the command to run on that node, `smoking-pi
-  enable pathmeter`, instead of the lead's. `check-fleet-flux.py` now
-  substitutes Grafana's `${x:regex}`, which this dashboard is the first
-  Fleet view to use; on a throwaway InfluxDB its 478 queries ran clean.
-  Validated in tests and on that throwaway InfluxDB only, not yet in a real
-  Grafana.
+  like the node Overview and Target detail
+  (`shared/scripts/build-fleet-dashboards.py`): pick a node under **Node**
+  (the lead itself is in the list) and every query reads that node's bucket.
+  Fleet – Nodes → **Open** offers it next to the Overview and Target detail,
+  and the three per-node views link each other for the same node. A node whose
+  path meter is off (it is off by default, and the second site's probe has it
+  off) records no traces: every path panel says the node traced nothing and
+  names the command to run on the node itself, `smoking-pi enable pathmeter`.
+  The path evolution opens on the node's first traced destination, not on the
+  lead's default. `check-fleet-flux.py` now substitutes Grafana's
+  `${x:regex}`, which this dashboard is the first Fleet view to use, and its
+  fixture has hourly traces on the lead and one node (none on the other): on a
+  throwaway InfluxDB its 478 queries ran clean, 72 of the new dashboard's 90
+  on rows. Validated in tests and on that throwaway InfluxDB only, not yet in
+  a real Grafana.
 
 ## [2.62.1] — 2026-12-04
 

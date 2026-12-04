@@ -182,14 +182,25 @@ def copy_links(own_uid: str) -> list[dict]:
 TOPOLOGY_NOTES = {
     "No path in the range: the path meter is off (smoking-pi enable pathmeter), "
     "or no destination picked matches the filters.":
-        "No path in the range: this node's path meter is off (smoking-pi enable "
-        "pathmeter, run on that node), or no destination picked matches the filters.",
+        "No path in the range: this node traced none of the destinations picked. "
+        "Its path meter may be off (it is by default; smoking-pi enable pathmeter, "
+        "run on the node itself), or the filters leave none.",
     "No destination: none picked matches the filters, or the exporter has not "
     "written its labels yet (it does when it starts and on every change).":
-        "No destination: this node's path meter is off (smoking-pi enable pathmeter, "
-        "run on that node), none picked matches the filters, or its exporter has not "
-        "written its labels yet.",
+        "No destination: this node traced none of the destinations picked. Its path "
+        "meter may be off (it is by default; smoking-pi enable pathmeter, run on the "
+        "node itself), the filters leave none, or its exporter has not written its "
+        "labels yet.",
 }
+
+#: The topology's own words for the house it runs in, for one node; and what
+#: a node needs before this page has anything to show.
+TOPOLOGY_TEXT = {"this house": "this node", "from the house": "from the node",
+                 "the house reaches": "the node reaches"}
+TOPOLOGY_INTRO = (
+    "**${node:text}**, from its copy on this lead. A node records traces only "
+    "with its path meter on (`smoking-pi enable pathmeter`, run on the node "
+    "itself; off by default): without it, every panel here says so.\n\n")
 
 
 def node_copy(uid: str) -> dict:
@@ -222,6 +233,21 @@ def node_copy(uid: str) -> dict:
     else:
         panels[0]["title"] = "${node:text}: " + panels[0]["title"]
     if uid == "internet-topology-v1":
+        # The path evolution's destination: the lead's own default (uba_ar)
+        # may be one this node never traced, and a custom value would survive
+        # a change of node. Empty, Grafana takes the node's first traced
+        # destination; the tables' links only pick destinations it traced.
+        for var in templating:
+            if var["name"] == "focus":
+                var["current"] = {}
+                var.pop("allowCustomValue", None)
+        for old, new in TOPOLOGY_TEXT.items():
+            out["description"] = out["description"].replace(old.replace("this", "the"), new)
+        intro = panels[0]["options"]
+        for old, new in TOPOLOGY_TEXT.items():
+            intro["content"] = intro["content"].replace(old, new)
+        intro["content"] = TOPOLOGY_INTRO + intro["content"]
+        assert "house" not in intro["content"], f"{source}: the intro still says the house"
         for panel in panels:
             defaults = panel.get("fieldConfig", {}).get("defaults", {})
             if defaults.get("noValue") in TOPOLOGY_NOTES:
