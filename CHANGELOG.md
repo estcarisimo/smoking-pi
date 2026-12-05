@@ -9,6 +9,18 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.63.0] — 2026-12-05
+
+This release lets the lead show a probe's Internet Topology. With the fleet
+at two sites, opening Internet Topology on the lead to look at a probe showed
+the lead's own traces and nothing said why. A fifth Fleet dashboard, Fleet –
+Node internet topology, reads the node picked under **Node**, is offered from
+Fleet – Nodes next to the node's Overview and Target detail, and says so when
+a node records no traces because its path meter is off. Before the release it
+was rendered in a real Grafana on the staging Pi, on that Pi's own traces and
+on a bucket without any; the walk from Fleet – Nodes to a probe's topology
+needs an active lead and is checked on production with this release.
+
 ### Added
 
 - **Fleet – Node internet topology: a probe's own Internet Topology, on the
