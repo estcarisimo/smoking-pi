@@ -58,7 +58,8 @@ def test_generated_dashboards_are_current():
 def test_every_dashboard_is_valid_and_in_the_fleet_folder():
     dashboards = _dashboards()
     assert set(dashboards) == {"fleet_nodes.json", "fleet_compare.json",
-                               "fleet_node_overview.json", "fleet_node_target_detail.json",
+                               "fleet_node_overview.json", "fleet_node_connectivity_quality.json",
+                               "fleet_node_target_detail.json",
                                "fleet_node_internet_topology.json"}
     uids = set()
     for name, data in dashboards.items():
@@ -106,6 +107,46 @@ def test_each_copy_links_the_others_for_the_same_node():
             f"/d/{uid}?var-node=${{node}}" for uid in copies if uid != own), name
     overview_text = json.dumps(_dashboards()["fleet_node_overview.json"])
     assert "/d/fleet-node-internet-topology-v1?var-node=${node}" in overview_text
+    assert "/d/fleet-node-connectivity-quality-v1?var-node=${node}" in overview_text
+
+
+def test_connectivity_quality_has_a_per_node_copy_open_from_fleet_nodes():
+    """Connectivity & Quality (loss and latency over time, when it happens)
+    existed only for the lead's own data: a probe's could not be seen."""
+    gen = _generator()
+    assert gen.COPIES["connectivity-quality-v1"][2] == "fleet-node-connectivity-quality-v1"
+    nodes = json.dumps(_dashboards()["fleet_nodes.json"])
+    assert ("/d/fleet-node-connectivity-quality-v1?var-node=${__data.fields.Bucket}"
+            in nodes)
+    quality = _dashboards()["fleet_node_connectivity_quality.json"]
+    assert quality["panels"][0]["title"].startswith("${node:text}: ")
+    text = json.dumps(quality)
+    # Its annotations read the node's bucket too, and the incident's "zoom"
+    # link opens this copy for the same node.
+    assert "/d/fleet-node-connectivity-quality-v1?var-node=${node}&from=" in text
+    buckets = [b for a in quality["annotations"]["list"]
+               for b in re.findall(r'bucket:\s*"([^"]+)"', (a.get("target") or {}).get(
+                   "query", ""))]
+    assert len(buckets) >= 2 and set(buckets) == {"${node}"}
+
+
+def test_a_node_without_inference_or_path_meter_is_told_so_never_all_clear():
+    """On a node whose inference module (or path meter) is off, the
+    standalone's green "none found" reads as checked and clear. The copy
+    says the module may be off, names the command to run on the node, and
+    colors the empty state neutral."""
+    gen = _generator()
+    quality = {p["id"]: p for p in _dashboards()["fleet_node_connectivity_quality.json"]["panels"]}
+    inference = {p["id"] for p in quality.values() if re.search(
+        r"loss_degradation|persistent_congestion|shared_degradation|shared_segment",
+        json.dumps(p.get("targets", [])))}
+    assert inference == set(gen.QUALITY_NOTES)
+    for pid in inference:
+        defaults = quality[pid]["fieldConfig"]["defaults"]
+        assert "smoking-pi enable inference" in defaults["noValue"], pid
+        assert "run on the node itself" in defaults["noValue"], pid
+        assert gen.NEUTRAL_EMPTY in defaults["mappings"], pid
+    assert "smoking-pi enable pathmeter" in quality[17]["fieldConfig"]["defaults"]["noValue"]
 
 
 def test_a_node_without_traces_is_told_its_path_meter_is_off():
@@ -396,7 +437,7 @@ def test_every_view_reads_the_state_the_lead_writes_and_never_relabels_it():
     assert {"id": "custom.width", "value": 110} in views["properties"]
     assert [link["title"].split(" of ")[0] for link in next(
         p["value"] for p in views["properties"] if p["id"] == "links")] == [
-        "Overview", "Target detail", "Internet topology"]
+        "Overview", "Connectivity & quality", "Target detail", "Internet topology"]
 
 
 # -- a lead no node has joined (production, 2026-11-30) ---------------------------------
@@ -558,6 +599,72 @@ def test_the_flux_check_sends_every_query_fully_substituted():
     assert any('v: "node-a"' in q for q in compare)             # one
     assert any('v: ""' in q for q in compare)                   # none
     assert any('node: "Cabaña Ñandú · Río"' in q for q in fake.sent)  # ${slotN:text}
+
+
+def test_the_flux_check_runs_each_per_node_view_on_every_node_bucket():
+    """Grafana opens a per-node view on the picker's first node; the check
+    used to run only that one, so a node with no Wi-Fi, inference or traces
+    was never queried. Now every bucket, in each per-node view."""
+    chk = _checker()
+
+    class Fake(chk.Client):
+        def __init__(self):
+            super().__init__("http://x", "t", "smokeping")
+            self.sent = []
+
+        def query(self, flux):
+            self.sent.append(flux)
+            if 'r._field == "entry")' in flux:
+                return None, [{"_value": "node-a|Cabaña Ñandú · Río"},
+                              {"_value": "smokeping|Lead Pi · Home"}]
+            return None, []
+
+    fake = Fake()
+    report = chk.check(fake, ["smokeping", "node-a", "node-b"])
+    assert not report.failed
+    for name in ("Fleet – Node overview", "Fleet – Node connectivity & quality",
+                 "Fleet – Node target detail", "Fleet – Node internet topology"):
+        for bucket in ("smokeping", "node-a", "node-b"):
+            assert any(line.startswith(f"ok   {name} [{bucket}]") for line in report.lines), \
+                (name, bucket)
+    # A textbox (Connectivity & Quality's window) is a value, never a query.
+    assert not [line for line in report.lines if "variable $window" in line]
+    wifi = [q for q in fake.sent if 'r._field == "signal_dbm") |> group() |> last()' in q]
+    assert {b for q in wifi for b in ("smokeping", "node-a", "node-b")
+            if f'bucket: "{b}"' in q} == {"smokeping", "node-a", "node-b"}
+
+
+def test_the_flux_check_asserts_what_each_wifi_tile_answers_on_each_node():
+    """--fixture checks values, not only that the tiles ran: a wrong
+    sentinel (or a wired node read as Wi-Fi) is a failure."""
+    chk = _checker()
+    assert chk.WIFI_EXPECTED[chk.NODE_A] == {3: "wired / not measured", 20: "1", 35: "-1"}
+    assert set(chk.WIFI_EXPECTED) == {chk.LOCAL, chk.NODE_A, chk.NODE_B}
+
+    class Fake(chk.Client):
+        def __init__(self):
+            super().__init__("http://x", "t", "smokeping")
+
+        def query(self, flux):
+            # Every node answers as if it were on Wi-Fi.
+            return None, [{"_value": "Casa" if "ssid" in flux else (
+                "-58" if "signal_dbm" in flux else "0")}]
+
+    report = chk.Report()
+    chk.check_wifi_tiles(Fake(), report)
+    failed = " ".join(report.failed)
+    assert chk.NODE_A in failed and chk.NODE_B in failed
+    assert not [f for f in report.failed if f"on {chk.LOCAL}:" in f]
+
+
+def test_the_flux_check_fixture_has_a_wifi_lead_and_a_wired_node():
+    chk = _checker()
+    lines = chk.fixture_lines(1_800_000_000)
+    lead, node = lines[chk.LOCAL], lines[chk.NODE_A]
+    assert any(l.startswith("host_uplink ") and 'kind="wireless"' in l for l in lead)
+    assert any(l.startswith("wifi_link,") and "signal_dbm=" in l for l in lead)
+    assert any(l.startswith("host_uplink ") and 'kind="wired"' in l for l in node)
+    assert not any(l.startswith("wifi_link") for l in node)
 
 
 def test_the_flux_check_fixture_has_the_awkward_cases():
@@ -764,3 +871,61 @@ def test_path_per_trace_says_why_it_is_empty(rel):
     patterns = [m["options"]["pattern"] for m in panel["fieldConfig"]["defaults"]["mappings"]
                 if m["type"] == "regex"]
     assert "^No (destination picked|trace of)\\b.*" in patterns
+
+
+# -- a wired host: no Wi-Fi is not a fault (2026-12, a wired server) ---------------------
+
+OVERVIEWS = ("dashboards/Connection/smoking_pi_overview.json",
+             "dashboards-fleet/Fleet/fleet_node_overview.json")
+
+
+@pytest.mark.parametrize("rel", OVERVIEWS)
+def test_a_wired_host_reads_wired_not_a_red_no_wifi(rel):
+    """The Wi-Fi tiles of a host whose uplink is wired showed "no Wi-Fi" in
+    red, as if its radio had failed. With a wired uplink (host_uplink, which
+    every host writes) and no Wi-Fi sample, they say "wired / not measured"
+    in the text color; a host whose uplink is not wired and has no sample
+    still reads red."""
+    panels = {p["id"]: p for p in json.loads((PROVISIONING / rel).read_text())["panels"]}
+    for pid, sentinel in ((3, "wired / not measured"), (20, "1"), (35, "-1")):
+        panel = panels[pid]
+        query = panel["targets"][0]["query"]
+        # The row the query emits on a wired host, and the key Grafana
+        # matches it with: the value as InfluxDB's CSV prints it (1.0 is "1").
+        emitted = re.search(r"array\.from\(rows: \[\{[^}]*_value: ([^}]+)\}\]\)", query).group(1)
+        if emitted.startswith('"'):
+            as_grafana = json.loads(emitted)
+        else:
+            number = float(emitted)
+            as_grafana = str(int(number)) if number.is_integer() else str(number)
+        assert as_grafana == sentinel, (pid, emitted)
+        assert 'r._measurement == "host_uplink" and r._field == "kind"' in query, pid
+        # The newest kind across series decides, not the last of each.
+        assert '|> group() |> last() |> filter(fn:(r) => r._value == "wired")' in query, pid
+        assert "length(arr: heard) == 0 and length(arr: wired) > 0" in query, pid
+        mapping = panel["fieldConfig"]["defaults"]["mappings"][0]["options"][sentinel]
+        assert mapping["color"] == "text", pid
+        assert mapping.get("text", sentinel) == "wired / not measured", pid
+    # The sentinels are values no measurement has: a received signal is
+    # never positive, a count never negative.
+    assert "_value: 1.0}" in panels[20]["targets"][0]["query"]
+    assert "_value: -1.0}" in panels[35]["targets"][0]["query"]
+    # Drops is over the dashboard's range: the uplink at its end decides.
+    assert "range(start: date.sub(d: 1h, from: v.timeRangeStop), stop: v.timeRangeStop)" \
+        in panels[35]["targets"][0]["query"]
+    # A wireless uplink with no signal is still the fault it was.
+    signal = panels[20]["fieldConfig"]["defaults"]
+    assert signal["noValue"] == "no Wi-Fi signal"
+    assert signal["thresholds"]["steps"][0]["color"] == "red"
+
+
+def test_the_traffic_panels_say_their_two_figures_need_not_nest():
+    """On a wired server "Internet only" read above the interface
+    total. The two meters count different interfaces (the default route's;
+    every physical one) over their own running time; the panels say so."""
+    panels = {p["id"]: p for p in json.loads(
+        (PROVISIONING / OVERVIEWS[0]).read_text())["panels"]}
+    for pid in (61, 62, 63):
+        description = panels[pid]["description"]
+        assert "every physical interface unless NETMETER_INTERFACES" in description, pid
+        assert "Internet only can exceed the total" in description, pid

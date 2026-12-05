@@ -40,6 +40,16 @@
       "targetBlank": false
     },
     {
+      "title": "Connectivity & quality",
+      "type": "link",
+      "url": "/d/fleet-node-connectivity-quality-v1?var-node=${node}",
+      "icon": "dashboard",
+      "tooltip": "This node's loss and latency over time, and when it happens",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false
+    },
+    {
       "title": "Target detail",
       "type": "link",
       "url": "/d/fleet-node-target-detail-v1?var-node=${node}",

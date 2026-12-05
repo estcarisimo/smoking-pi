@@ -169,3 +169,24 @@ def test_a_clock_before_2020_stays_out_of_the_ledger():
     days = ut.add_to_ledger({}, {"t": 300, "rx": 1, "tx": 1, "seconds": 300,
                                  "interface": "wlan0"})
     assert days == {}
+
+
+def test_a_failed_write_is_sent_again_with_the_next_interval_once():
+    """Before, a failed write lost the interval from InfluxDB (the ledger
+    kept it); the netmeter retried its own. Now both hold one and retry."""
+    sent, fail = [], [True]
+
+    def write(points):
+        if fail[0]:
+            raise ConnectionError("influxdb down")
+        sent.append(list(points))
+
+    w = ut.HeldWriter(write)
+    assert w(["a"]) is False and w.held == ["a"]
+    fail[0] = False
+    assert w(["b"]) is True and sent == [["a", "b"]] and w.held == []
+    # Down twice in a row: the older point is dropped, the newer one held.
+    fail[0] = True
+    w(["c"])
+    w(["d"])
+    assert w.held == ["d"]

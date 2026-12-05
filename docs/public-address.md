@@ -28,6 +28,13 @@ which targets need a look:
   Detail](target-detail.md) for that target.
 - **Links** to the detailed dashboards.
 
+On a wired uplink (an Ethernet cable, a server with no Wi-Fi) there is no
+radio to measure: the Wi-Fi network, signal and drops tiles read **wired /
+not measured** in the text color, never a fault. They decide it from the
+uplink the Pi records (`host_uplink`, kind `wired`) and the absence of any
+Wi-Fi sample; an uplink that is wireless with no sample in five minutes
+still reads **no Wi-Fi signal** in red.
+
 With ClickHouse, Grafana keeps its own home page: this one reads InfluxDB.
 
 ## The public address

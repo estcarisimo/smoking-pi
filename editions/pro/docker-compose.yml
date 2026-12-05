@@ -833,6 +833,9 @@ services:
       - FLEET_LEAD_URLS=${FLEET_LEAD_URLS:-}
       - FLEET_LEAD_MODE=${FLEET_LEAD_MODE:-node}
       - FLEET_SITE_NAME=${FLEET_SITE_NAME:-}
+      # The release this lead runs, for its own row in `fleet nodes` and the
+      # Fleet – Nodes view (a probe's comes from its heartbeats).
+      - SMOKING_PI_VERSION=${SMOKING_PI_VERSION:-dev}
       # The store (docs/fleet-reference.md, "Data: what the lead stores"): this
       # host's own InfluxDB, reached over the compose network; nodes never
       # reach it themselves: their writes come through the lead's one

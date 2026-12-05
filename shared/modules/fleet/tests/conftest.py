@@ -27,6 +27,8 @@ SCRUB_ENV_VARS = [
     # The node's data plane (fleet/settings.py load_data).
     "FLEET_SEED_KIBPS",
     "COMPOSE_PROFILES",
+    # The release a heartbeat reports, and the lead's own row (admin.lead_view).
+    "SMOKING_PI_VERSION",
 ]
 
 

@@ -32,6 +32,7 @@ from cryptography.hazmat.primitives import serialization
 
 from . import differences, pki, protocol, roster, settings, statefile
 from . import store as store_mod
+from .agent import software_version
 from .directory import DATA_TEXT as _DATA_TEXT
 from .influx import InfluxError
 from .layout import LeadPaths, lead_paths
@@ -300,7 +301,12 @@ def lead_view(view: dict | None, cfg: settings.Settings, store: store_mod.Store)
     its agent joined this fleet; else from this host's settings, with
     ``state`` null (it is in no registry state: it never joined). The data
     is ``local`` only when InfluxDB confirms the bucket exists, ``unknown``
-    when it does not answer or has no such bucket."""
+    when it does not answer or has no such bucket. Its version is the
+    release this lead's service runs (SMOKING_PI_VERSION), which is current
+    even when its own agent is stopped or not yet restarted after an
+    upgrade; on a source checkout (``dev``), what its agent last reported,
+    if anything. A lead whose agent never joined sends no heartbeat: its
+    row had no version at all."""
     if view is None:
         view = {
             "node_id": cfg.node_id, "node_name": cfg.node_name, "name_set_by": "node",
@@ -312,7 +318,9 @@ def lead_view(view: dict | None, cfg: settings.Settings, store: store_mod.Store)
             "seed_requested": None}
     local = store.cfg.backend == "influxdb"
     bucket_id = store.local_bucket_id() if local else None
-    view = dict(view, is_lead=True, data={
+    running = software_version()
+    version = running if running not in ("dev", "unknown") else (view.get("version") or running)
+    view = dict(view, is_lead=True, version=version, data={
         "location": "local" if local else None,
         "state": ("local" if bucket_id else "unknown") if local else "none",
         "bucket_name": store.cfg.local_bucket if local else None,

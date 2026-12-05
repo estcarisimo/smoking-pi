@@ -10,9 +10,10 @@ Writes shared/modules/grafana/provisioning/dashboards-fleet/Fleet/:
   into its ``fleet`` bucket (shared/modules/fleet/fleet/directory.py).
 - fleet_compare.json: one destination seen from every node that measures
   it, and one category across nodes.
-- fleet_node_overview.json, fleet_node_target_detail.json,
-  fleet_node_internet_topology.json: the standalone Overview, Target Detail
-  and Internet Topology (provisioning/dashboards/), for one node,
+- fleet_node_overview.json, fleet_node_connectivity_quality.json,
+  fleet_node_target_detail.json, fleet_node_internet_topology.json: the
+  standalone Overview, Connectivity & Quality, Target Detail and Internet
+  Topology (provisioning/dashboards/), for one node,
   GENERATED from them: every ``bucket: "smokeping"`` reads the bucket the
   ``node`` picker chose, and their links go to each other. Never edit the
   copies by hand: edit the standalone dashboard, run this script, and the
@@ -49,6 +50,10 @@ UID_COMPARE = "fleet-compare-v1"
 COPIES = {
     "smoking-pi-overview-v1": ("Connection/smoking_pi_overview.json", "fleet_node_overview.json",
                                "fleet-node-overview-v1", "Fleet – Node overview"),
+    "connectivity-quality-v1": ("Connection/connectivity_quality.json",
+                                "fleet_node_connectivity_quality.json",
+                                "fleet-node-connectivity-quality-v1",
+                                "Fleet – Node connectivity & quality"),
     "target-detail-v1": ("Targets/target_detail.json", "fleet_node_target_detail.json",
                          "fleet-node-target-detail-v1", "Fleet – Node target detail"),
     "internet-topology-v1": ("Advanced/internet_topology.json",
@@ -58,6 +63,9 @@ COPIES = {
 
 #: The link bar of a per-node copy: each other copy, for the same node.
 COPY_LINK_TITLES = {"fleet-node-overview-v1": ("Overview", "This node's Overview"),
+                    "fleet-node-connectivity-quality-v1": (
+                        "Connectivity & quality",
+                        "This node's loss and latency over time, and when it happens"),
                     "fleet-node-target-detail-v1": ("Target detail",
                                                     "One target of this node, every layer"),
                     "fleet-node-internet-topology-v1": (
@@ -154,6 +162,9 @@ FLEET_LINKS = [
 OVERVIEW_DASHBOARDS_TEXT = (
     "This is **${node:text}** as this lead stores it (its bucket here), with the "
     "panels of its own Overview.\n\n"
+    "- [Connectivity & quality for this node](/d/fleet-node-connectivity-quality-v1"
+    "?var-node=${node}): loss and latency on one time axis, detected episodes (its "
+    "inference module on), and when it happens by day and hour\n"
     "- [Target detail for this node](/d/fleet-node-target-detail-v1?var-node=${node}): one "
     "target, every layer\n"
     "- [Internet topology for this node](/d/fleet-node-internet-topology-v1?var-node=${node}): "
@@ -201,6 +212,33 @@ TOPOLOGY_INTRO = (
     "**${node:text}**, from its copy on this lead. A node records traces only "
     "with its path meter on (`smoking-pi enable pathmeter`, run on the node "
     "itself; off by default): without it, every panel here says so.\n\n")
+
+
+#: Connectivity & Quality's panels that read what only a node's own optional
+#: services write: the inference module (experimental, off by default) and,
+#: for the path segment, the path meter. Empty, the standalone says "none
+#: found" (green) or nothing: on a node whose module is off that reads as an
+#: all-clear. Panel id -> (title prefix, the copy's note).
+_INFERENCE_OFF = ("this node's inference module may be off (experimental, off by "
+                  "default; smoking-pi enable inference, run on the node itself)")
+QUALITY_NOTES = {
+    4: ("Loss degradation periods", "none found, or " + _INFERENCE_OFF),
+    5: ("Persistent congestion periods", "none found, or " + _INFERENCE_OFF),
+    13: ("Detected episodes, by target",
+         "No episode in the range: none detected, or " + _INFERENCE_OFF),
+    18: ("Detected episodes: which other layers moved",
+         "No episode in the range: none detected, or " + _INFERENCE_OFF),
+    16: ("Whole connection: who lost",
+         "No shared loss period in the range: none detected, or " + _INFERENCE_OFF),
+    17: ("Whole connection: the path segment",
+         "No shared loss period traced in the range: none detected, or this node's "
+         "inference module or path meter is off (both off by default; smoking-pi "
+         "enable inference and smoking-pi enable pathmeter, run on the node itself)"),
+}
+#: The empty state of those panels is never colored as a result: green
+#: "none found" would read as "checked, all clear".
+NEUTRAL_EMPTY = {"type": "special", "options": {"match": "null", "result": {
+    "color": "text", "index": 99}}}
 
 
 def node_copy(uid: str) -> dict:
@@ -254,6 +292,20 @@ def node_copy(uid: str) -> dict:
                 defaults["noValue"] = TOPOLOGY_NOTES[defaults["noValue"]]
         assert not [n for n in TOPOLOGY_NOTES if n in json.dumps(out, ensure_ascii=False)], \
             f"{source}: an empty-state note still names this Pi's path meter"
+    if uid == "connectivity-quality-v1":
+        by_id = {p["id"]: p for p in panels}
+        for pid, (prefix, note) in QUALITY_NOTES.items():
+            panel = by_id[pid]
+            assert panel["title"].startswith(prefix), f"{source}: panel {pid} is " \
+                f"{panel['title']!r}, not {prefix!r}: update QUALITY_NOTES"
+            defaults = panel.setdefault("fieldConfig", {}).setdefault("defaults", {})
+            defaults["noValue"] = note
+            defaults["mappings"] = defaults.get("mappings", []) + [copy.deepcopy(NEUTRAL_EMPTY)]
+            panel["description"] = panel.get("description", "").replace(
+                "`smoking-pi enable inference`", "`smoking-pi enable inference`, run on "
+                "the node itself").replace(
+                "`smoking-pi enable pathmeter`", "`smoking-pi enable pathmeter`, run on "
+                "the node itself")
     text = json.dumps(out)
     assert not re.search(r'bucket:\s*\\"smokeping', text) and "v.defaultBucket" not in text, \
         f"{source}: a query was left on the lead's own bucket"
@@ -373,8 +425,8 @@ def nodes_table() -> dict:
                        "and mean of the node's 5-minute summaries over the selected range "
                        "(ICMP, every target but the DNS wizard's); \"no recent data\" "
                        "until the node's first summary in the range. Views: Open, then "
-                       "that node's Overview, Target detail or Internet topology on this "
-                       "lead (a node with no data here has none). The lead's own row says \"this lead\".",
+                       "that node's Overview, Connectivity & quality, Target detail or "
+                       "Internet topology on this lead (a node with no data here has none). The lead's own row says \"this lead\".",
         "datasource": DS, "gridPos": {"h": 10, "w": 24, "x": 0, "y": 4},
         "options": {"showHeader": True, "cellHeight": "sm", "footer": {"show": False},
                     "sortBy": [{"displayName": "Name", "desc": False}]},
@@ -397,6 +449,9 @@ def nodes_table() -> dict:
                     {"title": "Overview of ${__data.fields.Name}",
                      "url": "/d/fleet-node-overview-v1?var-node=${__data.fields.Bucket}"
                             "&${__url_time_range}"},
+                    {"title": "Connectivity & quality of ${__data.fields.Name}",
+                     "url": "/d/fleet-node-connectivity-quality-v1?var-node="
+                            "${__data.fields.Bucket}&${__url_time_range}"},
                     {"title": "Target detail of ${__data.fields.Name}",
                      "url": "/d/fleet-node-target-detail-v1?var-node=${__data.fields.Bucket}"
                             "&${__url_time_range}"},
@@ -541,7 +596,7 @@ def nodes_dashboard() -> dict:
         text("Every node of this fleet as this lead sees it. Names and sites are this "
              "lead's (`smoking-pi fleet label`); states and data come from the node "
              "directory the lead writes every minute. **Views** (Open) offers a node's "
-             "Overview, Target detail or Internet topology, or [compare one destination across nodes](/d/fleet-compare-v1). "
+             "Overview, Connectivity & quality, Target detail or Internet topology, or [compare one destination across nodes](/d/fleet-compare-v1). "
              "Each node's own Grafana is unchanged and keeps its full history.",
              {"h": 4, "w": 12, "x": 0, "y": 0}),
         stat("Nodes", "How many nodes are in each state, from the newest directory row; "

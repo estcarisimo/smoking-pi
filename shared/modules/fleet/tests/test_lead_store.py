@@ -147,8 +147,11 @@ def test_the_lead_itself_gets_no_bucket_its_data_is_local(tmp_path):
     assert len(views) == 1
 
 
-def test_a_lead_not_yet_joined_to_its_own_fleet_is_listed_too(lead_store):
+def test_a_lead_not_yet_joined_to_its_own_fleet_is_listed_too(lead_store, monkeypatch):
     _clock, paths, service, _fake = lead_store
+    # The release the lead runs (compose sets it on fleet-lead): production
+    # 2026-12, its row's Version was empty in Fleet – Nodes and "?" here.
+    monkeypatch.setenv("SMOKING_PI_VERSION", "v2.63.1")
     service.store.lead_node_id = NODE2
     lead_cfg = settings.load({"FLEET_LEAD_URLS": LEAD_URL, "FLEET_NODE_ID": NODE2,
                               "FLEET_NODE_NAME": "Lead Pi"})
@@ -163,6 +166,7 @@ def test_a_lead_not_yet_joined_to_its_own_fleet_is_listed_too(lead_store):
     row = next(line for line in text.splitlines() if "Lead Pi" in line)
     assert "this lead" in row and "local bucket" in row and "not joined" not in text
     assert "Lead Pi (this lead)" not in text
+    assert views[0]["version"] == "2.63.1" and "2.63.1" in row and " ? " not in row
     # Its names are this host's own settings: `fleet label` says so, by id,
     # by its first characters or by its name, and changes nothing.
     for ref in (NODE2, NODE2[:8], "Lead Pi"):
@@ -173,14 +177,21 @@ def test_a_lead_not_yet_joined_to_its_own_fleet_is_listed_too(lead_store):
     assert "win over" in admin.label(paths, NODE, "Cocina", None, False, lead_cfg)
 
 
-def test_a_lead_joined_to_its_own_fleet_reads_active_this_lead(lead_store):
+def test_a_lead_joined_to_its_own_fleet_reads_active_this_lead(lead_store, monkeypatch):
     _clock, paths, service, _fake = lead_store
     service.store.lead_node_id = NODE
     lead_cfg = settings.load({"FLEET_LEAD_URLS": LEAD_URL, "FLEET_NODE_ID": NODE})
     join_node(service, paths)
     beat(service)
-    text = admin.nodes_text(admin.nodes(paths, lead_cfg, service.store), 0)
+    views = admin.nodes(paths, lead_cfg, service.store)
+    text = admin.nodes_text(views, 0)
     assert "active (this lead)" in text
+    # On a source checkout (no release set), what its own agent reports.
+    assert views[0]["version"] == "2.56.0"
+    # With a release set on fleet-lead, that release: the agent's report is
+    # stale while the agent is stopped or not yet restarted after an upgrade.
+    monkeypatch.setenv("SMOKING_PI_VERSION", "2.64.0")
+    assert admin.nodes(paths, lead_cfg, service.store)[0]["version"] == "2.64.0"
     # Joined, it is in the registry: a label works on it like on any node.
     assert "win over" in admin.label(paths, NODE[:8], "Cocina", None, False, lead_cfg)
 

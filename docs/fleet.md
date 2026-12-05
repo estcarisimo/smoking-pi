@@ -443,7 +443,7 @@ unchanged.
 
 | Where you look | What you see |
 | --- | --- |
-| The lead's Grafana (`http://192.168.1.10:3000`), folder **Fleet** | **Fleet – Nodes**, **Fleet – Compare**, **Fleet – Node overview**, **Fleet – Node target detail**, **Fleet – Node internet topology** |
+| The lead's Grafana (`http://192.168.1.10:3000`), folder **Fleet** | **Fleet – Nodes**, **Fleet – Compare**, **Fleet – Node overview**, **Fleet – Node connectivity & quality**, **Fleet – Node target detail**, **Fleet – Node internet topology** |
 | Each probe's own Grafana (`http://<probe>:3000`) | exactly what it showed before it joined: its own dashboards over its own full history |
 | A Pi on its own, or a probe that is not the lead | no Fleet folder, no new datasource, no change to any dashboard |
 
@@ -471,12 +471,12 @@ own row says "this lead" and its data is its "local bucket"; Cabin is
 | **Name**, **Site** | what the lead shows: yours if you set them ([Naming probes](#naming-probes)), else what the probe calls itself |
 | **State** | `active`; **`silent`** (no report for 5 minutes: the probe is off, or cannot reach the lead); `revoked`; `left`; `conflict` ([Two installations, one node id](#two-installations-one-node-id)); **this lead** for the lead's own row |
 | **Last heartbeat** | how long ago the probe last reported |
-| **Version** | the Smoking Pi release the probe runs |
+| **Version** | the Smoking Pi release the probe runs, as its heartbeats report it; on the lead's own row, the release the lead runs |
 | **Data** | where its measurements stand on the lead: `replicating`, `seeding 42 %` (the history copy, with its progress), `seed paused`, `replicating, seed failed`, **`queue full`** (the lead's copy has a gap: [When a probe or the lead is offline](#when-a-probe-or-the-lead-is-offline)), `token sent`, `pending`, `closed (kept)`, **`NO STORE here yet`** (on the active lead, a probe not yet given a store here, after a move for instance: its next heartbeat does it; still so after 30 minutes is a fault, listed as no new data), `no store: the lead's InfluxDB is not available`, `- (sends no data: no replication)` (an older agent or a ClickHouse probe), `local bucket` for the lead itself |
 | **Queue on the node** | how much is waiting on the probe for the lead |
 | **Newest point** | how fresh the lead's copy is: orange past 15 minutes, red past an hour |
 | **Median latency**, **Loss** | the probe's headline over the selected range: the median across its ICMP targets, and their mean loss |
-| **Views** | **Open**: that probe's Overview, Target detail or Internet topology, from its copy on the lead |
+| **Views** | **Open**: that probe's Overview, Connectivity & quality, Target detail or Internet topology, from its copy on the lead |
 
 Above the table, **Nodes** counts the probes by state, and **Directory
 written** says how long ago the lead last updated what this page reads
@@ -525,13 +525,35 @@ probe (the second dashed), and who measures it at which probe step.*
 
 ### One probe's own views, on the lead
 
-**Fleet – Node overview**, **Fleet – Node target detail** and **Fleet –
-Node internet topology** are the [Overview](public-address.md), [Target
+**Fleet – Node overview**, **Fleet – Node connectivity & quality**,
+**Fleet – Node target detail** and **Fleet – Node internet topology** are
+the [Overview](public-address.md), Connectivity & Quality, [Target
 Detail](target-detail.md) and [Internet Topology](topology.md) of a Pi on
 its own, for the probe picked under **Node** (the lead itself is in the
 list too, reading its own data). They read that probe's copy on the lead:
 everything since it joined, plus the history copy. Each one links the other
-two for the same probe. For the full history, open the probe's own Grafana.
+three for the same probe. For the full history, open the probe's own
+Grafana: the lead does not link to it, because it knows no address for a
+probe that is right to show (a probe reports its name, site and release,
+never an address; the address its reports arrive from is a NAT's or
+Docker's, not one you can open).
+
+**Fleet – Node connectivity & quality** is the probe's loss and latency on
+one time axis, by kind of destination, and *when it happens* (day × hour
+over the last 30 days). Its detected episodes (loss degradation,
+persistent congestion, whole-connection loss) come from the probe's own
+inference module, experimental and off by default (`smoking-pi enable
+inference`, run on the probe); the path segment of a shared loss also needs
+its path meter (`smoking-pi enable pathmeter`). Without them those panels
+say so in plain words, in a neutral color, never a green "none found".
+
+**A probe on a wired uplink** (a server with no Wi-Fi at all) has no radio
+to measure. Its Overview's Wi-Fi tiles (network, signal, drops) read
+**wired / not measured**, in the text color: the uplink is wired
+(`host_uplink`, which every host writes) and there is no Wi-Fi sample. A
+probe whose uplink is wireless and sends no sample still reads **no Wi-Fi
+signal**, in red: that is a fault. A Pi on its own shows the same on its
+own Overview.
 
 The regular **Internet Topology** dashboard (folder Advanced) on the lead is
 the lead's own: how the lead's network reaches its destinations, never a

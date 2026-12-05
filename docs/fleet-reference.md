@@ -1764,7 +1764,7 @@ minute.
 
 ## The lead's views, inside
 
-The guide's [Seeing the fleet](fleet.md#seeing-the-fleet) shows the four
+The guide's [Seeing the fleet](fleet.md#seeing-the-fleet) shows the six
 dashboards. How they are put together:
 
 - **Provisioned on a lead only.** The `smoking-pi` command adds
@@ -1797,18 +1797,32 @@ these lines, and a new lead's charts start empty.
 
 ### How the dashboards are generated
 
-The three per-node views are **generated** from the standalone dashboards
+The four per-node views are **generated** from the standalone dashboards
 (`shared/scripts/build-fleet-dashboards.py`), never maintained by hand: a
-change to the Overview, Target Detail or Internet Topology reaches the
-lead's copies at the next release, and a test fails until they are
-regenerated. Every `bucket: "smokeping"` becomes the bucket the **Node**
-picker chose, links between them carry the node, and a link to any other
-standalone dashboard is dropped (it would show the lead's own data under
-the probe's name). For maintainers,
-`shared/scripts/check-fleet-flux.py` runs every query of the five Fleet
-dashboards and every query the lead runs itself against a real InfluxDB 2
-(`--fixture` on a throwaway one, twice: a fleet with probes, then a lead
-no probe has joined; read-only on a lead), since no unit test can run Flux.
+change to the Overview, Connectivity & Quality, Target Detail or Internet
+Topology reaches the lead's copies at the next release, and a test fails
+until they are regenerated. Every `bucket: "smokeping"` becomes the bucket
+the **Node** picker chose, links between them carry the node, and a link to
+any other standalone dashboard is dropped (it would show the lead's own
+data under the probe's name). Where a panel reads what only a node's own
+optional service writes (Connectivity & Quality's inference episodes and
+path segment, the topology's traces), the copy's empty state names that
+service and says to turn it on on the node itself, in a neutral color. For
+maintainers, `shared/scripts/check-fleet-flux.py` runs every query of the
+six Fleet dashboards, each per-node view once for every node bucket (a
+lead on Wi-Fi, a probe on a wired uplink, a probe with no data), and every
+query the lead runs itself against a real InfluxDB 2 (`--fixture` on a
+throwaway one, twice: a fleet with probes, then a lead no probe has joined;
+read-only on a lead), since no unit test can run Flux.
+
+The lead's own row carries the release the lead runs (`SMOKING_PI_VERSION`
+on the `fleet-lead` service), current even while its own agent is
+stopped or not yet restarted after an upgrade; only on a source checkout
+(`dev`) does it show what that agent last reported. No row links to a probe's own Grafana:
+the registry holds no address for a probe, and the one its requests come
+from is a NAT's or a published port's. A link would need the probe to
+report the URL it is reached at (set on the probe, checked by the lead),
+which the protocol does not carry today.
 
 ### How names and states get there
 

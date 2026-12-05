@@ -9,6 +9,57 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Added
+
+- **Fleet – Node connectivity & quality.** A probe's loss and latency over
+  time, its detected episodes and when its loss happens (day × hour) could be
+  seen only in the probe's own Grafana: Connectivity & Quality existed on the
+  lead for the lead's own data alone. A sixth Fleet dashboard, generated from
+  the standalone one like the other per-node views, reads the node picked
+  under **Node**, is offered from Fleet – Nodes (**Views**, Open) and linked
+  from the node's other views. Its inference panels (episodes, shared loss,
+  path segment) read what only the node's own inference module and path
+  meter write, both off by default: where the standalone shows a green "none
+  found", which on such a node reads as checked and clear, the copy says the
+  module may be off, names the command to run on the node, and stays neutral.
+  `check-fleet-flux.py` now runs each per-node view on every node bucket, not
+  only the picker's first, and treats a textbox variable as a value.
+
+### Fixed
+
+- **A wired host's Wi-Fi tiles no longer read as a fault.** On a host whose
+  uplink is wired (a server with no Wi-Fi), the
+  Overview showed "no Wi-Fi" in red in the Wi-Fi signal tile, as if its radio
+  had failed, and on the lead's copy of its Overview the same. The network,
+  signal and drops tiles now read "wired / not measured" in the text color
+  when the uplink the host records (`host_uplink`) is wired and there is no
+  Wi-Fi sample; a wireless uplink with no sample still reads "no Wi-Fi
+  signal" in red. Fixed in the standalone Overview, which a wired Pi on its
+  own shares, and so in the Fleet copy.
+- **The lead's own row in Fleet – Nodes has its version.** The Version cell
+  of the lead's row was empty, and `smoking-pi fleet nodes` printed `?`: a
+  lead whose own agent never joined sends no heartbeat, the only place a
+  version came from, and the `fleet-lead` service was not given the release.
+  It now gets `SMOKING_PI_VERSION`, and the lead's row shows that release
+  (what its own agent last reported only on a source checkout).
+- **The traffic panels no longer imply the Internet part is inside the
+  total.** On a wired server, the Overview's "Internet only" read above
+  the interface total. The queries are not at fault: both sum their five-minute
+  intervals over the same range. The two meters count different things: the
+  total is the default route's interface over the time the uplink meter ran,
+  the Internet part the netmeter's count on every physical interface (unless
+  `NETMETER_INTERFACES` names them) over its own running time. The panels'
+  descriptions and docs/measurement-budget.md now say so and how to compare
+  them.
+- **The uplink meter retries a failed write, like the netmeter.** When
+  InfluxDB refused or timed out a write, the uplink meter lost that
+  five-minute interval from the `uplink_traffic` series (its state file kept
+  it, so `smoking-pi traffic` showed full coverage), while the netmeter holds
+  a failed batch and sends it with the next. Over a month with such failures
+  the Overview's interface total read short against the Internet part. It
+  now holds one failed point and sends it with the next interval's, as the
+  netmeter does.
+
 ## [2.63.1] — 2026-12-05
 
 This release tidies what the first real use of Fleet – Node internet topology

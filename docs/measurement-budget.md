@@ -336,9 +336,11 @@ This month by service:
 the month ended, and the netmeter a day later. Hence the low coverage for
 last month, the week and the 30 days, and the Internet column's own.*
 
-- **Two figures.** *total* is everything on the uplink interface, as the
-  uplink meter counts it. *Internet* is the netmeter's count of the same
-  interface without the traffic whose other end is on the local network:
+- **Two figures.** *total* is everything on the uplink interface (the
+  one the default route leaves through), as the uplink meter counts it.
+  *Internet* is the netmeter's count of its interfaces (every physical
+  interface unless `NETMETER_INTERFACES` names them: where only one is in
+  use, the same one) without the traffic whose other end is on the local network:
   private addresses (`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`),
   link-local (`169.254/16`, `fe80::/10`), multicast, broadcast and the
   unspecified addresses (`0/8`, `::`). That is what an ISP's data cap
@@ -363,7 +365,10 @@ last month, the week and the 30 days, and the Internet column's own.*
   even traffic that is all Internet reads a few percent lower in the
   Internet column, and in a period where the netmeter covered more than
   the uplink meter, the Internet figure can exceed the total: compare
-  them at equal coverage.
+  them at equal coverage. So can a host with a second physical interface
+  in use (a server with two ports, a USB adapter): the netmeter counts
+  both, the uplink meter only the default route's. `NETMETER_INTERFACES`
+  set to the uplink alone makes the two count the same interface.
 - **Kept** 400 days per day, so this month can be set beside the same
   month a year ago; services per month, for 25 months (per day they
   would more than double a file rewritten every five minutes on an SD
