@@ -160,3 +160,16 @@ def test_the_gateway_caches_a_report_but_not_a_failure(monkeypatch):
     assert gw2.get_traffic()["available"] is False
     gw2.get_traffic()
     assert calls.count(2) == 2
+
+
+def test_32_bit_counters_mark_the_totals_as_at_least(client, monkeypatch):
+    """A NIC driver that exposes 32-bit counters (traffic.py lower_bound)."""
+    periods = [dict(p, uplink=dict(p["uplink"], lower_bound=p["period"] == "this_month"))
+               for p in BODY["periods"]]
+    body = {**BODY, "lower_bound": True, "periods": periods}
+    rows = {r["period"]: r for r in dashboard_module.summarize_traffic(body)["rows"]}
+    assert rows["this_month"]["total"] == "≥ 1.80 GB"
+    assert rows["today"]["total"] == "600 MB"
+    html = _dashboard(client, monkeypatch, body)
+    assert 'id="traffic-lower-bound"' in html and "32-bit" in html
+    assert 'id="traffic-lower-bound"' not in _dashboard(client, monkeypatch, BODY)

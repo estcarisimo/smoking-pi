@@ -394,7 +394,11 @@ def test_a_failed_renewal_keeps_the_old_pair(paths, how):
     assert len(lead.to("/fleet/renew")) == 1
     assert (paths.key.read_text(), paths.chain.read_text(),
             paths.enrollment.read_text()) == old
-    assert a.report()["state"] == "enrolled"
+    report = a.report()
+    assert report["state"] == "enrolled"
+    # What the doctor names: when, the error id the log line carries, what.
+    err = report["renew_error"]
+    assert err["at"] == agent.iso(clock()) and len(err["error_id"]) >= 6 and err["why"]
     # Retried later, not on every turn.
     clock.advance(61)
     a.step()
@@ -402,6 +406,41 @@ def test_a_failed_renewal_keeps_the_old_pair(paths, how):
     clock.advance(agent.RENEW_RETRY_SECONDS)
     a.step()
     assert len(lead.to("/fleet/renew")) == 2
+
+
+@pytest.mark.parametrize("how", ["down", "foreign_ca"])
+def test_every_failed_renewal_logs_the_error_id_the_status_keeps(paths, how, caplog):
+    """The doctor says: grep this id. The hourly warning is rate-limited, so
+    each attempt's own line carries it, the second attempt's too."""
+    lead = enrolled(paths)
+    if how == "down":
+        lead.routes.pop(("POST", LEAD + "/fleet/renew"))
+    else:
+        lead.serve_renew(issuer=CA("impostor"))
+    clock = Clock(61 * 86400)
+    a = make(paths, lead, clock)
+    with caplog.at_level(logging.INFO):
+        a.step()
+        first = a.report()["renew_error"]["error_id"]
+        assert first in caplog.text
+        clock.advance(agent.RENEW_RETRY_SECONDS + 1)
+        a.step()
+        second = a.report()["renew_error"]["error_id"]
+    assert second != first and second in caplog.text
+
+
+def test_a_renewal_that_succeeds_clears_the_last_renewal_error(paths):
+    lead = enrolled(paths)
+    lead.routes.pop(("POST", LEAD + "/fleet/renew"))
+    clock = Clock(61 * 86400)
+    a = make(paths, lead, clock)
+    a.step()
+    assert a.report()["renew_error"] is not None
+    lead.serve_renew()
+    clock.advance(agent.RENEW_RETRY_SECONDS + 1)
+    a.step()
+    assert len(lead.to("/fleet/renew")) == 2
+    assert a.report()["renew_error"] is None
 
 
 def test_renew_now_obeys_the_retry_gate_after_a_failure(paths):

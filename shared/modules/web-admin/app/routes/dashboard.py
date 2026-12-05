@@ -242,6 +242,8 @@ def summarize_traffic(body):
         up = p.get('uplink') or {}
         net = p.get('internet') or None
         coverage = up.get('coverage_pct')
+        # 32-bit interface counters (traffic.py): the figures are minimums.
+        least = '≥ ' if up.get('lower_bound') else ''
         # The netmeter's own: it can have started later, or been off.
         net_coverage = net.get('coverage_pct') if net and net.get('seconds') else None
         rows.append({
@@ -249,9 +251,9 @@ def summarize_traffic(body):
             'label': p.get('label') or key,
             'first': p.get('first'),
             'last': p.get('last'),
-            'rx': human_bytes(up.get('rx')),
-            'tx': human_bytes(up.get('tx')),
-            'total': human_bytes(up.get('total')),
+            'rx': least + human_bytes(up.get('rx')),
+            'tx': least + human_bytes(up.get('tx')),
+            'total': least + human_bytes(up.get('total')),
             # No Internet figure, or one the netmeter never measured: a dash,
             # never a zero.
             'internet': (human_bytes(net.get('total'))
@@ -279,6 +281,7 @@ def summarize_traffic(body):
         'internet_since': body.get('internet_since'),
         'timezone': body.get('timezone'),
         'internet_available': bool(body.get('internet_available')),
+        'lower_bound': bool(body.get('lower_bound')),
         'month': month,
         'rows': rows,
         'services': services,

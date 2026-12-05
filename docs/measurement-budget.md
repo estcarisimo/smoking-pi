@@ -182,7 +182,8 @@ When a VPN owns the default route (a Tailscale exit node, WireGuard),
 the interface metered is the tunnel: the figure is the traffic inside it,
 not what leaves the radio. An interval is dropped, not guessed, when a
 counter went backwards (a reboot), the uplink changed interface, or the
-exporter was stopped for more than 15 minutes. A meter that stopped writing
+exporter was stopped for more than 15 minutes; a counter that wrapped at
+2^32 is corrected instead ([32-bit counters](#32-bit-counters)). A meter that stopped writing
 for 15 minutes is shown as stale. Basic and Standard have no meter.
 Which service sends what is the next section.
 
@@ -416,6 +417,56 @@ Basic and Standard have no meters; `smoking-pi traffic` says so, and the
 card says there are no figures yet. With ClickHouse, the command and the
 card work (the ledger is in the state files) and the Grafana row does
 not (the meters write their series to InfluxDB only).
+
+### 32-bit counters
+
+`/proc/net/dev` shows every interface's byte counters as 64-bit numbers, but
+a NIC driver that exposes 32-bit counters fills them with values that wrap
+at 2^32 bytes, 4.29 GB. A busy uplink passes that in a few minutes: a
+large download at a few hundred Mbit/s wraps the counter more than once in
+one five-minute interval. The interface total then reads short, below the
+netmeter's Internet figure even, while nothing looks wrong.
+
+The uplink meter treats a counter that went backwards as one wrap and adds
+2^32 only when all of these hold:
+
+- the old value was below 2^32;
+- the link did not change between the two readings: the interface's
+  `carrier_changes` did not move (without it, only a step from the upper
+  half of the range counts);
+- the host did not reboot: the kernel's `boot_id` is the same, which also
+  catches a reboot a minute after the last reading, when the monotonic
+  clock alone could look continuous;
+- it is the same interface: its `ifindex` is the same (a re-created
+  interface starts its counters again);
+- the bytes that makes are no more than the link could carry in the time
+  elapsed (its `speed` plus a quarter, or 2.5 Gbit/s where the interface
+  does not report one).
+
+Otherwise, as before, the interval is dropped; a changed boot or
+interface drops it in any case. A wrap on one counter beside a reset on
+the other is a reset, and marks nothing. A second wrap in the
+same interval leaves no trace in the counter, so from the first wrap on:
+
+- the meter keeps `counters_32bit` in its state (the interface, when, how
+  many wraps it corrected) and marks each interval and each ledger day
+  `lower_bound`; the `uplink_traffic` series carries a `lower_bound` field;
+- `smoking-pi traffic` and the web admin's Traffic card print those totals
+  as *at least* (`>=`, `≥`), with a note;
+- `smoking-pi doctor --live` warns
+  ([`uplink-counters`](doctor.md#uplink-counters)).
+
+A reading above 2^32 proves the counters are 64-bit and clears the mark.
+Days counted before the first wrap was seen were short too, and stay as
+counted: nothing is filled in.
+
+The netmeter counts in nftables, whose counters are 64-bit, so its
+Internet figure and its per-service figures are whole on such a host.
+Where the netmeter runs, its own total of the interface (`total_rx`,
+`total_tx`) is the better source for the interface total there. The
+uplink meter still provides that total. Switching would change what the
+series has meant since it began, so it would be a decision of its own,
+with both kept side by side for a while.
 
 ## What it does not count yet
 

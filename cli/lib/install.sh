@@ -210,6 +210,35 @@ install_failed() {
     exit 1
 }
 
+# Once, at the end of a Pro install: the same warning as the doctor's
+# public-address check. At home the router's NAT keeps the published ports
+# in the house; a host whose uplink holds a public IPv4 address (a hosting
+# provider, a network without NAT) publishes them to the Internet. Nothing is
+# changed: which ports are published stays the compose file's, the firewall
+# the operator's. `ip route get` is a lookup in the routing table; it sends
+# nothing. Advisory: it never fails the install (no route, no `ip`: the
+# pipeline fails under pipefail, and the warning is simply not printed).
+public_address_warning() {
+    local a=""
+    a="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1)" || a=""
+    # Not public: private, CGNAT, link-local, loopback, "this network",
+    # IETF protocol assignments, benchmarking, multicast and reserved
+    # (doctor/live_checks.py NOT_PUBLIC_V4, the same list).
+    case "$a" in
+        ""|0.*|10.*|127.*|169.254.*|192.168.*|192.0.0.*|198.1[89].*) return 0 ;;
+        172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
+        100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
+        22[4-9].*|2[3-4][0-9].*|25[0-5].*) return 0 ;;
+    esac
+    echo
+    echo "Warning: this host's uplink holds the public address $a, so ports 3000"
+    echo "(Grafana), 8080 (the web admin) and 8086 (InfluxDB) are open to the Internet,"
+    echo "not only to your network. Docker publishes them past ufw and firewalld:"
+    echo "restrict them in the host's DOCKER-USER chain or in the provider's firewall"
+    echo "or security group, allowing only your own addresses. '$(cli_name) doctor --live'"
+    echo "repeats this (public-address); docs/doctor.md says more."
+}
+
 cmd_install() {
     local edition="$SMOKING_PI_EDITION" database=influxdb profiles="" yes=0
     # Fleet (docs/fleet.md): "" (standalone, the default), lead or join, and
@@ -503,6 +532,7 @@ cmd_install() {
         echo "Still to do:"
         printf '%s\n' "$todo"
     fi
+    [ "$edition" != pro ] || public_address_warning || true
     # From a clone, the command those lines name must exist by name
     # (setup.sh links it too; this one is for whoever skipped it).
     link_cli --quiet

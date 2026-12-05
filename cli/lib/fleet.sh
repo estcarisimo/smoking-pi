@@ -321,13 +321,22 @@ if enrolled:
     if data and data.get("capable") is False:
         print(f"  data:       not sent: {data.get('why_not') or '?'}")
     elif data:
+        fwd = data.get("forwarder") if isinstance(data.get("forwarder"), dict) else {}
         if not data.get("store_id"):
             store_text = "none named by the lead yet (nothing leaves this node)"
         elif data.get("local"):
             store_text = "this host's own InfluxDB: nothing to send"
         elif data.get("applied"):
-            store_text = (f"{data.get('store_url') or '?'} (bucket {data.get('bucket_name') or '?'}),"
+            # The store as the forwarder last reached it: the lead named one
+            # URL, and when that lead does not answer the forwarder sends to
+            # the same path under the next lead of the list (store_targets).
+            enrolled = data.get("store_url") or "?"
+            in_use = fwd.get("last_store") or enrolled
+            store_text = (f"{in_use} (bucket {data.get('bucket_name') or '?'}),"
                           f" replicating since {data.get('applied_at') or '?'}")
+            if in_use != enrolled:
+                store_text += (f"; through the next lead of the list: the store the lead "
+                               f"named, {enrolled}, did not answer the last write")
         else:
             store_text = "received, not set up yet"
         print(f"  store:      {store_text}")
@@ -355,7 +364,6 @@ if enrolled:
                       f"while {size(rep.get('remaining_bytes'))} wait here: {why}. The lead's "
                       "copy is behind; this node's own data is complete (docs/fleet.md, \"A "
                       "probe sends nothing\")")
-        fwd = data.get("forwarder") if isinstance(data.get("forwarder"), dict) else {}
         if data.get("token_refused"):
             print(f"  token:      the lead's InfluxDB refused this node's token or bucket "
                   f"(HTTP {data['token_refused']}); writes stay queued, and the lead is asked "

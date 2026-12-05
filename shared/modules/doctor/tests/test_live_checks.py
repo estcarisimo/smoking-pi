@@ -346,10 +346,14 @@ def test_run_all_returns_every_check(repo, host_resolv):
         "targets-in-tsdb",
         "monitor-radio",
         "uplink-interface",
+        "public-address",
+        "uplink-counters",
         "avahi-host-name",
         "disk-free",
         "fleet-lead-role",
         "fleet-probe-sending",
+        "fleet-probe-renewal",
+        "fleet-node-certificates",
         "dashboard-queries-run",
     ]
     # Without a daemon the two Docker checks skip rather than report a broken
@@ -1682,3 +1686,225 @@ def test_the_lead_warns_about_probes_that_report_in_and_send_nothing():
     assert res.status == Status.WARN
     assert "Staging (newest point 180 min old)" in res.findings[0].message
     assert "cannot tell why" in res.findings[0].message
+
+
+class _Ip:
+    """A stand-in for subprocess.run answering ``ip -j -4 addr show dev X``."""
+
+    def __init__(self, addresses, returncode=0):
+        self.addresses, self.returncode, self.calls = addresses, returncode, []
+
+    def __call__(self, argv, **kwargs):
+        import subprocess
+        self.calls.append(argv)
+        out = json.dumps([{"ifname": argv[-1],
+                           "addr_info": [{"local": a} for a in self.addresses]}])
+        return subprocess.CompletedProcess(argv, self.returncode, out, "")
+
+
+@pytest.mark.parametrize("address", ["192.168.1.10", "10.0.0.5", "172.20.1.2",
+                                     "100.72.3.4", "169.254.9.9", "0.1.2.3",
+                                     "192.0.0.8", "198.19.4.4", "224.0.0.251",
+                                     "240.0.0.1"])
+def test_a_private_or_cgnat_uplink_is_not_warned(tmp_path, address):
+    ip = _Ip([address])
+    res = live_checks.check_public_address(
+        _route(tmp_path, [("eth0", "00000000", 100)]), run=ip)
+    assert res.status is Status.OK
+    assert ip.calls == [["ip", "-j", "-4", "addr", "show", "dev", "eth0"]]
+    assert address in res.summary
+
+
+def test_a_public_uplink_warns_naming_the_ports_and_the_remedy(tmp_path):
+    """A wired server at a hosting provider, no NAT in front: no NAT in front."""
+    res = live_checks.check_public_address(
+        _route(tmp_path, [("enp1s0", "00000000", 100)]),
+        run=_Ip(["192.168.5.2", "203.0.113.7"]))
+    assert res.status is Status.WARN
+    text = res.findings[0].message
+    assert "enp1s0" in text and "203.0.113.7" in text
+    assert "192.168.5.2" not in text
+    for port in ("3000", "8080", "8086"):
+        assert port in text
+    assert "DOCKER-USER" in text and "ufw" in text
+
+
+def test_only_the_default_route_interface_is_looked_at(tmp_path):
+    ip = _Ip(["198.51.100.20"])
+    live_checks.check_public_address(
+        _route(tmp_path, [("wlan0", "00000000", 600), ("eth0", "00000000", 100)]),
+        run=ip)
+    assert ip.calls[0][-1] == "eth0"
+
+
+def test_public_address_skips_without_a_route_or_an_ip_command(tmp_path):
+    assert live_checks.check_public_address(
+        tmp_path / "missing", run=_Ip([])).status is Status.SKIP
+    assert live_checks.check_public_address(
+        _route(tmp_path, [("eth0", "0002A8C0", 100)]), run=_Ip([])).status is Status.SKIP
+
+    def missing(argv, **kwargs):
+        raise FileNotFoundError("ip")
+    res = live_checks.check_public_address(
+        _route(tmp_path, [("eth0", "00000000", 100)]), run=missing)
+    assert res.status is Status.SKIP and "no ip command" in res.summary
+    assert live_checks.check_public_address(
+        _route(tmp_path, [("eth0", "00000000", 100)]),
+        run=_Ip([], returncode=1)).status is Status.SKIP
+
+
+# -- certificate renewal ---------------------------------------------------------
+
+DAY = 86400
+#: A probe that joined 2030-01-01 00:00 UTC: renews from 2030-03-02 00:00,
+#: expires 2030-04-01 00:00 (90 days, renewal at two thirds).
+JOINED = "2030-01-01T00:00:00Z"
+RENEW_AFTER = "2030-03-02T00:00:00Z"
+NOT_AFTER = "2030-04-01T00:00:00Z"
+
+
+def _probe(state="enrolled", renew_error=None, **extra):
+    report = {"role": "agent", "state": state, "cert_not_after": NOT_AFTER,
+              "renew_after": RENEW_AFTER, "renew_error": renew_error, **extra}
+    return FakeDocker({PS_AGENT: (0, "pro-fleet-agent-1\n"),
+                       EXEC_AGENT: (0, json.dumps(report))})
+
+
+def _at(text, plus=0.0):
+    t = live_checks._epoch(text) + plus
+    return lambda: t
+
+
+def test_a_probe_before_its_renewal_date_is_ok():
+    res = live_checks.check_fleet_probe_renewal(_probe(), now=_at(JOINED, 30 * DAY))
+    assert res.status is Status.OK
+    assert NOT_AFTER in res.summary and RENEW_AFTER in res.summary
+
+
+def test_a_renewal_late_by_less_than_a_day_is_not_overdue():
+    err = {"at": "2030-03-02T10:00:00Z", "error_id": "ab12cd34ef56ab78", "why": "x"}
+    res = live_checks.check_fleet_probe_renewal(
+        _probe(renew_error=err), now=_at(RENEW_AFTER, 23 * 3600))
+    assert res.status is Status.OK
+    assert "retries every 15 minutes" in res.summary
+
+
+def test_a_renewal_overdue_by_a_day_warns_with_the_error_id():
+    err = {"at": "2030-03-03T01:45:00Z", "error_id": "ab12cd34ef56ab78",
+           "why": "no lead renewed it (unreachable)"}
+    res = live_checks.check_fleet_probe_renewal(
+        _probe(renew_error=err), now=_at(RENEW_AFTER, 25 * 3600))
+    assert res.status is Status.WARN
+    msg = res.findings[0].message
+    assert RENEW_AFTER in msg and NOT_AFTER in msg
+    assert "ab12cd34ef56ab78" in msg and "no lead renewed it" in msg
+    assert "smoking-pi logs fleet-agent" in msg and "fleet status" in msg
+
+
+def test_an_overdue_renewal_without_an_error_still_warns():
+    res = live_checks.check_fleet_probe_renewal(_probe(), now=_at(RENEW_AFTER, 2 * DAY))
+    assert res.status is Status.WARN
+    assert "error id" not in res.findings[0].message
+
+
+def test_fewer_than_seven_days_left_fails_and_an_expired_one_says_join_again():
+    res = live_checks.check_fleet_probe_renewal(_probe(), now=_at(NOT_AFTER, -6 * DAY))
+    assert res.status is Status.FAIL
+    assert "6.0 days" in res.findings[0].message
+    res = live_checks.check_fleet_probe_renewal(_probe(), now=_at(NOT_AFTER, -8 * DAY))
+    assert res.status is Status.WARN
+    res = live_checks.check_fleet_probe_renewal(_probe(state="cert_expired"),
+                                                now=_at(NOT_AFTER, DAY))
+    assert res.status is Status.FAIL
+    assert "expired" in res.findings[0].message and "join" in res.findings[0].message
+
+
+def test_probe_renewal_skips_where_there_is_nothing_to_check():
+    assert live_checks.check_fleet_probe_renewal(
+        FakeDocker({}, present=False)).status is Status.SKIP
+    assert live_checks.check_fleet_probe_renewal(
+        FakeDocker({PS_AGENT: (0, "")})).status is Status.SKIP
+    assert live_checks.check_fleet_probe_renewal(
+        _probe(state="not_enrolled"), now=_at(JOINED)).status is Status.SKIP
+    assert live_checks.check_fleet_probe_renewal(
+        _probe(cert_not_after=None), now=_at(JOINED)).status is Status.SKIP
+    assert live_checks.check_fleet_probe_renewal(FakeDocker({
+        PS_AGENT: (0, "pro-fleet-agent-1\n"), EXEC_AGENT: (1, "")})).status is Status.WARN
+
+
+NODES_JSON = "exec pro-fleet-lead-1 python -m fleet.admin nodes --json"
+
+
+def _lead_nodes(nodes, role="active", rc=0):
+    report = {"role": "lead", "state": "serving", "lead": {"role": role}}
+    return FakeDocker({PS_LEAD: (0, "pro-fleet-lead-1\n"),
+                       EXEC_LEAD: (0, json.dumps(report)),
+                       NODES_JSON: (rc, json.dumps(nodes) if rc == 0 else "")})
+
+
+def _node(name, until, state="active"):
+    return {"node_id": name * 4, "node_name": name, "state": state, "cert_not_after": until}
+
+
+def test_the_lead_warns_for_active_probes_with_fewer_than_14_days_left():
+    now = _at("2030-03-20T00:00:00Z")
+    docker = _lead_nodes([
+        _node("lead", "2030-06-01T00:00:00Z"),
+        _node("late", NOT_AFTER),                     # 12 days left
+        _node("gone", "2030-03-10T00:00:00Z"),        # expired
+        _node("revoked", "2030-03-21T00:00:00Z", state="revoked"),
+        _node("fine", "2030-04-03T00:00:00Z"),        # exactly 14 days
+    ])
+    res = live_checks.check_fleet_node_certificates(docker, now=now)
+    assert res.status is Status.WARN
+    msg = res.findings[0].message
+    assert msg.startswith("2 active probe(s)")
+    assert "late (until 2030-04-01T00:00:00Z, 12.0 days left)" in msg
+    assert "gone (until 2030-03-10T00:00:00Z, expired)" in msg
+    assert "revoked" not in msg.split(":")[1].split(".")[0] and "fine" not in msg
+    assert NODES_JSON in docker.calls
+
+
+def test_the_lead_is_ok_when_every_certificate_has_time_and_skips_off_role():
+    now = _at("2030-01-15T00:00:00Z")
+    res = live_checks.check_fleet_node_certificates(
+        _lead_nodes([_node("a", NOT_AFTER)]), now=now)
+    assert res.status is Status.OK and "1 active node(s)" in res.summary
+    assert live_checks.check_fleet_node_certificates(
+        _lead_nodes([], role="standby"), now=now).status is Status.SKIP
+    assert live_checks.check_fleet_node_certificates(
+        FakeDocker({PS_LEAD: (0, "")}), now=now).status is Status.SKIP
+    assert live_checks.check_fleet_node_certificates(
+        _lead_nodes([], rc=1), now=now).status is Status.WARN
+
+
+# -- uplink counters ---------------------------------------------------------------
+
+PS_SMOKEPING = "ps --filter label=com.docker.compose.service=smokeping --format {{.Names}}"
+EXEC_UPLINK = "exec pro-smokeping-1 cat /config/uplink_traffic.json"
+
+
+def _uplink(state, rc=0):
+    return FakeDocker({PS_SMOKEPING: (0, "pro-smokeping-1\n"),
+                       EXEC_UPLINK: (rc, json.dumps(state) if rc == 0 else "")})
+
+
+def test_32_bit_uplink_counters_warn_that_the_totals_are_a_lower_bound():
+    state = {"last": {"interface": "eth0", "rx": 5, "tx": 5},
+             "counters_32bit": {"interface": "eth0", "first": 1_780_000_000, "wraps": 12}}
+    res = live_checks.check_uplink_counters(_uplink(state))
+    assert res.status is Status.WARN
+    msg = res.findings[0].message
+    assert msg.startswith("eth0's byte counters are 32-bit") and "12 wrap(s)" in msg
+    assert "lower bound" in msg and "netmeter" in msg
+
+
+def test_whole_counters_or_another_interface_pass_and_no_state_skips():
+    ok = {"last": {"interface": "eth0", "rx": 5, "tx": 5}}
+    assert live_checks.check_uplink_counters(_uplink(ok)).status is Status.OK
+    moved = dict(ok, last={"interface": "wlan0"},
+                 counters_32bit={"interface": "eth0", "first": 1, "wraps": 1})
+    assert live_checks.check_uplink_counters(_uplink(moved)).status is Status.OK
+    assert live_checks.check_uplink_counters(_uplink({}, rc=1)).status is Status.SKIP
+    assert live_checks.check_uplink_counters(
+        FakeDocker({PS_SMOKEPING: (0, "")})).status is Status.SKIP

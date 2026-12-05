@@ -6,14 +6,17 @@ organization's), shown together on one of them. Each Pi keeps measuring on
 its own, with its own Grafana and its own full history, whatever happens to
 the others.
 
-!!! warning "Status: built, not released yet"
-    Fleet is implemented on `main` and is **not in a release yet**. Its data
-    path and its views were tested on a staging Pi with real InfluxDB 2.9.1
-    and Grafana 13.0.2, with two probes running on one machine. Several
-    things have **not** been tried yet: the install screen on a real Pi, the
-    commands from an installed package, two separate machines, more than two
-    probes, a lead that does not measure, a real certificate renewal, and
-    the root key's password-manager commands. [What has and has not been tried](#what-has-and-has-not-been-tried)
+!!! note "Status: released, still young"
+    Fleet has been in every release since v2.56.0 (the current one is
+    v2.63.1). A real fleet runs from the installed package on three
+    machines at two sites: a Raspberry Pi lead that also measures, a second
+    Raspberry Pi that is a probe and a standby lead, and a wired Ubuntu
+    server at another site. The lead role has moved between the two Pis and
+    back. Some things have **not** been tried yet: taking the role without
+    the old lead, more than two probes, a lead that does not measure, a
+    certificate renewal by the clock alone (about 60 days after a probe
+    joins; no fleet is that old yet), and the root key's password-manager
+    commands. [What has and has not been tried](#what-has-and-has-not-been-tried)
     lists them.
 
 This page is the guide: what to run, what you will see, and what to do when
@@ -675,7 +678,11 @@ reported, its certificate, and what it sends:
   seed:       running (as of 2026-11-27T12:01:00Z), 2026-10-28T12:00:00Z to 2026-11-27T12:00:00Z, copied up to 2026-11-10T00:00:00Z, 41.5 MiB sent at most 64.0 KiB/s
 ```
 
-`queue` is what is waiting for the lead, and `204` is the healthy answer.
+`store` is the URL the node's writes last went to. With more than one lead
+in its list, when the store the lead named does not answer, the writes go to
+the same path under the next lead, and the line says so ("through the next
+lead of the list"). `queue` is what is waiting for the lead, and `204` is the
+healthy answer.
 The status is a snapshot the Fleet service writes about once a minute, so
 right after a change it can lag by that much. Every other line it can show,
 and what it means, is under [Troubleshooting](#troubleshooting).
@@ -1875,6 +1882,17 @@ The doctor also checks that the lead is the fleet's current one
 | warning (on a standby): `the active lead has not answered this standby for over 60 minutes` | an hour without the active lead, and six copies in a row failed | if the active lead is gone for good: [When the lead is lost](#when-the-lead-is-lost). If it is only down, bring it back |
 | failure: `this lead is missing from its own fleet's lead roster` | its `fleet.json` was edited or restored from another lead | restore this lead's own backup |
 
+Two checks watch the probes' certificates, which last 90 days and renew by
+themselves from 30 days before they expire
+([doctor](doctor.md#fleet-probe-renewal)):
+
+| Result | Means | What to do |
+| --- | --- | --- |
+| warning (on a probe, `fleet-probe-renewal`): `this probe's certificate should have been renewed from …` | over a day past the renewal date, the certificate is still the old one. The probe measures and sends as usual meanwhile | the line names the last failed attempt and its error id: `smoking-pi logs fleet-agent \| grep ID` shows why. Then `smoking-pi fleet status` (does a lead answer this probe?) and, on the lead, `smoking-pi logs fleet-lead`. A lead that does not answer: [A probe went silent](#a-probe-went-silent) |
+| failure (on a probe, `fleet-probe-renewal`): `this probe's certificate expires at …, in 5.0 days` | fewer than 7 days are left, and it was not renewed | as above, now: once it expires, the probe sends nothing |
+| failure (on a probe, `fleet-probe-renewal`): `this probe's certificate expired at …` | it sends nothing to the lead | join again: `smoking-pi fleet leave --force` here, a new join string from the lead, `smoking-pi fleet join` ([When a probe or the lead is offline](#when-a-probe-or-the-lead-is-offline)) |
+| warning (on the lead, `fleet-node-certificates`): `2 active probe(s) have fewer than 14 days left on their certificate` | those probes have failed to renew for over two weeks | `smoking-pi doctor --live` on each names the failed attempt |
+
 ### Two leads serve
 
 Two Pis can both act as the fleet's lead when the lead role was taken
@@ -2230,7 +2248,30 @@ Fleet's two services are Compose profiles, handled by the fleet commands:
 
 ### What has and has not been tried
 
-**Tried** on a staging Pi (a Raspberry Pi with real InfluxDB 2.9.1 and
+**Tried** on a real fleet, from the installed package (the `.deb` from the
+apt repository), on three separate machines at two sites: a Raspberry Pi
+lead that also measures (production); a second Raspberry Pi, a probe and a
+standby lead (staging); and a wired Ubuntu 26.04 amd64 server at another
+site, a probe that reaches the lead over a private overlay network. So:
+
+- the `smoking-pi fleet` commands from an installed package;
+- a lead and probes on separate machines, at separate sites;
+- a standby lead on a real Pi;
+- moving the lead role between the two real Pis, and back (v2.62.x,
+  2026-12-03/04): the probes followed, renewed their certificates from the
+  new lead when it asked (`renew_now`), and copied their history to it;
+- all five Fleet dashboards with real data from two sites, on the
+  production lead (v2.63.1).
+
+Certificate renewal (a new key, then the new pair swapped in) has run on
+real hosts only when a lead asked for it with `renew_now`, as above. A
+renewal by the clock alone, 60 days after joining, has not happened on a
+real host yet: it comes about 60 days after a probe joins, and no fleet is
+that old yet. The doctor watches for it
+on each probe and on the lead ([The doctor's Fleet
+warnings](#the-doctors-fleet-warnings)).
+
+**Tried** earlier on a staging Pi (a Raspberry Pi with real InfluxDB 2.9.1 and
 Grafana 13.0.2), with a lead and one probe running from two separate copies
 of the project on that one machine: joining; heartbeats; new measurements
 reaching the lead within 10 seconds; a lead down for a minute and the
@@ -2259,26 +2300,23 @@ them.
 **Not tried yet:**
 
 - the install's Fleet screen on a real Pi;
-- the `smoking-pi fleet` commands from an installed package (`.deb`)
-  rather than a copy of the project;
-- a lead and probes on separate machines, at separate sites;
 - more than two probes;
 - a lead with `FLEET_LEAD_MODE=dedicated`, and a lead with no probe of its
   own;
-- a real certificate renewal (60 days after joining);
+- a certificate renewal by the clock alone (60 days after joining; no
+  fleet is that old yet);
 - `smoking-pi fleet ca offline-root FILE` to a real USB stick, and its
   refusal of a tmpfs, on a real install;
 - the root key's piped commands (`fleet ca export-root`, `remove-root -`,
   `restore-root -`, `fleet lead approve --root-key -`) over SSH on a real
-  Pi, with 1Password or any other password manager;
-- a standby lead on a real Pi (tested in-process with two real leads, and
-  the commands with a stubbed Docker);
-- moving the lead role between two real Pis, and back (tested in-process
-  with two real leads and a probe, and the command with a stubbed Docker);
-- taking the role without the old lead, its return and step-down, and a
-  retired lead taking the role back (tested in-process with two real leads
-  and several probes through the service loop, and the commands with a
-  stubbed Docker).
+  Pi, with 1Password or any other password manager, and the `op` lines
+  above;
+- taking the role without the old lead (`fleet lead promote
+  --old-lead-gone`) on real Pis, its return and step-down (tested
+  in-process with two real leads and several probes through the service
+  loop, and the commands with a stubbed Docker);
+- a from-scratch install on Ubuntu 26.04 (the server above was installed
+  before the 26.04 fix, then upgraded).
 
 ## Planned, not built
 
