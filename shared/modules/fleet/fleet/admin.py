@@ -32,6 +32,7 @@ from cryptography.hazmat.primitives import serialization
 
 from . import differences, pki, protocol, roster, settings, statefile
 from . import store as store_mod
+from .agent import software_version
 from .directory import DATA_TEXT as _DATA_TEXT
 from .influx import InfluxError
 from .layout import LeadPaths, lead_paths
@@ -300,7 +301,9 @@ def lead_view(view: dict | None, cfg: settings.Settings, store: store_mod.Store)
     its agent joined this fleet; else from this host's settings, with
     ``state`` null (it is in no registry state: it never joined). The data
     is ``local`` only when InfluxDB confirms the bucket exists, ``unknown``
-    when it does not answer or has no such bucket."""
+    when it does not answer or has no such bucket. Its version is the one
+    its agent last reported, else the release this lead runs: a lead whose
+    own agent never joined sends no heartbeat, and its row had none."""
     if view is None:
         view = {
             "node_id": cfg.node_id, "node_name": cfg.node_name, "name_set_by": "node",
@@ -312,7 +315,7 @@ def lead_view(view: dict | None, cfg: settings.Settings, store: store_mod.Store)
             "seed_requested": None}
     local = store.cfg.backend == "influxdb"
     bucket_id = store.local_bucket_id() if local else None
-    view = dict(view, is_lead=True, data={
+    view = dict(view, is_lead=True, version=view.get("version") or software_version(), data={
         "location": "local" if local else None,
         "state": ("local" if bucket_id else "unknown") if local else "none",
         "bucket_name": store.cfg.local_bucket if local else None,

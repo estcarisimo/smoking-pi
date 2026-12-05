@@ -8,9 +8,11 @@ sum()). This runs, in one go:
 
 - every query the lead runs itself (fleet/directory.py: quality,
   freshness, targets), on every node bucket;
-- every query of the five Fleet dashboards (panels, annotations, and the
+- every query of the Fleet dashboards (panels, annotations, and the
   variables, resolved in order as Grafana does), with the Compare view's
-  node selection set to all nodes, one node and none.
+  node selection set to all nodes, one node and none, and each per-node
+  view (a ``node`` picker) once for every node bucket: a node with no data,
+  one with no Wi-Fi, inference or traces, not only the first in the list.
 
 Two modes:
 
@@ -21,7 +23,8 @@ Two modes:
         small fixture with the awkward cases (a lead with no queue, seed or
         last-heartbeat fields; a node with no data yet; a node whose points
         have no ``step``; names in Spanish and Japanese; hourly traces on the
-        lead and one node, none on the other), runs everything,
+        lead and one node, none on the other; a lead on Wi-Fi and a node on
+        a wired uplink with no Wi-Fi sample), runs everything,
         and deletes the buckets it created. Then the same again on a second
         fixture: a lead that no node has joined yet (the lead's own directory
         row, nothing else: no summary, no target, no queue anywhere), what
@@ -183,6 +186,8 @@ def fixture_lines(now: int, scenario: str = "fleet") -> dict[str, list[str]]:
 
 
 def _node_points(P, now: int, with_step: bool) -> list[str]:
+    """The lead's points (``with_step``) come from a Pi on Wi-Fi; a node's
+    from a host on a wired uplink, with no Wi-Fi sample at all."""
     out = []
     for k in range(0, 24):
         at = now - k * 300
@@ -204,7 +209,25 @@ def _node_points(P, now: int, with_step: bool) -> list[str]:
         if result:
             pt.tag("result", result)
         out.append(pt.line(at))
-    return out + _trace_points(P, now)
+    return out + _uplink_points(P, now, wireless=with_step) + _trace_points(P, now)
+
+
+def _uplink_points(P, now: int, wireless: bool) -> list[str]:
+    """host_uplink every minute for an hour (wifi_link.py writes it on every
+    host), and on a wireless uplink, wifi_link samples: what the Overview's
+    Wi-Fi tiles read to tell a wired host from a radio with no signal."""
+    out = []
+    for k in range(0, 60):
+        at = now - k * 60
+        out.append(P("host_uplink").field("interface", "wlan0" if wireless else "eno1")
+                   .field("kind", "wireless" if wireless else "wired").field("family", 4)
+                   .line(at))
+        if wireless:
+            out.append(P("wifi_link").tag("interface", "wlan0").tag("ssid", "Casa")
+                       .field("associated", 1).field("uplink", 1).field("signal_dbm", -58.0)
+                       .field("rx_packets", 1000 + k).field("carrier_down_count", 2)
+                       .line(at))
+    return out
 
 
 #: Two traced destinations, as the path meter writes them (pathmeter/store.py):
@@ -396,8 +419,11 @@ def run_lead_queries(client: Client, report: Report, buckets: list[str]) -> None
             report.record(f"lead {name} on {bucket}", error, len(rows))
 
 
-def run_dashboard(client: Client, report: Report, dash: dict, selection: str) -> None:
-    title = dash.get("title")
+def run_dashboard(client: Client, report: Report, dash: dict, selection: str,
+                  node: str | None = None) -> None:
+    """``node``: the bucket the ``node`` picker is set to (its first option
+    when None, as Grafana opens the view)."""
+    title = dash.get("title") + (f" [{node}]" if node else "")
     now_ms = int(time.time() * 1000)
     # Grafana's own variables, for the dashboard's default range (24 h).
     values: dict[str, list[tuple[str, str]]] = {
@@ -410,10 +436,18 @@ def run_dashboard(client: Client, report: Report, dash: dict, selection: str) ->
         if var.get("type") == "custom":
             values[name] = [(o["value"], o["text"]) for o in var.get("options") or []][:1]
             continue
+        if var.get("type") in ("textbox", "constant"):
+            # Typed by the viewer (Connectivity & Quality's window), not a
+            # query: its default, empty unless the dashboard sets one.
+            current = (var.get("current") or {}).get("value") or var.get("query") or ""
+            values[name] = [(str(current), str(current))]
+            continue
         error, rows = client.query(substitute(var["query"], values))
         report.record(f"{title} [{selection}] variable ${name}", error, len(rows))
         options = apply_regex([r.get("_value", "") for r in rows], var.get("regex") or "")
-        if var.get("multi"):
+        if name == "node" and node is not None:
+            values[name] = [o for o in options if o[0] == node][:1] or [(node, node)]
+        elif var.get("multi"):
             values[name] = {"all": options, "one": options[:1], "none": []}[selection]
         else:
             values[name] = options[:1]
@@ -427,9 +461,12 @@ def check(client: Client, buckets: list[str], report: Report | None = None) -> R
     run_lead_queries(client, report, buckets)
     for path in sorted(FLEET_DASHBOARDS.glob("*.json")):
         dash = json.loads(path.read_text())
-        multi = any(v.get("multi") for v in (dash.get("templating") or {}).get("list") or [])
+        variables = (dash.get("templating") or {}).get("list") or []
+        multi = any(v.get("multi") for v in variables)
+        per_node = any(v.get("name") == "node" for v in variables)
         for selection in (("all", "one", "none") if multi else ("all",)):
-            run_dashboard(client, report, dash, selection)
+            for node in (buckets if per_node else [None]):
+                run_dashboard(client, report, dash, selection, node)
     return report
 
 
