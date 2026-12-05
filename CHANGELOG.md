@@ -9,6 +9,31 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Internet Topology: a network no destination crosses no longer shows the
+  panel's note in its cell.** In "Networks on the paths", a network that is
+  only some destination's own has nobody in "crossed by"; Grafana printed the
+  panel's whole no-data note ("No path in the range: …") in that empty cell,
+  seen on production, so a full table read as if it had no data. Every table
+  of Internet Topology and its Fleet copy now shows an empty cell as "–"; the
+  note stays for a panel with nothing at all.
+- **Internet Topology: "path per trace" says why it is empty.** With no
+  destination picked under "Path evolution of" (the list is empty on a node
+  that traced nothing), the panel read "Data does not have a time field", seen
+  on staging: a state timeline with no answer shows Grafana's warning, never
+  the panel's note. The query now returns one bar across the range that says
+  so in words: no destination picked (the list holds the destinations traced
+  in the range), or no trace of the destination picked in the range.
+- **An AS without a name reads its number once.** CAIDA's AS2Org lists some
+  networks with neither a handle nor an organization; `common/asn.py` named
+  them by their own number, the path meter recorded that as the hop's network
+  name, and the AS tables and legends of Internet Topology and its Fleet copy
+  printed "AS64511 AS64511". The source no longer invents a name (`as_name()`
+  is empty, so new traces record none), and the dashboards drop a recorded
+  name that only repeats the number, which the traces already stored keep.
+  Target Detail already did.
+
 ## [2.63.0] — 2026-12-05
 
 This release lets the lead show a probe's Internet Topology. With the fleet

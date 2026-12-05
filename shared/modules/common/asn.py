@@ -234,7 +234,10 @@ def as2org_names(lines) -> dict[int, str]:
     organization's words tell an academic network. An organization with no
     country ends without ", CC", so a reader that cuts the country at the
     last comma also cuts a comma of its name ("Fastly, Inc." -> "Fastly");
-    rare (AS2Org gives nearly every organization a country)."""
+    rare (AS2Org gives nearly every organization a country). An AS with
+    neither a handle nor an organization has no name: it is left out (so
+    :func:`as_name` is empty) rather than named by its own number, which
+    every reader then printed twice ("AS64511 AS64511")."""
     import json
 
     orgs: dict[str, tuple[str, str]] = {}
@@ -251,6 +254,8 @@ def as2org_names(lines) -> dict[int, str]:
     out = {}
     for asn, handle, org_id in ases:
         org, country = orgs.get(org_id, ("", ""))
+        if not handle and not org:
+            continue
         name = handle or f"AS{asn}"
         if org:
             name += f" - {org}" + (f", {country}" if country else "")
