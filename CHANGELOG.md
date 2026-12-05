@@ -9,6 +9,17 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.64.0] — 2026-12-05
+
+This release finishes what the first week of a real fleet asked for. The lead
+gets a sixth per-node view, Fleet – Node connectivity & quality, so a probe's
+loss, latency and episodes can be read without opening the probe's own
+Grafana. A wired host no longer shows its missing Wi-Fi as a fault, and the
+lead's own row has its version. The doctor gains three warnings: an uplink
+that holds a public address, a Fleet certificate that is not renewing, and
+interface counters that wrap at 32 bits. The uplink meter counts such a wrap
+once and says "at least" wherever its total is shown.
+
 ### Added
 
 - **Fleet – Node connectivity & quality.** A probe's loss and latency over
