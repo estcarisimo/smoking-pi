@@ -9,6 +9,16 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.63.1] — 2026-12-05
+
+This release tidies what the first real use of Fleet – Node internet topology
+showed. A table row with nothing to list printed the panel's empty-state
+sentence inside its cell; it is a dash now. Path per trace, with no
+destination picked, showed Grafana's own error instead of saying to pick one.
+A network without an organization name was printed as its number twice. The
+last one is fixed where the name is looked up, so Internet Topology and the
+other places that print a network get it too.
+
 ### Fixed
 
 - **Internet Topology: a network no destination crosses no longer shows the
