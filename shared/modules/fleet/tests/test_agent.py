@@ -408,6 +408,27 @@ def test_a_failed_renewal_keeps_the_old_pair(paths, how):
     assert len(lead.to("/fleet/renew")) == 2
 
 
+@pytest.mark.parametrize("how", ["down", "foreign_ca"])
+def test_every_failed_renewal_logs_the_error_id_the_status_keeps(paths, how, caplog):
+    """The doctor says: grep this id. The hourly warning is rate-limited, so
+    each attempt's own line carries it, the second attempt's too."""
+    lead = enrolled(paths)
+    if how == "down":
+        lead.routes.pop(("POST", LEAD + "/fleet/renew"))
+    else:
+        lead.serve_renew(issuer=CA("impostor"))
+    clock = Clock(61 * 86400)
+    a = make(paths, lead, clock)
+    with caplog.at_level(logging.INFO):
+        a.step()
+        first = a.report()["renew_error"]["error_id"]
+        assert first in caplog.text
+        clock.advance(agent.RENEW_RETRY_SECONDS + 1)
+        a.step()
+        second = a.report()["renew_error"]["error_id"]
+    assert second != first and second in caplog.text
+
+
 def test_a_renewal_that_succeeds_clears_the_last_renewal_error(paths):
     lead = enrolled(paths)
     lead.routes.pop(("POST", LEAD + "/fleet/renew"))

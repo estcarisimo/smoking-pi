@@ -36,7 +36,12 @@ counters wraps them at 2^32 bytes (4.29 GB), which a busy uplink passes in
 minutes, while /proc/net/dev shows the same 64-bit field. A counter below
 2^32 that went backwards with no link event between the readings
 (``carrier_changes`` unchanged; without it, from the upper half of the
-range) has wrapped once and gets 2^32 added. More than one wrap in an
+range), on the same boot (the kernel's ``boot_id``) and the same interface
+(its ``ifindex``: a re-created one starts its counters again), has wrapped
+once and gets 2^32 added, unless that makes more bytes than the link could
+carry in the time elapsed (its ``speed``, else LINK_CAP_BPS): then it is a
+reset after all, and the interval is dropped. A changed boot or interface
+drops the interval in any case. More than one wrap in an
 interval cannot be seen in the counter, so from the first wrap on, that
 interface's figures are a lower bound: the state says so (``counters_32bit``),
 each interval and ledger day carries ``lower_bound``, and `smoking-pi
@@ -65,7 +70,19 @@ KEEP_SECONDS = 86_400 + 2 * INTERVAL
 MAX_GAP = 3 * INTERVAL
 PROC_NET_DEV = Path("/proc/net/dev")
 SYS_NET = Path("/sys/class/net")
+# The kernel's id of this boot. The smokeping container runs on the host
+# network with the host's kernel: /proc/sys is the host's, so a reboot
+# changes it even when the monotonic clock happens to read further on
+# (a reboot within minutes of the last reading).
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 WRAP = 2 ** 32
+# When the interface does not say its speed (Wi-Fi, a virtual one): more
+# than any link a Pi or a small server has, so a real wrap is never
+# refused, while a "wrap" that would mean more is.
+LINK_CAP_BPS = 2_500_000_000
+# Headroom over the nominal speed: framing counted in the bytes, a speed
+# renegotiated between readings.
+LINK_SLACK = 1.25
 DEFAULT_STATE = "/config/uplink_traffic.json"
 # The ledger: a year and a month, so this month can be set beside the same
 # month a year ago. About 60 bytes a day.
@@ -96,14 +113,27 @@ def read_counters(name: str, path: Path = PROC_NET_DEV) -> tuple[int, int] | Non
     return None
 
 
-def read_carrier_changes(name: str, sys_net: Path = SYS_NET) -> int | None:
-    """How many times the interface's link went up or down since it was
-    created (``carrier_changes``): a driver reset or a cable unplugged moves
-    it, a counter wrap does not."""
+def read_link(name: str, sys_net: Path = SYS_NET, boot_id: Path = BOOT_ID) -> dict:
+    """What tells a wrap from a reset: the link's event count, the
+    interface's index, its speed (Mbit/s) and the boot. Missing: None."""
+    def num(leaf):
+        try:
+            return int((sys_net / name / leaf).read_text().strip())
+        except (OSError, ValueError):
+            return None
     try:
-        return int((sys_net / name / "carrier_changes").read_text().strip())
-    except (OSError, ValueError):
-        return None
+        boot = boot_id.read_text().strip() or None
+    except OSError:
+        boot = None
+    speed = num("speed")
+    return {"carrier_changes": num("carrier_changes"), "ifindex": num("ifindex"),
+            "speed": speed if speed and speed > 0 else None, "boot_id": boot}
+
+
+def _plausible(delta: int, elapsed: float, speed_mbps: int | None) -> bool:
+    """At most what the link could carry in ``elapsed`` seconds."""
+    bps = speed_mbps * 1_000_000 if speed_mbps else LINK_CAP_BPS
+    return delta <= bps / 8 * elapsed * LINK_SLACK
 
 
 def _wrapped(old: int, new: int, same_link: bool | None) -> bool:
@@ -194,8 +224,8 @@ def add_to_ledger(days: dict, interval: dict, keep: int = KEEP_DAYS) -> dict:
 
 
 def step(state: dict, interface: str | None, counters: tuple[int, int] | None,
-         now: float, mono: float | None = None,
-         carrier: int | None = None) -> tuple[dict, dict | None]:
+         now: float, mono: float | None = None, carrier: int | None = None,
+         link: dict | None = None) -> tuple[dict, dict | None]:
     """Advance the state by one reading; return it and the new interval
     (``{"t", "interface", "rx", "tx", "seconds"}``) or None.
 
@@ -207,6 +237,10 @@ def step(state: dict, interface: str | None, counters: tuple[int, int] | None,
     last = state.get("last")
     interval = None
     flag = state.get("counters_32bit") if isinstance(state.get("counters_32bit"), dict) else None
+    link = dict(link or {})
+    if carrier is not None:
+        link["carrier_changes"] = carrier
+    carrier = link.get("carrier_changes")
     if interface and counters:
         elapsed = None
         if last and last.get("interface") == interface:
@@ -218,16 +252,25 @@ def step(state: dict, interface: str | None, counters: tuple[int, int] | None,
             log.info("%s's counters passed 2^32: they are 64-bit, its figures are "
                      "whole again", interface)
             flag = None
-        if elapsed is not None and 0 < elapsed <= MAX_GAP:
+        def changed(key):
+            # Known on both readings and different.
+            return (link.get(key) is not None and last.get(key) is not None
+                    and link[key] != last[key])
+
+        if elapsed is not None and 0 < elapsed <= MAX_GAP and not (
+                changed("boot_id") or changed("ifindex")):
             same_link = (None if carrier is None or last.get("carrier_changes") is None
                          else carrier == last["carrier_changes"])
             deltas, wraps = [], 0
             for new, old in zip(counters, (last.get("rx", 0), last.get("tx", 0))):
                 d = new - old
-                if d < 0 and _wrapped(old, new, same_link):
+                if (d < 0 and _wrapped(old, new, same_link)
+                        and _plausible(d + WRAP, elapsed, link.get("speed"))):
                     d, wraps = d + WRAP, wraps + 1
                 deltas.append(d)
-            if wraps:
+            if wraps and min(deltas) >= 0:
+                # Only for an interval kept: a wrap on one counter beside a
+                # reset on the other is a reset, and says nothing.
                 if not flag or flag.get("interface") != interface:
                     log.warning("%s's byte counters wrapped at 2^32: its driver exposes "
                                 "32-bit counters, and from now on its traffic figures are "
@@ -242,7 +285,8 @@ def step(state: dict, interface: str | None, counters: tuple[int, int] | None,
                 if flag and flag.get("interface") == interface:
                     interval["lower_bound"] = True
         new_last = {"t": now, "mono": mono, "interface": interface,
-                    "rx": counters[0], "tx": counters[1], "carrier_changes": carrier}
+                    "rx": counters[0], "tx": counters[1], "carrier_changes": carrier,
+                    "ifindex": link.get("ifindex"), "boot_id": link.get("boot_id")}
     else:
         new_last = None
     # The last day, and nothing stamped in the future: a clock stepped
@@ -340,9 +384,9 @@ def main() -> int:
         started = time.time()
         interface = wifi_link.uplink_interface()
         counters = read_counters(interface) if interface else None
-        carrier = read_carrier_changes(interface) if interface else None
+        link = read_link(interface) if interface else None
         state, interval = step(state, interface, counters, started, time.monotonic(),
-                               carrier)
+                               link=link)
         try:
             save_state(path, state)
         except OSError as exc:

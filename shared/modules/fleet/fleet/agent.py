@@ -1012,8 +1012,15 @@ class Agent:
 
     # -- renewal -----------------------------------------------------------------
 
-    def _renew_failed(self, now: float, error_id: str, why: str) -> None:
+    def _renew_failed(self, now: float, error_id: str, why: str,
+                      logged: bool = False) -> None:
+        """Keep the failed attempt for the status. Its error id must be in
+        the log (the doctor tells the person to grep it): every attempt
+        gets a line, whatever the hourly warning says (``logged``: the
+        caller's own line already carries the id)."""
         self.renew_error = {"at": iso(now), "error_id": error_id, "why": why}
+        if not logged:
+            log.info("renewal attempt failed: %s (error id %s)", why, error_id)
 
     def _renew(self, local: Local, now: float) -> tuple[bool, str | None]:
         """A new key, a CSR, ``/fleet/renew`` with the current certificate;
@@ -1047,7 +1054,7 @@ class Agent:
         except chain.ChainError as err:
             self.renew_retry_at = now + RENEW_RETRY_SECONDS
             self._renew_failed(now, error_id, "the renewed certificate did not pass this "
-                                              "node's checks")
+                                              "node's checks", logged=True)
             log.error("renewal refused: %s (error id %s); the current certificate stays",
                       err.reason, error_id)
             return False, error_id
@@ -1058,7 +1065,8 @@ class Agent:
             nodestate.write_enrollment(self.paths, enrollment)
         except OSError as err:
             self.renew_retry_at = now + RENEW_RETRY_SECONDS
-            self._renew_failed(now, error_id, "the renewed certificate could not be stored")
+            self._renew_failed(now, error_id, "the renewed certificate could not be stored",
+                               logged=True)
             log.error("cannot store the renewed certificate (%s, error id %s); the current "
                       "one stays", type(err).__name__, error_id)
             return False, error_id

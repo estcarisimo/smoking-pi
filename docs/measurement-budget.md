@@ -428,11 +428,24 @@ one five-minute interval. The interface total then reads short, below the
 netmeter's Internet figure even, while nothing looks wrong.
 
 The uplink meter treats a counter that went backwards as one wrap and adds
-2^32 when three things hold: the old value was below 2^32, the link did
-not change between the two readings (the interface's `carrier_changes`
-did not move; without it, only a step from the upper half of the range
-counts), and the host did not reboot (the monotonic clock did not go
-back). Otherwise, as before, the interval is dropped. A second wrap in the
+2^32 only when all of these hold:
+
+- the old value was below 2^32;
+- the link did not change between the two readings: the interface's
+  `carrier_changes` did not move (without it, only a step from the upper
+  half of the range counts);
+- the host did not reboot: the kernel's `boot_id` is the same, which also
+  catches a reboot a minute after the last reading, when the monotonic
+  clock alone could look continuous;
+- it is the same interface: its `ifindex` is the same (a re-created
+  interface starts its counters again);
+- the bytes that makes are no more than the link could carry in the time
+  elapsed (its `speed` plus a quarter, or 2.5 Gbit/s where the interface
+  does not report one).
+
+Otherwise, as before, the interval is dropped; a changed boot or
+interface drops it in any case. A wrap on one counter beside a reset on
+the other is a reset, and marks nothing. A second wrap in the
 same interval leaves no trace in the counter, so from the first wrap on:
 
 - the meter keeps `counters_32bit` in its state (the interface, when, how

@@ -1551,11 +1551,15 @@ def check_uplink_interface(
 
 #: Addresses that are not reachable from the Internet as such: private
 #: (RFC 1918), shared address space behind carrier-grade NAT (RFC 6598),
-#: link-local and loopback. Listed, not ``ipaddress.is_private``: that one
-#: also calls the documentation ranges private, which a test uses as public.
+#: link-local, loopback, "this network", IETF protocol assignments,
+#: benchmarking, and multicast with the reserved block above it. Listed, not
+#: ``ipaddress.is_private``: that one also calls the documentation ranges
+#: private, which a test uses as public. cli/lib/install.sh has the same
+#: list for its warning.
 NOT_PUBLIC_V4 = tuple(ipaddress.ip_network(n) for n in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
-    "169.254.0.0/16", "127.0.0.0/8"))
+    "169.254.0.0/16", "127.0.0.0/8", "0.0.0.0/8", "192.0.0.0/24",
+    "198.18.0.0/15", "224.0.0.0/3"))
 #: What each edition publishes on every address of the host
 #: (editions/*/docker-compose.yml), each behind its own login at most.
 PUBLISHED_PORTS = ("3000 (Grafana), 8080 (the web admin) and 8086 (InfluxDB) on Pro, "
@@ -1566,19 +1570,25 @@ PUBLIC_ADDRESS_REMEDY = (
     "allowing only your own addresses (docs/doctor.md, \"public-address\")")
 
 
-def _ipv4_addresses(iface: str, run=subprocess.run) -> list[str] | None:
-    """The interface's IPv4 addresses (``ip -j -4 addr``), None if unknown."""
+def _ipv4_addresses(iface: str, run=subprocess.run) -> list[str] | str:
+    """The interface's IPv4 addresses (``ip -j -4 addr``), or why not.
+
+    The doctor runs on the host (``smoking-pi doctor``), so this is the
+    host's ``ip`` (iproute2, in every supported distribution's base
+    install) and the host's interfaces."""
     try:
         done = run(["ip", "-j", "-4", "addr", "show", "dev", iface],
                    capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except FileNotFoundError:
+        return "no ip command on this host (apt install iproute2)"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"ip did not answer ({type(exc).__name__})"
     if done.returncode != 0:
-        return None
+        return f"ip could not list {iface}'s addresses (exit {done.returncode})"
     try:
         links = json.loads(done.stdout or "[]")
     except ValueError:
-        return None
+        return "ip printed no JSON (an iproute2 older than 4.13?)"
     return [a["local"] for link in links if isinstance(link, dict)
             for a in link.get("addr_info") or []
             if isinstance(a, dict) and a.get("local")]
@@ -1611,8 +1621,8 @@ def check_public_address(proc_route: pathlib.Path = PROC_ROUTE,
     if iface is None:
         return skipped(name, "no IPv4 default route")
     addresses = _ipv4_addresses(iface, run)
-    if addresses is None:
-        return skipped(name, f"could not list {iface}'s addresses (no ip command?)")
+    if isinstance(addresses, str):
+        return skipped(name, addresses)
     public = [a for a in addresses if is_public_v4(a)]
     if public:
         return result(name, [Finding(

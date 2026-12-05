@@ -31,7 +31,8 @@ def test_first_reading_is_only_a_baseline():
     state, interval = ut.step({"intervals": []}, "wlan0", (100, 50), 1000.0)
     assert interval is None
     assert state["last"] == {"t": 1000.0, "mono": None, "interface": "wlan0",
-                             "rx": 100, "tx": 50, "carrier_changes": None}
+                             "rx": 100, "tx": 50, "carrier_changes": None,
+                             "ifindex": None, "boot_id": None}
 
 
 def test_next_reading_is_an_interval():
@@ -271,8 +272,63 @@ def test_the_point_says_whether_it_is_a_lower_bound():
         dict(base, lower_bound=True)).to_line_protocol()
 
 
-def test_carrier_changes_is_read_from_sysfs(tmp_path):
-    (tmp_path / "eth0").mkdir()
-    (tmp_path / "eth0" / "carrier_changes").write_text("4\n")
-    assert ut.read_carrier_changes("eth0", tmp_path) == 4
-    assert ut.read_carrier_changes("wlan0", tmp_path) is None
+def test_the_link_is_read_from_sysfs_and_the_boot_id(tmp_path):
+    eth = tmp_path / "eth0"
+    eth.mkdir()
+    (eth / "carrier_changes").write_text("4\n")
+    (eth / "ifindex").write_text("2\n")
+    (eth / "speed").write_text("1000\n")
+    boot = tmp_path / "boot_id"
+    boot.write_text("1b2c\n")
+    assert ut.read_link("eth0", tmp_path, boot) == {
+        "carrier_changes": 4, "ifindex": 2, "speed": 1000, "boot_id": "1b2c"}
+    # Wi-Fi reports no speed (-1, or EINVAL); a missing file is None.
+    (eth / "speed").write_text("-1\n")
+    assert ut.read_link("eth0", tmp_path, boot)["speed"] is None
+    assert ut.read_link("wlan0", tmp_path, tmp_path / "none") == {
+        "carrier_changes": None, "ifindex": None, "speed": None, "boot_id": None}
+
+
+LINK = {"carrier_changes": 3, "ifindex": 2, "speed": 1000, "boot_id": "a"}
+
+
+def _pair(first, second, link1=LINK, link2=LINK, elapsed=300.0):
+    state, _ = ut.step({"intervals": []}, "eth0", first, T0, mono=60.0, link=link1)
+    return ut.step(state, "eth0", second, T0 + elapsed, mono=60.0 + elapsed, link=link2)
+
+
+def test_a_wrap_on_a_gigabit_link_is_counted():
+    state, interval = _pair((int(3.9 * G), 0), (int(0.5 * G), 0))
+    assert interval["rx"] == ut.WRAP - int(3.9 * G) + int(0.5 * G)
+    assert state["counters_32bit"]["wraps"] == 1
+
+
+def test_a_reboot_soon_after_the_last_reading_is_a_reset_even_with_equal_carrier():
+    """A watchdog reboot: the monotonic clock reads a little further on, the
+    fresh interface has the same carrier count; only the boot id says."""
+    state, interval = _pair((3_000_000_000, 10), (5_000, 10), link2=dict(LINK, boot_id="b"),
+                            elapsed=30.0)
+    assert interval is None and "counters_32bit" not in state
+
+
+def test_a_re_created_interface_is_a_reset():
+    state, interval = _pair((3_000_000_000, 10), (5_000, 10), link2=dict(LINK, ifindex=7))
+    assert interval is None and "counters_32bit" not in state
+
+
+def test_a_wrap_the_link_could_not_carry_is_a_reset():
+    """4.29 GB in 10 s is more than 100 Mbit/s carries: not a wrap."""
+    slow = dict(LINK, speed=100)
+    state, interval = _pair((3_000_000_000, 10), (5_000, 20), slow, slow, elapsed=10.0)
+    assert interval is None and "counters_32bit" not in state
+    # Without a speed, the generous cap still refuses it in one second.
+    nospeed = dict(LINK, speed=None)
+    _, interval = _pair((3_000_000_000, 10), (5_000, 20), nospeed, nospeed, elapsed=1.0)
+    assert interval is None
+
+
+def test_a_wrap_beside_a_real_reset_marks_nothing():
+    """rx wrapped, tx went back for real: the interval is dropped, and the
+    host is not called 32-bit for it."""
+    state, interval = _pair((4_000_000_000, 9 * G), (100, 5))
+    assert interval is None and "counters_32bit" not in state

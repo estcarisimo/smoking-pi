@@ -14,9 +14,10 @@ the others.
     server at another site. The lead role has moved between the two Pis and
     back. Some things have **not** been tried yet: taking the role without
     the old lead, more than two probes, a lead that does not measure, a
-    certificate renewal by the clock alone (the first is due in February
-    2027), and the root key's password-manager commands. [What has and has
-    not been tried](#what-has-and-has-not-been-tried) lists them.
+    certificate renewal by the clock alone (about 60 days after a probe
+    joins; no fleet is that old yet), and the root key's password-manager
+    commands. [What has and has not been tried](#what-has-and-has-not-been-tried)
+    lists them.
 
 This page is the guide: what to run, what you will see, and what to do when
 something is off. The protocol, the data path in detail and the internals
@@ -2265,7 +2266,8 @@ site, a probe that reaches the lead over a private overlay network. So:
 Certificate renewal (a new key, then the new pair swapped in) has run on
 real hosts only when a lead asked for it with `renew_now`, as above. A
 renewal by the clock alone, 60 days after joining, has not happened on a
-real host yet: the first is due on 2027-02-02. The doctor watches for it
+real host yet: it comes about 60 days after a probe joins, and no fleet is
+that old yet. The doctor watches for it
 on each probe and on the lead ([The doctor's Fleet
 warnings](#the-doctors-fleet-warnings)).
 
@@ -2301,8 +2303,8 @@ them.
 - more than two probes;
 - a lead with `FLEET_LEAD_MODE=dedicated`, and a lead with no probe of its
   own;
-- a certificate renewal by the clock alone (60 days after joining; the
-  first is due 2027-02-02);
+- a certificate renewal by the clock alone (60 days after joining; no
+  fleet is that old yet);
 - `smoking-pi fleet ca offline-root FILE` to a real USB stick, and its
   refusal of a tmpfs, on a real install;
 - the root key's piped commands (`fleet ca export-root`, `remove-root -`,

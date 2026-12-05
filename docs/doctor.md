@@ -618,7 +618,7 @@ error id, which the agent's log line carries) and what to look at:
 
 ```text
 [warn] fleet-probe-renewal            1 problem
-          - this probe's certificate should have been renewed from 2027-02-02T00:00:00Z and is still the one that expires at 2027-03-04T00:00:00Z (28 days left). The probe measures and sends as usual until then. The last attempt failed at 2027-02-03T01:45:00Z (no lead renewed it (unreachable); error id 3f9c2a1b7d4e6f80: smoking-pi logs fleet-agent | grep 3f9c2a1b7d4e6f80 shows the line). Look at: smoking-pi fleet status (whether a lead answers this node), the agent's log (smoking-pi logs fleet-agent, lines with 'renew'), and the lead's (smoking-pi logs fleet-lead there) (docs/fleet.md, "The doctor's Fleet warnings")
+          - this probe's certificate should have been renewed from 2030-03-02T00:00:00Z and is still the one that expires at 2030-04-01T00:00:00Z (28 days left). The probe measures and sends as usual until then. The last attempt failed at 2030-03-03T01:45:00Z (no lead renewed it (unreachable); error id 3f9c2a1b7d4e6f80: smoking-pi logs fleet-agent | grep 3f9c2a1b7d4e6f80 shows the line). Look at: smoking-pi fleet status (whether a lead answers this node), the agent's log (smoking-pi logs fleet-agent, lines with 'renew'), and the lead's (smoking-pi logs fleet-lead there) (docs/fleet.md, "The doctor's Fleet warnings")
 ```
 
 An agent of v2.63.1 or older does not report the failed attempt; the

@@ -93,8 +93,10 @@ version gets a matching GitHub release and git tag.
   such a host a day of heavy downloads read as a fraction of itself, and
   the interface total fell below the netmeter's Internet part (64-bit,
   whole), with nothing to say which figure was wrong. The meter now adds
-  2^32 for a backwards step below 2^32 with no link event (`carrier_changes`)
-  and no reboot. From the first wrap on, it marks that interface's figures
+  2^32 for a backwards step below 2^32 with no link event (`carrier_changes`),
+  on the same boot (`boot_id`) and interface (`ifindex`), when the link could
+  have carried that many bytes in the time elapsed; anything else is still a
+  reset. From the first wrap on, it marks that interface's figures
   as a lower bound in the ledger and the `uplink_traffic` series
   (`lower_bound`). `smoking-pi traffic` and the web admin's Traffic card
   print them as "at least". The Overview's traffic panels describe the

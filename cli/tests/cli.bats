@@ -1066,13 +1066,35 @@ make_backup_dir() {
     [[ "$output" == *"3000"*"8080"*"8086"* ]]
     [[ "$output" == *"DOCKER-USER"* ]]
     [ "$(grep -c 'public address' <<<"$output")" -eq 1 ]
-    for a in 192.168.1.10 10.1.2.3 172.20.0.5 100.100.1.1 ""; do
+    for a in 192.168.1.10 10.1.2.3 172.20.0.5 100.100.1.1 198.18.0.9 192.0.0.8 \
+             0.1.2.3 224.0.0.251 240.1.1.1 ""; do
         rm -f "$SMOKING_PI_ENV_FILE"
         export STUB_V4="$a"
         run "$CLI" install --edition pro --yes
         [ "$status" -eq 0 ]
         [[ "$output" != *"public address"* ]]
     done
+}
+
+@test "install's public-address warning never fails it: ip failing or missing" {
+    # Advisory: under set -euo pipefail a failing `ip` once ended a Pro
+    # install with exit 1 right after "Installed:", skipping the rest.
+    rm -f "$SMOKING_PI_ENV_FILE"
+    printf '#!/bin/sh\nexit 2\n' > "$BATS_TEST_TMPDIR/bin/ip"
+    chmod +x "$BATS_TEST_TMPDIR/bin/ip"
+    run "$CLI" install --edition pro --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Installed:"* ]] && [[ "$output" != *"public address"* ]]
+    rm -f "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/bin/ip"
+    # No `ip` anywhere on PATH (the stub dir first; the system's hidden).
+    mkdir -p "$BATS_TEST_TMPDIR/noip"
+    for tool in $(ls "$BATS_TEST_TMPDIR/bin"); do ln -sf "$BATS_TEST_TMPDIR/bin/$tool" "$BATS_TEST_TMPDIR/noip/$tool"; done
+    for tool in bash sh sed head grep cat awk mkdir rm cp mv chmod ln date tr cut sort uniq tee wc env printf dirname basename readlink id hostname sleep touch stat mktemp find xargs python3 tail od install; do
+        p="$(command -v "$tool" 2>/dev/null)" && [ -n "$p" ] && [ ! -e "$BATS_TEST_TMPDIR/noip/$tool" ] && ln -sf "$p" "$BATS_TEST_TMPDIR/noip/$tool"
+    done
+    PATH="$BATS_TEST_TMPDIR/noip" run "$CLI" install --edition pro --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Installed:"* ]] && [[ "$output" != *"public address"* ]]
 }
 
 # whiptail as a person would answer it: the menus by their text, the
