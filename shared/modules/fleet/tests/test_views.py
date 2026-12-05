@@ -109,7 +109,7 @@ def test_each_copy_links_the_others_for_the_same_node():
 
 
 def test_a_node_without_traces_is_told_its_path_meter_is_off():
-    """flame (pathmeter off) has no path_trace: every panel that reads the
+    """A node with its path meter off has no path_trace: every panel that reads the
     traces says the node traced nothing and names the command to run on the
     node itself, not on the lead. Panel 3 (destinations by their network)
     reads the traces too, through the target picker: it is named here."""
@@ -702,3 +702,65 @@ def test_who_is_never_listed_as_sending_nothing():
     # Each of the data states a probe sending here can have, is listed.
     for state in ("replicating", "stalled", "no_new_data", "token_sent", "unchecked"):
         assert directory.sends_nothing(dict(base, data={"state": state}), old, now)
+
+
+TOPOLOGIES = ("dashboards/Advanced/internet_topology.json",
+              "dashboards-fleet/Fleet/fleet_node_internet_topology.json")
+
+
+def _topology(rel: str) -> dict[int, dict]:
+    board = json.loads((PROVISIONING / rel).read_text())
+    return {p["id"]: p for p in board["panels"]}
+
+
+@pytest.mark.parametrize("rel", TOPOLOGIES)
+def test_an_empty_table_cell_is_a_dash_not_the_panel_note(rel):
+    """Grafana shows an empty string cell as the panel's whole no-data note:
+    a network no destination crosses read "No path in the range: ..." in
+    "crossed by". The queries write "–" there; no field override, so a panel
+    with no rows still shows its note."""
+    panels = _topology(rel)
+    assert 'which: if l.which == "" then "–" else l.which' in panels[4]["targets"][0]["query"]
+    assert 'r.organization == "" or r.organization == "AS" + string(v: r.asn) then "–"' \
+        in panels[3]["targets"][0]["query"]
+    five = panels[5]["targets"][0]["query"]
+    assert 'as_path: if l.as_path == "" then "–" else l.as_path' in five
+    assert 'before: if l.as_path == "" or (own != "" and l.as_path == own) then "–"' in five
+    for panel in panels.values():
+        if panel["type"] == "table":
+            assert all(o["matcher"]["id"] == "byName"
+                       for o in panel["fieldConfig"]["overrides"]), panel["title"]
+            assert len(panel["fieldConfig"]["defaults"]["noValue"]) > 1, panel["title"]
+
+
+@pytest.mark.parametrize("rel", TOPOLOGIES)
+def test_an_as_without_a_name_reads_its_number_once(rel):
+    """AS2Org names some networks by nothing but their number: "AS64511
+    AS64511" in the tables and the legends. Recorded traces keep that name,
+    so the dashboard drops a name that only repeats the number."""
+    panels = _topology(rel)
+    guard = 'r.name != "AS" + string(v: l.asn)'
+    for pid in (4, 7, 8):
+        query = panels[pid]["targets"][0]["query"]
+        assert guard in query, pid
+        assert 'if exists r.name then " " + r.name' not in query, pid
+    assert 'r.operator == "AS" + own then "AS" + own' in panels[5]["targets"][0]["query"]
+    assert ('r.organization == "AS" + string(v: r.asn) then "–"'
+            in panels[3]["targets"][0]["query"])
+
+
+@pytest.mark.parametrize("rel", TOPOLOGIES)
+def test_path_per_trace_says_why_it_is_empty(rel):
+    """Empty, the state timeline reads "Data does not have a time field",
+    never its note: one bar across the range says it, kept neutral. Whether
+    it is empty is one count of the traces: the joined rows run once."""
+    panel = _topology(rel)[11]
+    query = panel["targets"][0]["query"]
+    assert "empty = length(arr: traced) == 0 or traced[0] == 0" in query
+    assert "No destination picked: choose one in \u201cPath evolution of\u201d" in query
+    assert '"No trace of " + base + " in the range"' in query
+    assert query.rstrip().endswith("|> group(columns: [\"_field\"])\nelse rows")
+    assert query.count("rows = union(") == 1 and "= rows |> group() |> count" not in query
+    patterns = [m["options"]["pattern"] for m in panel["fieldConfig"]["defaults"]["mappings"]
+                if m["type"] == "regex"]
+    assert "^No (destination picked|trace of)\\b.*" in patterns
