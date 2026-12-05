@@ -228,11 +228,43 @@ def influx_writer():
     return lambda points: api.write(bucket=bucket, record=points)
 
 
+class HeldWriter:
+    """Writes each interval's point. A point whose write fails is kept and
+    sent again with the next interval's, once: at most one waits, so an
+    InfluxDB that stays down costs one point of memory, not a backlog. The
+    netmeter's TrafficWriter does the same; before, a failed write here was
+    lost from the series while the ledger kept it, so in InfluxDB the total
+    could read below the netmeter's Internet part over the same months."""
+
+    def __init__(self, write):
+        self.write = write
+        self.held: list = []
+
+    def __call__(self, points: list) -> bool:
+        retried = self.held
+        try:
+            self.write(retried + points)
+        except Exception as exc:
+            # The type only: an InfluxDB error's message can carry the token.
+            log.error("traffic not written this cycle: %s; kept for the next one",
+                      type(exc).__name__)
+            if retried:
+                log.warning("the interval held from the last attempt is dropped from "
+                            "InfluxDB (the state file has it)")
+            self.held = list(points)
+            return False
+        if retried:
+            log.info("traffic written, with the interval held from the last attempt")
+        self.held = []
+        return True
+
+
 def main() -> int:
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO").upper(),
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     path = os.environ.get("UPLINK_TRAFFIC_STATE") or DEFAULT_STATE
-    write = influx_writer()
+    influx = influx_writer()
+    write = HeldWriter(influx) if influx else None
     state = load_state(path)
     log.info("uplink traffic meter started (every %ds, state %s)", INTERVAL, path)
     while True:
@@ -245,11 +277,7 @@ def main() -> int:
         except OSError as exc:
             log.warning("state not saved: %s", type(exc).__name__)
         if interval and write:
-            try:
-                write([point_for(interval)])
-            except Exception as exc:
-                # The type only: an InfluxDB error's message can carry the token.
-                log.error("traffic not written this cycle: %s", type(exc).__name__)
+            write([point_for(interval)])
         # On the five-minute boundary, like SmokePing's step.
         time.sleep(max(1.0, INTERVAL - (time.time() % INTERVAL)))
 

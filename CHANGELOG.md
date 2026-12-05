@@ -28,7 +28,7 @@ version gets a matching GitHub release and git tag.
 ### Fixed
 
 - **A wired host's Wi-Fi tiles no longer read as a fault.** On a host whose
-  uplink is wired (seen on the second-site probe, a wired server), the
+  uplink is wired (a server with no Wi-Fi), the
   Overview showed "no Wi-Fi" in red in the Wi-Fi signal tile, as if its radio
   had failed, and on the lead's copy of its Overview the same. The network,
   signal and drops tiles now read "wired / not measured" in the text color
@@ -40,19 +40,25 @@ version gets a matching GitHub release and git tag.
   of the lead's row was empty, and `smoking-pi fleet nodes` printed `?`: a
   lead whose own agent never joined sends no heartbeat, the only place a
   version came from, and the `fleet-lead` service was not given the release.
-  It now gets `SMOKING_PI_VERSION`, and the lead's row shows what its agent
-  reported or else the release the lead runs.
+  It now gets `SMOKING_PI_VERSION`, and the lead's row shows that release
+  (what its own agent last reported only on a source checkout).
 - **The traffic panels no longer imply the Internet part is inside the
-  total.** On a wired server the Overview's "This month so far" showed
-  "Internet only" (about 154 GB) above "total on the interface" (about
-  126 GB). The queries are not at fault: both sum their five-minute
+  total.** On a wired server, the Overview's "Internet only" read above
+  the interface total. The queries are not at fault: both sum their five-minute
   intervals over the same range. The two meters count different things: the
   total is the default route's interface over the time the uplink meter ran,
   the Internet part the netmeter's count on every physical interface (unless
   `NETMETER_INTERFACES` names them) over its own running time. The panels'
   descriptions and docs/measurement-budget.md now say so and how to compare
-  them; which of the two differences explains that server is to be measured
-  on it.
+  them.
+- **The uplink meter retries a failed write, like the netmeter.** When
+  InfluxDB refused or timed out a write, the uplink meter lost that
+  five-minute interval from the `uplink_traffic` series (its state file kept
+  it, so `smoking-pi traffic` showed full coverage), while the netmeter holds
+  a failed batch and sends it with the next. Over a month with such failures
+  the Overview's interface total read short against the Internet part. It
+  now holds one failed point and sends it with the next interval's, as the
+  netmeter does.
 
 ## [2.63.1] — 2026-12-05
 

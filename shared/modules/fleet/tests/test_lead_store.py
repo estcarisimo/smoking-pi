@@ -177,7 +177,7 @@ def test_a_lead_not_yet_joined_to_its_own_fleet_is_listed_too(lead_store, monkey
     assert "win over" in admin.label(paths, NODE, "Cocina", None, False, lead_cfg)
 
 
-def test_a_lead_joined_to_its_own_fleet_reads_active_this_lead(lead_store):
+def test_a_lead_joined_to_its_own_fleet_reads_active_this_lead(lead_store, monkeypatch):
     _clock, paths, service, _fake = lead_store
     service.store.lead_node_id = NODE
     lead_cfg = settings.load({"FLEET_LEAD_URLS": LEAD_URL, "FLEET_NODE_ID": NODE})
@@ -186,8 +186,12 @@ def test_a_lead_joined_to_its_own_fleet_reads_active_this_lead(lead_store):
     views = admin.nodes(paths, lead_cfg, service.store)
     text = admin.nodes_text(views, 0)
     assert "active (this lead)" in text
-    # Its version is what its own agent reports, as for any node.
+    # On a source checkout (no release set), what its own agent reports.
     assert views[0]["version"] == "2.56.0"
+    # With a release set on fleet-lead, that release: the agent's report is
+    # stale while the agent is stopped or not yet restarted after an upgrade.
+    monkeypatch.setenv("SMOKING_PI_VERSION", "2.64.0")
+    assert admin.nodes(paths, lead_cfg, service.store)[0]["version"] == "2.64.0"
     # Joined, it is in the registry: a label works on it like on any node.
     assert "win over" in admin.label(paths, NODE[:8], "Cocina", None, False, lead_cfg)
 

@@ -456,6 +456,32 @@ def run_dashboard(client: Client, report: Report, dash: dict, selection: str,
         report.record(f"{title} [{selection}] {where}", error, len(rows))
 
 
+#: The Overview's Wi-Fi tiles (panel id: what the fixture must give) on each
+#: fixture node: the lead on Wi-Fi, a node on a wired uplink (the sentinels
+#: the value mappings turn into "wired / not measured"), a node with no data
+#: (no row: Grafana's noValue). Values as InfluxDB's CSV writes them, which is
+#: how Grafana's value mappings match them ("1", not "1.0").
+WIFI_TILES = {3: "Wi-Fi network (SSID)", 20: "Wi-Fi signal", 35: "Wi-Fi drops"}
+WIFI_EXPECTED = {LOCAL: {3: "Casa", 20: "-58", 35: "0"},
+                 NODE_A: {3: "wired / not measured", 20: "1", 35: "-1"},
+                 NODE_B: {3: None, 20: None, 35: None}}
+
+
+def check_wifi_tiles(client: Client, report: Report) -> None:
+    """Not only that the tiles run: what each one answers on each node."""
+    dash = json.loads((FLEET_DASHBOARDS / "fleet_node_overview.json").read_text())
+    panels = {p.get("id"): p for p in dash.get("panels") or []}
+    for bucket, expected in WIFI_EXPECTED.items():
+        for pid, want in expected.items():
+            assert panels[pid]["title"] == WIFI_TILES[pid], panels[pid]["title"]
+            error, rows = client.query(substitute(panels[pid]["targets"][0]["query"], {
+                "node": [(bucket, bucket)], "__timezone": [("UTC", "UTC")]}))
+            got = rows[0].get("_value") if rows else None
+            if error is None and (got != want or len(rows) > 1):
+                error = f"answered {[r.get('_value') for r in rows]}, expected {want!r}"
+            report.record(f"Wi-Fi tile {WIFI_TILES[pid]!r} on {bucket}", error, len(rows))
+
+
 def check(client: Client, buckets: list[str], report: Report | None = None) -> Report:
     report = report if report is not None else Report()
     run_lead_queries(client, report, buckets)
@@ -495,6 +521,8 @@ def main(argv: list[str] | None = None, client: Client | None = None) -> int:
                 report.prefix = scenario
                 check(client, [LOCAL, NODE_A, NODE_B] if scenario == "fleet" else [LOCAL],
                       report)
+                if scenario == "fleet":
+                    check_wifi_tiles(client, report)
                 drop_buckets(client, created)
                 created.clear()
         else:

@@ -1816,8 +1816,9 @@ throwaway one, twice: a fleet with probes, then a lead no probe has joined;
 read-only on a lead), since no unit test can run Flux.
 
 The lead's own row carries the release the lead runs (`SMOKING_PI_VERSION`
-on the `fleet-lead` service), or, once its own agent joined, what that
-agent reports, as for every probe. No row links to a probe's own Grafana:
+on the `fleet-lead` service), current even while its own agent is
+stopped or not yet restarted after an upgrade; only on a source checkout
+(`dev`) does it show what that agent last reported. No row links to a probe's own Grafana:
 the registry holds no address for a probe, and the one its requests come
 from is a NAT's or a published port's. A link would need the probe to
 report the URL it is reached at (set on the probe, checked by the lead),

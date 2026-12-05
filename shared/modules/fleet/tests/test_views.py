@@ -634,6 +634,29 @@ def test_the_flux_check_runs_each_per_node_view_on_every_node_bucket():
             if f'bucket: "{b}"' in q} == {"smokeping", "node-a", "node-b"}
 
 
+def test_the_flux_check_asserts_what_each_wifi_tile_answers_on_each_node():
+    """--fixture checks values, not only that the tiles ran: a wrong
+    sentinel (or a wired node read as Wi-Fi) is a failure."""
+    chk = _checker()
+    assert chk.WIFI_EXPECTED[chk.NODE_A] == {3: "wired / not measured", 20: "1", 35: "-1"}
+    assert set(chk.WIFI_EXPECTED) == {chk.LOCAL, chk.NODE_A, chk.NODE_B}
+
+    class Fake(chk.Client):
+        def __init__(self):
+            super().__init__("http://x", "t", "smokeping")
+
+        def query(self, flux):
+            # Every node answers as if it were on Wi-Fi.
+            return None, [{"_value": "Casa" if "ssid" in flux else (
+                "-58" if "signal_dbm" in flux else "0")}]
+
+    report = chk.Report()
+    chk.check_wifi_tiles(Fake(), report)
+    failed = " ".join(report.failed)
+    assert chk.NODE_A in failed and chk.NODE_B in failed
+    assert not [f for f in report.failed if f"on {chk.LOCAL}:" in f]
+
+
 def test_the_flux_check_fixture_has_a_wifi_lead_and_a_wired_node():
     chk = _checker()
     lines = chk.fixture_lines(1_800_000_000)
@@ -850,7 +873,7 @@ def test_path_per_trace_says_why_it_is_empty(rel):
     assert "^No (destination picked|trace of)\\b.*" in patterns
 
 
-# -- a wired host: no Wi-Fi is not a fault (2026-12, a wired second-site probe) ----------
+# -- a wired host: no Wi-Fi is not a fault (2026-12, a wired server) ---------------------
 
 OVERVIEWS = ("dashboards/Connection/smoking_pi_overview.json",
              "dashboards-fleet/Fleet/fleet_node_overview.json")
@@ -867,8 +890,18 @@ def test_a_wired_host_reads_wired_not_a_red_no_wifi(rel):
     for pid, sentinel in ((3, "wired / not measured"), (20, "1"), (35, "-1")):
         panel = panels[pid]
         query = panel["targets"][0]["query"]
+        # The row the query emits on a wired host, and the key Grafana
+        # matches it with: the value as InfluxDB's CSV prints it (1.0 is "1").
+        emitted = re.search(r"array\.from\(rows: \[\{[^}]*_value: ([^}]+)\}\]\)", query).group(1)
+        if emitted.startswith('"'):
+            as_grafana = json.loads(emitted)
+        else:
+            number = float(emitted)
+            as_grafana = str(int(number)) if number.is_integer() else str(number)
+        assert as_grafana == sentinel, (pid, emitted)
         assert 'r._measurement == "host_uplink" and r._field == "kind"' in query, pid
-        assert 'filter(fn:(r) => r._value == "wired")' in query, pid
+        # The newest kind across series decides, not the last of each.
+        assert '|> group() |> last() |> filter(fn:(r) => r._value == "wired")' in query, pid
         assert "length(arr: heard) == 0 and length(arr: wired) > 0" in query, pid
         mapping = panel["fieldConfig"]["defaults"]["mappings"][0]["options"][sentinel]
         assert mapping["color"] == "text", pid
@@ -877,6 +910,9 @@ def test_a_wired_host_reads_wired_not_a_red_no_wifi(rel):
     # never positive, a count never negative.
     assert "_value: 1.0}" in panels[20]["targets"][0]["query"]
     assert "_value: -1.0}" in panels[35]["targets"][0]["query"]
+    # Drops is over the dashboard's range: the uplink at its end decides.
+    assert "range(start: date.sub(d: 1h, from: v.timeRangeStop), stop: v.timeRangeStop)" \
+        in panels[35]["targets"][0]["query"]
     # A wireless uplink with no signal is still the fault it was.
     signal = panels[20]["fieldConfig"]["defaults"]
     assert signal["noValue"] == "no Wi-Fi signal"
@@ -884,7 +920,7 @@ def test_a_wired_host_reads_wired_not_a_red_no_wifi(rel):
 
 
 def test_the_traffic_panels_say_their_two_figures_need_not_nest():
-    """A wired server showed "Internet only" larger than the interface
+    """On a wired server "Internet only" read above the interface
     total. The two meters count different interfaces (the default route's;
     every physical one) over their own running time; the panels say so."""
     panels = {p["id"]: p for p in json.loads(
