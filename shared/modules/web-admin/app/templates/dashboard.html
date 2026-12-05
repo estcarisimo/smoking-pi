@@ -262,7 +262,7 @@
             </table>
         </div>
         {% endif %}
-        <p class="mb-0 text-muted small">Everything on {{ traffic.interfaces }}, the local network included, counted since {{ traffic.since or 'an unknown date' }}{% if traffic.internet_since and traffic.internet_since != traffic.since %} (Internet only since {{ traffic.internet_since }}){% endif %}, local time ({{ traffic.timezone or 'unknown' }}).{% if traffic.internet_available %} <em>Internet</em> leaves out traffic to and from the local network: what a data plan counts.{% endif %}
+        <p class="mb-0 text-muted small">Everything on {{ traffic.interfaces }}, the local network included, counted since {{ traffic.since or 'an unknown date' }}{% if traffic.internet_since and traffic.internet_since != traffic.since %} (Internet only since {{ traffic.internet_since }}){% endif %}, local time ({{ traffic.timezone or 'unknown' }}).{% if traffic.internet_available %} <em>Internet</em> leaves out traffic to and from the local network: what a data plan counts.{% endif %}{% if traffic.lower_bound %} <span id="traffic-lower-bound">≥: at least. This interface's counters are 32-bit (its driver wraps them every 4.29 GB), and more than one wrap in five minutes is not seen, so these totals can be short{% if traffic.internet_available %}; the Internet figure is whole{% endif %}.</span>{% endif %}
             <em>Measured</em> is how much of the period the meter was running; nothing is extrapolated.
             <code>sudo smoking-pi traffic</code> prints the same report.</p>
         {% endif %}

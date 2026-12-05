@@ -14,6 +14,12 @@ date (the containers' TZ):
   traffic to private, link-local and multicast addresses), and each
   service's bytes per month (``months``).
 
+A day whose interface counters are 32-bit (a NIC driver that exposes
+32-bit counters wraps them every 4.29 GB, and more than one wrap in five
+minutes is not seen) carries ``lower_bound`` in the uplink ledger; every
+period and day that includes one says ``lower_bound``, and the text marks
+its figures with ``>=``. The netmeter's Internet figure is 64-bit.
+
 Every figure says how much of its period was measured (``coverage_pct``):
 a meter that started mid-month, a reboot (one five-minute interval is
 lost) or a stopped container all leave time uncounted, and that is
@@ -110,6 +116,7 @@ def _elapsed(first: date, last: date, now: float) -> float:
 def _sum(days: Dict[str, dict], first: date, last: date, internet: bool = False) -> dict:
     rx = tx = 0
     seconds = 0.0
+    lower = False
     for key, row in days.items():
         d = _day(key)
         if d is None or not first <= d <= last:
@@ -123,8 +130,12 @@ def _sum(days: Dict[str, dict], first: date, last: date, internet: bool = False)
         else:
             rx += _int(row.get("rx"))
             tx += _int(row.get("tx"))
+            lower = lower or row.get("lower_bound") is True
         seconds += _float(row.get("seconds"))
-    return {"rx": rx, "tx": tx, "total": rx + tx, "seconds": round(seconds, 1)}
+    out = {"rx": rx, "tx": tx, "total": rx + tx, "seconds": round(seconds, 1)}
+    if not internet:
+        out["lower_bound"] = lower
+    return out
 
 
 def _coverage(measured: float, elapsed: float) -> Optional[float]:
@@ -184,6 +195,7 @@ def report(uplink_text: str = "", netmeter_text: str = "",
         net = (net_days.get(key) or {}).get("internet")
         listed.append({"date": key, "rx": _int(row.get("rx")), "tx": _int(row.get("tx")),
                        "seconds": _float(row.get("seconds")),
+                       "lower_bound": row.get("lower_bound") is True,
                        "internet": ({"rx": _int(net.get("rx")), "tx": _int(net.get("tx"))}
                                     if isinstance(net, dict) else None)})
 
@@ -195,6 +207,8 @@ def report(uplink_text: str = "", netmeter_text: str = "",
         "interfaces": interfaces,
         "since": min(days),
         "internet_available": has_internet,
+        # Some day's interface counters were 32-bit: those totals are minimums.
+        "lower_bound": any(r.get("lower_bound") is True for r in uplink_days.values()),
         # The netmeter can have started later than the uplink meter (it
         # came in v2.18.0) or been off for a while: its own start.
         "internet_since": (min(k for k, r in net_days.items()
@@ -238,10 +252,13 @@ def render(body: dict) -> str:
     if body.get("internet_available"):
         head += f" {'Internet':>10} {'covered':>8}"
     lines.append(head)
+    def least(part, n):
+        return (">=" if part.get("lower_bound") else "") + human(n)
+
     for p in body["periods"]:
         u = p["uplink"]
-        line = (f"{p['label']:<13} {human(u['rx']):>10} {human(u['tx']):>10} "
-                f"{human(u['total']):>10} {cov(u):>8}")
+        line = (f"{p['label']:<13} {least(u, u['rx']):>10} {least(u, u['tx']):>10} "
+                f"{least(u, u['total']):>10} {cov(u):>8}")
         if body.get("internet_available"):
             # Nothing measured is not zero bytes: the netmeter was not running.
             net = p["internet"]
@@ -258,6 +275,12 @@ def render(body: dict) -> str:
         lines.append("No Internet-only figure: the netmeter is off or has not counted yet.")
     lines.append("covered: how much of the period each meter was running; nothing is "
                  "extrapolated.")
+    if body.get("lower_bound"):
+        lines.append(">=: at least. This interface's kernel counters are 32-bit (its "
+                     "driver wraps them every 4.29 GB) and more than one wrap in five "
+                     "minutes is not seen, so these totals can be short, below the "
+                     "Internet figure even. The Internet figure (the netmeter) is "
+                     "64-bit and whole. docs/measurement-budget.md, \"32-bit counters\".")
     services = body.get("services", {}).get("this_month") or []
     if services:
         lines += ["", "This month by service:"]

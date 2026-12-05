@@ -347,6 +347,7 @@ def test_run_all_returns_every_check(repo, host_resolv):
         "monitor-radio",
         "uplink-interface",
         "public-address",
+        "uplink-counters",
         "avahi-host-name",
         "disk-free",
         "fleet-lead-role",
@@ -1872,3 +1873,35 @@ def test_the_lead_is_ok_when_every_certificate_has_time_and_skips_off_role():
         FakeDocker({PS_LEAD: (0, "")}), now=now).status is Status.SKIP
     assert live_checks.check_fleet_node_certificates(
         _lead_nodes([], rc=1), now=now).status is Status.WARN
+
+
+# -- uplink counters ---------------------------------------------------------------
+
+PS_SMOKEPING = "ps --filter label=com.docker.compose.service=smokeping --format {{.Names}}"
+EXEC_UPLINK = "exec pro-smokeping-1 cat /config/uplink_traffic.json"
+
+
+def _uplink(state, rc=0):
+    return FakeDocker({PS_SMOKEPING: (0, "pro-smokeping-1\n"),
+                       EXEC_UPLINK: (rc, json.dumps(state) if rc == 0 else "")})
+
+
+def test_32_bit_uplink_counters_warn_that_the_totals_are_a_lower_bound():
+    state = {"last": {"interface": "eth0", "rx": 5, "tx": 5},
+             "counters_32bit": {"interface": "eth0", "first": 1_780_000_000, "wraps": 12}}
+    res = live_checks.check_uplink_counters(_uplink(state))
+    assert res.status is Status.WARN
+    msg = res.findings[0].message
+    assert msg.startswith("eth0's byte counters are 32-bit") and "12 wrap(s)" in msg
+    assert "lower bound" in msg and "netmeter" in msg
+
+
+def test_whole_counters_or_another_interface_pass_and_no_state_skips():
+    ok = {"last": {"interface": "eth0", "rx": 5, "tx": 5}}
+    assert live_checks.check_uplink_counters(_uplink(ok)).status is Status.OK
+    moved = dict(ok, last={"interface": "wlan0"},
+                 counters_32bit={"interface": "eth0", "first": 1, "wraps": 1})
+    assert live_checks.check_uplink_counters(_uplink(moved)).status is Status.OK
+    assert live_checks.check_uplink_counters(_uplink({}, rc=1)).status is Status.SKIP
+    assert live_checks.check_uplink_counters(
+        FakeDocker({PS_SMOKEPING: (0, "")})).status is Status.SKIP

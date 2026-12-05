@@ -961,6 +961,7 @@ def run_all(repo, docker: Docker | None = None) -> list[CheckResult]:
         check_monitor_radio(docker, repo),
         check_uplink_interface(),
         check_public_address(),
+        check_uplink_counters(docker),
         check_avahi_host_name(),
         check_disk_free(docker),
         check_fleet_lead_role(docker),
@@ -1623,6 +1624,55 @@ def check_public_address(proc_route: pathlib.Path = PROC_ROUTE,
     return result(name, [], f"{iface} holds {shown}, not a public address: the "
                             "published ports reach the Internet only if the router forwards "
                             "them")
+
+
+#: The uplink meter's state, in the smokeping container
+#: (smokeping-exporters/uplink_traffic.py).
+UPLINK_TRAFFIC_STATE = "/config/uplink_traffic.json"
+
+
+def check_uplink_counters(docker: Docker | None = None) -> CheckResult:
+    """The uplink meter's interface counters are whole.
+
+    A NIC driver that exposes 32-bit counters wraps them at 2^32 bytes
+    (4.29 GB); /proc/net/dev shows them in the same 64-bit field, so
+    nothing says so. The meter corrects one wrap per five-minute interval
+    and, once it has seen one, marks that interface's figures as a lower
+    bound (``counters_32bit`` in its state): a heavy transfer passes more
+    than 4.29 GB in five minutes, and the wraps beyond the first are lost.
+    The interface total then reads below the netmeter's Internet part.
+    """
+    name = "uplink-counters"
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, "docker is not available here")
+    container = docker.container_for_service("smokeping")
+    if not container:
+        return skipped(name, "smokeping is not running")
+    code, out = docker.run(["exec", container, "cat", UPLINK_TRAFFIC_STATE])
+    try:
+        state = json.loads(out) if code == 0 else None
+    except ValueError:
+        state = None
+    if not isinstance(state, dict):
+        return skipped(name, "no uplink meter state yet (Pro only; it writes after five "
+                             "minutes)")
+    last = state.get("last") if isinstance(state.get("last"), dict) else {}
+    flag = state.get("counters_32bit")
+    if isinstance(flag, dict) and flag.get("interface") == last.get("interface"):
+        return result(name, [Finding(
+            f"{flag.get('interface')}'s byte counters are 32-bit (its driver wraps them "
+            f"every 4.29 GB; {flag.get('wraps')} wrap(s) corrected since "
+            f"{_utc(float(flag.get('first') or 0))}). More than one wrap in five minutes "
+            "cannot be seen, so the uplink meter's totals (smoking-pi traffic, the "
+            "Overview's traffic panels) are a lower bound, marked \">=\", and can read "
+            "below the Internet figure. The netmeter's counters are 64-bit: its Internet "
+            "figure is whole (docs/measurement-budget.md, \"32-bit counters\")")], "",
+            status=Status.WARN)
+    iface = last.get("interface")
+    if not iface:
+        return skipped(name, "the uplink meter has no reading yet")
+    return result(name, [], f"{iface}: no counter wrap seen")
 
 
 PROC = pathlib.Path("/proc")

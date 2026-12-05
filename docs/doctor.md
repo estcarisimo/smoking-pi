@@ -355,6 +355,18 @@ inbound traffic, so a warning there would fire in most houses. The check
 lists the interface's addresses with `ip -j -4 addr` and skips where there
 is no `ip` command or no IPv4 default route.
 
+### `uplink-counters`
+
+Pro, where the SmokePing container runs the uplink meter: whether the
+uplink interface's byte counters are whole. It reads the meter's state and
+**warns** once the meter has seen a counter wrap at 2^32 on the interface
+it now meters. That happens with a NIC driver that exposes 32-bit
+counters. The meter corrects one wrap per five-minute interval, but more
+than one is lost, so `smoking-pi traffic` and the Overview's traffic
+panels hold a lower bound. The netmeter's Internet figure stays whole
+([32-bit counters](measurement-budget.md#32-bit-counters)). It skips
+without the SmokePing container or before the meter's first reading.
+
 ### `avahi-host-name`
 
 Whether the host's Avahi still answers for `<hostname>.local`. On a name
@@ -636,6 +648,7 @@ to for over two weeks. `fleet-probe-renewal` on that probe says why.
 | `monitor-radio` | skips (no TSDB) | skips (no TSDB) | yes, on a Wi-Fi uplink | skips |
 | `uplink-interface` | yes | yes | yes | yes |
 | `public-address` | yes | yes | yes | yes |
+| `uplink-counters` | skips (no meter) | skips (no meter) | yes | yes |
 | `avahi-host-name` | where Avahi runs | where Avahi runs | where Avahi runs | where Avahi runs |
 | `disk-free` | yes | yes | yes | yes |
 | `fleet-lead-role` | skips (no Fleet) | skips (no Fleet) | on a fleet lead | on a fleet lead |

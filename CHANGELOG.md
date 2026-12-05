@@ -85,6 +85,23 @@ version gets a matching GitHub release and git tag.
   now holds one failed point and sends it with the next interval's, as the
   netmeter does.
 
+- **The uplink meter counts a 32-bit counter's wrap, and says when its total
+  is only a minimum.** A NIC driver that exposes 32-bit counters wraps them
+  every 4.29 GB, though `/proc/net/dev` shows a 64-bit field. The meter
+  read the step back as a reset and dropped the interval. With more than
+  one wrap in five minutes, it lost the extra wraps without a trace. On
+  such a host a day of heavy downloads read as a fraction of itself, and
+  the interface total fell below the netmeter's Internet part (64-bit,
+  whole), with nothing to say which figure was wrong. The meter now adds
+  2^32 for a backwards step below 2^32 with no link event (`carrier_changes`)
+  and no reboot. From the first wrap on, it marks that interface's figures
+  as a lower bound in the ledger and the `uplink_traffic` series
+  (`lower_bound`). `smoking-pi traffic` and the web admin's Traffic card
+  print them as "at least". The Overview's traffic panels describe the
+  case, and the doctor warns (`uplink-counters`). The source of the
+  interface total is unchanged; docs/measurement-budget.md, "32-bit
+  counters", says why the netmeter's own 64-bit total would be the better
+  source there.
 - **`smoking-pi fleet status` on a probe names the store it actually writes
   to.** The `store` line showed the URL from the enrollment even when the
   writes went through another lead of the list because that one did not
