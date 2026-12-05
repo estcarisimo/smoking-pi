@@ -715,16 +715,22 @@ def _topology(rel: str) -> dict[int, dict]:
 
 @pytest.mark.parametrize("rel", TOPOLOGIES)
 def test_an_empty_table_cell_is_a_dash_not_the_panel_note(rel):
-    """A network no destination crosses has an empty "crossed by": Grafana
-    printed the panel's whole no-data note in that cell."""
-    for panel in _topology(rel).values():
-        if panel["type"] != "table":
-            continue
-        cells = [o for o in panel["fieldConfig"]["overrides"]
-                 if o["matcher"] == {"id": "byRegexp", "options": ".*"}]
-        assert cells and cells[-1]["properties"] == [{"id": "noValue", "value": "–"}], \
-            panel["title"]
-        assert len(panel["fieldConfig"]["defaults"]["noValue"]) > 1, panel["title"]
+    """Grafana shows an empty string cell as the panel's whole no-data note:
+    a network no destination crosses read "No path in the range: ..." in
+    "crossed by". The queries write "–" there; no field override, so a panel
+    with no rows still shows its note."""
+    panels = _topology(rel)
+    assert 'which: if l.which == "" then "–" else l.which' in panels[4]["targets"][0]["query"]
+    assert 'r.organization == "" or r.organization == "AS" + string(v: r.asn) then "–"' \
+        in panels[3]["targets"][0]["query"]
+    five = panels[5]["targets"][0]["query"]
+    assert 'as_path: if l.as_path == "" then "–" else l.as_path' in five
+    assert 'before: if l.as_path == "" or (own != "" and l.as_path == own) then "–"' in five
+    for panel in panels.values():
+        if panel["type"] == "table":
+            assert all(o["matcher"]["id"] == "byName"
+                       for o in panel["fieldConfig"]["overrides"]), panel["title"]
+            assert len(panel["fieldConfig"]["defaults"]["noValue"]) > 1, panel["title"]
 
 
 @pytest.mark.parametrize("rel", TOPOLOGIES)
@@ -739,20 +745,22 @@ def test_an_as_without_a_name_reads_its_number_once(rel):
         assert guard in query, pid
         assert 'if exists r.name then " " + r.name' not in query, pid
     assert 'r.operator == "AS" + own then "AS" + own' in panels[5]["targets"][0]["query"]
-    assert ('if r.organization == "AS" + string(v: r.asn) then ""'
+    assert ('r.organization == "AS" + string(v: r.asn) then "–"'
             in panels[3]["targets"][0]["query"])
 
 
 @pytest.mark.parametrize("rel", TOPOLOGIES)
 def test_path_per_trace_says_why_it_is_empty(rel):
     """Empty, the state timeline reads "Data does not have a time field",
-    never its note: one bar across the range says it, kept neutral."""
+    never its note: one bar across the range says it, kept neutral. Whether
+    it is empty is one count of the traces: the joined rows run once."""
     panel = _topology(rel)[11]
     query = panel["targets"][0]["query"]
-    assert "empty = length(arr: seen) == 0 or seen[0] == 0" in query
-    assert "No destination picked: choose one in “Path evolution of”" in query
+    assert "empty = length(arr: traced) == 0 or traced[0] == 0" in query
+    assert "No destination picked: choose one in \u201cPath evolution of\u201d" in query
     assert '"No trace of " + base + " in the range"' in query
-    assert query.rstrip().endswith("|> filter(fn: (r) => empty)])")
+    assert query.rstrip().endswith("else rows")
+    assert query.count("rows = union(") == 1 and "= rows |> group() |> count" not in query
     patterns = [m["options"]["pattern"] for m in panel["fieldConfig"]["defaults"]["mappings"]
                 if m["type"] == "regex"]
     assert "^No (destination picked|trace of) .*" in patterns

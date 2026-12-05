@@ -256,6 +256,18 @@ def test_origin_comes_from_the_table_only(monkeypatch, tmp_path):
     assert table_mod.as_name(300) == ""
 
 
+def test_a_name_cached_as_the_number_itself_is_dropped_on_load(tmp_path):
+    """The names file is rewritten only when AS2Org publishes a newer month:
+    one written before the fix keeps "AS64511" for 64511 until then."""
+    (tmp_path / "as2org.json").write_text(json.dumps(
+        {"300": "EXAMPLE-NET - Example, Inc., US", "64511": "AS64511"}))
+    (tmp_path / "as2org.source").write_text("20261001.as-org2info.jsonl.gz")
+    t = table_mod.RoutingTable(tmp_path, fetch=_Net(), clock=lambda: 0, loader=Loader())
+    t.refresh()
+    assert json.loads((tmp_path / "as2org.json").read_text())["64511"] == "AS64511"  # kept
+    assert t.names[300] == "EXAMPLE-NET - Example, Inc., US" and 64511 not in t.names
+
+
 def test_a_cached_table_loaded_offline_is_retried_online_next_time(tmp_path):
     clock = [0.0]
     loader = Loader(online=False)
