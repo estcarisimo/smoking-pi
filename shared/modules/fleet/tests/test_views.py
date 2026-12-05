@@ -759,8 +759,8 @@ def test_path_per_trace_says_why_it_is_empty(rel):
     assert "empty = length(arr: traced) == 0 or traced[0] == 0" in query
     assert "No destination picked: choose one in \u201cPath evolution of\u201d" in query
     assert '"No trace of " + base + " in the range"' in query
-    assert query.rstrip().endswith("else rows")
+    assert query.rstrip().endswith("|> group(columns: [\"_field\"])\nelse rows")
     assert query.count("rows = union(") == 1 and "= rows |> group() |> count" not in query
     patterns = [m["options"]["pattern"] for m in panel["fieldConfig"]["defaults"]["mappings"]
                 if m["type"] == "regex"]
-    assert "^No (destination picked|trace of) .*" in patterns
+    assert "^No (destination picked|trace of)\\b.*" in patterns
