@@ -309,6 +309,52 @@ IPv4 has the same shape: `ip route add unreachable default` is listed in
 set, and reporting `*` as the interface being measured would be worse than
 reporting nothing.
 
+### `public-address`
+
+Whether the interface that carries the IPv4 default route holds a
+**public** address. At home the router's NAT keeps the published ports in
+the house. On a host whose uplink holds a public address (a server at a
+hosting provider, a network without NAT) nothing stands in front of
+them, and they are open to the Internet. Each port is behind only its own
+login, if it has one. The ports are 3000 (Grafana), 8080 (the web admin)
+and 8086 (InfluxDB) on Pro, and the web pages on Basic and Standard. The
+check **warns**:
+
+```text
+[warn] public-address                 1 problem
+          - enp1s0 carries the default route and holds the public address 203.0.113.7: the published ports, 3000 (Grafana), 8080 (the web admin) and 8086 (InfluxDB) on Pro, the web pages on Basic and Standard (8080, 8081), are open to the Internet, not only to your network. Docker publishes them past ufw and firewalld, so restrict them in the host's DOCKER-USER chain or in the provider's firewall or security group, allowing only your own addresses (docs/doctor.md, "public-address")
+```
+
+What to do: allow only your own addresses to reach those ports. A rule in
+ufw or firewalld alone does not do it. Docker inserts its own rules for
+published ports ahead of them, so the ports stay open whatever ufw says.
+Two places work:
+
+- the provider's firewall or security group, in front of the host;
+- the host's `DOCKER-USER` chain, which Docker consults before its own
+  rules. For example, to allow only `198.51.100.0/24` from outside on the
+  public interface `enp1s0` (persist it with your distribution's
+  iptables or nftables service):
+
+```bash
+sudo iptables -I DOCKER-USER -i enp1s0 ! -s 198.51.100.0/24 -p tcp -m multiport --dports 3000,8080,8086 -j DROP
+```
+
+A fleet probe that reaches its lead over a private overlay network needs
+none of these ports from the Internet. A fleet lead's port
+(8443) is meant to be reached by probes, and is left out of the warning.
+
+Neither the check nor the install changes anything: which ports are
+published stays the compose file's, and the firewall stays yours. A Pro
+`smoking-pi install` prints the same warning once, at its end.
+
+Private (RFC 1918), shared carrier-grade NAT (`100.64.0.0/10`), link-local
+and loopback addresses are not public. IPv6 is not looked at: a global IPv6
+address is the norm behind a home router, whose firewall drops unsolicited
+inbound traffic, so a warning there would fire in most houses. The check
+lists the interface's addresses with `ip -j -4 addr` and skips where there
+is no `ip` command or no IPv4 default route.
+
 ### `avahi-host-name`
 
 Whether the host's Avahi still answers for `<hostname>.local`. On a name
@@ -539,6 +585,43 @@ for probes of any release: a probe that reports in while nothing new has
 arrived from it for 30 minutes (the lead cannot tell why: its data does
 not move, or it measures nothing).
 
+### `fleet-probe-renewal`
+
+On a [fleet](fleet.md) probe only (it skips where no `fleet-agent` runs,
+or the node is not in a fleet): whether its certificate is renewed in
+time. A probe's certificate lasts 90 days. The agent renews it by itself,
+with a new key, from two thirds of its life on (`renew_after`, 30 days
+before it expires), and retries every 15 minutes while that fails. A
+failing renewal changes nothing at first: the probe measures and sends as
+usual until the certificate expires. Then it sends nothing until it joins
+again. The check reads the agent's status:
+
+- it **warns** when it is more than a day past `renew_after` and the
+  certificate is still the old one;
+- it **fails** when fewer than 7 days are left, or the certificate has
+  expired.
+
+Either line names the last failed attempt (when, what failed, and its
+error id, which the agent's log line carries) and what to look at:
+
+```text
+[warn] fleet-probe-renewal            1 problem
+          - this probe's certificate should have been renewed from 2027-02-02T00:00:00Z and is still the one that expires at 2027-03-04T00:00:00Z (28 days left). The probe measures and sends as usual until then. The last attempt failed at 2027-02-03T01:45:00Z (no lead renewed it (unreachable); error id 3f9c2a1b7d4e6f80: smoking-pi logs fleet-agent | grep 3f9c2a1b7d4e6f80 shows the line). Look at: smoking-pi fleet status (whether a lead answers this node), the agent's log (smoking-pi logs fleet-agent, lines with 'renew'), and the lead's (smoking-pi logs fleet-lead there) (docs/fleet.md, "The doctor's Fleet warnings")
+```
+
+An agent of v2.63.1 or older does not report the failed attempt; the
+dates are checked all the same.
+
+### `fleet-node-certificates`
+
+On the active [fleet](fleet.md) lead only (it skips elsewhere, standbys
+included): whether any active probe's certificate is about to run out. The
+lead's registry knows each probe's newest certificate (`smoking-pi fleet
+nodes`, CERTIFICATE UNTIL); the check reads it through `fleet nodes
+--json` and **warns** for every active probe with fewer than 14 days left.
+A probe renews 30 days before; one with less than 14 days left has failed
+to for over two weeks. `fleet-probe-renewal` on that probe says why.
+
 ### What each live check covers, by edition and backend
 
 | Check | Basic | Standard | Pro, InfluxDB | Pro, ClickHouse |
@@ -552,10 +635,13 @@ not move, or it measures nothing).
 | `targets-in-tsdb` | skips (no TSDB) | skips (no TSDB) | yes | skips |
 | `monitor-radio` | skips (no TSDB) | skips (no TSDB) | yes, on a Wi-Fi uplink | skips |
 | `uplink-interface` | yes | yes | yes | yes |
+| `public-address` | yes | yes | yes | yes |
 | `avahi-host-name` | where Avahi runs | where Avahi runs | where Avahi runs | where Avahi runs |
 | `disk-free` | yes | yes | yes | yes |
 | `fleet-lead-role` | skips (no Fleet) | skips (no Fleet) | on a fleet lead | on a fleet lead |
 | `fleet-probe-sending` | skips (no Fleet) | skips (no Fleet) | on a fleet probe | skips (no data sent) |
+| `fleet-probe-renewal` | skips (no Fleet) | skips (no Fleet) | on a fleet probe | on a fleet probe |
+| `fleet-node-certificates` | skips (no Fleet) | skips (no Fleet) | on the active fleet lead | on the active fleet lead |
 | `dashboard-queries-run` | skips (no Grafana) | skips (no Grafana) | yes | yes, the ClickHouse tree |
 
 The three checks that read the TSDB read InfluxDB only: on ClickHouse they
@@ -564,8 +650,9 @@ skip and say so, rather than pass. The ClickHouse column of
 host.
 
 The Docker checks skip cleanly when Docker is absent, so `--live` is safe
-to run anywhere; `uplink-interface` asks the kernel rather than Docker and
-answers on any Linux host, skipping only where `/proc/net` is not there, and
+to run anywhere; `uplink-interface` and `public-address` ask the kernel
+rather than Docker and answer on any Linux host, skipping only where
+`/proc/net` (or, for `public-address`, the `ip` command) is not there, and
 `avahi-host-name` skips where Avahi does not run.
 Without the flag the behavior is exactly as before, and CI is unaffected.
 

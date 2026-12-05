@@ -394,7 +394,11 @@ def test_a_failed_renewal_keeps_the_old_pair(paths, how):
     assert len(lead.to("/fleet/renew")) == 1
     assert (paths.key.read_text(), paths.chain.read_text(),
             paths.enrollment.read_text()) == old
-    assert a.report()["state"] == "enrolled"
+    report = a.report()
+    assert report["state"] == "enrolled"
+    # What the doctor names: when, the error id the log line carries, what.
+    err = report["renew_error"]
+    assert err["at"] == agent.iso(clock()) and len(err["error_id"]) >= 6 and err["why"]
     # Retried later, not on every turn.
     clock.advance(61)
     a.step()
@@ -402,6 +406,20 @@ def test_a_failed_renewal_keeps_the_old_pair(paths, how):
     clock.advance(agent.RENEW_RETRY_SECONDS)
     a.step()
     assert len(lead.to("/fleet/renew")) == 2
+
+
+def test_a_renewal_that_succeeds_clears_the_last_renewal_error(paths):
+    lead = enrolled(paths)
+    lead.routes.pop(("POST", LEAD + "/fleet/renew"))
+    clock = Clock(61 * 86400)
+    a = make(paths, lead, clock)
+    a.step()
+    assert a.report()["renew_error"] is not None
+    lead.serve_renew()
+    clock.advance(agent.RENEW_RETRY_SECONDS + 1)
+    a.step()
+    assert len(lead.to("/fleet/renew")) == 2
+    assert a.report()["renew_error"] is None
 
 
 def test_renew_now_obeys_the_retry_gate_after_a_failure(paths):

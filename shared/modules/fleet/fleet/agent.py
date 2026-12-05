@@ -301,6 +301,10 @@ class Agent:
         self.stopped_until: float | None = None
         self.stop_code: str | None = None
         self.renew_retry_at = 0.0
+        #: The last failed renewal, until one succeeds: when, its error id
+        #: (the log line that says why carries it) and what failed. The
+        #: doctor's fleet-probe-renewal check names it.
+        self.renew_error: dict[str, str] | None = None
         self._said: dict[str, float] = {}
         self._state_said: str | None = None
         self._skew_said = False
@@ -441,6 +445,7 @@ class Agent:
                                 if (self.stopped_until or self.next_attempt) else None),
                 failures=self.failures,
                 last_error=self.last_error,
+                renew_error=self.renew_error,
                 detail=(f"stopped by the lead's '{self.stop_code}' answer; tries again at "
                         f"{iso(self.stopped_until)} or when the agent restarts"
                         if self.stopped_until else None),
@@ -1007,6 +1012,9 @@ class Agent:
 
     # -- renewal -----------------------------------------------------------------
 
+    def _renew_failed(self, now: float, error_id: str, why: str) -> None:
+        self.renew_error = {"at": iso(now), "error_id": error_id, "why": why}
+
     def _renew(self, local: Local, now: float) -> tuple[bool, str | None]:
         """A new key, a CSR, ``/fleet/renew`` with the current certificate;
         the new pair replaces the old only once checked and stored."""
@@ -1017,17 +1025,19 @@ class Agent:
             node_id=self.cfg.node_id, instance_id=self.instance_id,
             csr_pem=nodekeys.csr_pem(key, self.cfg.node_id))
         out = self.exchange("/fleet/renew", message, protocol.RenewResponse)
+        error_id = protocol.new_error_id()
         if out.kind != "ok":
             self.renew_retry_at = now + RENEW_RETRY_SECONDS
+            self._renew_failed(now, error_id, f"no lead renewed it ({out.kind})")
             if out.kind in ("revoked", "stop"):
                 self._failed(out, "renewal")
             else:
-                self._say("renew-failed", "renewal failed (%s); the current certificate "
-                          "stays in use (expires %s), retrying in %d min", out.kind,
-                          iso(local.creds.not_after), RENEW_RETRY_SECONDS // 60)
-            return False, None
+                self._say("renew-failed", "renewal failed (%s, error id %s); the current "
+                          "certificate stays in use (expires %s), retrying in %d min",
+                          out.kind, error_id, iso(local.creds.not_after),
+                          RENEW_RETRY_SECONDS // 60)
+            return False, error_id
         resp: protocol.RenewResponse = out.response
-        error_id = protocol.new_error_id()
         try:
             issued = chain.verify(resp.cert_chain, local.creds.root, self._dt(self.clock()))
             if not nodekeys.matches(issued[0], key):
@@ -1036,6 +1046,8 @@ class Agent:
                 raise chain.ChainError("the renewed certificate names another node")
         except chain.ChainError as err:
             self.renew_retry_at = now + RENEW_RETRY_SECONDS
+            self._renew_failed(now, error_id, "the renewed certificate did not pass this "
+                                              "node's checks")
             log.error("renewal refused: %s (error id %s); the current certificate stays",
                       err.reason, error_id)
             return False, error_id
@@ -1046,11 +1058,13 @@ class Agent:
             nodestate.write_enrollment(self.paths, enrollment)
         except OSError as err:
             self.renew_retry_at = now + RENEW_RETRY_SECONDS
+            self._renew_failed(now, error_id, "the renewed certificate could not be stored")
             log.error("cannot store the renewed certificate (%s, error id %s); the current "
                       "one stays", type(err).__name__, error_id)
             return False, error_id
         self.local = assess(self.cfg, self.paths, self._dt(self.clock()))
         self.renew_retry_at = 0.0
+        self.renew_error = None
         log.info("certificate renewed; it expires %s", iso(issued[0].not_valid_after_utc))
         return True, None
 

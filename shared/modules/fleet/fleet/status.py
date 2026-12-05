@@ -30,7 +30,7 @@ FIELDS = ("role", "state", "detail", "node_id", "node_name", "site_name", "lead_
           # The agent's, once enrolled (fleet/agent.py):
           "lead_link", "site_id", "lead_in_use", "last_heartbeat", "next_heartbeat",
           "failures", "last_error", "cert_not_after", "renew_after", "revoked_at",
-          "store_received",
+          "store_received", "renew_error",
           # The data plane (fleet/agent.py data_report): the store as
           # applied, the replication's queue, the forwarder, the seed.
           "data",

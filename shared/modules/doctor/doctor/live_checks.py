@@ -960,10 +960,13 @@ def run_all(repo, docker: Docker | None = None) -> list[CheckResult]:
         check_targets_in_tsdb(docker, repo),
         check_monitor_radio(docker, repo),
         check_uplink_interface(),
+        check_public_address(),
         check_avahi_host_name(),
         check_disk_free(docker),
         check_fleet_lead_role(docker),
         check_fleet_probe_sending(docker),
+        check_fleet_probe_renewal(docker),
+        check_fleet_node_certificates(docker),
         dashboard_queries.check_dashboard_queries_run(repo, docker),
     ]
 
@@ -1040,6 +1043,139 @@ def check_fleet_probe_sending(docker: Docker | None = None) -> CheckResult:
                              "release)")
     return result(name, [], f"the replication queue moves ({rep.get('remaining_bytes')} "
                             "bytes waiting)")
+
+
+#: A probe renews its certificate from two thirds of its 90-day life on
+#: (``renew_after``, 30 days before it expires), retrying every 15 minutes:
+#: still the same certificate this long after that, its renewal is overdue.
+FLEET_RENEW_OVERDUE = 24 * 3600
+#: Fewer days than this left on a probe's certificate fails on the probe:
+#: an expired one stops it sending until it joins again.
+FLEET_CERT_FAIL = 7 * 86400
+#: Fewer days than this left on an active probe's certificate warns on the
+#: lead (its registry knows every expiry: `fleet nodes`, CERTIFICATE UNTIL).
+FLEET_CERT_WARN_LEAD = 14 * 86400
+
+
+def _fleet_status(docker: Docker, service: str) -> tuple[str | None, dict | None]:
+    """The container running ``service`` and its status.json, if readable."""
+    container = docker.container_for_service(service)
+    if not container:
+        return None, None
+    code, out = docker.run(["exec", container, "cat", FLEET_AGENT_STATUS])
+    try:
+        report = json.loads(out) if code == 0 else None
+    except ValueError:
+        report = None
+    return container, report if isinstance(report, dict) else None
+
+
+def check_fleet_probe_renewal(docker: Docker | None = None, now=time.time) -> CheckResult:
+    """A fleet probe's certificate is renewed before it runs out.
+
+    The agent renews by itself from ``renew_after`` (two thirds of the
+    90-day life), retrying every 15 minutes. A probe whose renewal
+    keeps failing still measures and sends, until its certificate expires
+    and it stops sending; this says so a month before that.
+    """
+    name = "fleet-probe-renewal"
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, "docker is not available here")
+    container, report = _fleet_status(docker, "fleet-agent")
+    if not container:
+        return skipped(name, "no fleet agent runs here")
+    if report is None:
+        return result(name, [Finding("could not read the fleet agent's status; see "
+                                     "smoking-pi logs fleet-agent")], "", status=Status.WARN)
+    if report.get("state") not in ("enrolled", "cert_expired"):
+        return skipped(name, f"this node is not in a fleet ({report.get('state')})")
+    until = _epoch(report.get("cert_not_after") or "")
+    renew = _epoch(report.get("renew_after") or "")
+    if until is None:
+        return skipped(name, "the agent does not report its certificate's expiry")
+    err = report.get("renew_error")
+    last = (f" The last attempt failed at {err.get('at')} ({err.get('why')}; error id "
+            f"{err.get('error_id')}: smoking-pi logs fleet-agent | grep "
+            f"{err.get('error_id')} shows the line)." if isinstance(err, dict) else "")
+    look = (" Look at: smoking-pi fleet status (whether a lead answers this node), the "
+            "agent's log (smoking-pi logs fleet-agent, lines with 'renew'), and the lead's "
+            "(smoking-pi logs fleet-lead there) (docs/fleet.md, \"The doctor's Fleet "
+            "warnings\")")
+    left = until - now()
+    if left < FLEET_CERT_FAIL:
+        gone = left <= 0
+        return result(name, [Finding(
+            f"this probe's certificate {'expired' if gone else 'expires'} at "
+            f"{report.get('cert_not_after')}"
+            + (": it sends nothing to the lead until it joins again (smoking-pi fleet leave "
+               "--force, a new join string from the lead, smoking-pi fleet join)" if gone else
+               f", in {left / 86400:.1f} days, and it has not been renewed: once it expires, "
+               "this probe sends nothing until it joins again")
+            + "." + last + look)], "", status=Status.FAIL)
+    if renew is not None and now() - renew > FLEET_RENEW_OVERDUE:
+        return result(name, [Finding(
+            f"this probe's certificate should have been renewed from {report.get('renew_after')} "
+            f"and is still the one that expires at {report.get('cert_not_after')} "
+            f"({left / 86400:.0f} days left). The probe measures and sends as usual until "
+            "then." + last + look)], "", status=Status.WARN)
+    return result(name, [], f"certificate valid until {report.get('cert_not_after')}, renews "
+                            f"by itself from {report.get('renew_after')}"
+                  + (f" (an attempt failed at {err.get('at')}; it retries every 15 minutes)"
+                     if isinstance(err, dict) else ""))
+
+
+def check_fleet_node_certificates(docker: Docker | None = None,
+                                  now=time.time) -> CheckResult:
+    """On the lead: no active probe's certificate is about to run out.
+
+    The lead's registry holds each probe's newest certificate (``smoking-pi
+    fleet nodes``, CERTIFICATE UNTIL). A probe renews 30 days before its
+    certificate expires; one left with fewer than 14 days has failed to for
+    over two weeks, and the probe itself (``fleet-probe-renewal`` there)
+    says why.
+    """
+    name = "fleet-node-certificates"
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, "docker is not available here")
+    container, report = _fleet_status(docker, "fleet-lead")
+    if not container:
+        return skipped(name, "no fleet lead runs here")
+    if report is None or report.get("state") != "serving":
+        return skipped(name, "the fleet lead is not serving")
+    if ((report.get("lead") or {}).get("role")) not in (None, "active"):
+        return skipped(name, "this lead is not the fleet's active lead")
+    code, out = docker.run(["exec", container, "python", "-m", "fleet.admin", "nodes",
+                            "--json"])
+    try:
+        views = json.loads(out) if code == 0 else None
+    except ValueError:
+        views = None
+    if not isinstance(views, list):
+        return result(name, [Finding(
+            "could not list the fleet's nodes (smoking-pi fleet nodes says why)")], "",
+            status=Status.WARN)
+    active = [v for v in views if isinstance(v, dict) and v.get("state") == "active"]
+    soon = []
+    for v in active:
+        until = _epoch(v.get("cert_not_after") or "")
+        if until is not None and until - now() < FLEET_CERT_WARN_LEAD:
+            left = until - now()
+            soon.append(f"{v.get('node_name') or v.get('node_id')} (until "
+                        f"{v.get('cert_not_after')}, "
+                        + ("expired)" if left <= 0 else f"{left / 86400:.1f} days left)"))
+    if soon:
+        return result(name, [Finding(
+            f"{len(soon)} active probe(s) have fewer than "
+            f"{FLEET_CERT_WARN_LEAD // 86400} days left on their certificate: "
+            f"{', '.join(soon[:8])}. A probe renews from 30 days before, by itself; these "
+            "have not. On each, smoking-pi doctor --live (fleet-probe-renewal) names the "
+            "failed attempt and its error id; a probe whose certificate expired sends "
+            "nothing until it joins again (docs/fleet.md, \"The doctor's Fleet "
+            "warnings\")")], "", status=Status.WARN)
+    return result(name, [], f"{len(active)} active node(s), every certificate valid for "
+                            f"{FLEET_CERT_WARN_LEAD // 86400} days or more")
 
 
 #: A lead that should step down to this one asks every minute: one that has
@@ -1410,6 +1546,83 @@ def check_uplink_interface(
                 f"metric, and takes over if {iface} goes down"
             )
     return result("uplink-interface", [], detail)
+
+
+#: Addresses that are not reachable from the Internet as such: private
+#: (RFC 1918), shared address space behind carrier-grade NAT (RFC 6598),
+#: link-local and loopback. Listed, not ``ipaddress.is_private``: that one
+#: also calls the documentation ranges private, which a test uses as public.
+NOT_PUBLIC_V4 = tuple(ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
+    "169.254.0.0/16", "127.0.0.0/8"))
+#: What each edition publishes on every address of the host
+#: (editions/*/docker-compose.yml), each behind its own login at most.
+PUBLISHED_PORTS = ("3000 (Grafana), 8080 (the web admin) and 8086 (InfluxDB) on Pro, "
+                   "the web pages on Basic and Standard (8080, 8081)")
+PUBLIC_ADDRESS_REMEDY = (
+    "Docker publishes them past ufw and firewalld, so restrict them in the "
+    "host's DOCKER-USER chain or in the provider's firewall or security group, "
+    "allowing only your own addresses (docs/doctor.md, \"public-address\")")
+
+
+def _ipv4_addresses(iface: str, run=subprocess.run) -> list[str] | None:
+    """The interface's IPv4 addresses (``ip -j -4 addr``), None if unknown."""
+    try:
+        done = run(["ip", "-j", "-4", "addr", "show", "dev", iface],
+                   capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    try:
+        links = json.loads(done.stdout or "[]")
+    except ValueError:
+        return None
+    return [a["local"] for link in links if isinstance(link, dict)
+            for a in link.get("addr_info") or []
+            if isinstance(a, dict) and a.get("local")]
+
+
+def is_public_v4(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return ip.version == 4 and not any(ip in net for net in NOT_PUBLIC_V4)
+
+
+def check_public_address(proc_route: pathlib.Path = PROC_ROUTE,
+                         run=subprocess.run) -> CheckResult:
+    """Warn when the uplink holds a public IPv4 address.
+
+    At home the Pi sits behind the router's NAT and the published ports are
+    reachable from the house only. A host whose default-route interface has
+    a public address (a server at a hosting provider, a network without
+    NAT) publishes them to the Internet. Nothing is changed here: which
+    ports are published stays the compose file's, and the firewall the
+    operator's. IPv6 is not looked at: a global IPv6 address is the norm
+    behind a home router, whose firewall drops unsolicited inbound traffic.
+    """
+    name = "public-address"
+    if not proc_route.is_file():
+        return skipped(name, "no /proc/net/route (not Linux?)")
+    iface = sources.default_route_iface(proc_route)
+    if iface is None:
+        return skipped(name, "no IPv4 default route")
+    addresses = _ipv4_addresses(iface, run)
+    if addresses is None:
+        return skipped(name, f"could not list {iface}'s addresses (no ip command?)")
+    public = [a for a in addresses if is_public_v4(a)]
+    if public:
+        return result(name, [Finding(
+            f"{iface} carries the default route and holds the public address "
+            f"{', '.join(public)}: the published ports, {PUBLISHED_PORTS}, are open to the Internet, "
+            f"not only to your network. {PUBLIC_ADDRESS_REMEDY}")], "",
+            status=Status.WARN)
+    shown = ", ".join(addresses) or "no IPv4 address"
+    return result(name, [], f"{iface} holds {shown}, not a public address: the "
+                            "published ports reach the Internet only if the router forwards "
+                            "them")
 
 
 PROC = pathlib.Path("/proc")

@@ -1057,6 +1057,24 @@ make_backup_dir() {
     grep -q 'SETUP_INSTALL=1' "$DOCKER_LOG"
 }
 
+@test "install warns once when the uplink holds a public address, never behind NAT or CGNAT" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    export STUB_V4=203.0.113.7
+    run "$CLI" install --edition pro --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"public address 203.0.113.7"* ]]
+    [[ "$output" == *"3000"*"8080"*"8086"* ]]
+    [[ "$output" == *"DOCKER-USER"* ]]
+    [ "$(grep -c 'public address' <<<"$output")" -eq 1 ]
+    for a in 192.168.1.10 10.1.2.3 172.20.0.5 100.100.1.1 ""; do
+        rm -f "$SMOKING_PI_ENV_FILE"
+        export STUB_V4="$a"
+        run "$CLI" install --edition pro --yes
+        [ "$status" -eq 0 ]
+        [[ "$output" != *"public address"* ]]
+    done
+}
+
 # whiptail as a person would answer it: the menus by their text, the
 # answer on stderr (install reads it through 3>&1 1>&2 2>&3).
 stub_whiptail() {
@@ -5392,6 +5410,21 @@ assert d["fleet_id"] == "0b1e2f3a-0000-4000-8000-000000000001", d
     export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {"active": 1}, "store": {"state": "ready", "retention_days": 0, "directory": {"state": "ok", "no_new_data": [{"node_id": "971408b3", "node_name": "Staging", "newest_point": 1796246100}]}}}}'
     run "$CLI" fleet status
     [[ "$output" == *"no data:    Staging reports in, but nothing new from it here since 2026-12-02T21:15:00Z; this lead cannot tell why"* ]]
+}
+
+@test "fleet status: the store line names the lead the writes go through" {
+    # Two leads; the forwarder's last write went to the second (the first
+    # did not answer): the line said the first, the lead's own URL, before.
+    printf 'COMPOSE_PROFILES=influxdb,fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://a.example,https://b.example\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false, "forwarder": {"last_store": "https://b.example/fleet/store", "last_accepted_at": "2026-12-05T10:05:00Z"}}}'
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"store:      https://b.example/fleet/store (bucket node-x), replicating since 2026-12-05T10:00:00Z; through the next lead of the list: the store the lead named, https://a.example/fleet/store, did not answer the last write"* ]]
+    # Through the store the lead named: the line is as it was.
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false, "forwarder": {"last_store": "https://a.example/fleet/store"}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"store:      https://a.example/fleet/store (bucket node-x), replicating since 2026-12-05T10:00:00Z"* ]]
+    [[ "$output" != *"through the next lead"* ]]
 }
 
 @test "fleet status: what leaves the node, the queue and the seed" {

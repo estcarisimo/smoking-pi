@@ -25,6 +25,31 @@ version gets a matching GitHub release and git tag.
   `check-fleet-flux.py` now runs each per-node view on every node bucket, not
   only the picker's first, and treats a textbox variable as a value.
 
+- **The doctor warns when the uplink holds a public address
+  (`public-address`).** At home the router's NAT keeps the published ports in
+  the house. On a host whose default-route interface holds a public IPv4
+  address (a server at a hosting provider, a network without NAT),
+  Grafana (3000), the web admin (8080) and InfluxDB (8086) were open to the
+  Internet, each behind only its own login, and nothing said so. Docker
+  publishes them past ufw, so a firewall rule there gave no protection, and
+  nothing showed that it did not. The check names the ports and the remedy
+  (the host's `DOCKER-USER` chain, or the provider's firewall), and a Pro
+  `smoking-pi install` prints the same warning once at its end. Nothing is
+  changed: the published ports stay as they are, and no firewall is managed.
+  Private, carrier-grade NAT and link-local addresses are not public; IPv6
+  is not looked at (docs/doctor.md, "public-address").
+- **The doctor watches Fleet certificate renewal, on each probe and on the
+  lead.** A probe's certificate lasts 90 days and renews by itself from day
+  60. Renewal by the clock alone has not yet happened on a real host. A
+  renewal that kept failing was silent: the probe measured and sent as usual
+  until its certificate expired, and then it sent nothing until someone
+  joined it again. On a probe, `fleet-probe-renewal` warns once renewal is
+  over a day late and fails with fewer than 7 days left. It names the last
+  failed attempt and its error id, which the agent now keeps in its status
+  (`renew_error`, cleared by the next successful renewal). On the active
+  lead, `fleet-node-certificates` warns for every active probe with fewer
+  than 14 days left (docs/fleet.md, "The doctor's Fleet warnings").
+
 ### Fixed
 
 - **A wired host's Wi-Fi tiles no longer read as a fault.** On a host whose
@@ -59,6 +84,24 @@ version gets a matching GitHub release and git tag.
   the Overview's interface total read short against the Internet part. It
   now holds one failed point and sends it with the next interval's, as the
   netmeter does.
+
+- **`smoking-pi fleet status` on a probe names the store it actually writes
+  to.** The `store` line showed the URL from the enrollment even when the
+  writes went through another lead of the list because that one did not
+  answer. Someone checking where a probe's data went was sent to the wrong
+  lead. The line now shows the store of the last write and says when that is
+  not the store the lead named.
+
+### Changed
+
+- **docs/fleet.md says where Fleet stands.** Its banner still read "built,
+  not released yet" six releases after Fleet shipped in v2.56.0, and its
+  "not tried" list still held what a real fleet on three machines at two
+  sites has since done: commands from the installed package, separate
+  machines and sites, a standby lead on a real Pi, moving the lead role and
+  back. Both now say what has run on real hosts and what has not. In
+  particular, certificate renewal has run only on a lead's request, never
+  by the clock alone.
 
 ## [2.63.1] — 2026-12-05
 
