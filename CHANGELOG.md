@@ -11,6 +11,18 @@ version gets a matching GitHub release and git tag.
 
 ### Fixed
 
+- **Fleet: a lead that took the role back no longer says it stepped down.**
+  A lead that came back after another took the role without it steps down by
+  itself, and records that. Moving the role back to it with `fleet lead
+  promote` kept the record, so `smoking-pi doctor --live` on the active lead
+  went on warning "this lead stepped down … It serves no probe" while it
+  served every probe; seen on production after the first lead-loss drill on
+  real hosts. It cost a permanent false warning on the fleet's lead, the one
+  place where that line should mean trouble. The planned move now drops the
+  record, as taking the role without the old lead already did, and the
+  doctor reads it only on a lead that does not lead, so a lead that already
+  carries it stops warning at the upgrade.
+
 - **Connectivity & Quality: an empty episodes timeline says why.** On a node
   without the inference module, "Detected episodes, by target" in Fleet – Node
   connectivity & quality read Grafana's "Data does not have a time field",
