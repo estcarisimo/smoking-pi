@@ -9,6 +9,27 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Connectivity & Quality: an empty episodes timeline says why.** On a node
+  without the inference module, "Detected episodes, by target" in Fleet – Node
+  connectivity & quality read Grafana's "Data does not have a time field",
+  seen on production, while the tables beside it gave their note: a state
+  timeline never shows its no-data note. The same happened in the standalone
+  Connectivity & Quality on a Pi whose inference profile is off (it is by
+  default). It cost the reader the one hint that matters there, that the
+  module may be off, and looked like a broken panel. With no period in the
+  range the query now draws one transparent row across it, named "No episode
+  in the range · none detected, or the inference module is off" (in the Fleet
+  copy, "this node's inference module may be off"); hovering it gives the
+  whole note with the command. With periods, it draws them as before.
+- **Fleet – Node connectivity & quality: the period tiles' note is readable.**
+  "Loss degradation periods" and "Persistent congestion periods" showed their
+  whole note in the tile, which a stat sizes down until it fits: a few pixels,
+  unreadable. The tiles now say "none found / module may be off", still
+  neutral, and the panel description says the rest (none found, or the node's
+  inference module may be off, and the command to run on the node itself).
+
 ## [2.64.0] — 2026-12-05
 
 This release finishes what the first week of a real fleet asked for. The lead

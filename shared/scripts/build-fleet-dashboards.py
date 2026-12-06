@@ -222,8 +222,10 @@ TOPOLOGY_INTRO = (
 _INFERENCE_OFF = ("this node's inference module may be off (experimental, off by "
                   "default; smoking-pi enable inference, run on the node itself)")
 QUALITY_NOTES = {
-    4: ("Loss degradation periods", "none found, or " + _INFERENCE_OFF),
-    5: ("Persistent congestion periods", "none found, or " + _INFERENCE_OFF),
+    # A stat tile sizes its text to fit: the whole note shrank to a few pixels.
+    # The tile says it short; QUALITY_TILE_NOTE puts the rest in its description.
+    4: ("Loss degradation periods", "none found / module may be off"),
+    5: ("Persistent congestion periods", "none found / module may be off"),
     13: ("Detected episodes, by target",
          "No episode in the range: none detected, or " + _INFERENCE_OFF),
     18: ("Detected episodes: which other layers moved",
@@ -234,6 +236,19 @@ QUALITY_NOTES = {
          "No shared loss period traced in the range: none detected, or this node's "
          "inference module or path meter is off (both off by default; smoking-pi "
          "enable inference and smoking-pi enable pathmeter, run on the node itself)"),
+}
+#: The stat tiles' whole note, in their description (the tile shows the short one).
+QUALITY_TILE_NOTE = (" On this node, \"none found / module may be off\": none found, or "
+                     + _INFERENCE_OFF + ".")
+#: The episodes timeline (13) never shows its noValue: Grafana's state timeline
+#: answers an empty query with "Data does not have a time field". The standalone
+#: query draws one transparent row that says why instead; for a node, its words.
+QUALITY_TIMELINE_ROW = {
+    'kind: "none detected, or the inference module is off"':
+        'kind: "none detected, or this node\'s inference module may be off"',
+    '_value: "No episode in the range: none detected, or the inference module is off '
+    '(experimental, off by default; smoking-pi enable inference)"':
+        '_value: "No episode in the range: none detected, or ' + _INFERENCE_OFF + '"',
 }
 #: The empty state of those panels is never colored as a result: green
 #: "none found" would read as "checked, all clear".
@@ -301,6 +316,14 @@ def node_copy(uid: str) -> dict:
             defaults = panel.setdefault("fieldConfig", {}).setdefault("defaults", {})
             defaults["noValue"] = note
             defaults["mappings"] = defaults.get("mappings", []) + [copy.deepcopy(NEUTRAL_EMPTY)]
+            if panel["type"] == "stat":
+                panel["description"] = panel.get("description", "") + QUALITY_TILE_NOTE
+            if pid == 13:
+                target = panel["targets"][0]
+                for old, new in QUALITY_TIMELINE_ROW.items():
+                    assert old in target["query"], f"{source}: panel 13's empty row " \
+                        "changed: update QUALITY_TIMELINE_ROW"
+                    target["query"] = target["query"].replace(old, new)
             panel["description"] = panel.get("description", "").replace(
                 "`smoking-pi enable inference`", "`smoking-pi enable inference`, run on "
                 "the node itself").replace(
