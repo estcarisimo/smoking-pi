@@ -143,10 +143,73 @@ def test_a_node_without_inference_or_path_meter_is_told_so_never_all_clear():
     assert inference == set(gen.QUALITY_NOTES)
     for pid in inference:
         defaults = quality[pid]["fieldConfig"]["defaults"]
-        assert "smoking-pi enable inference" in defaults["noValue"], pid
-        assert "run on the node itself" in defaults["noValue"], pid
+        # A stat tile's note is short; its whole note is in the description.
+        note = quality[pid]["description"] if quality[pid]["type"] == "stat" \
+            else defaults["noValue"]
+        assert "smoking-pi enable inference" in note, pid
+        assert "run on the node itself" in note, pid
         assert gen.NEUTRAL_EMPTY in defaults["mappings"], pid
     assert "smoking-pi enable pathmeter" in quality[17]["fieldConfig"]["defaults"]["noValue"]
+
+
+def test_the_period_tiles_note_is_short_enough_to_read():
+    """A stat tile sizes its text to fit: the whole note ("none found, or
+    this node's inference module may be off (...)") shrank to a few pixels,
+    seen on a node without the inference module. The tile says it in a few
+    words, neutral, and its description says the rest."""
+    gen = _generator()
+    quality = {p["id"]: p for p in _dashboards()["fleet_node_connectivity_quality.json"]["panels"]}
+    for pid in (4, 5):
+        panel = quality[pid]
+        assert panel["type"] == "stat", pid
+        defaults = panel["fieldConfig"]["defaults"]
+        assert defaults["noValue"] == "none found / module may be off", pid
+        assert len(defaults["noValue"]) <= 32, pid
+        assert gen.NEUTRAL_EMPTY in defaults["mappings"], pid
+        assert panel["description"].endswith(gen.QUALITY_TILE_NOTE), pid
+        assert "may be off (experimental, off by default; smoking-pi enable inference, " \
+            "run on the node itself)" in panel["description"], pid
+
+
+def test_the_episodes_timeline_says_why_it_is_empty():
+    """Empty, a state timeline reads Grafana's "Data does not have a time
+    field", never its noValue: seen on a node without the inference module,
+    while the tables beside it showed their note. The query draws one
+    transparent row across the range that says why, in the standalone and,
+    with the node's words, in the Fleet copy; with periods, it draws them
+    as before."""
+    standalone = json.loads((PROVISIONING / "dashboards/Connection/connectivity_quality.json")
+                            .read_text())
+    copy = _dashboards()["fleet_node_connectivity_quality.json"]
+    for dashboard, kind, value in (
+            (standalone, "none detected, or the inference module is off",
+             "No episode in the range: none detected, or the inference module is off "
+             "(experimental, off by default; smoking-pi enable inference)"),
+            (copy, "none detected, or this node's inference module may be off",
+             "No episode in the range: none detected, or this node's inference module "
+             "may be off (experimental, off by default; smoking-pi enable inference, "
+             "run on the node itself)")):
+        panel = {p["id"]: p for p in dashboard["panels"]}[13]
+        assert panel["type"] == "state-timeline"
+        query = panel["targets"][0]["query"]
+        # Whether there is a period is one narrow read of the end fields, one
+        # row per series at most: never a third run of the six sources.
+        seen = query[query.index("seen = "):query.index("empty = ")]
+        assert seen.count("from(bucket:") == 1 and "periods" not in seen
+        assert 'r._field == "end" and r._value >= start_s' in seen
+        assert "|> limit(n: 1) |> group() |> count()" in seen
+        assert "empty = length(arr: seen) == 0\n" in query
+        assert f'target: "No episode in the range", kind: "{kind}"' in query
+        assert f'_value: "{value}"' in query
+        assert query.rstrip().endswith('|> group(columns: ["target", "kind"])\nelse drawn')
+        assert query.count("drawn = union(tables: [starts, ends])") == 1
+        mappings = panel["fieldConfig"]["defaults"]["mappings"]
+        empty_row = [m for m in mappings if m["type"] == "regex"
+                     and m["options"]["pattern"] == "^No episode in the range\\b.*"]
+        assert empty_row and empty_row[0]["options"]["result"]["color"] == "transparent"
+        # No period mapping claims the empty row first.
+        assert not any(re.match(m["options"]["pattern"], value) for m in mappings
+                       if m["type"] == "regex" and m not in empty_row)
 
 
 def test_a_node_without_traces_is_told_its_path_meter_is_off():
