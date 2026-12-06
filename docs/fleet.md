@@ -890,7 +890,8 @@ every message names it `lead` and the first 8 characters of its id, with
 its first address and the others in parentheses, for example `lead
 0ca55c2b at https://192.168.1.10:8443 (also https://100.64.0.10:8443)`.
 Every command that takes a lead (`fleet lead standby`, `fleet lead
-remove`, `fleet lead name`) accepts those 8 characters. Give it a name with
+remove`, `fleet lead name`, `fleet lead addresses`) accepts those 8
+characters. Give it a name with
 `fleet lead name` ([Naming a lead](#naming-a-lead)).
 
 ### Naming a lead
@@ -929,6 +930,52 @@ if a standby takes the role without the old lead before that copy
 ([When the lead is lost](#when-the-lead-is-lost)), the name is lost: name
 the lead again on the new lead.
 
+### A lead's addresses
+
+A lead is reached at the addresses it was given: `fleet init --url` for the
+fleet's first lead, `fleet lead join --url` for a standby. To change them
+later (a standby joined with only its LAN address, and should also be
+reached at its VPN address, for example), on the active lead:
+
+```bash
+sudo smoking-pi fleet lead addresses Staging https://192.168.1.20:8443,https://100.64.0.20:8443
+sudo smoking-pi fleet lead addresses https://192.168.1.10:8443,https://100.64.0.10:8443   # this lead
+```
+
+```text
+Staging at https://192.168.1.20:8443 gets the addresses: https://192.168.1.20:8443, https://100.64.0.20:8443.
+Done: the lead list moved to a new epoch with these addresses. Probes take it at their next heartbeat ('smoking-pi fleet lead list' counts them).
+Staging at https://192.168.1.20:8443 takes it with its next copy of this lead's records (within 10 minutes), and its certificate names the new addresses from then on; nothing to run there.
+This lead's Fleet service restarted (probes kept their data queued for those seconds).
+```
+
+The list **replaces** the lead's addresses: name every one it keeps. With
+one argument it changes the lead it runs on; with two, the first is the
+lead (its name, its lead id or the id's first 8 characters). Each address
+is checked as `fleet lead join --url` checks it (a bare address or name
+gets `https://` and this lead's port; give another lead's port in full),
+and one that another lead of the fleet already has is refused.
+
+The lead list goes to the next epoch with the new addresses, exactly as
+when a standby is added or removed: probes take it at their next report,
+and the standby itself with its next copy of the active lead's records
+(its TLS certificate then names its new addresses, without a restart). On
+the active lead itself, `FLEET_LEAD_URLS` is set to the same addresses
+(its start reads its own from there). **No root key**: no certificate is
+signed, because probes and leads check a lead by its signing certificate,
+pinned in the lead list, never by its address; it is a roster change, like
+`fleet lead name`, `standby` and `remove`, which only the active lead
+makes. On a standby or a retired lead it is refused and says where the
+active lead is; on a Pi that is not a lead, it says to run it on the
+active lead.
+
+Adding an address asks nothing. **Dropping** one asks for the lead's name
+(or `--yes`): a probe that took the new list no longer tries that address,
+so keep an address the active lead drops reachable until every probe holds
+the new list (`fleet lead list` counts them; a probe that was off still
+has only the old one). Like `fleet lead name`, it restarts the active
+lead's Fleet service (a few seconds; probes keep their data queued).
+
 `smoking-pi fleet status` on the standby says what it is. On a Pi that is
 also a probe of the fleet, both roles:
 
@@ -940,7 +987,8 @@ also a probe of the fleet, both roles:
   store:      not used: a standby serves no probe and asks no store; once promoted (fleet lead promote) it keeps the probes' data in this Pi's InfluxDB
 ```
 
-A standby takes a new lead list (a lead named, added or removed) only with
+A standby takes a new lead list (a lead named, added, removed or given
+other addresses) only with
 its next successful copy (every 10 minutes), and `fleet status` shows what its
 Fleet service wrote at its last minute. So just after a copy, `fleet lead
 list` (which reads the list itself) can show the next epoch a minute before
@@ -1364,7 +1412,14 @@ again): it keeps the signing key it issued probe certificates under, and
 its records from when it led, as a retired lead does. To delete it all the
 same, first take it out of the fleet on the active lead (`sudo
 smoking-pi fleet lead remove NAME`); then `fleet lead leave` there deletes
-it, and says that its signing key and those records go too.
+it, and says that its signing key and those records go too. It deletes it
+only once that Pi has **heard** that it was removed: it hears it at its
+next copy of the active lead's records, every 10 minutes while its lead
+service runs, so for up to 10 minutes after the remove `fleet lead leave`
+there still refuses, and says it waits for that. `sudo smoking-pi restart
+fleet-lead` there asks at once; `fleet status` there then says `removed
+lead`, and `fleet lead leave` deletes it. A Pi whose lead service is
+stopped (`disable fleet-lead`) never hears it.
 
 ### The doctor's part
 
@@ -1704,18 +1759,25 @@ command line, `op` (signed in on your computer), and the lead reachable as
 `lead` (`ssh lead` logs you in):
 
 ```bash
+# The vault to keep it in: one of YOUR vaults, by its name ('op vault list'
+# shows them; the names differ between accounts).
+VAULT="YOUR-VAULT"
+
 # 1. Store it: the key goes from the lead, through SSH, into 1Password.
 ssh lead 'sudo smoking-pi fleet ca export-root' \
-  | op document create - --title "Smoking Pi fleet root key" --file-name fleet-root-key.pem --vault Private
+  | op document create - --title "Smoking Pi fleet root key" --file-name fleet-root-key.pem --vault "$VAULT"
 
 # 2. Check the stored copy and take the key off the lead: 1Password prints
 #    what it stored, the lead compares it with its own key.
-op document get "Smoking Pi fleet root key" --vault Private \
+op document get "Smoking Pi fleet root key" --vault "$VAULT" \
   | ssh lead 'sudo smoking-pi fleet ca remove-root -'
 ```
 
-Name the vault (`--vault`; `Private` here) in every line, or the item
-lands in, and is looked up in, whatever your `op` setup takes by default.
+Set `VAULT` to the name of one of your own vaults first: there is no vault
+name every account has (`op vault list` shows yours), and a name your
+account does not have makes step 1 fail. Name it (`--vault "$VAULT"`) in
+every line, or the item lands in, and is looked up in, whatever your `op`
+setup takes by default.
 Keep one item of that title: with two, `op document get` cannot tell which
 you mean and prints neither. 1Password's own documentation has the rest
 of `op`; any other password manager's two commands take the same places.
@@ -1734,7 +1796,7 @@ short, step 2 says so, the key stays on the lead, and you store it again
 (delete the bad item first). No checksum to compare by hand, nothing to
 `shred`.
 
-Later, with the key in 1Password:
+Later, with the key in 1Password (`VAULT` set as above):
 
 ```bash
 # Approve a standby lead (on the active lead): look first. It shows the
@@ -1742,11 +1804,11 @@ Later, with the key in 1Password:
 ssh lead 'sudo smoking-pi fleet lead approve Staging'
 # Compare the id and key SHA-256 it shows with the new lead's screen, then
 # sign, saying what you compared (LEAD_ID:KEY_SHA256, as it was shown):
-op document get "Smoking Pi fleet root key" --vault Private \
+op document get "Smoking Pi fleet root key" --vault "$VAULT" \
   | ssh lead 'sudo smoking-pi fleet lead approve Staging --root-key - --confirm 1d2c3b4a-…:9f3e…'
 
 # Put the key back on a lead (refused on a standby).
-op document get "Smoking Pi fleet root key" --vault Private \
+op document get "Smoking Pi fleet root key" --vault "$VAULT" \
   | ssh lead 'sudo smoking-pi fleet ca restore-root -'
 ```
 

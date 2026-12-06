@@ -125,6 +125,12 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      (this lead without LEAD; LEAD is a name, a lead id or its
                      first 8 characters). The lead's Fleet service restarts.
                      A name that starts with "-" goes after --.
+  fleet lead addresses [LEAD] URL[,URL...] [--yes]
+                     On the active lead: replace a lead's addresses (this
+                     lead without LEAD), checked as 'fleet lead join --url'
+                     checks them; probes and standbys take the new lead list
+                     by themselves. No root key. Asks first when an address
+                     is dropped. The lead's Fleet service restarts.
   fleet lead promote [--yes]
                      On a standby (or a retired lead moving back): take the
                      fleet's lead role; the active lead retires, keeping its

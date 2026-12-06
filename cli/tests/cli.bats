@@ -5801,7 +5801,7 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.20:8443\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
     # Anything but a positive "standby that fleet lead join made": refused,
     # nothing stopped, nothing deleted.
-    for case in fail empty nostate active retired unlisted standby-not-joined removed-first standby-led partial corrupt; do
+    for case in fail empty nostate active retired unlisted standby-not-joined removed-first standby-led retired-led partial corrupt; do
         export STUB_FLEET_ADMIN_RC=0 STUB_FLEET_ADMIN_ERR=''
         case "$case" in
             fail) export STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_OUT='' STUB_FLEET_ADMIN_ERR='database is locked\n' ;;
@@ -5815,6 +5815,9 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
             # Joined as a standby, promoted, moved back (or stepped down) and
             # made a standby again: it keeps the key it led with.
             standby-led) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "joined_as": "standby", "has_led": true}\n' ;;
+            # The same, handed back by the planned move: retired, and removed
+            # on the active lead, but this Pi has not heard so yet.
+            retired-led) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "retired", "joined_as": "standby", "has_led": true}\n' ;;
             partial) export STUB_FLEET_ADMIN_OUT='{"state": "partial"}\n' ;;
             corrupt) export STUB_FLEET_ADMIN_OUT='{"state": "corrupt"}\n' ;;
         esac
@@ -5827,9 +5830,18 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
         case "$case" in standby-not-joined|removed-first)
             [[ "$output" == *"it was the fleet's first lead"* ]] || { echo "case $case: $output"; false; } ;;
         esac
-        case "$case" in standby-led)
+        case "$case" in standby-led|retired-led)
             [[ "$output" == *"it led the fleet for a while"* ]] || { echo "case $case: $output"; false; }
-            [[ "$output" == *"fleet lead remove NAME' first"* ]] || { echo "case $case: $output"; false; } ;;
+            [[ "$output" == *"fleet lead remove NAME' first"* ]] || { echo "case $case: $output"; false; }
+            # What it waits for, how long, and what to run then.
+            [[ "$output" == *"until the active lead has removed it and this Pi has heard so"* ]] || { echo "case $case: $output"; false; }
+            [[ "$output" == *"every 10 minutes while its lead service runs, so up to 10 minutes after the remove"* ]] || { echo "case $case: $output"; false; }
+            [[ "$output" == *"smoking-pi restart fleet-lead' here asks at once"* ]] || { echo "case $case: $output"; false; }
+            [[ "$output" == *"Then 'smoking-pi fleet lead leave' here again"* ]] || { echo "case $case: $output"; false; } ;;
+        esac
+        case "$case" in retired-led)
+            [[ "$output" == *"This Pi is a retired lead now"* ]] || { echo "case $case: $output"; false; }
+            [[ "$output" != *"This Pi leads its fleet"* ]] || { echo "case $case: $output"; false; } ;;
         esac
     done
     # One that led, once the active lead removed it: deleted, and the text
@@ -7308,7 +7320,7 @@ STUB
     [[ "$output" == *"fleet lead name [LEAD] NEW_NAME"* ]]
     run "$CLI" fleet lead bogus
     [ "$status" -eq 2 ]
-    [[ "$output" == *"standby, name, list"* ]]
+    [[ "$output" == *"standby, name, addresses, list"* ]]
 }
 
 @test "fleet lead name: a failed write still starts the lead again; a failed stop writes nothing" {
@@ -7331,6 +7343,85 @@ STUB
     [[ "$output" == *"did not stop"*"nothing was changed"* ]]
     if grep -q -- '--apply' "$DOCKER_LOG"; then false; fi
     if grep -q 'up -d --no-deps fleet-lead' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet lead addresses: a standby's addresses change on the active lead, around a restart" {
+    export STUB_FLEET_LEAD_ID=abc123 STUB_LEAD_VOLUME=1
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Staging", "urls": ["https://192.168.1.20:8443"], "label": "Staging", "described": "Staging at https://192.168.1.20:8443", "role": "standby", "this_lead": false, "new_urls": ["https://192.168.1.20:8443", "https://100.64.0.20:8443"], "dropped": [], "changed": false}\n'
+    # An address added, none dropped: no confirmation word.
+    run bash -c "'$CLI' fleet lead addresses Staging https://192.168.1.20:8443,100.64.0.20 < /dev/null"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Staging at https://192.168.1.20:8443 gets the addresses: https://192.168.1.20:8443, https://100.64.0.20:8443."* ]]
+    [[ "$output" == *"Done: the lead list moved to a new epoch"* ]]
+    [[ "$output" == *"takes it with its next copy of this lead's records (within 10 minutes)"* ]]
+    [[ "$output" != *"Type "* ]]
+    # Checked as join checks them (a bare address gets https and the lead's
+    # port), previewed, then applied between the stop and the start.
+    compose_calls | grep -q 'fleet.admin lead-addresses --ref Staging https://192.168.1.20:8443,https://100.64.0.20:8443'
+    compose_calls | grep -n 'stop fleet-lead\|fleet.admin lead-addresses --ref 1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a --apply https://192.168.1.20:8443,https://100.64.0.20:8443\|up -d --no-deps fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
+    grep -c . "$BATS_TEST_TMPDIR/order" | grep -qx 3
+    head -1 "$BATS_TEST_TMPDIR/order" | grep -q 'stop fleet-lead'
+    tail -1 "$BATS_TEST_TMPDIR/order" | grep -q 'up -d --no-deps fleet-lead'
+    # Another lead's addresses never go into this Pi's env file.
+    if grep -q 'FLEET_LEAD_URLS=https://100.64.0.20' "$SMOKING_PI_ENV_FILE"; then false; fi
+    # The same addresses: nothing stopped, nothing written.
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Staging", "described": "Staging at https://192.168.1.20:8443", "unchanged": true}\n'
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead addresses Staging https://192.168.1.20:8443
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"already has exactly these addresses: nothing to change"* ]]
+    if grep -q 'stop fleet-lead\|--apply' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet lead addresses: this lead's own, with one dropped, asks first and sets FLEET_LEAD_URLS" {
+    export STUB_FLEET_LEAD_ID=abc123 STUB_LEAD_VOLUME=1
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.168.1.10:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "0ca55c2b-1111-4222-8333-444455556666", "name": null, "urls": ["https://192.168.1.10:8443"], "label": "lead 0ca55c2b", "described": "lead 0ca55c2b at https://192.168.1.10:8443", "role": "active", "this_lead": true, "new_urls": ["https://100.64.0.10:8443"], "dropped": ["https://192.168.1.10:8443"], "changed": false}\n'
+    # Not on a terminal, without --yes: refused before anything stops.
+    run bash -c "'$CLI' fleet lead addresses https://100.64.0.10:8443 < /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"It drops https://192.168.1.10:8443"* ]]
+    [[ "$output" == *"run it again with --yes"* ]]
+    if grep -q 'stop fleet-lead\|--apply' "$DOCKER_LOG"; then false; fi
+    grep -qx 'FLEET_LEAD_URLS=https://192.168.1.10:8443' "$SMOKING_PI_ENV_FILE"
+    # With --yes: applied, and this lead's own setting follows.
+    run "$CLI" fleet lead addresses https://100.64.0.10:8443 --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"(this lead) gets the addresses: https://100.64.0.10:8443."* ]]
+    [[ "$output" == *"Keep the old addresses reachable until every probe holds the new list"* ]]
+    compose_calls | grep -q 'fleet.admin lead-addresses --ref 0ca55c2b-1111-4222-8333-444455556666 --apply https://100.64.0.10:8443'
+    grep -qx 'FLEET_LEAD_URLS=https://100.64.0.10:8443' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "fleet lead addresses: refusals change nothing and say where to run it" {
+    # A probe, or a Pi on its own: not a lead.
+    run "$CLI" fleet lead addresses Staging https://192.168.1.20:8443
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"This Pi is not a lead: run it on the fleet's active lead"* ]]
+    if grep -q 'fleet.admin' "$DOCKER_LOG"; then false; fi
+    export STUB_FLEET_LEAD_ID=abc123 STUB_LEAD_VOLUME=1
+    # An address join would refuse: refused here before the lead is asked.
+    run "$CLI" fleet lead addresses Staging https://user:pw@192.168.1.20:8443
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"not an address other probes can use"* ]]
+    if grep -q 'fleet.admin' "$DOCKER_LOG"; then false; fi
+    # A standby: the lead says where the active lead is; nothing stopped.
+    export STUB_FLEET_ADMIN_OUT='' STUB_FLEET_ADMIN_RC=1
+    export STUB_FLEET_ADMIN_ERR="This is not the fleet's active lead: run this on the active lead (the lead this one knows of is at https://192.168.1.10:8443); 'smoking-pi fleet lead list' says which it is. Nothing was changed.\n"
+    run "$CLI" fleet lead addresses https://192.168.1.20:8443
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"run this on the active lead (the lead this one knows of is at https://192.168.1.10:8443)"* ]]
+    if grep -q 'stop fleet-lead\|--apply' "$DOCKER_LOG"; then false; fi
+    # The usage.
+    run "$CLI" fleet lead addresses
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"fleet lead addresses [LEAD] URL[,URL...] [--yes]"* ]]
+    run "$CLI" fleet lead addresses a b c
+    [ "$status" -eq 2 ]
+    run "$CLI" fleet --help
+    [[ "$output" == *"fleet lead addresses [LEAD] URL[,URL...] [--yes]"* ]]
+    run "$CLI" fleet lead bogus
+    [[ "$output" == *"name, addresses, list"* ]]
 }
 
 # ── a host without /etc/timezone (Ubuntu 26.04), and an install that fails ──

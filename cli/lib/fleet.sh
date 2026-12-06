@@ -1449,7 +1449,7 @@ PY
             # docs say to type the '| <store>' part first.)
             if [ -t 1 ]; then
                 echo "export-root writes the root key to standard output: pipe it into your password manager, never to a terminal. Nothing exported." >&2
-                echo "  e.g. ssh <lead> 'sudo $(cli_name) fleet ca export-root' | op document create - --title \"Smoking Pi fleet root key\" --file-name fleet-root-key.pem" >&2
+                echo "  e.g. ssh <lead> 'sudo $(cli_name) fleet ca export-root' | op document create - --title \"Smoking Pi fleet root key\" --file-name fleet-root-key.pem --vault <your vault>" >&2
                 return 1
             fi
             # Only through the running lead service ('compose exec'): a
@@ -1508,10 +1508,11 @@ fleet_lead() {
         promote) fleet_lead_promote "$@" ;;
         standby) fleet_lead_standby "$@" ;;
         name) fleet_lead_name "$@" ;;
+        addresses) fleet_lead_addresses "$@" ;;
         catch-up) fleet_lead_catch_up "$@" ;;
         dismiss-differences) fleet_lead_dismiss_differences "$@" ;;
         ""|-h|--help) command_help fleet ;;
-        *) echo "unknown fleet lead command: $action (one of: token, join, approve, remove, standby, name, list, leave, promote, catch-up, dismiss-differences)" >&2; return 2 ;;
+        *) echo "unknown fleet lead command: $action (one of: token, join, approve, remove, standby, name, addresses, list, leave, promote, catch-up, dismiss-differences)" >&2; return 2 ;;
     esac
 }
 
@@ -2069,6 +2070,81 @@ fleet_lead_name() {
     echo "Standbys show the new name after their next copy of this lead's records (within 10 minutes); commands take it at once ('$(cli_name) fleet lead list')."
 }
 
+# fleet lead addresses [LEAD] URL[,URL...] [--yes]: on the active lead,
+# replace a lead's addresses (this lead without LEAD) at the next lead list
+# epoch, as `fleet lead name` changes a name: no root key (no certificate
+# changes; a lead is checked by its pinned signing certificate, never by its
+# address). The URLs are checked as `fleet lead join --url` checks them.
+# Dropping an address asks first: a probe that took the new list no longer
+# tries it. On this lead, FLEET_LEAD_URLS is set to the same (its start
+# reads its own addresses from it).
+fleet_lead_addresses() {
+    local args=() yes=0 about ref=() urls ldesc lname lead_id dropped this was_on=0 rc=0 before
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --yes) yes=1; shift ;;
+            -h|--help) command_help fleet; return 0 ;;
+            -*) echo "unknown option $1" >&2; return 2 ;;
+            *) args+=("$1"); shift ;;
+        esac
+    done
+    case "${#args[@]}" in
+        1) urls="${args[0]}" ;;
+        2) ref=(--ref "${args[0]}"); urls="${args[1]}" ;;
+        *) echo "Usage: $(cli_name) fleet lead addresses [LEAD] URL[,URL...] [--yes]" >&2; return 2 ;;
+    esac
+    if ! profile_on fleet-lead && [ -z "$(fleet_lead_volume)" ]; then
+        echo "This Pi is not a lead: run it on the fleet's active lead ('$(cli_name) fleet status' on a probe names it). Nothing was changed." >&2
+        return 1
+    fi
+    urls="$(fleet_urls_checked "$urls" URL)" || return 2
+    # Every refusal (a standby, an unknown lead, an address another lead
+    # has) comes from the preview, before the lead's service stops.
+    about="$(fleet_admin lead-addresses ${ref[@]+"${ref[@]}"} "$urls" < /dev/null)" || return 1
+    lead_id="$(fleet_json_get "$about" lead_id)"
+    fleet_valid_id "$lead_id" || { echo "The lead did not say which lead this is; nothing changed." >&2; return 1; }
+    lname="$(fleet_lead_ref "$about")"
+    ldesc="$(fleet_json_get "$about" described)"; ldesc="${ldesc:-$lname}"
+    this="$(fleet_json_get "$about" this_lead)"
+    if [ "$(fleet_json_get "$about" unchanged)" = True ]; then
+        echo "$ldesc already has exactly these addresses: nothing to change."
+        return 0
+    fi
+    dropped="$(fleet_json_get "$about" dropped)"
+    echo "$ldesc$([ "$this" = True ] && echo " (this lead)") gets the addresses: $(printf '%s' "$urls" | sed 's/,/, /g')."
+    if [ -n "$dropped" ]; then
+        echo "It drops $(printf '%s' "$dropped" | sed 's/,/, /g'): a probe that took the new lead list no longer tries it there."
+        if [ "$yes" -ne 1 ]; then fleet_confirm_typed "$lname" "the lead's $([ "$lname" = "${lead_id:0:8}" ] && echo "short id" || echo name)" || return 1; fi
+    fi
+    if [ -n "$(compose ps -q --status running fleet-lead 2>/dev/null)" ]; then
+        was_on=1
+        fleet_lead_stop || return 1
+    fi
+    if fleet_admin lead-addresses --ref "$lead_id" --apply "$urls" < /dev/null > /dev/null; then
+        if [ "$this" = True ]; then
+            before="$(env_get FLEET_LEAD_URLS)"
+            if [ "$before" != "$urls" ] && ! env_set FLEET_LEAD_URLS "$urls"; then
+                echo "FLEET_LEAD_URLS could not be set: '$(cli_name) config set FLEET_LEAD_URLS $urls' before this lead starts again, or its start puts its old addresses back." >&2
+                rc=1
+            fi
+        fi
+    else
+        rc=1
+    fi
+    if [ "$was_on" = 1 ] && ! compose up -d --no-deps fleet-lead >/dev/null 2>&1; then
+        echo "The lead's Fleet service did not start again: $(cli_name) up" >&2
+        rc=1
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "Done: the lead list moved to a new epoch with these addresses. Probes take it at their next heartbeat ('$(cli_name) fleet lead list' counts them)."
+    if [ "$this" = True ]; then
+        echo "Keep the old addresses reachable until every probe holds the new list: a probe that was off still has only them."
+    else
+        echo "$ldesc takes it with its next copy of this lead's records (within 10 minutes), and its certificate names the new addresses from then on; nothing to run there."
+    fi
+    [ "$was_on" = 0 ] || echo "This lead's Fleet service restarted (probes kept their data queued for those seconds)."
+}
+
 # On the active lead: take a standby out of the fleet.
 fleet_lead_remove() {
     local ref="" yes=0 about lead_id lname ldesc was_on=0 rc=0
@@ -2183,8 +2259,16 @@ fleet_lead_leave() {
         # deleted here.
         lead:standby:standby:-|lead:removed:standby:-|lead:removed:standby:led) ;;
         none:*) ;;
-        lead:standby:standby:led)
-            echo "This Pi is a standby now, but it led the fleet for a while: its lead state holds the signing key it issued probe certificates under, and its records from when it led. A lead that led keeps them (they are how its certificates are checked, adopted and revoked). Nothing was deleted. To stop it, '$(cli_name) disable fleet-lead' (it keeps everything). To delete it all the same: on the active lead, '$(cli_name) fleet lead remove NAME' first; then 'fleet lead leave' here deletes it." >&2
+        lead:standby:standby:led|lead:retired:standby:led|lead:unlisted:standby:led)
+            # Deleted only once this Pi itself has heard from the active lead
+            # that it was removed (fleet.json ``removed``): a lead that led
+            # keeps the key its probe certificates were issued under.
+            echo "This Pi is a $role lead now, but it led the fleet for a while: its lead state holds the signing key it issued probe certificates under, and its records from when it led. A lead that led keeps them (they are how its certificates are checked, adopted and revoked) until the active lead has removed it and this Pi has heard so. Nothing was deleted." >&2
+            echo "To delete it all the same:" >&2
+            echo "  1. On the active lead: '$(cli_name) fleet lead remove NAME' first (if it is not done yet)." >&2
+            echo "  2. This Pi hears it at its next copy of the active lead's records: every 10 minutes while its lead service runs, so up to 10 minutes after the remove ('$(cli_name) restart fleet-lead' here asks at once). '$(cli_name) fleet status' here then says 'removed lead'." >&2
+            echo "  3. Then '$(cli_name) fleet lead leave' here again: it deletes it." >&2
+            echo "To stop it and keep everything instead: '$(cli_name) disable fleet-lead' (stopped, it never hears that it was removed)." >&2
             return 1 ;;
         lead:standby:*|lead:removed:*)
             echo "This Pi is a $role lead now, but it was not made by '$(cli_name) fleet lead join': it was the fleet's first lead, and its lead state holds the fleet's root certificate, its records of every probe and perhaps the root key. Leaving would delete them. Nothing was deleted. To stop it, '$(cli_name) disable fleet-lead' (it keeps everything); on the active lead, '$(cli_name) fleet lead remove NAME' takes it out of the fleet." >&2

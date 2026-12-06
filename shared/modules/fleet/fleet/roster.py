@@ -742,6 +742,33 @@ def rename_lead(paths, lead_id: str, name: str) -> dict:
     return entry
 
 
+def set_lead_urls(paths, lead_id: str, urls: list[str]) -> dict:
+    """`smoking-pi fleet lead addresses`, with the active lead stopped:
+    replace the URLs of a lead of the roster (this one, or a standby or
+    retired lead). The lead list goes to the next epoch, as rename_lead:
+    probes take it at their next heartbeat, a standby with its next registry
+    copy. No certificate changes: probes and leads check a lead by its
+    signing certificate (pinned in the list), never by its address. Returns
+    the entry as it was; raises RosterError (nothing written) for an
+    unknown lead or an address another lead of the roster has, and
+    RosterError(NO_NEW_EPOCH) when no new epoch can be made."""
+    read = statefile.read_object(paths.fleet)
+    if not isinstance(read, dict):
+        raise RosterError()
+    current = roster_of(read) or []
+    entry = next((e for e in current if e["lead_id"] == lead_id), None)
+    if entry is None or _urls_taken([e for e in current if e["lead_id"] != lead_id], urls):
+        raise RosterError()
+    new_roster = [dict(e, urls=list(urls)) if e["lead_id"] == lead_id else e for e in current]
+    held = _held_list(read)
+    fresh = (list_for(new_roster, held.lead_mode, held.epoch + 1)
+             if held is not None and held.epoch + 1 <= EPOCH_LIMIT else None)
+    if fresh is None:
+        raise RosterError(NO_NEW_EPOCH)
+    _write(paths, dict(read, leads=new_roster, lead_list=protocol.encode(fresh)))
+    return entry
+
+
 def own_urls(fleet: dict, lead_id: str) -> list[str] | None:
     """This lead's URLs as its roster has them (None without a roster or an
     entry): what a lead that does not serve names in its certificate."""

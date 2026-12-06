@@ -1069,6 +1069,19 @@ record's budget of 3 (above).
   YET`, and the doctor says so. The new lead keeps warning meanwhile. When
   that lead is no longer in this lead's roster (removed meanwhile), the
   tries stop and the record says `lead_gone`.
+- **The planned move back sends a pending notice first.** `fleet lead
+  promote` (planned) drops the `stepped_down` record (the doctor read it as
+  "this lead stepped down" for as long as it stayed), and with it the
+  tries. So before the handover, `promote._deliver_notice` sends a notice
+  still `pending` once (`stepdown.retry_notice`, the same request the
+  service sends). Not answered by the lead it stepped down to while that
+  lead is the active one (the one the move asks next): refused,
+  `notice_pending`, nothing changed (the handover would not have reached
+  it either); run it again. Not answered by a lead that is no longer the
+  active one: said, and the move goes on. Before this, a notice still
+  pending at the move was never sent, and the lead it was for kept
+  `unplanned.unconfirmed` (and its warning) for good (tested,
+  `test_the_planned_move_back_delivers_a_step_down_notice_still_pending`).
 - A step-down notice sent again (lost answers, a replay) changes nothing
   more: the lead it goes to confirms a lead only while it awaits it, so it
   publishes above that lead's list once, written to `fleet.json`, and keeps
@@ -1191,6 +1204,37 @@ record's budget of 3 (above).
   took the old lead's list after the rename holds it at the new lead's own
   epoch: at its next heartbeat the new lead publishes its list at the next
   epoch and the probe takes it ("A node beside its lead" above).
+
+**A lead's addresses** (`fleet lead addresses [LEAD] URL[,URL...]`,
+`admin.lead_addresses`, `roster.set_lead_urls`):
+- Only on the active lead (`_serving_roster`; elsewhere refused with where
+  the active lead is), `LEAD` matched as for `name`. The URLs replace the
+  entry's: each passes `protocol.valid_https_url` (the check `fleet lead
+  join --url` makes, in the command through `fleet_urls_checked`), at most
+  8 (`RosterEntry.urls`), duplicates and a trailing `/` folded, and none
+  may be another lead's (`roster._urls_taken`, the check the active lead
+  makes on a join request). The preview runs every check before the
+  command stops the service; the write is as for `name`.
+- **The trust rule: the active lead's, as for `name`, `standby` and
+  `remove`; no root key.** The root key signs certificates (`fleet lead
+  approve`: it lets a new key sign probe certificates). An address is not
+  part of any certificate a lead is trusted by: probes pin the leads'
+  intermediates (`LeadEndpoints.lead_intermediates`) and check the lead's
+  TLS chain against them, whatever URL it answers at; the TLS server
+  certificate that names the URLs is issued by the lead's own intermediate.
+  So an address change grants nothing a pin does not already grant.
+- The lead list goes to the next epoch with the new addresses (`list_for`,
+  pins unchanged); `NO_NEW_EPOCH` refuses it with nothing written. Probes
+  take it at their next heartbeat, a standby at its next copy
+  (`roster.adopt`: a newer list). A lead that does not serve names its own
+  roster URLs in its TLS certificate (`lead.build`), and now re-issues it
+  at the next housekeeping tick when its roster gives it other URLs
+  (`lead.roster_hosts`; gunicorn serves a re-issued certificate without a
+  restart); its registry copy skips its own roster URLs as well as
+  `FLEET_LEAD_URLS` (`standby.copy_once`).
+- On the active lead itself, `roster.ensure` takes its own URLs from
+  `FLEET_LEAD_URLS` at every start, so the command sets that too; without
+  it, the start would put the old addresses back (at another epoch).
 
 **A standby again** (`fleet lead standby NAME`, `roster.make_standby`):
 - On the active lead, with its service stopped, a `retired` entry whose

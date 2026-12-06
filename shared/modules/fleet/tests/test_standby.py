@@ -674,6 +674,146 @@ def test_a_lead_name_at_the_epoch_limit_changes_nothing(active):
     assert fleet_json(apaths) == f
 
 
+# -- a lead's addresses (fleet lead addresses) --------------------------------------
+
+STANDBY_TWO = "https://100.64.0.12:8443"
+
+
+def _urls_of(paths, lead_id):
+    return next(e["urls"] for e in fleet_json(paths)["leads"] if e["lead_id"] == lead_id)
+
+
+def test_a_standbys_addresses_change_on_the_active_lead_and_reach_it_at_its_copy(
+        tmp_path, active):
+    """A standby joined with one address; adding a second once meant
+    removing it, joining again and a new approval with the root key. The
+    active lead replaces the list itself, at the next lead list epoch."""
+    from leadkit import rebuild
+    apaths, service, clock = active
+    spaths, *_ = run_join(tmp_path, apaths, service, token(apaths))
+    me = fleet_json(apaths)["lead_id"]
+    sid = next(e["lead_id"] for e in fleet_json(apaths)["leads"] if e["lead_id"] != me)
+    sb = standby_service(spaths)
+    copy, ca = standby.CopyState(), pki.load(spaths)
+    before = fleet_json(apaths)
+    epoch = before["lead_list"]["epoch"]
+    wanted = [STANDBY_URL, STANDBY_TWO]
+    # The preview: nothing written.
+    about = admin.lead_addresses(apaths, "Staging", wanted, apply=False)
+    assert about["lead_id"] == sid and about["urls"] == [STANDBY_URL]
+    assert about["new_urls"] == wanted and not about["changed"] and not about["this_lead"]
+    assert fleet_json(apaths) == before
+    # Applied (the command has stopped the lead): the new addresses, at the
+    # next epoch, in the list probes take; the pins are the same.
+    assert admin.lead_addresses(apaths, sid[:8], [STANDBY_URL + "/", STANDBY_TWO],
+                                apply=True)["changed"]
+    after = fleet_json(apaths)
+    assert _urls_of(apaths, sid) == wanted
+    assert after["lead_list"]["epoch"] == epoch + 1
+    assert STANDBY_TWO in after["lead_list"]["urls"]
+    assert after["lead_list"]["lead_intermediates"] == before["lead_list"]["lead_intermediates"]
+    # Started again: it publishes that epoch and writes nothing more.
+    restarted = rebuild(apaths, clock=clock)
+    assert restarted.lead.endpoints.epoch == epoch + 1
+    assert fleet_json(apaths) == after
+    # The standby takes them with its next copy; its server certificate then
+    # names both (lead.housekeeping re-issues it at its next tick).
+    assert lead.roster_hosts(sb.lead, ["standby.example"]) == ["standby.example"]
+    standby.copy_once(spaths, sb.lead, sb.fleet.fleet_id, ca,
+                      Wsgi(**{LEAD_URL: restarted}), copy, (STANDBY_URL,))
+    assert copy.state == "ok" and _urls_of(spaths, sid) == wanted
+    assert sorted(lead.roster_hosts(sb.lead, ["standby.example"])) == sorted(
+        ["standby.example", "100.64.0.12"])
+    assert lead.roster_hosts(restarted.lead, ["lead.example"]) == ["lead.example"]
+    # Its next copy never asks itself at its new address (FLEET_LEAD_URLS
+    # there still names only the first).
+    seen = Wsgi(**{LEAD_URL: restarted})
+    standby.copy_once(spaths, sb.lead, sb.fleet.fleet_id, ca, seen, copy, (STANDBY_URL,))
+    assert not any(STANDBY_TWO in url for _m, url in seen.calls)
+    # The same addresses again: nothing to do, nothing written.
+    assert admin.lead_addresses(apaths, sid, wanted, apply=True).get("unchanged")
+    assert fleet_json(apaths) == after
+
+
+def test_this_leads_own_addresses_stay_as_the_command_also_sets_them(tmp_path, active):
+    """On the active lead itself, its own URLs come from FLEET_LEAD_URLS at
+    each start (roster.ensure): the command writes both, so the next start
+    publishes the same list and no further epoch."""
+    from leadkit import rebuild
+    apaths, _service, clock = active
+    me = fleet_json(apaths)["lead_id"]
+    epoch = fleet_json(apaths)["lead_list"]["epoch"]
+    wanted = [LEAD_URL, "https://192.168.1.10:8443"]
+    out = admin.lead_addresses(apaths, None, wanted, apply=True)
+    assert out["this_lead"] and out["changed"]
+    after = fleet_json(apaths)
+    assert _urls_of(apaths, me) == wanted and after["lead_list"]["epoch"] == epoch + 1
+    restarted = rebuild(apaths, urls=tuple(wanted), clock=clock)
+    assert restarted.lead.endpoints.epoch == epoch + 1
+    assert fleet_json(apaths) == after
+
+
+@pytest.mark.parametrize("bad", ["http://192.168.1.10:8443", "https://user:pw@lead.example",
+                                 "https://lead.example:8443/?x=1", "https://", "lead example",
+                                 "https://lead.example:99999"])
+def test_a_lead_address_is_checked_as_fleet_lead_join_checks_it(active, bad):
+    apaths, _service, _clock = active
+    before = fleet_json(apaths)
+    with pytest.raises(admin.Refusal) as err:
+        admin.lead_addresses(apaths, None, [LEAD_URL, bad], apply=True)
+    assert "fleet lead join --url" in str(err.value)
+    assert fleet_json(apaths) == before
+
+
+def test_lead_addresses_are_refused_where_ambiguous_or_not_on_the_active_lead(
+        tmp_path, active):
+    apaths, service, _clock = active
+    spaths, *_ = run_join(tmp_path, apaths, service, token(apaths))
+    before = fleet_json(apaths)
+    # Another lead's address (with or without a trailing slash).
+    for taken in (STANDBY_URL, STANDBY_URL + "/"):
+        with pytest.raises(admin.Refusal) as err:
+            admin.lead_addresses(apaths, None, [LEAD_URL, taken], apply=True)
+        assert "another lead's" in str(err.value)
+    # None, or too many.
+    with pytest.raises(admin.Refusal):
+        admin.lead_addresses(apaths, None, [], apply=True)
+    with pytest.raises(admin.Refusal) as err:
+        admin.lead_addresses(apaths, None, [f"https://192.168.1.{i}:8443" for i in range(9)],
+                             apply=True)
+    assert "at most 8" in str(err.value)
+    # An unknown lead.
+    with pytest.raises(admin.Refusal):
+        admin.lead_addresses(apaths, "Nowhere", [STANDBY_TWO], apply=True)
+    assert fleet_json(apaths) == before
+    # On the standby: refused, saying where to run it.
+    s_before = fleet_json(spaths)
+    with pytest.raises(admin.Refusal) as err:
+        admin.lead_addresses(spaths, None, [STANDBY_URL, STANDBY_TWO], apply=True)
+    assert "run this on the active lead" in str(err.value)
+    assert LEAD_URL in str(err.value)
+    assert fleet_json(spaths) == s_before
+
+
+def test_lead_addresses_at_the_epoch_limit_change_nothing(active):
+    apaths, _service, _clock = active
+    f = fleet_json(apaths)
+    f["lead_list"]["epoch"] = roster.EPOCH_LIMIT
+    statefile.write_bytes(apaths.fleet, (json.dumps(f, indent=1) + "\n").encode(), 0o644)
+    with pytest.raises(admin.Refusal) as err:
+        admin.lead_addresses(apaths, None, [LEAD_URL, STANDBY_TWO], apply=True)
+    assert "new lead list" in str(err.value)
+    assert fleet_json(apaths) == f
+
+
+def test_the_admin_command_takes_addresses_comma_separated(active, monkeypatch, capsys):
+    apaths, _service, _clock = active
+    monkeypatch.setattr(admin, "lead_paths", lambda: apaths)
+    assert admin.main(["lead-addresses", f"{LEAD_URL},{STANDBY_TWO}"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["new_urls"] == [LEAD_URL, STANDBY_TWO] and not out["changed"]
+
+
 # -- what a standby says it knows (staging, v2.61.0, 2026-12-03) ----------------
 
 

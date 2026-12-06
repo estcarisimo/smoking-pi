@@ -306,7 +306,11 @@ def copy_once(paths: LeadPaths, state: roster.LeadState, fleet_id: str, ca: pki.
         copy.state, copy.last_error = "failing", f"client certificate ({type(err).__name__})"
         copy.failures += 1
         return
-    mine = {u.rstrip("/") for u in own_urls}
+    # Its own addresses: FLEET_LEAD_URLS, and those the roster gives it (the
+    # active lead may have changed them: `fleet lead addresses`).
+    mine = {u.rstrip("/") for u in own_urls} | {
+        u.rstrip("/") for e in state.roster if e["lead_id"] == state.lead_id
+        for u in e["urls"]}
     tls = Tls(root=paths.root_cert, chain=paths.lead_client, key=paths.lead_client,
               pins=tuple(state.endpoints.lead_intermediates))
     order = [state.endpoints.current] + [u for u in state.endpoints.urls

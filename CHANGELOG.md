@@ -9,6 +9,57 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Added
+
+- **Fleet: `smoking-pi fleet lead addresses` changes a lead's addresses.**
+  A lead kept the addresses it was given at `fleet init` or `fleet lead
+  join` for good: a standby joined with only its LAN address could be given
+  a second one only by `fleet lead remove`, joining again, and a new
+  approval with the root key. It cost a full re-enrollment of a lead, root
+  key included, to add one address. On the active lead, `fleet lead
+  addresses [LEAD] URL[,URL...]` now replaces the addresses of a lead (this
+  one, a standby or a retired lead), checked as `fleet lead join --url`
+  checks them and never another lead's, and publishes the lead list at the
+  next epoch, as every roster change does: probes take it at their next
+  heartbeat, the standby at its next copy (its certificate then names the
+  new addresses, without a restart). No root key: like `fleet lead name`,
+  `standby` and `remove`, it is a roster change only the active lead makes;
+  no certificate is signed, since a lead is checked by its pinned signing
+  certificate, never by its address. Dropping an address asks first. On a
+  standby or a probe it is refused and says where to run it.
+
+### Fixed
+
+- **Fleet: the planned move back no longer loses a pending step-down
+  notice.** A lead that came back after another took the role without it
+  steps down and tells that lead so; if the notice was not delivered yet
+  (that lead unreachable, or this lead's service stopped before the next
+  try) when `fleet lead promote` moved the role back, the move dropped the
+  record with the notice in it, so the notice was never sent. It cost a
+  lead that kept awaiting a lead that had long stepped down (`unplanned`
+  unconfirmed), with its warning, for good. The move now sends a pending
+  notice first; when the active lead does not take it, the move is refused
+  with nothing changed, and running it again finishes it.
+
+- **Fleet: `fleet lead leave` on a lead that once led says what it waits
+  for.** On a standby or retired lead that had led the fleet, `leave` is
+  refused until it has heard from the active lead that it was removed (it
+  keeps the signing key its probe certificates were issued under), which it
+  hears only at its next registry copy, up to 10 minutes after `fleet lead
+  remove`. The refusal did not say so, so it read as if the remove had not
+  worked (a retired one was even told it "leads its fleet"). It cost a
+  confusing dead end in the middle of taking a lead out. The refusal now
+  says what it waits for, roughly how long, that `smoking-pi restart
+  fleet-lead` asks at once, and to run `leave` again then. The refusal
+  itself is unchanged.
+
+- **Docs: the 1Password example names your own vault.** The root-key
+  example in docs/fleet.md used `--vault Private`, a vault many accounts do
+  not have, so it failed as written. It cost the first step of storing the
+  root key offline. The example now sets `VAULT` to a placeholder for one
+  of the reader's own vaults (`op vault list` shows them), and the
+  `export-root` hint names the vault too.
+
 ## [2.64.1] — 2026-12-06
 
 Three fixes found by using the fleet on real hosts. A lead that stepped down

@@ -103,6 +103,43 @@ def _answer(paths, fleet: dict, me: str, held: protocol.LeadEndpoints, transport
         "reachable from here? (Taking over from a lead that is gone is not built yet.)")
 
 
+def _deliver_notice(paths, fleet: dict, me: str, entry: dict, leads: list[dict],
+                    held: protocol.LeadEndpoints, ca, registry, transport: Transport,
+                    say: Callable[[str], None]) -> None:
+    """This lead stepped down (it came back after another took the role
+    without it) and the lead it stepped down to has not answered its notice
+    yet (``stepped_down.notice`` pending: it was unreachable, or this lead's
+    service was stopped before the next try). The planned move drops the
+    ``stepped_down`` record, and with it the tries (stepdown.retry_notice),
+    so that lead would await this one (``unplanned.unconfirmed``) for good.
+    The notice goes first, exactly as the service sends it. Not delivered,
+    to the active lead the move asks next: refused, nothing changed (the
+    handover would not reach it either). To a lead that is no longer the
+    active one: said, and the move goes on (it serves no probe)."""
+    rec = fleet.get("stepped_down")
+    if not isinstance(rec, dict) or rec.get("notice") != "pending":
+        return
+    from .stepdown import retry_notice
+    state = roster.LeadState(lead_id=me, role=entry["role"], endpoints=held, roster=leads,
+                             roster_ids=frozenset(e["lead_id"] for e in leads),
+                             stepped_down=dict(rec))
+    if retry_notice(paths, state, ca, registry, transport):
+        return
+    to = str(rec.get("lead_id") or "")
+    target = next((e for e in leads if e["lead_id"] == to), {})
+    about = roster.lead_described(dict(target, lead_id=to)) if to else "the other lead"
+    if target.get("role") == "active":
+        raise StandbyFailed(
+            "notice_pending",
+            f"This Pi stepped down to {about} and has not been able to tell it so yet; "
+            "the move would drop that notice, and that lead would await it for good. It "
+            "did not answer now either. Nothing changed: run 'smoking-pi fleet lead "
+            "promote' again once it answers.")
+    say(f"This Pi stepped down to {about}, which did not answer that notice and is no "
+        "longer the active lead: it is not sent again ('smoking-pi doctor' there may "
+        "still say it awaits this lead).")
+
+
 def promote(cfg: settings.Settings, paths: LeadPaths, transport: Transport,
             say: Callable[[str], None], now: Callable[[], float] = time.time) -> dict:
     fleet = read_fleet(paths)
@@ -136,6 +173,7 @@ def promote(cfg: settings.Settings, paths: LeadPaths, transport: Transport,
         raise StandbyFailed("ca_broken", f"This Pi's lead state is broken ({problem}). "
                             "Nothing changed.")
     pki.ensure_lead_client(paths, ca, me)
+    _deliver_notice(paths, fleet, me, entry, leads, held, ca, registry, transport, say)
     mine = {u.rstrip("/") for u in entry["urls"]}
     data, url = _answer(paths, fleet, me, held, transport, mine)
     say(f"The lead at {url} handed over: it is retired now, and serves no probe until this "

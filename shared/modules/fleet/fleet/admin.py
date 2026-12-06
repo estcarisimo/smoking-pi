@@ -1092,6 +1092,62 @@ def lead_name(paths: LeadPaths, ref: str | None, new_name: str, apply: bool) -> 
     return dict(about, renamed=True)
 
 
+#: The most URLs a lead has in the roster (protocol.RosterEntry.urls).
+LEAD_URLS_MAX = 8
+
+
+def lead_addresses(paths: LeadPaths, ref: str | None, urls: list[str], apply: bool) -> dict:
+    """Replace the URLs of a lead of the roster: ``ref`` (a name, a lead id
+    or its first 8 characters), or this lead when None. Only on the active
+    lead, as `fleet lead name`, and without the root key: no certificate
+    changes (a lead is checked by its signing certificate, pinned in the
+    list, never by its address). Each URL is checked as `fleet lead join`
+    checks a lead's (protocol.valid_https_url); none may be another lead's.
+    Without ``apply``: what would change (every refusal comes here, before
+    the command stops the lead service). With it, with this lead's service
+    stopped by the command: written to fleet.json at the next lead list
+    epoch (fleet/roster.py set_lead_urls); probes take the list at their
+    next heartbeat, a standby at its next registry copy."""
+    fleet, _ca, _registry = _loaded(paths)
+    leads = _serving_roster(fleet, need_roster=True)
+    entry = (_roster_match(leads, ref) if ref is not None else
+             next(e for e in leads if e["lead_id"] == fleet.get("lead_id")))
+    wanted: list[str] = []
+    for url in urls:
+        url = url.strip().rstrip("/")
+        if not protocol.valid_https_url(url):
+            raise Refusal("A lead's address is https://HOST:PORT, without credentials, a "
+                          "query or spaces (checked as 'fleet lead join --url' checks it). "
+                          "Nothing was changed.")
+        if url not in wanted:
+            wanted.append(url)
+    if not wanted:
+        raise Refusal("Give at least one address. Nothing was changed.")
+    if len(wanted) > LEAD_URLS_MAX:
+        raise Refusal(f"A lead has at most {LEAD_URLS_MAX} addresses. Nothing was changed.")
+    others = [e for e in leads if e["lead_id"] != entry["lead_id"]]
+    if roster._urls_taken(others, wanted):
+        raise Refusal("One of these addresses is another lead's: probes could not tell the "
+                      "leads apart there. Nothing was changed.")
+    this_lead = entry["lead_id"] == fleet.get("lead_id")
+    about = dict(roster.lead_about(entry), role=entry["role"], this_lead=this_lead,
+                 new_urls=wanted, changed=False,
+                 dropped=[u for u in entry["urls"] if u.rstrip("/") not in wanted])
+    if [u.rstrip("/") for u in entry["urls"]] == wanted:
+        return dict(about, unchanged=True)
+    if not apply:
+        return about
+    try:
+        roster.set_lead_urls(paths, entry["lead_id"], wanted)
+    except roster.RosterError as err:
+        if err.args == (roster.NO_NEW_EPOCH,):
+            raise Refusal("This lead cannot publish a new lead list (it holds none, or its "
+                          "epoch is at its limit), so the probes could not learn the new "
+                          "addresses: nothing was changed.") from None
+        raise Refusal("The roster changed; nothing was changed. Run it again.") from None
+    return dict(about, changed=True)
+
+
 #: fleet.json keys only a lead that held the lead role ever has: ``led_at``
 #: (written at its first promotion, never removed) and the records a
 #: tenure leaves, which a lead from before ``led_at`` has instead.
@@ -1273,6 +1329,10 @@ def _parser() -> argparse.ArgumentParser:
     ln.add_argument("new_name")
     ln.add_argument("--ref")
     ln.add_argument("--apply", action="store_true")
+    lu = sub.add_parser("lead-addresses")
+    lu.add_argument("urls", nargs="+")
+    lu.add_argument("--ref")
+    lu.add_argument("--apply", action="store_true")
     sub.add_parser("lead-list")
     sub.add_parser("lead-self")
     cu = sub.add_parser("catch-up")
@@ -1330,6 +1390,9 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(lead_standby(paths, args.ref, args.confirm)))
         elif args.command == "lead-name":
             print(json.dumps(lead_name(paths, args.ref, args.new_name, args.apply)))
+        elif args.command == "lead-addresses":
+            urls = [u for arg in args.urls for u in arg.split(",") if u.strip()]
+            print(json.dumps(lead_addresses(paths, args.ref, urls, args.apply)))
         elif args.command == "lead-self":
             print(json.dumps(lead_self(paths)))
         elif args.command == "lead-list":
