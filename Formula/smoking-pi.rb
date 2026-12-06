@@ -30,7 +30,7 @@ class SmokingPi < Formula
 
   resource "pyyaml" do
     url "https://files.pythonhosted.org/packages/54/ed/79a089b6be93607fa5cdaedf301d7dfb23af5f25c398d5ead2525b063e17/pyyaml-6.0.2.tar.gz"
-    sha256 "9b22c073d5ba29aae52efc9ace78d9a99feeb27e2035b6ab56851dfbd3329ab1"
+    sha256 "d584d9ec91ad65861cc08d42e834324ef890a082e591037abe114850ff7bbc3e"
   end
 
   def install
