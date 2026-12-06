@@ -258,13 +258,27 @@ def describe(cfg: settings.Settings, paths=None) -> tuple[dict, str]:
     return report, line
 
 
+def roster_hosts(lead_state: roster.LeadState | None, hosts: list[str]) -> list[str]:
+    """The names a lead that does not serve puts in its server certificate:
+    its own URLs as its roster has them (they change when the active lead
+    changes them, `fleet lead addresses`, and this lead takes the roster at
+    its next copy); ``hosts`` for the active lead (FLEET_LEAD_URLS, read at
+    start) and for one without a roster entry."""
+    if lead_state is None or lead_state.role == "active":
+        return hosts
+    me = next((e for e in lead_state.roster if e["lead_id"] == lead_state.lead_id), None)
+    return pki.url_hosts(me["urls"]) if me and me["urls"] else hosts
+
+
 def housekeeping(report: dict, paths: LeadPaths, ca: pki.CA, lead_id: str,
                  hosts: list[str], registry: Registry, stop: threading.Event,
                  tick: float = status.TICK_SECONDS,
                  store: store_mod.Store | None = None,
                  lead_state: roster.LeadState | None = None, copy=None) -> None:
     """Runs in the serving worker: the status file every tick (the
-    healthcheck reads it), the server certificate every hour, and the
+    healthcheck reads it), the server certificate every hour (at the next
+    tick when a lead that does not serve took other addresses from its
+    roster: roster_hosts), and the
     store's chores (asking InfluxDB again when it was away, deleting the
     write tokens of revoked or departed nodes and, hourly, any token a
     crash left untracked, the node buckets' retention once InfluxDB
@@ -295,10 +309,16 @@ def housekeeping(report: dict, paths: LeadPaths, ca: pki.CA, lead_id: str,
         except Exception as err:  # the store must never stop the status
             log.warning("store housekeeping failed (%s)", type(err).__name__)
         try:
-            if time.monotonic() - last_cert_check >= SERVER_CERT_CHECK_SECONDS:
+            want = roster_hosts(lead_state, hosts)
+            if (want != hosts
+                    or time.monotonic() - last_cert_check >= SERVER_CERT_CHECK_SECONDS):
                 last_cert_check = time.monotonic()
-                if pki.ensure_server_cert(paths, ca, lead_id, hosts):
-                    log.info("re-issued this lead's server certificate")
+                if pki.ensure_server_cert(paths, ca, lead_id, want):
+                    log.info("re-issued this lead's server certificate for %s",
+                             ", ".join(want))
+                # Only once it went through: a failed re-issue for new
+                # addresses is tried again at the next tick, not in an hour.
+                hosts = want
             status.write(dict(report, at=time.time(),
                               lead=dict(report.get("lead") or {},
                                         **lead_facts(paths, ca, registry, store,

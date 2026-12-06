@@ -24,6 +24,7 @@ from test_standby import STANDBY_URL, Wsgi, fleet_json, run_join, standby_cfg, t
 from fleet import admin, lead, promote, protocol, registry, roster, standby, stepdown
 from fleet import store as store_mod
 from fleet.standby import StandbyFailed
+from fleet.transport import TransportError
 
 LINES = b"latency,host=www.google.com median=0.0123,loss=0 1795799595000000000\n"
 N_RENEWED = "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e"
@@ -343,6 +344,91 @@ def test_the_old_lead_comes_back_steps_down_and_returns_by_the_planned_move(worl
     me = admin.lead_self(w["paths"][STANDBY_URL])
     assert (me["role"], me["joined_as"], me["has_led"]) == ("standby", "standby", True)
     assert fleet_json(w["paths"][STANDBY_URL])["led_at"]
+
+
+class _NoticeLost:
+    """A transport that loses every step-down notice (the new lead does not
+    answer it) and carries everything else."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def request(self, method, url, body, tls):
+        if url.endswith(protocol.LEAD_STATE_PATH) and json.loads(body).get("stepped_down"):
+            raise TransportError("timeout")
+        return self.inner.request(method, url, body, tls)
+
+
+def _stepped_down_unheard(w):
+    """The old lead comes back and steps down, and its notice to the new lead
+    is lost: the old lead's record says pending, the new lead still awaits
+    it. Then the new lead makes it a standby, and it takes that at its copy."""
+    clock = w["clock"]
+    _copy(w)
+    l1_dead = _die(w, LEAD_URL)
+    name = _gone_promote(w, STANDBY_URL, None)["fleet_name"]
+    _gone_promote(w, STANDBY_URL, name)
+    l2 = _start(w, STANDBY_URL)
+    l1_id = l1_dead.lead.lead_id
+    clock.advance(3600)
+    l1 = _start(w, LEAD_URL)
+    lost = _NoticeLost(Wsgi(**{STANDBY_URL: l2}))
+    assert stepdown.check_once(w["paths"][LEAD_URL], l1.lead, l1.ca, l1.registry, lost,
+                               (LEAD_URL,), l1.store) == l2.lead.lead_id
+    assert fleet_json(w["paths"][LEAD_URL])["stepped_down"]["notice"] == "pending"
+    assert fleet_json(w["paths"][STANDBY_URL])["unplanned"]["unconfirmed"] == [l1_id]
+    admin.lead_standby(w["paths"][STANDBY_URL], l1_id, l1_id)
+    l2 = _start(w, STANDBY_URL)
+    l1 = _start(w, LEAD_URL)
+    copy = standby.CopyState()
+    standby.copy_once(w["paths"][LEAD_URL], l1.lead, l1.fleet.fleet_id, l1.ca,
+                      Wsgi(**{STANDBY_URL: l2}), copy, (LEAD_URL,))
+    assert copy.state == "ok", copy.last_error
+    assert l1.lead.role == "standby"
+    assert fleet_json(w["paths"][LEAD_URL])["stepped_down"]["notice"] == "pending"
+    return l1_id, l2
+
+
+def test_the_planned_move_back_delivers_a_step_down_notice_still_pending(world):
+    """The old lead stepped down while the new lead did not answer its
+    notice, and its service was stopped for the planned move before the next
+    try. The move drops the step-down record (the doctor read it as "this
+    lead stepped down" for good), and it once dropped the notice with it:
+    the new lead, retired by the move, awaited the old one for good
+    (``unplanned.unconfirmed``). The move sends the notice first now."""
+    w = world
+    l1_id, l2 = _stepped_down_unheard(w)
+    said: list[str] = []
+    out = promote.promote(standby_cfg((LEAD_URL,)), w["paths"][LEAD_URL],
+                          Wsgi(**{STANDBY_URL: l2}), said.append)
+    assert out["promoted"] and not out["already"]
+    assert "stepped_down" not in fleet_json(w["paths"][LEAD_URL])
+    # The notice reached the other lead before it handed over: it awaits
+    # nothing any more.
+    assert fleet_json(w["paths"][STANDBY_URL])["unplanned"]["unconfirmed"] == []
+    l1 = _start(w, LEAD_URL)
+    assert l1.lead.role == "active" and not l1.lead.stepped_down
+
+
+def test_the_planned_move_waits_for_a_notice_the_active_lead_does_not_take(world):
+    """The same, and the active lead does not take the notice now either:
+    nothing changes (the move would drop it), and the command says so; once
+    it answers, the same command finishes."""
+    w = world
+    l1_id, l2 = _stepped_down_unheard(w)
+    before = fleet_json(w["paths"][LEAD_URL])
+    with pytest.raises(StandbyFailed) as err:
+        promote.promote(standby_cfg((LEAD_URL,)), w["paths"][LEAD_URL],
+                        _NoticeLost(Wsgi(**{STANDBY_URL: l2})), lambda s: None)
+    assert err.value.code == "notice_pending"
+    assert "Nothing changed" in err.value.message
+    assert fleet_json(w["paths"][LEAD_URL]) == before
+    assert fleet_json(w["paths"][STANDBY_URL])["unplanned"]["unconfirmed"] == [l1_id]
+    assert l2.lead.role == "active"  # it did not hand over
+    out = promote.promote(standby_cfg((LEAD_URL,)), w["paths"][LEAD_URL],
+                          Wsgi(**{STANDBY_URL: l2}), lambda s: None)
+    assert out["promoted"]
+    assert fleet_json(w["paths"][STANDBY_URL])["unplanned"]["unconfirmed"] == []
 
 
 def test_a_joined_standby_that_never_led_says_so(world):

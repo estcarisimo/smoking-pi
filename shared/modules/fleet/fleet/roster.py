@@ -47,6 +47,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import protocol, statefile
 
@@ -382,9 +383,25 @@ def rule_admits(state: LeadState, lead_id: str, since: int, their_epoch: int) ->
     return lead_id not in ((state.unplanned or {}).get("unconfirmed") or [])
 
 
+def url_key(url: str) -> str:
+    """A lead URL as it is compared, never as it is stored or published:
+    scheme and host lowercased, the default port (443) dropped, no trailing
+    ``/``. So ``https://Lead.example:443/`` and ``https://lead.example``
+    are the same lead address."""
+    try:
+        parts = urlsplit(str(url))
+        host, port = (parts.hostname or "").lower(), parts.port
+    except ValueError:
+        return str(url).rstrip("/").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = host if port in (None, 443) else f"{host}:{port}"
+    return f"{parts.scheme.lower()}://{netloc}{parts.path.rstrip('/')}"
+
+
 def _urls_taken(roster: list[dict], urls) -> bool:
-    have = {u.rstrip("/") for e in roster for u in e["urls"]}
-    return any(u.rstrip("/") in have for u in urls)
+    have = {url_key(u) for e in roster for u in e["urls"]}
+    return any(url_key(u) in have for u in urls)
 
 
 def add_standby(paths, state: LeadState, registry, entry: dict, urls: tuple[str, ...],
@@ -733,6 +750,33 @@ def rename_lead(paths, lead_id: str, name: str) -> dict:
     if entry is None:
         raise RosterError()
     new_roster = [dict(e, name=name) if e["lead_id"] == lead_id else e for e in current]
+    held = _held_list(read)
+    fresh = (list_for(new_roster, held.lead_mode, held.epoch + 1)
+             if held is not None and held.epoch + 1 <= EPOCH_LIMIT else None)
+    if fresh is None:
+        raise RosterError(NO_NEW_EPOCH)
+    _write(paths, dict(read, leads=new_roster, lead_list=protocol.encode(fresh)))
+    return entry
+
+
+def set_lead_urls(paths, lead_id: str, urls: list[str]) -> dict:
+    """`smoking-pi fleet lead addresses`, with the active lead stopped:
+    replace the URLs of a lead of the roster (this one, or a standby or
+    retired lead). The lead list goes to the next epoch, as rename_lead:
+    probes take it at their next heartbeat, a standby with its next registry
+    copy. No certificate changes: probes and leads check a lead by its
+    signing certificate (pinned in the list), never by its address. Returns
+    the entry as it was; raises RosterError (nothing written) for an
+    unknown lead or an address another lead of the roster has, and
+    RosterError(NO_NEW_EPOCH) when no new epoch can be made."""
+    read = statefile.read_object(paths.fleet)
+    if not isinstance(read, dict):
+        raise RosterError()
+    current = roster_of(read) or []
+    entry = next((e for e in current if e["lead_id"] == lead_id), None)
+    if entry is None or _urls_taken([e for e in current if e["lead_id"] != lead_id], urls):
+        raise RosterError()
+    new_roster = [dict(e, urls=list(urls)) if e["lead_id"] == lead_id else e for e in current]
     held = _held_list(read)
     fresh = (list_for(new_roster, held.lead_mode, held.epoch + 1)
              if held is not None and held.epoch + 1 <= EPOCH_LIMIT else None)
