@@ -1564,13 +1564,15 @@ def test_a_lead_that_stepped_down_says_what_to_do_with_it():
     assert "fleet lead standby" in msg and "fleet lead remove" in msg
 
 
-def test_a_lead_that_took_the_role_back_does_not_say_it_stepped_down():
+@pytest.mark.parametrize("rule", [None, {"own": 4, "theirs": 5}])
+def test_a_lead_that_took_the_role_back_does_not_say_it_stepped_down(rule):
     """Seen on a real lead: it stepped down, the role was moved back to it,
-    and the record of the step-down stayed in its state."""
+    and the record of the step-down stayed in its state. Either kind of
+    record: to a lead that took the role while it was away, or by the rule."""
+    record = {"at": "2027-01-15T10:00:00Z", "lead_id": "new-lead", "epoch": 13,
+              "notice": "confirmed", **({"rule": rule} if rule else {})}
     res = live_checks.check_fleet_lead_role(_lead({
-        "role": "active", "epoch": 15, "superseded": None,
-        "stepped_down": {"at": "2027-01-15T10:00:00Z", "lead_id": "new-lead", "epoch": 13,
-                         "notice": "confirmed"}}))
+        "role": "active", "epoch": 15, "superseded": None, "stepped_down": record}))
     assert res.status == Status.OK and not res.findings
 
 
