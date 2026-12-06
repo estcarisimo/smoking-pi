@@ -9,6 +9,14 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.65.0] — 2026-12-06
+
+A lead's addresses change in one command, and three rough edges of the
+lead commands that a lead-loss drill on real hosts turned up are gone: a
+pending step-down notice survives the planned move back, `fleet lead leave`
+says what it waits for, and the root-key example names the reader's own
+vault.
+
 ### Added
 
 - **Fleet: `smoking-pi fleet lead addresses` changes a lead's addresses.**
