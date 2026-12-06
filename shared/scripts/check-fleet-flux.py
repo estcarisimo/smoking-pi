@@ -209,7 +209,27 @@ def _node_points(P, now: int, with_step: bool) -> list[str]:
         if result:
             pt.tag("result", result)
         out.append(pt.line(at))
+    if with_step:
+        out += _inference_points(P, now)
     return out + _uplink_points(P, now, wireless=with_step) + _trace_points(P, now)
+
+
+def _inference_points(P, now: int) -> list[str]:
+    """Periods as the inference module writes them (stamped at the start, an
+    integer ``end`` in seconds), on the lead only: the node has none, as one
+    whose module is off. Connectivity & Quality's episodes timeline draws the
+    periods on one and its explanatory empty row on the other."""
+    start = now - 6 * 3600
+    return [
+        P("loss_degradation").tag("target", "Google").tag("category", "topsites")
+        .field("end", start + 3600).field("mean_loss_pct", 3.2).field("peak_pct", 8.0)
+        .field("coverage", 0.98).line(start),
+        P("persistent_congestion").tag("target", "Quad9").tag("category", "topsites")
+        .field("end", start + 7200).field("jump_ms", 4.1).field("confidence", 0.91)
+        .field("coverage", 1.0).line(start + 1800),
+        P("shared_degradation").field("end", start + 2700).field("scope", "shared")
+        .field("mean_loss_pct", 2.5).field("voters", 2).line(start + 900),
+    ]
 
 
 def _uplink_points(P, now: int, wireless: bool) -> list[str]:

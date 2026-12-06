@@ -226,6 +226,9 @@ QUALITY_NOTES = {
     # The tile says it short; QUALITY_TILE_NOTE puts the rest in its description.
     4: ("Loss degradation periods", "none found / module may be off"),
     5: ("Persistent congestion periods", "none found / module may be off"),
+    # The timeline never shows its noValue (its query draws an empty row
+    # instead); it keeps one for the rare answer with no row at all, which the
+    # doctor's live check reads as a panel allowed to be empty.
     13: ("Detected episodes, by target",
          "No episode in the range: none detected, or " + _INFERENCE_OFF),
     18: ("Detected episodes: which other layers moved",

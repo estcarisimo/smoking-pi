@@ -23,6 +23,8 @@ version gets a matching GitHub release and git tag.
   in the range · none detected, or the inference module is off" (in the Fleet
   copy, "this node's inference module may be off"); hovering it gives the
   whole note with the command. With periods, it draws them as before.
+  Whether there is a period is one narrow read of the periods' end times
+  (one row per series at most), not another run of the panel's sources.
 - **Fleet – Node connectivity & quality: the period tiles' note is readable.**
   "Loss degradation periods" and "Persistent congestion periods" showed their
   whole note in the tile, which a stat sizes down until it fits: a few pixels,

@@ -192,8 +192,13 @@ def test_the_episodes_timeline_says_why_it_is_empty():
         panel = {p["id"]: p for p in dashboard["panels"]}[13]
         assert panel["type"] == "state-timeline"
         query = panel["targets"][0]["query"]
-        assert 'seen = periods |> group() |> count(column: "kind")' in query
-        assert "empty = length(arr: seen) == 0 or seen[0] == 0" in query
+        # Whether there is a period is one narrow read of the end fields, one
+        # row per series at most: never a third run of the six sources.
+        seen = query[query.index("seen = "):query.index("empty = ")]
+        assert seen.count("from(bucket:") == 1 and "periods" not in seen
+        assert 'r._field == "end" and r._value >= start_s' in seen
+        assert "|> limit(n: 1) |> group() |> count()" in seen
+        assert "empty = length(arr: seen) == 0\n" in query
         assert f'target: "No episode in the range", kind: "{kind}"' in query
         assert f'_value: "{value}"' in query
         assert query.rstrip().endswith('|> group(columns: ["target", "kind"])\nelse drawn')
