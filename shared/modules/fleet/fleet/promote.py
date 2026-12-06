@@ -162,7 +162,10 @@ def promote(cfg: settings.Settings, paths: LeadPaths, transport: Transport,
                promoted_at=protocol.now_rfc3339(), handover_from=old_id or None)
     out.setdefault("led_at", out["promoted_at"])
     out["active_since"] = roster.term_start(new_list.epoch, out["promoted_at"])
-    for gone in ("superseded", "retired_at"):
+    # ``stepped_down`` too: a lead that stepped down, then took the role back
+    # by this move, leads again, and the doctor reads that record as "this
+    # lead stepped down" for as long as it stays.
+    for gone in ("superseded", "retired_at", "stepped_down"):
         out.pop(gone, None)
     # The commit point: one atomic write. Before it this lead is what it was
     # (and running this again finishes the job); after it, the active lead.

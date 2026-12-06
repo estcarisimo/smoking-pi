@@ -1289,7 +1289,10 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
                 "", status=Status.WARN)
         return result(name, [], f"standby lead, lead list epoch {epoch}, registry copied "
                                 f"{copy.get('taken_at')}")
-    stepped = lead.get("stepped_down")
+    # Only a lead that does not lead: one that stepped down and took the role
+    # back with v2.64.0 or older still carries the record (fleet/promote.py
+    # drops it since), and it serves every probe.
+    stepped = lead.get("stepped_down") if role != "active" else None
     if isinstance(stepped, dict) and isinstance(stepped.get("rule"), dict):
         rule, term = stepped["rule"], stepped.get("term") or {}
         did = []

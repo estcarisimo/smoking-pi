@@ -319,6 +319,10 @@ def test_the_old_lead_comes_back_steps_down_and_returns_by_the_planned_move(worl
                           Wsgi(**{STANDBY_URL: l2}), lambda s: None)
     assert out["promoted"] and not out["already"]
     l1 = _start(w, LEAD_URL)
+    # It leads again: the record of having stepped down goes with the move,
+    # or the doctor keeps warning "this lead stepped down" on the active lead.
+    assert "stepped_down" not in fleet_json(w["paths"][LEAD_URL])
+    assert l1.lead.role == "active" and not l1.lead.stepped_down
     _start(w, STANDBY_URL)
     probe = w["probes"][NODE]
     probe.settle(w["leads"])
