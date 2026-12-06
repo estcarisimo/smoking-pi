@@ -729,10 +729,129 @@ def test_a_standbys_addresses_change_on_the_active_lead_and_reach_it_at_its_copy
     # there still names only the first).
     seen = Wsgi(**{LEAD_URL: restarted})
     standby.copy_once(spaths, sb.lead, sb.fleet.fleet_id, ca, seen, copy, (STANDBY_URL,))
+    assert copy.state == "ok", copy.last_error  # it skipped itself, not everything
+    assert any(url.startswith(LEAD_URL) for _m, url in seen.calls)
     assert not any(STANDBY_TWO in url for _m, url in seen.calls)
+    # One housekeeping tick re-issues its TLS certificate for the new
+    # addresses (gunicorn serves it without a restart).
+    assert "100.64.0.12" not in pki.server_hosts(pki.read_server_pair(spaths.server_key)[1])
+    stop = _Ticks(1)
+    lead.housekeeping({"role": "lead", "state": "serving"}, spaths, sb.ca, sb.lead.lead_id,
+                      ["standby.example"], sb.registry, stop, tick=0, lead_state=sb.lead,
+                      copy=copy)
+    assert "100.64.0.12" in pki.server_hosts(pki.read_server_pair(spaths.server_key)[1])
     # The same addresses again: nothing to do, nothing written.
     assert admin.lead_addresses(apaths, sid, wanted, apply=True).get("unchanged")
     assert fleet_json(apaths) == after
+
+
+class _Ticks:
+    """A stop event for lead.housekeeping that lets ``n`` ticks run."""
+
+    def __init__(self, n):
+        self.left = n
+
+    def wait(self, _timeout=None):
+        self.left -= 1
+        return self.left <= 0
+
+
+def test_a_failed_reissue_for_new_addresses_is_tried_again_at_the_next_tick(
+        tmp_path, active, monkeypatch):
+    """The hourly check is not where a failed re-issue for new addresses
+    waits: the hosts it holds move to the new ones only once it went through."""
+    apaths, service, _clock = active
+    spaths, *_ = run_join(tmp_path, apaths, service, token(apaths))
+    sb = standby_service(spaths)
+    me = next(e for e in sb.lead.roster if e["lead_id"] == sb.lead.lead_id)
+    me["urls"] = [STANDBY_URL, STANDBY_TWO]  # as a copy after the change brings it
+    real, calls = pki.ensure_server_cert, []
+
+    def flaky(paths, ca, lead_id, hosts, now=None):
+        calls.append(list(hosts))
+        if len(calls) == 1:
+            raise OSError("disk full")
+        return real(paths, ca, lead_id, hosts)
+
+    monkeypatch.setattr(pki, "ensure_server_cert", flaky)
+    lead.housekeeping({"role": "lead", "state": "serving"}, spaths, sb.ca, sb.lead.lead_id,
+                      ["standby.example"], sb.registry, _Ticks(2), tick=0,
+                      lead_state=sb.lead, copy=standby.CopyState())
+    assert len(calls) == 2 and "100.64.0.12" in calls[1]
+    assert "100.64.0.12" in pki.server_hosts(pki.read_server_pair(spaths.server_key)[1])
+
+
+def test_lead_urls_compare_by_host_and_port_never_by_spelling():
+    key = roster.url_key
+    assert key("https://Lead.Example:8443/") == key("https://lead.example:8443")
+    assert key("https://lead.example") == key("https://lead.example:443")
+    assert key("https://[FD00::1]:8443") == key("https://[fd00::1]:8443")
+    assert key("https://lead.example:8443") != key("https://lead.example:8444")
+    taken = [{"urls": ["https://Lead.example:8443"]}]
+    assert roster._urls_taken(taken, ["https://lead.example:8443/"])
+
+
+def test_a_case_or_port_variant_of_another_leads_address_is_refused(tmp_path, active):
+    """Given to a standby, a variant of the active lead's own address made
+    that standby skip the real active lead (its copy skips its own URLs)."""
+    apaths, service, _clock = active
+    run_join(tmp_path, apaths, service, token(apaths))
+    before = fleet_json(apaths)
+    for variant in ("https://LEAD.example:8443", "https://lead.example:8443/"):
+        with pytest.raises(admin.Refusal) as err:
+            admin.lead_addresses(apaths, "Staging", [STANDBY_URL, variant], apply=True)
+        assert "another lead's" in str(err.value) and "10 minutes" in str(err.value)
+    assert fleet_json(apaths) == before
+    # The same address in another spelling is no change at all.
+    assert admin.lead_addresses(apaths, "Staging", ["https://STANDBY.example:8443/"],
+                                apply=True).get("unchanged")
+    # And a copy skips its own address in any spelling.
+    sb = standby_service(spaths := layout.lead_paths(tmp_path / "standby"))
+    seen = Wsgi(**{LEAD_URL: service})
+    copy = standby.CopyState()
+    sb.lead.endpoints = protocol.LeadEndpoints(
+        epoch=sb.lead.endpoints.epoch, current=LEAD_URL,
+        urls=(LEAD_URL, "https://STANDBY.example:8443"), lead_mode="node",
+        lead_id=sb.lead.endpoints.lead_id,
+        lead_intermediates=sb.lead.endpoints.lead_intermediates)
+    standby.copy_once(spaths, sb.lead, sb.fleet.fleet_id, pki.load(spaths), seen, copy,
+                      (STANDBY_URL,))
+    assert not any("STANDBY" in url for _m, url in seen.calls)
+
+
+@pytest.mark.parametrize("loop", ["https://localhost:8443", "https://127.0.0.1:8443",
+                                  "https://[::1]:8443", "https://pi.localhost:8443"])
+def test_a_loopback_lead_address_is_refused(active, loop):
+    apaths, _service, _clock = active
+    before = fleet_json(apaths)
+    with pytest.raises(admin.Refusal) as err:
+        admin.lead_addresses(apaths, None, [LEAD_URL, loop], apply=True)
+    assert "each probe itself" in str(err.value)
+    assert fleet_json(apaths) == before
+
+
+def test_addresses_that_would_not_fit_the_published_list_are_refused(tmp_path, active):
+    """The published list holds 16 URLs, all leads together (roster.list_for
+    cuts the rest): a change that would leave a lead's address out of it is
+    refused, nothing written. Here an active lead and a standby with 8 each
+    would push out the one address of a retired lead, listed last."""
+    apaths, service, _clock = active
+    run_join(tmp_path, apaths, service, token(apaths))
+    f = fleet_json(apaths)
+    sb = next(e for e in f["leads"] if e["role"] == "standby")
+    f["leads"].append(dict(sb, lead_id="7e1d2c3b-4a59-4687-9a0b-1c2d3e4f5a6b", name="Old",
+                           role="retired", urls=["https://192.168.1.30:8443"]))
+    statefile.write_bytes(apaths.fleet, (json.dumps(f, indent=1) + "\n").encode(), 0o644)
+    eight = [f"https://192.168.1.{i}:8443" for i in range(10, 18)]
+    assert admin.lead_addresses(apaths, None, eight, apply=True)["changed"]
+    before = fleet_json(apaths)
+    seven = [STANDBY_URL] + [f"https://100.64.0.{i}:8443" for i in range(10, 16)]
+    assert admin.lead_addresses(apaths, "Staging", seven, apply=False)  # 16 in all: fits
+    with pytest.raises(admin.Refusal) as err:
+        admin.lead_addresses(apaths, "Staging", [*seven, "https://100.64.0.16:8443"],
+                             apply=True)
+    assert "at most 16" in str(err.value)
+    assert fleet_json(apaths) == before
 
 
 def test_this_leads_own_addresses_stay_as_the_command_also_sets_them(tmp_path, active):

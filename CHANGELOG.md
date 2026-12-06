@@ -25,8 +25,13 @@ version gets a matching GitHub release and git tag.
   new addresses, without a restart). No root key: like `fleet lead name`,
   `standby` and `remove`, it is a roster change only the active lead makes;
   no certificate is signed, since a lead is checked by its pinned signing
-  certificate, never by its address. Dropping an address asks first. On a
-  standby or a probe it is refused and says where to run it.
+  certificate, never by its address. Dropping an address asks first, and
+  says to keep it reachable until every probe and standby holds the new
+  list; an address moves between leads in two steps, 10 minutes apart.
+  Refused: another lead's address in any spelling (lead URLs now compare
+  by host and port, not by spelling, join requests included), a loopback
+  address, and addresses that would not all fit the 16 of the published
+  list. On a standby or a probe it is refused and says where to run it.
 
 ### Fixed
 

@@ -953,8 +953,20 @@ The list **replaces** the lead's addresses: name every one it keeps. With
 one argument it changes the lead it runs on; with two, the first is the
 lead (its name, its lead id or the id's first 8 characters). Each address
 is checked as `fleet lead join --url` checks it (a bare address or name
-gets `https://` and this lead's port; give another lead's port in full),
-and one that another lead of the fleet already has is refused.
+gets `https://` and this lead's port; give another lead's port in full).
+Refused: an address another lead of the fleet already has (in any
+spelling: `https://Lead.example:443/` is `https://lead.example`), a
+loopback address (`localhost`, `127.0.0.1`, `::1`: each probe would dial
+itself), and addresses that would not all fit the lead list probes get
+(16 for all the fleet's leads together). Nothing is written then.
+
+**Moving an address from one lead to another takes two steps**, with one
+copy interval between them: drop it from the lead that has it, wait 10
+minutes (that lead takes the new list at its next copy, if it runs), then
+give it to the other. A standby treats the addresses its list gives it as
+its own and never copies from them, so one that still held the address
+when it became another lead's would not reach that lead there. The
+refusal of an address another lead has says so.
 
 The lead list goes to the next epoch with the new addresses, exactly as
 when a standby is added or removed: probes take it at their next report,
@@ -970,10 +982,12 @@ active lead is; on a Pi that is not a lead, it says to run it on the
 active lead.
 
 Adding an address asks nothing. **Dropping** one asks for the lead's name
-(or `--yes`): a probe that took the new list no longer tries that address,
-so keep an address the active lead drops reachable until every probe holds
-the new list (`fleet lead list` counts them; a probe that was off still
-has only the old one). Like `fleet lead name`, it restarts the active
+(or `--yes`): a probe or a standby that took the new list no longer tries
+that address, and one that was off, or a standby that has not copied the
+new list yet, still holds only the addresses it had. So keep an address
+the active lead drops reachable until every probe and every standby holds
+the new list (`fleet lead list` counts the probes; on a standby, `fleet
+lead list` shows the epoch it holds). Like `fleet lead name`, it restarts the active
 lead's Fleet service (a few seconds; probes keep their data queued).
 
 `smoking-pi fleet status` on the standby says what it is. On a Pi that is

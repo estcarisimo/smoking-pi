@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -27,6 +28,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives import serialization
 
@@ -1094,6 +1096,21 @@ def lead_name(paths: LeadPaths, ref: str | None, new_name: str, apply: bool) -> 
 
 #: The most URLs a lead has in the roster (protocol.RosterEntry.urls).
 LEAD_URLS_MAX = 8
+#: The most URLs the published lead list holds (protocol.LeadEndpoints.urls,
+#: roster.list_for).
+LEAD_LIST_URLS_MAX = 16
+
+
+def _loopback(url: str) -> bool:
+    """A lead URL that names the machine it is dialed from: a probe would
+    reach itself (as the command's fleet_lead_url_problem warns at join)."""
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def lead_addresses(paths: LeadPaths, ref: str | None, urls: list[str], apply: bool) -> dict:
@@ -1119,7 +1136,10 @@ def lead_addresses(paths: LeadPaths, ref: str | None, urls: list[str], apply: bo
             raise Refusal("A lead's address is https://HOST:PORT, without credentials, a "
                           "query or spaces (checked as 'fleet lead join --url' checks it). "
                           "Nothing was changed.")
-        if url not in wanted:
+        if _loopback(url):
+            raise Refusal(f"{url} is each probe itself, not a lead: give an address the "
+                          "probes reach this lead at. Nothing was changed.")
+        if roster.url_key(url) not in {roster.url_key(w) for w in wanted}:
             wanted.append(url)
     if not wanted:
         raise Refusal("Give at least one address. Nothing was changed.")
@@ -1128,13 +1148,29 @@ def lead_addresses(paths: LeadPaths, ref: str | None, urls: list[str], apply: bo
     others = [e for e in leads if e["lead_id"] != entry["lead_id"]]
     if roster._urls_taken(others, wanted):
         raise Refusal("One of these addresses is another lead's: probes could not tell the "
-                      "leads apart there. Nothing was changed.")
+                      "leads apart there. To move an address from one lead to another, "
+                      "drop it from that lead first, wait for that lead's next copy of "
+                      "this lead's records (10 minutes, with it running), then give it "
+                      "here: a standby that still holds the address as its own skips it, "
+                      "and would not reach this lead there. Nothing was changed.")
     this_lead = entry["lead_id"] == fleet.get("lead_id")
+    keys = {roster.url_key(w) for w in wanted}
     about = dict(roster.lead_about(entry), role=entry["role"], this_lead=this_lead,
                  new_urls=wanted, changed=False,
-                 dropped=[u for u in entry["urls"] if u.rstrip("/") not in wanted])
-    if [u.rstrip("/") for u in entry["urls"]] == wanted:
+                 dropped=[u for u in entry["urls"] if roster.url_key(u) not in keys])
+    if [roster.url_key(u) for u in entry["urls"]] == [roster.url_key(w) for w in wanted]:
         return dict(about, unchanged=True)
+    # The published list holds at most 16 URLs (roster.list_for): a change
+    # that would push any lead's address out of it is refused, never cut.
+    new_roster = [dict(e, urls=wanted) if e["lead_id"] == entry["lead_id"] else e
+                  for e in leads]
+    listed = roster.list_for(new_roster, "node", 1)
+    every = {roster.url_key(u) for e in new_roster for u in e["urls"]}
+    if listed is None or {roster.url_key(u) for u in listed.urls} != every:
+        raise Refusal(f"The fleet's lead list holds at most {LEAD_LIST_URLS_MAX} addresses, "
+                      "all leads together: with these, some lead's address would be left "
+                      "out of it. Give fewer, or remove another lead's first. Nothing was "
+                      "changed.")
     if not apply:
         return about
     try:

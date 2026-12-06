@@ -312,10 +312,13 @@ def housekeeping(report: dict, paths: LeadPaths, ca: pki.CA, lead_id: str,
             want = roster_hosts(lead_state, hosts)
             if (want != hosts
                     or time.monotonic() - last_cert_check >= SERVER_CERT_CHECK_SECONDS):
-                last_cert_check, hosts = time.monotonic(), want
-                if pki.ensure_server_cert(paths, ca, lead_id, hosts):
+                last_cert_check = time.monotonic()
+                if pki.ensure_server_cert(paths, ca, lead_id, want):
                     log.info("re-issued this lead's server certificate for %s",
-                             ", ".join(hosts))
+                             ", ".join(want))
+                # Only once it went through: a failed re-issue for new
+                # addresses is tried again at the next tick, not in an hour.
+                hosts = want
             status.write(dict(report, at=time.time(),
                               lead=dict(report.get("lead") or {},
                                         **lead_facts(paths, ca, registry, store,

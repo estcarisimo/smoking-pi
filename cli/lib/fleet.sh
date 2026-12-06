@@ -2084,14 +2084,15 @@ fleet_lead_addresses() {
         case "$1" in
             --yes) yes=1; shift ;;
             -h|--help) command_help fleet; return 0 ;;
+            --) shift; args+=("$@"); break ;;
             -*) echo "unknown option $1" >&2; return 2 ;;
             *) args+=("$1"); shift ;;
         esac
     done
     case "${#args[@]}" in
         1) urls="${args[0]}" ;;
-        2) ref=(--ref "${args[0]}"); urls="${args[1]}" ;;
-        *) echo "Usage: $(cli_name) fleet lead addresses [LEAD] URL[,URL...] [--yes]" >&2; return 2 ;;
+        2) ref=("--ref=${args[0]}"); urls="${args[1]}" ;;
+        *) echo "Usage: $(cli_name) fleet lead addresses [LEAD] URL[,URL...] [--yes] (a LEAD named with a leading - goes after --)" >&2; return 2 ;;
     esac
     if ! profile_on fleet-lead && [ -z "$(fleet_lead_volume)" ]; then
         echo "This Pi is not a lead: run it on the fleet's active lead ('$(cli_name) fleet status' on a probe names it). Nothing was changed." >&2
@@ -2113,7 +2114,7 @@ fleet_lead_addresses() {
     dropped="$(fleet_json_get "$about" dropped)"
     echo "$ldesc$([ "$this" = True ] && echo " (this lead)") gets the addresses: $(printf '%s' "$urls" | sed 's/,/, /g')."
     if [ -n "$dropped" ]; then
-        echo "It drops $(printf '%s' "$dropped" | sed 's/,/, /g'): a probe that took the new lead list no longer tries it there."
+        echo "It drops $(printf '%s' "$dropped" | sed 's/,/, /g'): a probe or standby that took the new lead list no longer tries it there, and one that is off, or a standby that has not copied it yet, reaches this lead only at addresses it already holds."
         if [ "$yes" -ne 1 ]; then fleet_confirm_typed "$lname" "the lead's $([ "$lname" = "${lead_id:0:8}" ] && echo "short id" || echo name)" || return 1; fi
     fi
     if [ -n "$(compose ps -q --status running fleet-lead 2>/dev/null)" ]; then
@@ -2138,7 +2139,7 @@ fleet_lead_addresses() {
     [ "$rc" -eq 0 ] || return 1
     echo "Done: the lead list moved to a new epoch with these addresses. Probes take it at their next heartbeat ('$(cli_name) fleet lead list' counts them)."
     if [ "$this" = True ]; then
-        echo "Keep the old addresses reachable until every probe holds the new list: a probe that was off still has only them."
+        echo "Keep a dropped address reachable until every probe and standby holds the new list: one that was off still has only the addresses it held."
     else
         echo "$ldesc takes it with its next copy of this lead's records (within 10 minutes), and its certificate names the new addresses from then on; nothing to run there."
     fi
@@ -2263,7 +2264,7 @@ fleet_lead_leave() {
             # Deleted only once this Pi itself has heard from the active lead
             # that it was removed (fleet.json ``removed``): a lead that led
             # keeps the key its probe certificates were issued under.
-            echo "This Pi is a $role lead now, but it led the fleet for a while: its lead state holds the signing key it issued probe certificates under, and its records from when it led. A lead that led keeps them (they are how its certificates are checked, adopted and revoked) until the active lead has removed it and this Pi has heard so. Nothing was deleted." >&2
+            echo "This Pi's lead role is $role now, but it led the fleet for a while: its lead state holds the signing key it issued probe certificates under, and its records from when it led. A lead that led keeps them (they are how its certificates are checked, adopted and revoked) until the active lead has removed it and this Pi has heard so. Nothing was deleted." >&2
             echo "To delete it all the same:" >&2
             echo "  1. On the active lead: '$(cli_name) fleet lead remove NAME' first (if it is not done yet)." >&2
             echo "  2. This Pi hears it at its next copy of the active lead's records: every 10 minutes while its lead service runs, so up to 10 minutes after the remove ('$(cli_name) restart fleet-lead' here asks at once). '$(cli_name) fleet status' here then says 'removed lead'." >&2

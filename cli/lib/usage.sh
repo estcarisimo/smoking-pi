@@ -130,7 +130,9 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      lead without LEAD), checked as 'fleet lead join --url'
                      checks them; probes and standbys take the new lead list
                      by themselves. No root key. Asks first when an address
-                     is dropped. The lead's Fleet service restarts.
+                     is dropped (probes and standbys that are off keep only
+                     what they held). A LEAD that starts with "-" goes
+                     after --. The lead's Fleet service restarts.
   fleet lead promote [--yes]
                      On a standby (or a retired lead moving back): take the
                      fleet's lead role; the active lead retires, keeping its

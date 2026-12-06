@@ -47,6 +47,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import protocol, statefile
 
@@ -382,9 +383,25 @@ def rule_admits(state: LeadState, lead_id: str, since: int, their_epoch: int) ->
     return lead_id not in ((state.unplanned or {}).get("unconfirmed") or [])
 
 
+def url_key(url: str) -> str:
+    """A lead URL as it is compared, never as it is stored or published:
+    scheme and host lowercased, the default port (443) dropped, no trailing
+    ``/``. So ``https://Lead.example:443/`` and ``https://lead.example``
+    are the same lead address."""
+    try:
+        parts = urlsplit(str(url))
+        host, port = (parts.hostname or "").lower(), parts.port
+    except ValueError:
+        return str(url).rstrip("/").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = host if port in (None, 443) else f"{host}:{port}"
+    return f"{parts.scheme.lower()}://{netloc}{parts.path.rstrip('/')}"
+
+
 def _urls_taken(roster: list[dict], urls) -> bool:
-    have = {u.rstrip("/") for e in roster for u in e["urls"]}
-    return any(u.rstrip("/") in have for u in urls)
+    have = {url_key(u) for e in roster for u in e["urls"]}
+    return any(url_key(u) in have for u in urls)
 
 
 def add_standby(paths, state: LeadState, registry, entry: dict, urls: tuple[str, ...],

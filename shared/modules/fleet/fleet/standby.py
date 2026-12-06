@@ -308,8 +308,8 @@ def copy_once(paths: LeadPaths, state: roster.LeadState, fleet_id: str, ca: pki.
         return
     # Its own addresses: FLEET_LEAD_URLS, and those the roster gives it (the
     # active lead may have changed them: `fleet lead addresses`).
-    mine = {u.rstrip("/") for u in own_urls} | {
-        u.rstrip("/") for e in state.roster if e["lead_id"] == state.lead_id
+    mine = {roster.url_key(u) for u in own_urls} | {
+        roster.url_key(u) for e in state.roster if e["lead_id"] == state.lead_id
         for u in e["urls"]}
     tls = Tls(root=paths.root_cert, chain=paths.lead_client, key=paths.lead_client,
               pins=tuple(state.endpoints.lead_intermediates))
@@ -317,7 +317,7 @@ def copy_once(paths: LeadPaths, state: roster.LeadState, fleet_id: str, ca: pki.
                                          if u != state.endpoints.current]
     errors: list[str] = []
     for url in order:
-        if url.rstrip("/") in mine:
+        if roster.url_key(url) in mine:
             continue
         try:
             status, body = transport.request("GET", url.rstrip("/") +

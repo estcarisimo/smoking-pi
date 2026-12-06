@@ -1082,6 +1082,9 @@ record's budget of 3 (above).
   pending at the move was never sent, and the lead it was for kept
   `unplanned.unconfirmed` (and its warning) for good (tested,
   `test_the_planned_move_back_delivers_a_step_down_notice_still_pending`).
+  `promote --old-lead-gone` drops `stepped_down` without sending it: the
+  lead the notice was for is the one that is gone (that is why the role is
+  taken without it).
 - A step-down notice sent again (lost answers, a replay) changes nothing
   more: the lead it goes to confirms a lead only while it awaits it, so it
   publishes above that lead's list once, written to `fleet.json`, and keeps
@@ -1210,11 +1213,23 @@ record's budget of 3 (above).
 - Only on the active lead (`_serving_roster`; elsewhere refused with where
   the active lead is), `LEAD` matched as for `name`. The URLs replace the
   entry's: each passes `protocol.valid_https_url` (the check `fleet lead
-  join --url` makes, in the command through `fleet_urls_checked`), at most
-  8 (`RosterEntry.urls`), duplicates and a trailing `/` folded, and none
+  join --url` makes, in the command through `fleet_urls_checked`), is not
+  loopback (`localhost`, `*.localhost`, a loopback address: refused here,
+  only warned about at join), at most 8 (`RosterEntry.urls`), and none
   may be another lead's (`roster._urls_taken`, the check the active lead
-  makes on a join request). The preview runs every check before the
-  command stops the service; the write is as for `name`.
+  makes on a join request). The new roster's published list must hold
+  every lead's address: `list_for` keeps 16 URLs, so a change that would
+  push one out (a retired lead's, listed last) is refused, not cut. The
+  preview runs every check before the command stops the service; the
+  write is as for `name`.
+- URLs are compared by `roster.url_key` (scheme and host lowercased, port
+  443 dropped, no trailing `/`): in `_urls_taken` (join requests too), in
+  `lead_addresses` (duplicates, unchanged, dropped) and in the copy's skip
+  of its own URLs. What is stored and published is what was typed.
+- An address moves between leads in two steps, one copy interval
+  (`SNAPSHOT_SECONDS`) apart: a standby skips the URLs its roster gives it,
+  so one that still held a moved address would not copy from its new
+  owner there. The `_urls_taken` refusal says so.
 - **The trust rule: the active lead's, as for `name`, `standby` and
   `remove`; no root key.** The root key signs certificates (`fleet lead
   approve`: it lets a new key sign probe certificates). An address is not
@@ -1230,8 +1245,12 @@ record's budget of 3 (above).
   roster URLs in its TLS certificate (`lead.build`), and now re-issues it
   at the next housekeeping tick when its roster gives it other URLs
   (`lead.roster_hosts`; gunicorn serves a re-issued certificate without a
-  restart); its registry copy skips its own roster URLs as well as
-  `FLEET_LEAD_URLS` (`standby.copy_once`).
+  restart; a re-issue that fails is tried again at the next tick, the
+  hosts it holds moving only once it went through); its registry copy
+  skips its own roster URLs as well as `FLEET_LEAD_URLS`
+  (`standby.copy_once`). A dropped address strands any probe or standby
+  that holds only it (off, or not copied yet): the command says to keep it
+  reachable until they all hold the new list.
 - On the active lead itself, `roster.ensure` takes its own URLs from
   `FLEET_LEAD_URLS` at every start, so the command sets that too; without
   it, the start would put the old addresses back (at another epoch).

@@ -5840,7 +5840,7 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
             [[ "$output" == *"Then 'smoking-pi fleet lead leave' here again"* ]] || { echo "case $case: $output"; false; } ;;
         esac
         case "$case" in retired-led)
-            [[ "$output" == *"This Pi is a retired lead now"* ]] || { echo "case $case: $output"; false; }
+            [[ "$output" == *"This Pi's lead role is retired now"* ]] || { echo "case $case: $output"; false; }
             [[ "$output" != *"This Pi leads its fleet"* ]] || { echo "case $case: $output"; false; } ;;
         esac
     done
@@ -7357,7 +7357,7 @@ STUB
     [[ "$output" != *"Type "* ]]
     # Checked as join checks them (a bare address gets https and the lead's
     # port), previewed, then applied between the stop and the start.
-    compose_calls | grep -q 'fleet.admin lead-addresses --ref Staging https://192.168.1.20:8443,https://100.64.0.20:8443'
+    compose_calls | grep -q 'fleet.admin lead-addresses --ref=Staging https://192.168.1.20:8443,https://100.64.0.20:8443'
     compose_calls | grep -n 'stop fleet-lead\|fleet.admin lead-addresses --ref 1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a --apply https://192.168.1.20:8443,https://100.64.0.20:8443\|up -d --no-deps fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
     grep -c . "$BATS_TEST_TMPDIR/order" | grep -qx 3
     head -1 "$BATS_TEST_TMPDIR/order" | grep -q 'stop fleet-lead'
@@ -7380,7 +7380,7 @@ STUB
     # Not on a terminal, without --yes: refused before anything stops.
     run bash -c "'$CLI' fleet lead addresses https://100.64.0.10:8443 < /dev/null"
     [ "$status" -eq 1 ]
-    [[ "$output" == *"It drops https://192.168.1.10:8443"* ]]
+    [[ "$output" == *"It drops https://192.168.1.10:8443: a probe or standby that took the new lead list"* ]]
     [[ "$output" == *"run it again with --yes"* ]]
     if grep -q 'stop fleet-lead\|--apply' "$DOCKER_LOG"; then false; fi
     grep -qx 'FLEET_LEAD_URLS=https://192.168.1.10:8443' "$SMOKING_PI_ENV_FILE"
@@ -7388,7 +7388,7 @@ STUB
     run "$CLI" fleet lead addresses https://100.64.0.10:8443 --yes
     [ "$status" -eq 0 ]
     [[ "$output" == *"(this lead) gets the addresses: https://100.64.0.10:8443."* ]]
-    [[ "$output" == *"Keep the old addresses reachable until every probe holds the new list"* ]]
+    [[ "$output" == *"Keep a dropped address reachable until every probe and standby holds the new list"* ]]
     compose_calls | grep -q 'fleet.admin lead-addresses --ref 0ca55c2b-1111-4222-8333-444455556666 --apply https://100.64.0.10:8443'
     grep -qx 'FLEET_LEAD_URLS=https://100.64.0.10:8443' "$SMOKING_PI_ENV_FILE"
 }
@@ -7418,6 +7418,13 @@ STUB
     [[ "$output" == *"fleet lead addresses [LEAD] URL[,URL...] [--yes]"* ]]
     run "$CLI" fleet lead addresses a b c
     [ "$status" -eq 2 ]
+    [[ "$output" == *"goes after --"* ]]
+    # A LEAD that starts with "-" goes after --; not taken for an option.
+    export STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_ERR="No lead named -lab in this fleet's roster.\n"
+    run "$CLI" fleet lead addresses -- -lab https://192.168.1.20:8443
+    [ "$status" -eq 1 ]
+    compose_calls | grep -q 'fleet.admin lead-addresses --ref=-lab https://192.168.1.20:8443'
+    [[ "$output" != *"unknown option"* ]]
     run "$CLI" fleet --help
     [[ "$output" == *"fleet lead addresses [LEAD] URL[,URL...] [--yes]"* ]]
     run "$CLI" fleet lead bogus
