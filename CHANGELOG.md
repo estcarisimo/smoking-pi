@@ -9,6 +9,14 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.64.1] — 2026-12-06
+
+Three fixes found by using the fleet on real hosts. A lead that stepped down
+and then took the role back no longer warns that it stepped down, which the
+first lead-loss drill on real hosts left on the active lead. And on a node
+without the inference module, the episodes timeline and the period tiles of
+Connectivity & Quality say why they are empty instead of looking broken.
+
 ### Fixed
 
 - **Fleet: a lead that took the role back no longer says it stepped down.**
