@@ -85,12 +85,14 @@ def make_store(cfg: settings.Settings, ca: pki.CA, registry: Registry,
                env: dict | None = None) -> store_mod.Store:
     """The store of this lead, from the environment (the stack's InfluxDB
     settings, FLEET_STORE_*). The lead's own node id is set when it also
-    measures (FLEET_LEAD_MODE=node): its data is its local bucket."""
+    measures (FLEET_LEAD_MODE=node): its data is its local bucket. Its own
+    node id is passed in every mode: never given a store here."""
     scfg = store_mod.load_config(env)
     return store_mod.Store(
         scfg, registry, root_pem=pki.cert_pem(ca.root),
         url=store_mod.store_url(cfg.lead_urls[0]) if cfg.lead_urls else "",
-        lead_node_id=cfg.node_id if cfg.lead_mode == "node" and cfg.has_identity else None)
+        lead_node_id=cfg.node_id if cfg.lead_mode == "node" and cfg.has_identity else None,
+        own_node_id=cfg.node_id if cfg.has_identity else None)
 
 
 def lead_facts(paths: LeadPaths, ca: pki.CA | None, registry: Registry | None,

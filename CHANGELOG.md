@@ -56,6 +56,35 @@ version gets a matching GitHub release and git tag.
   and `unreachable_streak` in `fleet status --json`). The doctor's
   verdicts are unchanged.
 
+- **Fleet: a lead's own measurements follow the lead role when it moves.**
+  A lead that measures keeps its own data in its local bucket, and its own
+  fleet agent was never a probe of the fleet it led (`fleet init` did not
+  join it; `fleet status` said `enrolled: not needed`). So the lead that
+  took the role over never heard of that Pi as a node: from the move on,
+  the old lead's measurements were in no Fleet view of the new lead, a
+  hole for the time another Pi led (minutes in a drill; for good after a
+  permanent move), unless the operator thought to join it by hand.
+  `fleet init` and `fleet lead promote` (planned and `--old-lead-gone`) now
+  have the lead's own agent join the fleet it leads, with a single-use join
+  string made on the spot and never shown (`smoking-pi fleet join --self`,
+  also the command for a lead set up before this release; `fleet status`
+  on such a lead says `enrolled: no, or its agent is off: its own
+  measurements would not follow the lead role…`). While the Pi leads nothing changes: a lead gives its own
+  node no store and refuses its writes, so no point is written twice. When
+  the role moves, its agent follows the lead list like any probe's, under
+  the same node id: the new lead gives it its `node-<id>` bucket, its new
+  data arrives within minutes, and it copies its history from when its
+  agent joined minus `FLEET_STORE_SEED_DAYS`, the minutes of the move
+  included (the old lead kept measuring into its own bucket). The Pi that
+  takes the role reads its own data from its local bucket, as before. A
+  dedicated lead (`FLEET_LEAD_MODE=dedicated`) is left out, by choice, and
+  a lead switched to it after its agent joined still gives its own node no
+  store: its data is never copied into a bucket of its own InfluxDB. A join
+  that fails (no lead answering after 6 attempts, 6 s apart: on a running
+  lead, its own address not reachable from its own containers) is said
+  with the command; it never fails `init` or `promote`. Nothing recorded is
+  deleted, rewritten or expired.
+
 ## [2.65.0] — 2026-12-06
 
 A lead's addresses change in one command, and three rough edges of the

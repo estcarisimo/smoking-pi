@@ -704,6 +704,37 @@ the active lead:
 - On the old lead, its agent, if enrolled, follows the list like any
   probe, and its `FLEET_LEAD_URLS` (its own retired URLs) only ever comes
   after the held list (tested).
+- The lead's own agent is enrolled in the fleet it leads: `fleet init` and
+  `fleet lead promote` run `fleet join --self` (lead mode `node` only; a
+  dedicated lead's own data stays out of the fleet by choice). The join
+  string is made by `fleet.admin token` and piped to `fleet.join`, never
+  shown; a lead that does not answer yet is tried 5 more times, 6 s apart,
+  with the same string, on `unreachable` or `lead_unavailable` only. Those
+  codes usually mean the string was not used, but not always: `fleet.join`
+  also reports a read timeout of the enrollment itself as `unreachable`,
+  after which the lead may have enrolled the node and spent the string. A
+  retry then gets `token_invalid` (or `node_exists`), and only after such a
+  retry the command releases this Pi's own node id on the lead (`fleet
+  revoke`: a revoked node may enroll again) and joins once more with a new
+  string; refused at the first attempt, it is said and nothing is released
+  (another installation may hold that id). A final failure leaves the
+  string made for it unused on the lead until it expires (15 minutes).
+  An enrolled agent whose `fleet` profile is off is turned on; whether it
+  is enrolled not being known, nothing is tried. Every outcome is said,
+  with the step left, and never fails `init` or `promote`. On the
+  lead, that node is `Store.is_lead_self`, in **either lead mode**
+  (`Store.own_node_id`, its `FLEET_NODE_ID`): no store row, no bucket, no
+  token, and the store route refuses its writes (503). `lead_node_id`
+  (lead mode `node` only) says only whether `fleet nodes` shows it as the
+  lead's row reading the local bucket; on a `dedicated` lead it is a row
+  with no data, never "no store" (tested). On the next lead
+  it is an ordinary probe: `Registry.import_snapshot` leaves a seed hint
+  (its `enrolled_at` minus `FLEET_STORE_SEED_DAYS`), its first heartbeat
+  there gets a `repoint_store` to its `node-<id>` bucket, and the next a
+  `start_seed` up to that moment, which covers the move; the new lead's
+  own node gets no hint (`skip`). Tested through the service loop, both
+  directions, planned and `--old-lead-gone` with the old lead coming back
+  (`tests/test_lead_own_data.py`).
 - A lead that does not serve (standby, retired) names its **own roster
   URLs** in its TLS certificate, never `FLEET_LEAD_URLS`, which `fleet join`
   may have set to the new lead's.
@@ -1802,7 +1833,9 @@ joined its fleet, which is listed all the same), `last_seen`, `version`,
 With `FLEET_LEAD_MODE=node` (the default) the lead is a node of its own
 fleet. Its data is its own bucket: it gets no `node-` bucket and no token,
 and it never replicates to itself. `fleet nodes` lists it first, its STATE
-`this lead` (or `active (this lead)` once its own agent joined), as the Fleet
+`this lead` (or `active (this lead)` once its own agent joined: `fleet init`
+and `fleet lead promote` join it, `fleet join --self` on a lead set up
+before), as the Fleet
 views write it (`directory.state_text`), with `local bucket` as its data.
 Until its agent joins it is in no registry, so its name and site are its
 `FLEET_NODE_NAME`/`FLEET_SITE_NAME`, and `fleet label` refuses it with

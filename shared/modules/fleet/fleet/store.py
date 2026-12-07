@@ -22,7 +22,11 @@ the bucket and its data stay until ``smoking-pi fleet delete-data``.
 
 A lead that also measures (FLEET_LEAD_MODE=node) is a node of its own fleet
 whose data is its local bucket: it gets no ``node-`` bucket and no token,
-and `fleet nodes` shows the local bucket as its data.
+and `fleet nodes` shows the local bucket as its data. Its own installation
+(``own_node_id``, its FLEET_NODE_ID) gets no store here in any lead mode: a
+lead switched to ``dedicated`` whose own agent is enrolled must not seed or
+replicate its own data into a ``node-`` bucket of its own InfluxDB (it would
+be written twice); there its row simply has no data in the fleet.
 
 States (``Store.state``): ``off`` (TSDB_TYPE=clickhouse: Fleet's data plane
 is InfluxDB replication, so this lead has no store and says so),
@@ -173,6 +177,7 @@ class Store:
 
     def __init__(self, cfg: StoreConfig, registry: Registry, *, root_pem: str = "",
                  url: str = "", lead_node_id: str | None = None,
+                 own_node_id: str | None = None,
                  influx: Influx | None = None, connect: Callable | None = None,
                  clock: Callable[[], float] = time.time):
         self.cfg = cfg
@@ -180,6 +185,8 @@ class Store:
         self.root_pem = root_pem
         self.url = url
         self.lead_node_id = lead_node_id or None
+        #: This Pi's own node id whatever the lead mode: never given a store.
+        self.own_node_id = own_node_id or self.lead_node_id
         #: When this lead took the role over (fleet.json ``promoted_at``):
         #: the node directory counts a probe's silence from then at most.
         self.active_since: float | None = None
@@ -213,7 +220,10 @@ class Store:
         return self.state in ("unreachable", "ready")
 
     def is_lead_self(self, node_id: str) -> bool:
-        return self.lead_node_id is not None and node_id == self.lead_node_id
+        """Whether ``node_id`` is this Pi's own installation (any lead mode):
+        its data is this InfluxDB already, so it gets no store, no token and
+        no write through the store route."""
+        return self.own_node_id is not None and node_id == self.own_node_id
 
     def ready(self) -> bool:
         """Whether the store can be used now (asks InfluxDB again when it

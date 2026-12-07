@@ -161,10 +161,20 @@ Created fleet 0b1e2f3a-5c6d-4e7f-8a9b-0c1d2e3f4a5b (fleet), led from here.
 ```
 
 Then it turns the lead's service on, which restarts Grafana once to add the
-Fleet folder (a ClickHouse lead gets no folder and no restart), and says
-what comes next:
+Fleet folder (a ClickHouse lead gets no folder and no restart). With lead
+mode `node` (the default: the lead measures too), this Pi's own fleet agent
+then joins the fleet it leads, with a join string made on the spot and
+never shown (`smoking-pi fleet join --self`). While this Pi leads, that
+changes nothing about its data: it stays in its own bucket, and the lead
+never sends it anywhere. It matters the day the lead role moves to another
+Pi: this Pi's measurements then follow it like any probe's ([The old
+lead's own probe](#the-old-leads-own-probe)). Then it says what comes next:
 
 ```text
+This Pi's own fleet agent joins the fleet it leads: while it leads, its measurements stay in its own bucket; if the lead role moves to another Pi, they follow it there.
+Joining this lead's own fleet: its agent enrolls here like any probe (its key is made here and never leaves it); this lead gives it no store, since its data is this lead's own bucket.
+Joined fleet 0b1e2f3a-5c6d-4e7f-8a9b-0c1d2e3f4a5b as node 6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b, through https://192.168.1.10:8443.
+…
 Next:
   smoking-pi fleet token --name NAME    a join string for the first probe (single use,
       15 minutes); on that probe: smoking-pi fleet join, and paste it.
@@ -200,7 +210,10 @@ terminal, it prints the line to run, with this Pi's address in it.
 Its exit status tells a script what happened: 0 done; 1 failed, or refused
 by the lead (a fleet already there, say); 2 a wrong option or no address;
 **3 created, but the lead's service did not start**, with the command that
-finishes it (`smoking-pi up`).
+finishes it (`smoking-pi up`). If this Pi's own agent could not join (its
+first attempt and 5 more, 6 s apart, found no lead answering, say), it says
+so with the command to run, `sudo smoking-pi fleet join --self`, and still
+exits 0: the fleet is created and serving.
 
 ### Reaching the lead
 
@@ -226,6 +239,17 @@ not arrange that for you.
       certificate the fleet issued ([Security in plain words](#security-in-plain-words)).
     - **Join the networks with a VPN** (WireGuard, Tailscale…), and use the
       lead's address on the VPN. Nothing is exposed to the Internet.
+- **From the lead's own containers too.** The lead's own agent is a probe
+  of its fleet (`fleet init` joins it), so the lead's address must also
+  answer from a container on the lead itself: its heartbeats take that
+  path, and so does a retired lead telling its own agent where the new
+  lead is. On one network that is the case by default. A host firewall that
+  drops what Docker's network sends to the host's own address, or an
+  address the lead reaches only from outside (a router that does not loop
+  a forwarded port back), breaks it: `fleet join --self` then says the
+  lead's own agent could not reach it. Give the lead a `--url` that works
+  from the lead too (its address on the local network, say), or allow it
+  in the firewall.
 - **Not a `.local` name.** Fleet's service runs in a container, and
   containers do not resolve multicast DNS names, so a probe would never
   find `smoking-pi.local`. Use an address, or a name your DNS answers. The
@@ -613,6 +637,7 @@ Every command below runs on the Pi named in the first column.
 | lead | `smoking-pi fleet delete-data NODE [--yes]` | Deletes what a revoked or departed probe sent ([Deleting a probe's data](#deleting-a-probes-data)) |
 | lead | `smoking-pi fleet ca status` | The fleet's certificate authority, and whether its root key is still on the lead |
 | probe | `smoking-pi fleet join [--yes]` | Joins a fleet |
+| lead | `smoking-pi fleet join --self` | This lead's own agent joins the fleet it leads, so its measurements follow the lead role if it moves ([The old lead's own probe](#the-old-leads-own-probe)); `fleet init` and `fleet lead promote` run it |
 | probe | `smoking-pi fleet leave [--wait SECONDS] [--force]` | Leaves it ([Leaving a fleet](#leaving-a-fleet)) |
 
 `NODE` is a probe's id, 8 or more of its first characters, or its exact
@@ -694,13 +719,15 @@ right after a change it can lag by that much. Every other line it can show,
 and what it means, is under [Troubleshooting](#troubleshooting).
 
 On the lead, the role line says what the lead is now and what the lead
-mode means, no join is suggested (a lead does not join), and `fleet status`
-adds what the lead serves:
+mode means, and `fleet status` adds what the lead serves. On a lead set
+up before its own agent joined its fleet (`fleet init` does that now), the
+`enrolled:` line says what is missing; `sudo smoking-pi fleet join --self`
+adds it, after which the agent's lines are those of any probe:
 
 ```text
   role:       active lead, lead mode node (its own measurements are in the Fleet views)
   leads:      https://192.168.1.10:8443
-  enrolled:   not needed (this host is the lead)
+  enrolled:   no, or its agent is off: its own measurements would not follow the lead role to another Pi ('smoking-pi fleet join --self' does both)
   lead:       serving fleet 0b1e2f3a-5c6d-4e7f-8a9b-0c1d2e3f4a5b (Home fleet) on port 8443: 2 active
   lead list:  epoch 3
   store:      ready: each node in its own bucket node-<id>, kept forever (smoking-pi fleet nodes)
@@ -1122,7 +1149,7 @@ Type the word (promote) to go ahead: promote
 The lead at https://192.168.1.10:8443 handed over: it is retired now, and serves no probe until this Pi finishes. If anything below fails, run 'smoking-pi fleet lead promote' again.
 This Pi is the fleet's lead (lead list epoch 9). Each probe takes the new list at its next report, renews its certificate from this lead, sends its new data here, and copies its history here at most 64 KiB/s ('smoking-pi fleet nodes', 'seeding NN %').
 The old lead, Home at https://192.168.1.10:8443, is retired: keep its Fleet service running until 'smoking-pi fleet lead list' here shows every probe on the new list (it tells late probes where to go). Its data and keys stay there.
-If the old lead measures and its own agent is not in the fleet: here 'smoking-pi fleet token --name NAME', there 'smoking-pi fleet join'. To move back: 'smoking-pi fleet lead promote' on the old lead.
+The old lead's own measurements follow it here if its agent is in the fleet ('smoking-pi fleet nodes' here lists it). A lead set up before this release whose agent never joined: here 'smoking-pi fleet token --name NAME', there 'smoking-pi fleet join'. To move back: 'smoking-pi fleet lead promote' on the old lead.
 ```
 
 What happens, on each Pi:
@@ -1168,13 +1195,31 @@ Running it again on a Pi that already leads says so and changes nothing.
 ### The old lead's own probe
 
 If the old lead measures (lead mode `node`, as most do), its own
-measurements were its local bucket. After the move:
+measurements were in its local bucket, which its Fleet views read directly.
+A lead never replicates to itself: its agent, a probe of the fleet it
+leads (`fleet init` and `fleet lead promote` join it), gets no store there,
+and the lead refuses any write from it to its own store. So nothing of the
+lead's own data is ever written twice.
 
-- **its agent was in the fleet** (`fleet status` there says `enrolled: yes`):
-  nothing to do: it follows the new list like any probe and copies its
-  history to the new lead;
-- **its agent was not** (`enrolled: not needed (this host is the lead)`): its
-  measurements reach the new lead only once it joins:
+After the move:
+
+- **its agent is in the fleet** (`fleet status` there says `enrolled: yes`;
+  `fleet nodes` on the new lead lists it): nothing to do. At its next report
+  (within a minute) the retired lead hands it the new list; the new lead
+  gives it a store, its own `node-<id>` bucket there, under the same node
+  id; its new measurements go there within minutes, and it copies its
+  history from when its agent joined, minus `FLEET_STORE_SEED_DAYS` (30),
+  at most 64 KiB/s ([The history copy](#the-history-copy)). The minutes
+  while the role was moving are in that copy: the old lead kept measuring
+  into its own bucket, and the copy reaches up to when the new lead asked
+  for it. A point the copy and the replication both carry is one point
+  (same series, same time), never two. To copy further back, raise
+  `FLEET_STORE_SEED_DAYS` on the new lead before the move;
+- **its agent is not** (a lead set up before this release, whose `fleet
+  status` says `enrolled: no: its own measurements would not follow…`):
+  its measurements reach the new lead only once it joins. Best before the
+  move, on the active lead: `sudo smoking-pi fleet join --self`. After it,
+  from the new lead:
 
 ```bash
 sudo smoking-pi fleet token --name "Home"      # on the new lead
@@ -1184,9 +1229,16 @@ sudo smoking-pi fleet token --name "Home"      # on the new lead
 sudo smoking-pi fleet join                     # on the old lead; paste it
 ```
 
-The new lead's own agent, if it was a probe of the fleet, stops sending to
-the old lead by itself (`fleet lead promote` drops that replication: this
-Pi's data is the lead's own bucket now).
+The same holds after `fleet lead promote --old-lead-gone`: if the old lead
+comes back, it steps down and its agent follows the new lead's list; the
+new lead knew its node from its last copy (when the agent joined before
+it), and copies its history, the time it was away included.
+
+The new lead reads its own data from its own bucket, as every lead does.
+Its own agent, if it was a probe of the fleet, stops sending to the old
+lead by itself (`fleet lead promote` drops that replication); if it was
+not, `fleet lead promote` joins it now, so that the next move takes its
+measurements along too.
 
 ### Moving back
 
@@ -2277,7 +2329,7 @@ In the env file's `## Fleet` section, changed with `smoking-pi config set`;
 | `FLEET_NODE_NAME` | `node-<first 8 of the id>` | every Pi | The name it proposes to the lead. |
 | `FLEET_SITE_NAME` | `default` | every Pi | The site it proposes. |
 | `FLEET_LEAD_URLS` | empty | both | On a probe: written by `fleet join`, cleared by `fleet leave`. On the lead: where probes reach it (`fleet init --url`); a change re-issues its certificate and is sent to every probe. On a standby lead: its own addresses (`fleet lead join --url`), also on a Pi that is a probe too; `fleet lead leave` puts the active lead's back. Kept by `disable fleet-lead`, so `enable fleet-lead` resumes ([What remains after disable](#what-remains-after-disable)). |
-| `FLEET_LEAD_MODE` | `node` | lead | `node`: the lead measures too and shows itself in the Fleet views; `dedicated`: its own data stays out of the Fleet views. |
+| `FLEET_LEAD_MODE` | `node` | lead | `node`: the lead measures too and shows itself in the Fleet views; its own agent is a probe of its fleet (`fleet init` and `fleet lead promote` join it), so its data follows the lead role when it moves. `dedicated`: its own data stays out of the Fleet views, and `fleet join --self` refuses. Switching a lead whose agent already joined to `dedicated` is safe: in either mode a lead gives this Pi's own node no store, so its data is never copied into a bucket of its own InfluxDB; there `fleet nodes` lists that node with no data (DATA `-`), and its measurements no longer reach the Fleet views. If the role moves, its agent still follows to the new lead, which stores its data like any probe's; to keep it out of the fleet altogether, `sudo smoking-pi fleet leave` on it first. |
 | `FLEET_LEAD_PORT` | `8443` | lead | The port probes connect to. It must be the port in `FLEET_LEAD_URLS`, unless something in front of the lead forwards another one to it; nothing checks that they match. |
 | `FLEET_STORE_RETENTION_DAYS` | `0` (keep forever) | lead | Days each probe's copy is kept. **Setting or lowering it deletes older data on the lead** (never on a probe) ([Retention](#retention-what-the-lead-keeps)). |
 | `FLEET_STORE_QUEUE_MB` | `256` | lead | The queue, in MiB, each probe keeps for the lead while it is unreachable. |

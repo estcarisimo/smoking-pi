@@ -230,7 +230,16 @@ if "lead" in role:
     # needed for that, so no next step is suggested here.
     roles[role] += (" (its own measurements are in the Fleet views)" if mode == "node"
                     else " (its own measurements stay out of the Fleet views)")
-if role == "lead" and agent_state == "off":
+_lead_now = out.get("lead") or {}
+if (role == "lead" and agent_state == "off" and out["lead_mode"] == "node"
+        and _lead_now.get("role") == "active" and not _lead_now.get("superseded")
+        and not _lead_now.get("removed")):
+    # Its data is in the Fleet views while it leads, from its own bucket;
+    # without its agent in the fleet and on, it would not follow a move of
+    # the role. (Whether an agent that is off is enrolled is not known here.)
+    enrolled_text = (f"no, or its agent is off: its own measurements would not follow the "
+                     f"lead role to another Pi ('{cli} fleet join --self' does both)")
+elif role == "lead" and agent_state == "off":
     enrolled_text = "not needed (this host is the lead)"
 elif agent_state == "off":
     enrolled_text = "not known (the fleet agent is off)"
@@ -1056,11 +1065,90 @@ fleet_drop_agent_volume() {
     esac
 }
 
+# On the fleet's active lead (lead mode node), whether its own agent may
+# join the fleet it leads (fleet join --self): 0 yes (not enrolled), 10
+# enrolled and on (nothing to do; an enrolled agent whose `fleet` profile was
+# off is turned on here first), 1 refused or not known (said), 3 enrolled
+# but its agent did not start (said, with the command).
+fleet_join_self_check() {
+    local mode self cli state
+    cli="$(cli_name)"
+    mode="$(env_get FLEET_LEAD_MODE)"; mode="${mode:-node}"
+    if [ "$mode" != node ]; then
+        echo "This lead is dedicated (FLEET_LEAD_MODE=$mode): its own measurements stay out of the fleet by choice, so its agent does not join it. Nothing was changed." >&2
+        return 1
+    fi
+    self="$(fleet_admin lead-self </dev/null 2>/dev/null)" || self=""
+    if [ "$(fleet_json_get "$self" state)" != lead ] || [ "$(fleet_json_get "$self" role)" != active ] \
+            || [ "$(fleet_json_get "$self" superseded)" = True ]; then
+        echo "Only the fleet's active lead joins its own fleet this way. On any other Pi: '$cli fleet token' on the active lead, then '$cli fleet join' here. Nothing was changed." >&2
+        return 1
+    fi
+    # No agent volume: never enrolled (and the check below would create one).
+    [ -n "$(fleet_agent_volume)" ] || return 0
+    state="$(fleet_enrollment_state)"
+    case "$state" in
+        no) return 0 ;;
+        yes) ;;
+        *)
+            echo "Whether this Pi's fleet agent is enrolled could not be checked (its one-off container did not run): nothing was tried. '$cli fleet status' says where it stands; then '$cli fleet join --self' again." >&2
+            return 1 ;;
+    esac
+    if profile_on fleet; then
+        echo "This Pi's fleet agent is already enrolled and on: nothing to do ('$cli fleet status')."
+        return 10
+    fi
+    echo "This Pi's fleet agent is enrolled but turned off: turning it on, so its measurements follow the lead role if it moves."
+    if ! FLEET_JUST_JOINED=1 cmd_services enable fleet; then
+        echo "The fleet agent did not start (see above): $cli up" >&2
+        return 3
+    fi
+    return 10
+}
+
+# fleet_lead_own_join: on a lead that just started serving (fleet init,
+# fleet lead promote), its own agent joins the fleet it leads, unless it is
+# enrolled and on already, or the lead is dedicated. While this Pi leads,
+# its data stays its own bucket (a lead never gives its own node a store);
+# once the role moves, its agent follows the lead list like any probe's and
+# its measurements reach the new lead (docs/fleet.md, "The old lead's own
+# probe"). Each outcome is said, with the step left; it never fails the
+# caller.
+fleet_lead_own_join() {
+    local mode rc=0 cli
+    cli="$(cli_name)"
+    mode="$(env_get FLEET_LEAD_MODE)"; mode="${mode:-node}"
+    [ "$mode" = node ] || return 0
+    if [ -n "$(fleet_agent_volume)" ] && [ "$(fleet_enrollment_state)" = yes ] \
+            && profile_on fleet; then
+        return 0
+    fi
+    echo "This Pi's own fleet agent joins the fleet it leads: while it leads, its measurements stay in its own bucket; if the lead role moves to another Pi, they follow it there."
+    fleet_join --self </dev/null || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        3) echo "Note: this Pi's own agent is in the fleet, but the step above is left: until it is done, its measurements would not follow the lead role to another Pi." >&2 ;;
+        *) echo "Note: this Pi's own agent is not in the fleet (see above). Its measurements are in the Fleet views while it leads, but would not follow the lead role to another Pi: '$cli fleet join --self' once what is said above is fixed." >&2 ;;
+    esac
+    return 1
+}
+
+# fleet_self_token: a single-use join string from this lead for its own
+# agent, on stdout (captured by the caller, held in memory and piped to the
+# enrollment: never shown or written); empty when the lead gave none.
+fleet_self_token() {
+    local js
+    js="$(fleet_admin token </dev/null 2>/dev/null)" || js=""
+    js="${js//[[:space:]]/}"
+    case "$js" in spfleet1_*) printf '%s' "$js" ;; esac
+}
+
 fleet_join() {
-    local js="" out rc=0 yes=0
+    local js="" out rc=0 yes=0 self=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --yes|-y) yes=1; shift ;;
+            --self) self=1; yes=1; shift ;;
             -h|--help) command_help fleet; return 0 ;;
             spfleet*)
                 echo "Not as an argument: the join string holds a token, and arguments show in 'ps' and the shell's history." >&2
@@ -1069,6 +1157,13 @@ fleet_join() {
             *) echo "unknown option $1" >&2; return 2 ;;
         esac
     done
+    # --self: checked before anything else (the node id included), so a
+    # refusal changes nothing.
+    if [ "$self" = 1 ]; then
+        rc=0; fleet_join_self_check || rc=$?
+        case "$rc" in 0) ;; 10) return 0 ;; *) return "$rc" ;; esac
+        rc=0
+    fi
     # On a terminal, what is missing is asked, and what joining shares is
     # shown and agreed to; --yes (or no terminal: a script) skips both.
     # Before the node id is created: a "no" leaves the env file untouched.
@@ -1086,7 +1181,14 @@ fleet_join() {
         fi
     fi
     fleet_ensure_node_id >&2 || return 1
-    if [ -t 0 ]; then
+    if [ "$self" = 1 ]; then
+        # A single-use join string from this lead, for its own agent.
+        js="$(fleet_self_token)"
+        if [ -z "$js" ]; then
+            echo "This lead gave no join string for its own agent ('$(cli_name) fleet token' says why). Nothing was changed." >&2
+            return 1
+        fi
+    elif [ -t 0 ]; then
         printf 'Paste the join string (from %s fleet token on the lead; it is not shown): ' "$(cli_name)" >&2
         IFS= read -rs js || true
         echo >&2
@@ -1099,7 +1201,11 @@ fleet_join() {
         "") echo "No join string given." >&2; return 2 ;;
         *) echo "That is not a join string (it starts with spfleet1_). Copy it again from '$(cli_name) fleet token' on the lead." >&2; return 2 ;;
     esac
-    echo "Joining: the lead's root is checked against the join string, then this node enrolls (its key is made here and never leaves it)."
+    if [ "$self" = 1 ]; then
+        echo "Joining this lead's own fleet: its agent enrolls here like any probe (its key is made here and never leaves it); this lead gives it no store, since its data is this lead's own bucket."
+    else
+        echo "Joining: the lead's root is checked against the join string, then this node enrolls (its key is made here and never leaves it)."
+    fi
     # The names go with the enrollment, which reads them from the env file.
     [ -z "$name" ] || env_set FLEET_NODE_NAME "$name" || return 1
     [ -z "$site" ] || env_set FLEET_SITE_NAME "$site" || return 1
@@ -1108,13 +1214,55 @@ fleet_join() {
     # volume it created (fleet_drop_agent_volume).
     local vol_before
     vol_before="$(fleet_agent_volume)"
-    out="$(printf '%s\n' "$js" | fleet_run join)" || rc=$?
+    local tries=0 released=0 code=""
+    while :; do
+        rc=0
+        out="$(printf '%s\n' "$js" | fleet_run join)" || rc=$?
+        [ "$rc" -ne 0 ] && [ "$self" = 1 ] || break
+        code="$(fleet_json_get "$out" code)"
+        case "$code" in
+            # A lead just started (fleet init, fleet lead promote) may not
+            # answer for a few seconds: its own agent tries again with the
+            # same string, 5 more times, 6 s apart.
+            unreachable|lead_unavailable)
+                if [ "$tries" -lt 5 ]; then
+                    tries=$((tries + 1))
+                    echo "The lead does not answer yet (it may still be starting): trying again in 6 s." >&2
+                    sleep 6
+                    continue
+                fi ;;
+            # After such a retry: an attempt whose answer was lost (a read
+            # timeout once the lead had enrolled it) may have used the
+            # string and enrolled this node, which holds nothing of it. On
+            # this lead, this Pi's own node id is released (revoked: a
+            # revoked node may enroll again) and joined once more, with a
+            # new string. Only then: a first attempt refused so is another
+            # installation's business, said below.
+            token_invalid|node_exists)
+                if [ "$tries" -gt 0 ] && [ "$released" = 0 ]; then
+                    released=1
+                    echo "An earlier attempt may have enrolled this Pi and lost the lead's answer: this lead releases its own node id ($(cli_name) fleet revoke) and the join is made once more, with a new join string." >&2
+                    if fleet_admin revoke "$(env_get FLEET_NODE_ID)" </dev/null >/dev/null 2>&1; then
+                        js="$(fleet_self_token)"
+                        [ -z "$js" ] || continue
+                    fi
+                    echo "That did not work: '$(cli_name) fleet revoke $(env_get FLEET_NODE_ID)' here, then '$(cli_name) fleet join --self'." >&2
+                fi ;;
+        esac
+        break
+    done
     js=""
     if [ "$rc" -ne 0 ]; then
         [ -z "$name" ] || env_set FLEET_NODE_NAME ""
         [ -z "$site" ] || env_set FLEET_SITE_NAME ""
         [ -n "$vol_before" ] || fleet_drop_agent_volume
         [[ "$out" == *'"joined"'* ]] || echo "The join could not run (see above). Nothing was changed." >&2
+        if [ "$self" = 1 ]; then
+            if [ "$code" = unreachable ] && [ -n "$(compose ps -q --status running fleet-lead 2>/dev/null)" ]; then
+                echo "This lead's service runs, but its own agent could not reach it at $(env_get FLEET_LEAD_URLS) after 6 attempts, 6 s apart: from a container on this Pi, this host's firewall or the route to that address is the likely cause. This lead's own address must answer from its own containers (docs/fleet.md, \"Reaching the lead\")." >&2
+            fi
+            echo "The join string made for it stays unused on this lead until it expires (15 minutes)." >&2
+        fi
         return 1
     fi
     local urls summary
@@ -1360,6 +1508,7 @@ PY
         echo "The fleet was created, but the lead did not start (see above): $(cli_name) up" >&2
         return 3
     fi
+    fleet_lead_own_join || true
     echo "Next:"
     fleet_lead_next
     echo "The fleet's root key is on this lead. Once it is set up, take it offline:"
@@ -1732,6 +1881,9 @@ fleet_lead_promote() {
         echo "Run '$(cli_name) fleet lead promote' again here: on a Pi that leads it only finishes this step. Meanwhile its queue for the old lead grows ('$(cli_name) fleet status' here shows it STALLED after 10 minutes); this Pi's own measurements are complete." >&2
         return 3
     fi
+    # This Pi leads: its own agent joins the fleet it leads (if it is not a
+    # probe already), so its measurements follow the role if it moves again.
+    fleet_lead_own_join || true
     [ "$role" = active ] && { echo "Done."; return 0; }
     if [ "$gone" = 1 ]; then
         echo "REVOKE AGAIN, here, any probe you revoked on the old lead after ${FLEET_AS_OF:-the copy}: it is active here ('$(cli_name) fleet revoke NAME'). If the old lead comes back, it reports the revocations made on it; this lead lists them with the lines to run, and never applies them by itself."
@@ -1741,7 +1893,7 @@ fleet_lead_promote() {
     fi
     echo "This Pi is the fleet's lead (lead list epoch $epoch). Each probe takes the new list at its next report, renews its certificate from this lead, sends its new data here, and copies its history here at most 64 KiB/s ('$(cli_name) fleet nodes', 'seeding NN %')."
     echo "The old lead${old_desc:+, $old_desc,} is retired: keep its Fleet service running until '$(cli_name) fleet lead list' here shows every probe on the new list (it tells late probes where to go). Its data and keys stay there."
-    echo "If the old lead measures and its own agent is not in the fleet: here '$(cli_name) fleet token --name NAME', there '$(cli_name) fleet join'. To move back: '$(cli_name) fleet lead promote' on the old lead."
+    echo "The old lead's own measurements follow it here if its agent is in the fleet ('$(cli_name) fleet nodes' here lists it). A lead set up before this release whose agent never joined: here '$(cli_name) fleet token --name NAME', there '$(cli_name) fleet join'. To move back: '$(cli_name) fleet lead promote' on the old lead."
 }
 
 # fleet lead promote --old-lead-gone: the active lead is gone for good (dead
