@@ -146,7 +146,8 @@ case "${1:-}" in
     # need root say so.
     ""|version|link|doctor|discover|watchdog|-h|--help|help) ;;
     *)
-        if env_locked; then
+        # (fleet doc-images reads the clone, never the env file.)
+        if [ "${1:-}:${2:-}" != fleet:doc-images ] && env_locked; then
             echo "Cannot read $ENV_FILE: only root can, because it holds the passwords." >&2
             echo "Run it with sudo: sudo smoking-pi $*" >&2
             exit 1

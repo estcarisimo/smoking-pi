@@ -7755,6 +7755,87 @@ STUB
     [[ "$output" == *"name, addresses, list"* ]]
 }
 
+# ── fleet doc-images: a maintainer command, from a clone only ──
+
+# A clone of the stub tree (a .git and the fleet module the tool imports),
+# and a python3 that records how it was called instead of running the tool.
+doc_images_clone() {
+    mkdir -p "$STUB_HOME/.git" "$STUB_HOME/shared/modules/fleet/fleet"
+    : > "$STUB_HOME/shared/modules/fleet/fleet/directory.py"
+    printf '#!/bin/sh\necho "PYTHON3 $*" >> "%s"\nexit "${STUB_PY_RC:-0}"\n' "$DOCKER_LOG" > "$BATS_TEST_TMPDIR/bin/python3"
+    chmod +x "$BATS_TEST_TMPDIR/bin/python3"
+}
+
+@test "fleet doc-images: refused outside a clone, in one sentence, before anything runs" {
+    # The stub tree has no .git: a package's tree.
+    run "$CLI" fleet doc-images
+    [ "$status" -eq 1 ]
+    [ "${#lines[@]}" -eq 1 ]
+    [[ "$output" == *"runs only from a clone of the repository, not from an installed package"* ]]
+    [ ! -s "$DOCKER_LOG" ]
+    # A clone run as the package (SMOKING_PI_PACKAGED=1): refused the same.
+    doc_images_clone
+    SMOKING_PI_PACKAGED=1 run "$CLI" fleet doc-images --keep
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not from an installed package"* ]]
+    [ ! -s "$DOCKER_LOG" ]
+}
+
+@test "fleet doc-images: on a package the refusal comes first, not a demand for sudo" {
+    [ "$(id -u)" != 0 ] || skip "root reads any env file"
+    chmod 000 "$SMOKING_PI_ENV_FILE"
+    SMOKING_PI_PACKAGED=1 run "$CLI" fleet doc-images
+    chmod 600 "$SMOKING_PI_ENV_FILE"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not from an installed package"* ]]
+    [[ "$output" != *"sudo"* ]]
+}
+
+@test "fleet doc-images: from a clone, the tool gets the clone and the options, whatever the edition" {
+    doc_images_clone
+    # Basic has no Fleet: this is about the repository, not the install.
+    SMOKING_PI_EDITION=basic run "$CLI" fleet doc-images --out "$BATS_TEST_TMPDIR/img" --chromium=/opt/chromium --keep
+    [ "$status" -eq 0 ]
+    grep -qx "PYTHON3 $REPO/cli/lib/fleet_doc_images.py --root $STUB_HOME --out $BATS_TEST_TMPDIR/img --chromium=/opt/chromium --keep" "$DOCKER_LOG"
+    # The command itself runs no docker: the tool's own project, nothing else.
+    if grep -q '^docker' "$DOCKER_LOG"; then false; fi
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet doc-images --down
+    [ "$status" -eq 0 ]
+    grep -qx "PYTHON3 $REPO/cli/lib/fleet_doc_images.py --root $STUB_HOME --down" "$DOCKER_LOG"
+    # The tool's failure is the command's.
+    STUB_PY_RC=1 run "$CLI" fleet doc-images
+    [ "$status" -eq 1 ]
+}
+
+@test "fleet doc-images: options are checked before the tool runs, and --help reads nothing" {
+    doc_images_clone
+    run "$CLI" fleet doc-images --bogus
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"unknown option --bogus (--keep, --down, --out DIR, --chromium PATH)"* ]]
+    run "$CLI" fleet doc-images --keep --down
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"--keep and --down do not go together"* ]]
+    run "$CLI" fleet doc-images --out
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"--out needs a value"* ]]
+    run "$CLI" fleet doc-images --chromium ""
+    [ "$status" -eq 2 ]
+    if grep -q PYTHON3 "$DOCKER_LOG"; then false; fi
+    # Its own entry only, and from a package too (help is not refused).
+    rm -rf "$STUB_HOME/.git"
+    run "$CLI" fleet doc-images --help
+    [ "$status" -eq 0 ]
+    [[ "${lines[0]}" == "  fleet doc-images [--keep | --down] [--out DIR] [--chromium PATH]" ]]
+    [[ "$output" != *"fleet lead"* ]]
+    [[ "$output" == *"from a repository clone only"* ]]
+    # And in the fleet reference.
+    run "$CLI" fleet --help
+    [[ "$output" == *"fleet doc-images [--keep | --down]"* ]]
+    run "$CLI" fleet bogus
+    [[ "$output" == *"lead, doc-images)"* ]]
+}
+
 # ── a host without /etc/timezone (Ubuntu 26.04), and an install that fails ──
 
 @test "no compose file bind-mounts /etc/timezone (Docker made it a directory where it was missing)" {

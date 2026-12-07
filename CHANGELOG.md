@@ -9,6 +9,24 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Changed
+
+- **The Fleet docs' images are retaken with `smoking-pi fleet
+  doc-images`, not a script.** v2.66.0 shipped the tool that regenerates
+  `docs/img/fleet-*.png` from invented data as a Python file in
+  `shared/scripts/` that a maintainer ran by its path, against the
+  project's rule that everything a person runs is a `smoking-pi` command:
+  it had no `--help` in the command's reference, nothing stopped it from
+  being started from an installed package (where it would have failed
+  halfway, with no clone to read the dashboards from or write the images
+  into), and it was one more path to remember. The command does what the
+  script did, with the same isolation (its own compose project
+  `fleet-doc-images`, loopback ports, everything removed at the end,
+  `--keep`/`--down` to look first), refuses in one sentence on a package
+  or anywhere that is not a clone, works whatever the edition, and is
+  tested in `cli/tests/cli.bats`. The Python is the command's internals
+  (`cli/lib/`), run only by it; the script is gone.
+
 ### Fixed
 
 - **`fleet join --self` no longer gives an active lead the standby's

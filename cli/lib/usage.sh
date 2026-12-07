@@ -162,6 +162,16 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      it had and it lacks ('fleet status', DIFFERS), once
                      compared. Nothing of it was or is applied; no measurement
                      is touched. Asks first.
+  fleet doc-images [--keep | --down] [--out DIR] [--chromium PATH]
+                     For maintainers, from a repository clone only: retake the
+                     Fleet docs' four dashboard images (docs/img/fleet-*.png)
+                     from a week of invented data, on a throwaway InfluxDB and
+                     Grafana (compose project fleet-doc-images, loopback ports
+                     18086 and 13000) that is removed afterwards; never touches
+                     the installed stack. Needs Docker, Chromium (--chromium or
+                     CHROMIUM) and ImageMagick. --keep leaves it up to look at
+                     (http://127.0.0.1:13000); --down removes a kept one; --out
+                     writes the PNGs elsewhere.
   tunnel [status | start [--yes] | stop]
                      Cloudflare quick tunnels: public trycloudflare.com URLs
                      for the web pages, no account needed. Anyone with a URL
