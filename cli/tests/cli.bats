@@ -5442,30 +5442,43 @@ assert d["fleet_id"] == "0b1e2f3a-0000-4000-8000-000000000001", d
     export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false, "forwarder": {"last_store": "https://b.example/fleet/store", "last_at": "2026-12-05T10:05:00Z", "last_accepted_at": "2026-12-05T10:05:00Z", "store_answered_at": {"https://b.example/fleet/store": "2026-12-05T10:05:00Z"}}}}'
     run "$CLI" fleet status
     [ "$status" -eq 0 ]
-    [[ "$output" == *"store:      https://b.example/fleet/store (bucket node-x), replicating since 2026-12-05T10:00:00Z: replication works through this address of the lead. The address the lead gave, https://a.example/fleet/store, is not reachable from this node (it has not answered since the agent started): normal when it is on a network this site does not reach"* ]]
+    [[ "$output" == *"store:      https://b.example/fleet/store (bucket node-x), replicating since 2026-12-05T10:00:00Z: replication works through this address of the lead. The address the lead gave, https://a.example/fleet/store, has not answered from this node since the agent started; nothing to fix if it is on a network this site does not reach"* ]]
     [[ "$output" != *"did not answer the last write"* ]]
     [[ "$output" != *"NOT REACHING"* ]]
+    [[ "$output" != *"did not get through"* ]]
     # The address the lead gave answered before and stopped: told apart.
-    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false, "forwarder": {"last_store": "https://b.example/fleet/store", "last_at": "2026-12-05T10:05:00Z", "store_answered_at": {"https://a.example/fleet/store": "2026-12-05T10:01:00Z", "https://b.example/fleet/store": "2026-12-05T10:05:00Z"}}}}'
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false, "forwarder": {"last_store": "https://b.example/fleet/store", "last_at": "2026-12-05T10:05:00Z", "last_accepted_at": "2026-12-05T10:05:00Z", "store_answered_at": {"https://a.example/fleet/store": "2026-12-05T10:01:00Z", "https://b.example/fleet/store": "2026-12-05T10:05:00Z"}}}}'
     run "$CLI" fleet status
     [[ "$output" == *"replication works through this address of the lead. The address the lead gave, https://a.example/fleet/store, answered until 2026-12-05T10:01:00Z and not since; the writes take this one meanwhile"* ]]
-    [[ "$output" != *"not reachable from this node"* ]]
-    # No address took the last write: a problem, and what the probe does.
-    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false, "forwarder": {"last_store": "https://b.example/fleet/store", "last_at": "2026-12-05T10:05:00Z", "unreachable": 3, "last_unreachable_at": "2026-12-05T10:20:00Z", "store_answered_at": {"https://b.example/fleet/store": "2026-12-05T10:05:00Z"}}}}'
+    [[ "$output" != *"has not answered from this node"* ]]
+    # The address answers, but the lead refused the last write: not "works".
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false, "forwarder": {"last_store": "https://b.example/fleet/store", "last_at": "2026-12-05T10:06:00Z", "last_lead_status": 401, "last_accepted_at": "2026-12-05T10:05:00Z", "upstream_refused": 401, "upstream_refused_at": "2026-12-05T10:06:00Z"}}}'
     run "$CLI" fleet status
-    [[ "$output" == *"store:      https://a.example/fleet/store (bucket node-x), set up since 2026-12-05T10:00:00Z; NOT REACHING THE LEAD: none of its addresses took the last write (at 2026-12-05T10:20:00Z: no connection, or cut on the way); the measurements stay queued on this node and InfluxDB keeps retrying (last through https://b.example/fleet/store at 2026-12-05T10:05:00Z)"* ]]
+    [[ "$output" == *"store:      https://b.example/fleet/store (bucket node-x), replicating since 2026-12-05T10:00:00Z: the lead answers through this address, but did not take the last write (HTTP 401). The address the lead gave"* ]]
+    [[ "$output" != *"replication works"* ]]
+    # One write cut: said, but no alarm.
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false, "forwarder": {"last_store": "https://b.example/fleet/store", "last_at": "2026-12-05T10:05:00Z", "last_accepted_at": "2026-12-05T10:05:00Z", "unreachable": 1, "unreachable_streak": 1, "last_unreachable_at": "2026-12-05T10:06:00Z"}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"; the last write did not get through (at 2026-12-05T10:06:00Z), InfluxDB sends it again"* ]]
+    [[ "$output" != *"NOT REACHING"* ]]
+    # Several writes in a row reached no address: a problem, and what the
+    # probe does about it.
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false, "forwarder": {"last_store": "https://b.example/fleet/store", "last_at": "2026-12-05T10:05:00Z", "last_accepted_at": "2026-12-05T10:05:00Z", "unreachable": 3, "unreachable_streak": 3, "last_unreachable_at": "2026-12-05T10:20:00Z"}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"store:      https://a.example/fleet/store (bucket node-x), set up since 2026-12-05T10:00:00Z; NOT REACHING THE LEAD: the last 3 writes got through to none of its addresses (no connection, or cut on the way; last at 2026-12-05T10:20:00Z); the measurements stay queued on this node and InfluxDB keeps retrying (last through https://b.example/fleet/store at 2026-12-05T10:05:00Z)"* ]]
     [[ "$output" != *"replicating since"* ]]
     # Never reached at all: no "last through".
-    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false, "forwarder": {"unreachable": 1, "last_unreachable_at": "2026-12-05T10:20:00Z"}}}'
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false, "forwarder": {"unreachable": 5, "unreachable_streak": 5, "last_unreachable_at": "2026-12-05T10:20:00Z"}}}'
     run "$CLI" fleet status
-    [[ "$output" == *"NOT REACHING THE LEAD: none of its addresses took the last write"* ]]
+    [[ "$output" == *"NOT REACHING THE LEAD: the last 5 writes got through to none of its addresses"* ]]
     [[ "$output" != *"last through"* ]]
     # Through the address the lead gave: the line is as it was.
-    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false, "forwarder": {"last_store": "https://a.example/fleet/store", "last_at": "2026-12-05T10:05:00Z"}}}'
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false, "forwarder": {"last_store": "https://a.example/fleet/store", "last_at": "2026-12-05T10:05:00Z", "last_accepted_at": "2026-12-05T10:05:00Z"}}}'
     run "$CLI" fleet status
     [[ "$output" == *"store:      https://a.example/fleet/store (bucket node-x), replicating since 2026-12-05T10:00:00Z"* ]]
     [[ "$output" != *"address of the lead"* ]]
     [[ "$output" != *"NOT REACHING"* ]]
+    [[ "$output" != *"did not get through"* ]]
 }
 
 @test "fleet status: what leaves the node, the queue and the seed" {
@@ -5473,8 +5486,8 @@ assert d["fleet_id"] == "0b1e2f3a-0000-4000-8000-000000000001", d
     export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "applied": true, "applied_at": "2026-11-27T12:00:00Z", "local": false, "replication": {"remaining_bytes": 3145728, "max_queue_bytes": 268435456, "latest_response_code": 0, "latest_error": "Post: EOF", "queue_full": false, "as_of": "2026-11-27T12:09:00Z"}, "token_refused": 401, "forwarder": {"last_refused": "bad_request", "last_refused_at": "2026-11-27T12:05:00Z", "rejected": 2, "rejected_last_at": "2026-11-27T12:06:00Z", "local_refused": 5, "last_local_status": 411, "last_local_at": "2026-11-27T12:07:00Z", "cut_by_influxdb": 3, "last_cut_at": "2026-11-27T12:08:00Z", "unreachable": 4, "last_unreachable_at": "2026-11-27T12:08:30Z"}, "seed": {"state": "running", "since": "2026-10-01T00:00:00Z", "until": "2026-11-27T12:00:00Z", "cursor": "2026-10-15T00:00:00Z", "bytes_sent": 1048576, "rate": 32768, "as_of": "2026-11-27T12:09:00Z"}}}'
     run "$CLI" fleet status
     [ "$status" -eq 0 ]
-    # Its last write reached no address of the lead: said on the store line.
-    [[ "$output" == *"store:      https://a.example/fleet/store (bucket node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b), set up since 2026-11-27T12:00:00Z; NOT REACHING THE LEAD: none of its addresses took the last write (at 2026-11-27T12:08:30Z"* ]]
+    # Its last write did not get through (no streak recorded: no alarm).
+    [[ "$output" == *"store:      https://a.example/fleet/store (bucket node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b), set up since 2026-11-27T12:00:00Z; the last write did not get through (at 2026-11-27T12:08:30Z), InfluxDB sends it again"* ]]
     [[ "$output" == *"queue:      3.0 MiB waiting, limit 256.0 MiB; InfluxDB's last answer: none (the store cannot be reached) (as of 2026-11-27T12:09:00Z; looked at once a minute)"* ]]
     [[ "$output" == *"cut:        3 write(s) from this node's InfluxDB cut short or unreadable, last at 2026-11-27T12:08:00Z"* ]]
     [[ "$output" == *"unreachable: 4 write(s) no lead could take"* ]]

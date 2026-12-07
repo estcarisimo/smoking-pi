@@ -365,10 +365,15 @@ class Stats:
     last_lead_status: int | None = None
     last_at: float | None = None
     last_store: str | None = None
-    #: Per store URL (one per address of the lead), when it last answered a
-    #: write, since the agent started (in memory only): `fleet status` tells
-    #: an address that stopped answering from one that never answered here.
+    #: Per store URL (one per address of the lead in the current route),
+    #: when it last answered a write, since the agent started (in memory
+    #: only): `fleet status` tells an address that stopped answering from
+    #: one that has not answered here since the agent started.
     store_answered_at: dict[str, float] = field(default_factory=dict)
+    #: Writes in a row that got through to no address (none could be
+    #: reached, or the one reached cut the write); 0 once one is answered.
+    #: `fleet status` calls the lead unreachable only after a few.
+    unreachable_streak: int = 0
     #: The lead's last own refusal (X-Fleet-Refused) and when.
     last_refused: str | None = None
     last_refused_at: float | None = None
@@ -411,6 +416,7 @@ class Stats:
                     "unreachable": self.unreachable, "last_lead_status": self.last_lead_status,
                     "last_at": self.last_at, "last_store": self.last_store,
                     "store_answered_at": dict(self.store_answered_at),
+                    "unreachable_streak": self.unreachable_streak,
                     "last_refused": self.last_refused,
                     "last_refused_at": self.last_refused_at,
                     "last_accepted_at": self.last_accepted_at,
@@ -460,7 +466,8 @@ class Forwarder:
     def _count(self, **changes) -> None:
         with self.stats.lock:
             for k, v in changes.items():
-                if k in ("forwarded", "refused", "unreachable", "rejected", "cut_by_influxdb",
+                if k in ("forwarded", "refused", "unreachable", "unreachable_streak",
+                         "rejected", "cut_by_influxdb",
                          "local_refused", "busy", "saturated", "drained"):
                     setattr(self.stats, k, getattr(self.stats, k) + v)
                 else:
@@ -724,7 +731,7 @@ class Forwarder:
                 self._say(f"connect:{url}:{err.reason}",
                           "forwarder: store %s cannot be reached (%s)", url, err.reason)
         if conn is None:
-            self._count(unreachable=1, last_unreachable_at=self.clock())
+            self._count(unreachable=1, unreachable_streak=1, last_unreachable_at=self.clock())
             return ABORT
         precision = (parse_qs(query).get("precision") or [""])[0]
         q = {"org": route.org_id, "bucket": route.bucket_id}
@@ -758,10 +765,13 @@ class Forwarder:
             self._count(forwarded=1, last_lead_status=resp.status, last_at=now,
                         last_store=target)
             with self.stats.lock:
-                # Bounded: the route's targets are the lead's few addresses.
-                seen = self.stats.store_answered_at
-                if target in seen or len(seen) < 16:
-                    seen[target] = now
+                # Only the current route's addresses: one the lead dropped
+                # goes, so the record stays as small as the lead list.
+                seen = {url: at for url, at in self.stats.store_answered_at.items()
+                        if url in route.targets}
+                seen[target] = now
+                self.stats.store_answered_at = seen
+                self.stats.unreachable_streak = 0
             refused = resp.getheader(protocol.STORE_REFUSED_HEADER)
             if refused is None and 200 <= resp.status < 300:
                 self._count(last_accepted_at=self.clock())
@@ -800,7 +810,7 @@ class Forwarder:
                 return Reply(HOLD, out_headers, data, upstream_status=503)
             return Reply(resp.status, out_headers, data)
         except (OSError, ssl.SSLError, http.client.HTTPException) as err:
-            self._count(unreachable=1, last_unreachable_at=self.clock())
+            self._count(unreachable=1, unreachable_streak=1, last_unreachable_at=self.clock())
             self._say(f"send:{target}:{transport.failure_kind(err)}",
                       "forwarder: a write to %s was cut (%s); InfluxDB retries it", target,
                       transport.failure_kind(err))

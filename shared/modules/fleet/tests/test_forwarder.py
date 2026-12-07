@@ -817,18 +817,34 @@ def test_a_trickling_peer_is_cut_at_the_deadline_whatever_the_socket_timeout(mon
         server_side.close()
 
 
-def test_fleet_status_gets_each_addresss_last_answer_as_a_time():
-    # The agent's report turns the forwarder's per-address times into the
-    # RFC 3339 strings `fleet status` compares as text.
-    from types import SimpleNamespace
 
-    from fleet import agent
-
-    fw = Forwarder(lambda: ROUTE, FakeStore(), clock=lambda: 1796246100.0)
+def test_the_record_keeps_only_the_routes_current_addresses():
+    # The lead's addresses changed without an agent restart: the dropped one
+    # goes, and the new one is always recorded (no cap to run into).
+    t = [1000.0]
+    route = [ROUTE]
+    fw = Forwarder(lambda: route[0], FakeStore(), clock=lambda: t[0])
     write(fw, gzip.compress(LP))
-    me = SimpleNamespace(data=SimpleNamespace(capable=True, why_not=None), data_error=None,
-                         token_refused=None, _route=ROUTE, replication=None, plane=None,
-                         forwarder=fw, seeder=None)
-    out = agent.Agent.data_report(me)["forwarder"]
-    assert out["store_answered_at"] == {STORE: "2026-12-02T21:15:00Z"}
-    assert out["last_at"] == "2026-12-02T21:15:00Z"
+    new = "https://lead3.example/fleet/store"
+    route[0] = Route(targets=(new,), tls=TLS, org_id=ROUTE.org_id,
+                     bucket_id=ROUTE.bucket_id)
+    t[0] = 1300.0
+    write(fw, gzip.compress(LP))
+    assert fw.stats.as_dict()["store_answered_at"] == {new: 1300.0}
+
+
+def test_writes_lost_in_a_row_are_counted_until_one_is_answered():
+    store = FakeStore(down=set(ROUTE.targets))
+    fw = Forwarder(lambda: ROUTE, store)
+    for n in (1, 2, 3):
+        write(fw, gzip.compress(LP))
+        assert fw.stats.as_dict()["unreachable_streak"] == n
+    store.down = set()
+    write(fw, gzip.compress(LP))
+    d = fw.stats.as_dict()
+    assert d["unreachable_streak"] == 0 and d["unreachable"] == 3
+    # A write cut after the connection counts too: it did not get through.
+    store.cut_after = 1
+    body = os.urandom(3 * forwarder.CHUNK_BYTES)
+    write(fw, body, gz=False)
+    assert fw.stats.as_dict()["unreachable_streak"] == 1

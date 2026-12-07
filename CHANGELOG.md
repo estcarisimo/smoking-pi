@@ -19,16 +19,19 @@ version gets a matching GitHub release and git tag.
   other address was healthy (the queue moving, the doctor's
   `fleet-probe-sending` ok): it read as a failure and sent the operator
   looking for a problem that did not exist. The line now says replication
-  works through the address that answers, and that the other one is not
-  reachable from this node (it has not answered since the agent started),
-  or, when it answered before, until when it answered. When the last write
-  reached none of the lead's addresses, the line now says so plainly
-  (`NOT REACHING THE LEAD`), with the time, that the measurements stay
-  queued on this node and InfluxDB keeps retrying, and the last address
-  that took a write; before, that case still read "replicating". The
-  forwarder keeps, in memory only, when each address last answered
-  (`store_answered_at` in `fleet status --json`). The doctor's verdicts
-  are unchanged.
+  works through the address that took the last write, and that the
+  address the lead gave has not answered from this node since the agent
+  started, or, when it answered before, until when; an address that
+  answers but refused the last write is said to, with its HTTP status,
+  never as "works". One write that did not get through is mentioned
+  without alarm (InfluxDB sends it again); after three in a row reached no
+  address, the line says `NOT REACHING THE LEAD`, that the measurements
+  stay queued on this node and InfluxDB keeps retrying, and the last
+  address that took a write; before, that case still read "replicating".
+  The forwarder keeps, in memory only, when each current address last
+  answered and how many writes in a row got nowhere (`store_answered_at`
+  and `unreachable_streak` in `fleet status --json`). The doctor's
+  verdicts are unchanged.
 
 ## [2.65.0] — 2026-12-06
 
