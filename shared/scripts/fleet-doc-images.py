@@ -19,13 +19,16 @@ Needs Docker with Compose, Chromium (``--chromium`` or $CHROMIUM) and
 ImageMagick (``magick``) to quantize the PNGs. Writes docs/img/fleet-*.png.
 
 Every value is invented: the nodes (Lead Pi and Office at "Home", Cabin at
-"Lake"), documentation addresses (RFC 5737) and private-use AS numbers
-(RFC 6996), and the shapes: an evening loss episode at Home seen by both of
+"Lake"), documentation addresses (RFC 5737) and documentation AS numbers
+(RFC 5398), and the shapes: an evening loss episode at Home seen by both of
 its nodes, a latency step on Cabin, Cabin powered off for a few hours, and
 a backlog that Cabin queued while it could not reach the lead. The fleet
 rows (``fleet_node``, ``fleet_quality``, ``fleet_category``,
 ``fleet_target``) are made by the lead's own code (fleet/directory.py), so
 they have the schema a lead writes.
+
+The data is seeded (random.Random), so a rerun draws the same shapes; the
+time axis is the week before the run, so the PNGs are never byte-identical.
 """
 
 from __future__ import annotations
@@ -290,6 +293,8 @@ def directory_lines(now: int) -> list[str]:
 
 
 def _pin(dockerfile: Path) -> str:
+    """The image the repository's own Dockerfile builds FROM: the scratch
+    stack runs what an installed stack runs, and cannot drift from it."""
     for line in dockerfile.read_text().splitlines():
         if line.startswith("FROM "):
             return line.split()[1]
@@ -343,7 +348,7 @@ services:
     volumes:
       - ./datasources:/etc/grafana/provisioning/datasources:ro
       - ./dashboards:/etc/grafana/provisioning/dashboards:ro
-      - {FLEET_DASHBOARDS}:/etc/grafana/provisioning/dashboards-fleet:ro
+      - {json.dumps(f"{FLEET_DASHBOARDS}:/etc/grafana/provisioning/dashboards-fleet:ro")}
 """)
     return compose
 
@@ -358,12 +363,27 @@ def compose(work: Path, *args: str) -> None:
 WORK = Path(tempfile.gettempdir()) / PROJECT
 
 
-def down() -> None:
-    """Tear the project down (containers, its volumes, its network),
-    whatever compose file made it."""
-    subprocess.run(["docker", "compose", "-p", PROJECT, "down", "-v", "--remove-orphans"],
-                   check=False)
+def down() -> bool:
+    """Tear the project down (containers, its volumes, its network). Run
+    from a neutral directory, with this tool's compose file when it is
+    there: never a compose file of the directory it was started from.
+    False (and said) when anything of the project is left."""
+    compose_file = WORK / "compose.yml"
+    cmd = ["docker", "compose", "-p", PROJECT]
+    if compose_file.exists():
+        cmd += ["-f", str(compose_file)]
+    neutral = WORK if WORK.is_dir() else Path(tempfile.gettempdir())
+    result = subprocess.run(cmd + ["down", "-v", "--remove-orphans"], cwd=neutral, check=False)
+    left = subprocess.run(["docker", "ps", "-aq", "--filter",
+                           f"label=com.docker.compose.project={PROJECT}"],
+                          capture_output=True, text=True, check=False).stdout.split()
+    if result.returncode != 0 or left:
+        print(f"teardown of the compose project {PROJECT!r} failed: {len(left)} container(s) "
+              f"left; see `docker ps -a --filter label=com.docker.compose.project={PROJECT}`",
+              file=sys.stderr)
+        return False
     shutil.rmtree(WORK, ignore_errors=True)
+    return True
 
 
 def wait_for(url: str, seconds: int = 120) -> None:
@@ -425,14 +445,15 @@ def seed_directory(token: str) -> None:
 # The captures
 # ---------------------------------------------------------------------------
 
-#: (file, dashboard uid, extra query, window height): each view as the docs show it.
+#: (file, dashboard uid, extra query, height): each view as the docs show it, cut
+#: at the bottom edge of its last panel (pixels, at the fixed width).
 CAPTURES = (
-    ("fleet-nodes.png", "fleet-nodes-v1", "", 1180),
+    ("fleet-nodes.png", "fleet-nodes-v1", "", 1158),
     ("fleet-compare.png", "fleet-compare-v1",
-     "&var-layer=latency&var-target=Google&var-nodes=$__all&var-category=topsites", 1100),
-    ("fleet-node-overview.png", "fleet-node-overview-v1", f"&var-node=node-{OFFICE}", 1200),
+     "&var-layer=latency&var-target=Google&var-nodes=$__all&var-category=topsites", 1090),
+    ("fleet-node-overview.png", "fleet-node-overview-v1", f"&var-node=node-{OFFICE}", 1282),
     ("fleet-node-connectivity-quality.png", "fleet-node-connectivity-quality-v1",
-     f"&var-node=node-{OFFICE}", 1030),
+     f"&var-node=node-{OFFICE}", 1014),
 )
 
 
@@ -445,12 +466,15 @@ def capture(chromium: str, out_dir: Path) -> None:
             raw = profile / name
             subprocess.run([chromium, "--headless=new", "--no-sandbox", "--disable-gpu",
                             "--hide-scrollbars", f"--user-data-dir={profile / 'p'}",
-                            f"--window-size={WINDOW[0]},{height}",
+                            f"--window-size={WINDOW[0]},{height + 200}",
                             "--virtual-time-budget=30000", f"--screenshot={raw}", url],
                            check=True, env=dict(os.environ, TZ="UTC"),
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            # A 256-color palette: a fraction of the size, no visible change on a dashboard.
-            subprocess.run(["magick", str(raw), "-strip", "-dither", "None", "-colors", "256",
+            # Taller than kept, then cut at the panel edge (Grafana's footer floats
+            # at the window's bottom); a 256-color palette: a fraction of the
+            # size, no visible change on a dashboard.
+            subprocess.run(["magick", str(raw), "-crop", f"{WINDOW[0]}x{height}+0+0", "+repage",
+                            "-strip", "-dither", "None", "-colors", "256",
                             f"PNG8:{out_dir / name}"], check=True)
             print(f"  {out_dir / name}: {(out_dir / name).stat().st_size // 1024} KB")
     finally:
@@ -466,14 +490,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--chromium", default=os.environ.get("CHROMIUM") or shutil.which(
         "chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome"))
     args = parser.parse_args(argv)
+    if not shutil.which("docker"):
+        print("needs Docker with Compose (no `docker` on the PATH)", file=sys.stderr)
+        return 2
     if args.down:
-        down()
-        return 0
+        return 0 if down() else 1
     if not args.chromium or not shutil.which("magick"):
         print("needs Chromium (--chromium) and ImageMagick (magick)", file=sys.stderr)
         return 2
     token = secrets.token_hex(24)
-    down()  # a kept stack from an earlier run
+    if not down():  # a kept stack from an earlier run
+        return 1
     work = WORK
     work.mkdir(mode=0o700)
     try:
@@ -483,14 +510,14 @@ def main(argv: list[str] | None = None) -> int:
         print("seeding a week of invented measurements")
         seed(token)
         wait_for(f"http://127.0.0.1:{GRAFANA_PORT}/api/health")
-        time.sleep(5)  # the dashboard provider's first scan
+        for _name, uid, _extra, _height in CAPTURES:  # the provider's first scan
+            wait_for(f"http://127.0.0.1:{GRAFANA_PORT}/api/dashboards/uid/{uid}")
         print("capturing")
         seed_directory(token)
         capture(args.chromium, args.out)
     finally:
-        if not args.keep:
-            down()
-    return 0
+        torn_down = args.keep or down()
+    return 0 if torn_down else 1
 
 
 if __name__ == "__main__":

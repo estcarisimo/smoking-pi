@@ -574,7 +574,7 @@ records no traces, so its topology says so in every panel.
 
 *Fleet – Node overview for a probe on a wired uplink, read from its copy
 on the lead. Made from invented data: the address is a documentation
-address and the network a private-use AS number.*
+address and the network a documentation AS number.*
 
 This is where the lead shows each probe's public address, network and
 approximate location: the reason a fleet is for probes of one person or
