@@ -9,6 +9,27 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Fleet: a probe's `store:` line no longer calls an address it cannot
+  reach a fault.** A lead publishes several addresses (a LAN one, an
+  overlay one), and a probe at another site reaches only some of them, by
+  design. On such a probe, `smoking-pi fleet status` said the address the
+  lead gave "did not answer the last write" while replication through the
+  other address was healthy (the queue moving, the doctor's
+  `fleet-probe-sending` ok): it read as a failure and sent the operator
+  looking for a problem that did not exist. The line now says replication
+  works through the address that answers, and that the other one is not
+  reachable from this node (it has not answered since the agent started),
+  or, when it answered before, until when it answered. When the last write
+  reached none of the lead's addresses, the line now says so plainly
+  (`NOT REACHING THE LEAD`), with the time, that the measurements stay
+  queued on this node and InfluxDB keeps retrying, and the last address
+  that took a write; before, that case still read "replicating". The
+  forwarder keeps, in memory only, when each address last answered
+  (`store_answered_at` in `fleet status --json`). The doctor's verdicts
+  are unchanged.
+
 ## [2.65.0] — 2026-12-06
 
 A lead's addresses change in one command, and three rough edges of the

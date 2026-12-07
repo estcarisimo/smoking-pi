@@ -328,15 +328,41 @@ if enrolled:
             store_text = "this host's own InfluxDB: nothing to send"
         elif data.get("applied"):
             # The store as the forwarder last reached it: the lead named one
-            # URL, and when that lead does not answer the forwarder sends to
-            # the same path under the next lead of the list (store_targets).
+            # URL, and the forwarder tries it first, then the same path under
+            # the lead's other addresses (store_targets). A lead publishes
+            # several addresses (LAN, overlay) and a probe at another site
+            # reaches only some: one that does not answer while another
+            # takes the writes is a fact about the network, not a fault.
+            # Times are the agent's own RFC 3339 UTC strings: they compare
+            # as text.
             enrolled = data.get("store_url") or "?"
             in_use = fwd.get("last_store") or enrolled
-            store_text = (f"{in_use} (bucket {data.get('bucket_name') or '?'}),"
-                          f" replicating since {data.get('applied_at') or '?'}")
-            if in_use != enrolled:
-                store_text += (f"; through the next lead of the list: the store the lead "
-                               f"named, {enrolled}, did not answer the last write")
+            bucket = data.get("bucket_name") or "?"
+            reached_at, cut_at = fwd.get("last_at"), fwd.get("last_unreachable_at")
+            answered = fwd.get("store_answered_at")
+            answered = answered if isinstance(answered, dict) else {}
+            if cut_at and (not reached_at or cut_at > reached_at):
+                # The last write reached none of the lead's addresses.
+                store_text = (f"{enrolled} (bucket {bucket}), set up since "
+                              f"{data.get('applied_at') or '?'}; NOT REACHING THE LEAD: none "
+                              f"of its addresses took the last write (at {cut_at}: no "
+                              "connection, or cut on the way); the measurements stay queued "
+                              "on this node and InfluxDB keeps retrying")
+                if fwd.get("last_store") and reached_at:
+                    store_text += f" (last through {fwd['last_store']} at {reached_at})"
+            else:
+                store_text = (f"{in_use} (bucket {bucket}),"
+                              f" replicating since {data.get('applied_at') or '?'}")
+                if in_use != enrolled:
+                    store_text += (f": replication works through this address of the lead."
+                                   f" The address the lead gave, {enrolled}, ")
+                    if answered.get(enrolled):
+                        store_text += (f"answered until {answered[enrolled]} and not since; "
+                                       "the writes take this one meanwhile")
+                    else:
+                        store_text += ("is not reachable from this node (it has not answered "
+                                       "since the agent started): normal when it is on a "
+                                       "network this site does not reach")
         else:
             store_text = "received, not set up yet"
         print(f"  store:      {store_text}")

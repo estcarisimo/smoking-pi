@@ -365,6 +365,10 @@ class Stats:
     last_lead_status: int | None = None
     last_at: float | None = None
     last_store: str | None = None
+    #: Per store URL (one per address of the lead), when it last answered a
+    #: write, since the agent started (in memory only): `fleet status` tells
+    #: an address that stopped answering from one that never answered here.
+    store_answered_at: dict[str, float] = field(default_factory=dict)
     #: The lead's last own refusal (X-Fleet-Refused) and when.
     last_refused: str | None = None
     last_refused_at: float | None = None
@@ -406,6 +410,7 @@ class Stats:
             return {"forwarded": self.forwarded, "refused": self.refused,
                     "unreachable": self.unreachable, "last_lead_status": self.last_lead_status,
                     "last_at": self.last_at, "last_store": self.last_store,
+                    "store_answered_at": dict(self.store_answered_at),
                     "last_refused": self.last_refused,
                     "last_refused_at": self.last_refused_at,
                     "last_accepted_at": self.last_accepted_at,
@@ -749,8 +754,14 @@ class Forwarder:
             data = resp.read(MAX_REPLY_BYTES)
             out_headers = tuple((k, v) for k in ("Content-Type", "Retry-After")
                                 if (v := resp.getheader(k)) is not None)
-            self._count(forwarded=1, last_lead_status=resp.status, last_at=self.clock(),
+            now = self.clock()
+            self._count(forwarded=1, last_lead_status=resp.status, last_at=now,
                         last_store=target)
+            with self.stats.lock:
+                # Bounded: the route's targets are the lead's few addresses.
+                seen = self.stats.store_answered_at
+                if target in seen or len(seen) < 16:
+                    seen[target] = now
             refused = resp.getheader(protocol.STORE_REFUSED_HEADER)
             if refused is None and 200 <= resp.status < 300:
                 self._count(last_accepted_at=self.clock())
