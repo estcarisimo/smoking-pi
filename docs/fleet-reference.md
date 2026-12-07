@@ -1858,6 +1858,11 @@ different headline. The summaries begin when the lead began writing them:
 the history a node copies to the lead fills its own views (**Views**), not
 these lines, and a new lead's charts start empty.
 
+![Fleet – Nodes over seven days: the node table, then Median latency per node and Loss per node with one line per node on one axis, and Queued on each node for this lead with one spike on the probe Cabin](img/fleet-nodes.png)
+
+*The headline lines on Fleet – Nodes, made from invented data: the median
+latency and mean loss summaries of three nodes over a week.*
+
 ### How the dashboards are generated
 
 The four per-node views are **generated** from the standalone dashboards

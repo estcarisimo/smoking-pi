@@ -9,6 +9,29 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Changed
+
+- **The Fleet guide's pictures are made from invented data, and there is
+  one per view a reader opens first.** The three images in `docs/fleet.md`
+  were captures of a staging lead with one probe over 6 hours: two flat
+  lines that overlapped, empty charts, a "Views" cell cut to "Overvi…", and
+  no picture of a probe's Connectivity & quality or of what a wired probe
+  shows. A reader could not see what the Nodes table, Compare or a
+  per-probe view look like on a fleet with something to show, and a real
+  fleet's views cannot be used: they show private host names, sites,
+  addresses and networks. Fleet – Nodes, Fleet – Compare and Fleet – Node
+  overview are retaken, and Fleet – Node connectivity & quality is new,
+  from a week of synthetic measurements for three invented nodes at two
+  invented sites (an evening of loss at one site, a latency step and a
+  night off on the other, a queue that grows and drains); the overview is
+  a probe on a wired uplink, its Wi-Fi tiles reading "wired / not
+  measured", and Connectivity & quality one without the inference module.
+  `shared/scripts/fleet-doc-images.py` regenerates them after a dashboard
+  change: a throwaway InfluxDB and Grafana on loopback (compose project
+  `fleet-doc-images`) with the repository's Fleet dashboards, the fleet
+  rows written by the lead's own `fleet/directory.py`, headless Chromium
+  at a fixed window size, then everything torn down.
+
 ## [2.65.0] — 2026-12-06
 
 A lead's addresses change in one command, and three rough edges of the
