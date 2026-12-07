@@ -9,6 +9,15 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.66.0] — 2026-12-07
+
+A lead's own measurements now follow the lead role when it moves: the
+lead's own agent joins the fleet it leads (`smoking-pi fleet join --self`,
+run by `fleet init` and `fleet lead promote`; once by hand on a lead set up
+before this release). A probe's `store:` line no longer reads as a fault
+when one of the lead's addresses is simply out of reach from its site, and
+the Fleet guide gains pictures made from invented data.
+
 ### Changed
 
 - **The Fleet guide's pictures are made from invented data, and there is
