@@ -234,7 +234,12 @@ def check_once(paths: LeadPaths, state: roster.LeadState, ca: pki.CA, registry: 
         pki.ensure_lead_client(paths, ca, state.lead_id)
         tls = Tls(root=paths.root_cert, chain=paths.lead_client, key=paths.lead_client,
                   pins=tuple(e["intermediate_sha256"] for e in state.roster))
-        mine = {u.rstrip("/") for u in own_urls}
+        # Its own addresses, never one the roster gives to another lead: a
+        # setting that names it (v2.66.0's `fleet join --self`) would have
+        # this lead skip that lead, and never learn it was replaced. Whatever
+        # filtered own_urls before (lead.own_settings), this holds here.
+        mine = ({roster.url_key(u) for u in own_urls}
+                - roster.others_url_keys(state.roster, state.lead_id))
         return _scan(paths, state, registry, transport, others, mine, tls, store, seen)
     finally:
         # Every way out, a failure included: what this check saw, nothing
@@ -257,7 +262,7 @@ def _note_two_leads(state: roster.LeadState, seen: dict[str, dict]) -> None:
 def _scan(paths, state, registry, transport, others, mine, tls, store, seen):
     for e in others:
         for url in e["urls"]:
-            if url.rstrip("/") in mine:
+            if roster.url_key(url) in mine:
                 continue
             answer = _ask(transport, url, tls, _request(state))
             if answer is None:

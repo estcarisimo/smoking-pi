@@ -307,10 +307,14 @@ def copy_once(paths: LeadPaths, state: roster.LeadState, fleet_id: str, ca: pki.
         copy.failures += 1
         return
     # Its own addresses: FLEET_LEAD_URLS, and those the roster gives it (the
-    # active lead may have changed them: `fleet lead addresses`).
-    mine = {roster.url_key(u) for u in own_urls} | {
+    # active lead may have changed them: `fleet lead addresses`), never one
+    # the roster also gives to another lead. Skipping that lead as "itself"
+    # would cut this lead off from it (a v2.66.0 roster entry could hold the
+    # other lead's addresses); asking an address that turns out to be its
+    # own costs one refused request per copy.
+    mine = ({roster.url_key(u) for u in own_urls} | {
         roster.url_key(u) for e in state.roster if e["lead_id"] == state.lead_id
-        for u in e["urls"]}
+        for u in e["urls"]}) - roster.others_url_keys(state.roster, state.lead_id)
     tls = Tls(root=paths.root_cert, chain=paths.lead_client, key=paths.lead_client,
               pins=tuple(state.endpoints.lead_intermediates))
     order = [state.endpoints.current] + [u for u in state.endpoints.urls

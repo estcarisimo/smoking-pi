@@ -786,6 +786,93 @@ def set_lead_urls(paths, lead_id: str, urls: list[str]) -> dict:
     return entry
 
 
+@dataclass(frozen=True)
+class OwnLeadUrls:
+    """What a lead takes from FLEET_LEAD_URLS, its own addresses."""
+    urls: tuple[str, ...]      # what it runs with: roster entry, certificate, workers
+    taken: tuple[str, ...]     # those of the setting the roster gives to another lead
+    problem: str | None        # said at every start and by `fleet status`; None if none
+
+
+def others_url_keys(leads: list[dict], lead_id: str) -> set[str]:
+    """The url_key of every address the roster gives to a lead other than
+    ``lead_id``."""
+    return {url_key(u) for e in leads if e["lead_id"] != lead_id for u in e["urls"]}
+
+
+def own_lead_urls(fleet: dict, lead_id: str, urls: tuple[str, ...]) -> OwnLeadUrls:
+    """What this lead takes as its own from FLEET_LEAD_URLS (``urls``).
+
+    A lead's setting is its own addresses only. When it names an address
+    the roster gives to another lead (by url_key; v2.66.0's `fleet join
+    --self` wrote the whole lead list there), the lead would put that
+    address in its roster entry and certificate, and skip that lead as
+    "itself" in its step-down check and copy loop. Then:
+
+    - the active, not replaced lead, whose roster is the fleet's: the
+      setting is not used at all (a setting that names another lead's
+      address is not a list of this lead's own), and the lead keeps its
+      roster's own addresses, less any another lead also has. The command
+      the problem names sets exactly those, so it drops none;
+    - a lead missing from its roster (it serves no probe): the setting less
+      those addresses, when anything is left; otherwise the setting as it
+      is, and the problem says so;
+    - a standby, a retired or replaced lead: the setting as it is. Its copy
+      of the roster may be older than an address change the active lead
+      made (`fleet lead addresses`), so it is not the judge; its certificate
+      names its roster addresses anyway, and its copy loop never counts an
+      address of another lead as its own (standby.copy_once). The problem
+      is still said."""
+    urls = tuple(urls)
+    try:
+        leads = roster_of(fleet) or []
+    except RosterError:
+        return OwnLeadUrls(urls, (), None)
+    others = others_url_keys(leads, lead_id)
+    taken = tuple(u for u in urls if url_key(u) in others)
+    if not taken:
+        return OwnLeadUrls(urls, (), None)
+    said = ", ".join(taken)
+    me = next((e for e in leads if e["lead_id"] == lead_id), None)
+    if me is not None and me["role"] == "active" and not fleet.get("superseded"):
+        mine = tuple(u for u in me["urls"] if url_key(u) not in others)
+        if mine:
+            return OwnLeadUrls(mine, taken, (
+                f"FLEET_LEAD_URLS names {said}, which the fleet's roster gives to another "
+                f"lead: the setting is ignored, and this lead serves under its roster's own "
+                f"addresses, {', '.join(mine)}. Set them here: 'sudo smoking-pi fleet lead "
+                f"addresses {','.join(mine)}' (on this lead it sets FLEET_LEAD_URLS too)"))
+    if me is None:
+        kept = tuple(u for u in urls if url_key(u) not in others)
+        if kept:
+            return OwnLeadUrls(kept, taken, (
+                f"FLEET_LEAD_URLS names {said}, which the fleet's roster gives to another "
+                f"lead: ignored, this lead (not in its roster) answers under "
+                f"{', '.join(kept)}. Set its own addresses only: 'sudo smoking-pi config set "
+                f"FLEET_LEAD_URLS {','.join(kept)}'"))
+    what = ("lead missing from its roster" if me is None else "replaced lead"
+            if fleet.get("superseded") else me["role"])
+    if me is not None and me["role"] != "active":
+        own_keys = [url_key(u) for u in me["urls"]]
+        if [url_key(u) for u in urls] == own_keys:
+            # Its setting is its roster entry: the address is in another
+            # lead's entry too, which is that entry's fault (a v2.66.0 active
+            # lead's, until it starts with this release), not this setting's.
+            return OwnLeadUrls(urls, (), None)
+        if all(url_key(u) in own_keys for u in taken):
+            return OwnLeadUrls(urls, taken, (
+                f"{said}, in FLEET_LEAD_URLS and in this lead's roster entry, is also in "
+                f"another lead's entry of this lead's copy of the roster. That entry is "
+                f"likely the one at fault (an active lead that v2.66.0's 'fleet join "
+                f"--self' left listing this lead's addresses): it clears once that lead "
+                f"starts with this release and this lead copies its roster again. As a "
+                f"{what} this lead uses its setting as it is"))
+    return OwnLeadUrls(urls, taken, (
+        f"FLEET_LEAD_URLS names {said}, which this lead's copy of the roster gives to "
+        f"another lead; as a {what} it uses the setting as it is. A lead's setting is its own addresses only: "
+        f"'sudo smoking-pi config set FLEET_LEAD_URLS <its own addresses>'"))
+
+
 def own_urls(fleet: dict, lead_id: str) -> list[str] | None:
     """This lead's URLs as its roster has them (None without a roster or an
     entry): what a lead that does not serve names in its certificate."""

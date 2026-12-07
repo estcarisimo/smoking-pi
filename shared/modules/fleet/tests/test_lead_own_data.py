@@ -301,3 +301,266 @@ def test_a_lead_switched_to_dedicated_never_gives_its_own_agent_a_store(world):
     mine = next(v for v in view if v["node_id"] == NODE_A)
     assert not mine["is_lead"] and mine["data"]["state"] == "none"
     assert _own_write(w, LEAD_URL) == 503
+
+
+# -- FLEET_LEAD_URLS on a lead is its own addresses only -------------------------------
+
+LEAD2_URL = "https://LEAD.example:9443/"  # this lead's second address, spelled loosely
+STANDBY2_URL = "https://standby.example:9443"
+
+
+def _server_hosts(paths):
+    from cryptography import x509
+    cert = x509.load_pem_x509_certificate(paths.server_cert.read_bytes())
+    san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    return set(san.get_values_for_type(x509.DNSName)) | {
+        str(a) for a in san.get_values_for_type(x509.IPAddress)}
+
+
+def _with_standby(tmp_path, own=(LEAD_URL,), standby_urls=(STANDBY_URL,)):
+    apaths, la = make_lead(tmp_path / "a", urls=own)
+    spaths, *_ = run_join(tmp_path, apaths, la, token(apaths), urls=standby_urls)
+    return apaths, spaths
+
+
+def _active(paths):
+    return next(e for e in fleet_json(paths)["leads"] if e["role"] == "active")
+
+
+@pytest.mark.parametrize("standby_spelled", [STANDBY_URL, "https://STANDBY.example:8443/"])
+def test_an_active_lead_never_takes_a_standbys_address_from_its_setting(tmp_path,
+                                                                        standby_spelled):
+    """What v2.66.0's `fleet join --self` did: FLEET_LEAD_URLS on the active
+    lead rewritten with the whole lead list, the standby's addresses
+    included. At its next start the lead refuses them, in any spelling:
+    its roster entry, lead list, certificate and own-URL set stay its own,
+    and its status says what to run."""
+    apaths, _ = _with_standby(tmp_path)
+    before = fleet_json(apaths)["lead_list"]
+    env = {"FLEET_LEAD_URLS": f"{LEAD_URL},{standby_spelled}", "FLEET_NODE_ID": NODE_A}
+    service, *_ = lead.build(settings.load(env), apaths)
+    assert _active(apaths)["urls"] == [LEAD_URL]
+    assert service.lead_urls == (LEAD_URL,)
+    assert fleet_json(apaths)["lead_list"] == before
+    assert "standby.example" not in _server_hosts(apaths)
+    report, line = lead.describe(settings.load(env), apaths)
+    assert report["lead_urls"] == [LEAD_URL] and STANDBY_URL not in line
+    problem = next(p for p in report["problems"] if "another lead" in p)
+    assert "'sudo smoking-pi fleet lead addresses https://lead.example:8443'" in problem
+
+
+def test_the_suggested_command_keeps_every_own_address_of_the_roster(tmp_path):
+    """Roster [o1, o2], setting [o1, S]: the lead serves under o1 and o2
+    (not the setting less S, which would drop o2 at a new epoch), and the
+    command it names sets both."""
+    apaths, _ = _with_standby(tmp_path, own=(LEAD_URL, LEAD2_URL))
+    before = fleet_json(apaths)["lead_list"]
+    env = {"FLEET_LEAD_URLS": f"{LEAD_URL},{STANDBY_URL}"}
+    service, *_ = lead.build(settings.load(env), apaths)
+    assert service.lead_urls == (LEAD_URL, LEAD2_URL)
+    assert _active(apaths)["urls"] == [LEAD_URL, LEAD2_URL]
+    assert fleet_json(apaths)["lead_list"] == before
+    report, _line = lead.describe(settings.load(env), apaths)
+    problem = next(p for p in report["problems"] if "another lead" in p)
+    assert f"fleet lead addresses {LEAD_URL},{LEAD2_URL}'" in problem
+
+
+def test_a_lead_whose_setting_names_only_other_leads_keeps_its_roster_urls(tmp_path):
+    apaths, _ = _with_standby(tmp_path)
+    service, *_ = lead.build(settings.load({"FLEET_LEAD_URLS": STANDBY_URL}), apaths)
+    assert service.lead_urls == (LEAD_URL,)
+    assert _active(apaths)["urls"] == [LEAD_URL]
+
+
+def test_the_step_down_check_and_the_copy_loop_get_the_effective_addresses(tmp_path):
+    """main() starts the workers with the setting as it read it: they must
+    still skip only this lead's own addresses, or after a takeover this lead
+    never asks the standby who leads (stepdown) or copies from it."""
+    apaths, _ = _with_standby(tmp_path)
+    raw = settings.load({"FLEET_LEAD_URLS": f"{LEAD_URL},{STANDBY_URL}"})
+    service, ca, reg, fleet, hosts = lead.build(raw, apaths)
+    threads = _Threads()
+    seen = threads.seen
+    started = lead.start_workers(service, apaths, raw, fleet, ca, reg, hosts, {},
+                                 thread=threads)
+    assert "fleet-stepdown" in started
+    assert seen["fleet-stepdown"][1]["own_urls"] == (LEAD_URL,)
+    assert seen["fleet-standby-copy"][0][5] == (LEAD_URL,)
+
+
+def test_the_admin_commands_use_the_effective_addresses(tmp_path):
+    """A join string made on such a lead names its own addresses first, as
+    the lead serves them; never the standby's as this lead's."""
+    apaths, _ = _with_standby(tmp_path)
+    raw = settings.load({"FLEET_LEAD_URLS": f"{STANDBY_URL},{LEAD_URL}"})
+    text, _about = admin.token(apaths, raw, 900, None, None)
+    assert protocol.JoinString.parse(text).lead_urls == (LEAD_URL,)
+    text, _about = admin.lead_token(apaths, raw, 900, None)
+    assert protocol.LeadJoinString.parse(text).lead_urls == (LEAD_URL,)
+
+
+def test_a_lead_missing_from_its_roster_leaves_the_other_leads_address_out(tmp_path):
+    """Not in its roster, a lead serves no probe; what it answers under and
+    its certificate still never name another lead's address, and the
+    message says what it does."""
+    import json
+    apaths, _ = _with_standby(tmp_path)
+    data = fleet_json(apaths)
+    data["leads"] = [e for e in data["leads"] if e["role"] != "active"]
+    apaths.fleet.write_text(json.dumps(data))
+    env = {"FLEET_LEAD_URLS": f"{LEAD_URL},{STANDBY_URL}"}
+    service, *_ = lead.build(settings.load(env), apaths)
+    assert service.lead_urls == (LEAD_URL,)
+    assert "standby.example" not in _server_hosts(apaths)
+    report, _line = lead.describe(settings.load(env), apaths)
+    problem = next(p for p in report["problems"] if "another lead" in p)
+    assert "(not in its roster) answers under https://lead.example:8443" in problem
+
+
+def test_a_standby_is_not_judged_by_its_copy_of_the_roster(tmp_path):
+    """A standby's roster may be older than an address the active lead moved
+    to it: its setting is used as it is (its certificate names its roster
+    addresses anyway), and the problem is only said."""
+    from fleet import roster
+    apaths, spaths = _with_standby(tmp_path)
+    own = roster.own_lead_urls(fleet_json(spaths), fleet_json(spaths)["lead_id"],
+                               (STANDBY_URL, LEAD_URL))
+    assert own.urls == (STANDBY_URL, LEAD_URL) and own.taken == (LEAD_URL,)
+    assert "as a standby it uses the setting as it is" in own.problem
+
+
+def test_the_copy_loop_never_skips_another_leads_address_as_its_own(tmp_path):
+    """A roster entry v2.66.0 left with the other lead's address in it: the
+    copy loop still asks that lead."""
+    apaths, la = make_lead(tmp_path / "a")
+    spaths, *_ = run_join(tmp_path, apaths, la, token(apaths))
+    sb, *_ = lead.build(settings.load({"FLEET_LEAD_URLS": STANDBY_URL}), spaths)
+    sb.lead.roster = [dict(e, urls=[*e["urls"], LEAD_URL]) if e["lead_id"] == sb.lead.lead_id
+                      else e for e in sb.lead.roster]
+    copy = standby.CopyState()
+    standby.copy_once(spaths, sb.lead, sb.fleet.fleet_id, sb.ca, Wsgi(**{LEAD_URL: la}), copy,
+                      (STANDBY_URL, LEAD_URL))
+    assert copy.state == "ok", copy.last_error
+
+
+class _Threads:
+    """start_workers' thread factory, recording instead of starting."""
+
+    def __init__(self):
+        self.seen = {}
+
+    def __call__(self, target, name, daemon, args, kwargs):
+        self.seen[name] = (args, kwargs)
+        return self
+
+    def start(self):
+        pass
+
+
+@pytest.mark.parametrize("spelled", [STANDBY_URL, "https://STANDBY.example:8443/"])
+def test_a_replaced_lead_still_asks_the_lead_that_replaced_it(tmp_path, spelled):
+    """A lead a probe already superseded keeps the role "active" and its
+    step-down check, but is not the judge of its setting (own_lead_urls
+    leaves it as it is). With the standby's address in that setting, the
+    check still asks the standby: it never skips an address the roster
+    gives another lead, whatever own_urls it was handed."""
+    import json
+    apaths, spaths = _with_standby(tmp_path)
+    data = fleet_json(apaths)
+    data["superseded"] = {"at": "2027-01-15T08:00:00Z", "epoch": 9,
+                          "lead_id": fleet_json(spaths)["lead_id"], "node_id": NODE_B}
+    apaths.fleet.write_text(json.dumps(data))
+    raw = settings.load({"FLEET_LEAD_URLS": f"{LEAD_URL},{spelled}"})
+    service, ca, reg, fleet, hosts = lead.build(raw, apaths)
+    assert service.lead.role == "active" and service.lead.superseded
+    threads = _Threads()
+    lead.start_workers(service, apaths, raw, fleet, ca, reg, hosts, {}, thread=threads)
+    own_urls = threads.seen["fleet-stepdown"][1]["own_urls"]
+    transport = Wsgi()  # nobody answers; every address asked is recorded
+    stepdown.check_once(apaths, service.lead, ca, reg, transport, own_urls)
+    assert any(url.startswith(STANDBY_URL + "/") for _m, url in transport.calls)
+
+
+def test_a_standby_with_a_pending_notice_starts_its_workers_with_its_setting(tmp_path):
+    """A standby (here one that stepped down, its notice to the new lead not
+    answered yet) runs the copy loop and the step-down loop with its setting
+    as it is: the copy loop leaves out what the roster gives another lead
+    (copy_once), the notice goes to the new lead whatever its own addresses
+    (retry_notice reads none), and the check itself asks nobody as a
+    standby."""
+    apaths, spaths = _with_standby(tmp_path)
+    raw = settings.load({"FLEET_LEAD_URLS": f"{STANDBY_URL},{LEAD_URL}"})
+    sb, ca, reg, fleet, hosts = lead.build(raw, spaths)
+    assert sb.lead.role == "standby"
+    sb.lead.stepped_down = {"at": "2027-01-15T08:00:00Z", "epoch": 3, "lead_id": "x",
+                            "from_epoch": 2, "notice": "pending"}
+    threads = _Threads()
+    started = lead.start_workers(sb, spaths, raw, fleet, ca, reg, hosts, {}, thread=threads)
+    assert "fleet-stepdown" in started and "fleet-directory" not in started
+    assert threads.seen["fleet-standby-copy"][0][5] == (STANDBY_URL, LEAD_URL)
+    transport = Wsgi()
+    assert stepdown.check_once(spaths, sb.lead, ca, reg, transport,
+                               threads.seen["fleet-stepdown"][1]["own_urls"]) is None
+    assert transport.calls == []
+
+
+def test_a_standby_is_not_blamed_for_an_active_leads_entry_v2_66_0_left(tmp_path):
+    """The standby's copy of the roster until the active lead starts with
+    this release: the active lead's entry lists the standby's address too.
+    A standby whose setting is its own entry hears nothing about it; one
+    with more is told which entry is likely at fault."""
+    from fleet import roster
+    _apaths, spaths = _with_standby(tmp_path)
+    data = fleet_json(spaths)
+    for e in data["leads"]:
+        if e["role"] == "active":
+            e["urls"] = [*e["urls"], STANDBY_URL]
+    me = data["lead_id"]
+    assert roster.own_lead_urls(data, me, (STANDBY_URL,)) == roster.OwnLeadUrls(
+        (STANDBY_URL,), (), None)
+    own = roster.own_lead_urls(data, me, (STANDBY_URL, STANDBY2_URL))
+    assert own.urls == (STANDBY_URL, STANDBY2_URL) and own.taken == (STANDBY_URL,)
+    assert "likely the one at fault" in own.problem and "clears once" in own.problem
+
+
+def test_own_lead_urls_takes_the_setting_as_it_is_without_a_conflict(tmp_path):
+    from fleet import roster
+    assert roster.own_lead_urls({}, "x", (LEAD_URL,)).urls == (LEAD_URL,)
+    apaths, _ = _with_standby(tmp_path)
+    fleet = fleet_json(apaths)
+    new = "https://lead.example:9443"
+    own = roster.own_lead_urls(fleet, fleet["lead_id"], (LEAD_URL, new))
+    assert own == roster.OwnLeadUrls((LEAD_URL, new), (), None)
+
+
+@pytest.mark.parametrize("order", ["list", "other"])
+def test_a_lead_started_by_v2_66_0_with_the_whole_list_is_repaired_at_its_next_start(
+        tmp_path, monkeypatch, order):
+    """The state v2.66.0 left: one start with FLEET_LEAD_URLS holding the
+    whole list (no filter then) put the standby's addresses in the active
+    lead's roster entry. With them in the list's own order (as the join
+    answer gives them) the published list did not change, and the repair
+    publishes no new epoch. In another order the broken start published a
+    new epoch, and the repair one more, back to the list probes had."""
+    from fleet import roster
+    apaths, _ = _with_standby(tmp_path, standby_urls=(STANDBY_URL, STANDBY2_URL))
+    before = fleet_json(apaths)["lead_list"]
+    theirs = (STANDBY_URL, STANDBY2_URL) if order == "list" else (STANDBY2_URL, STANDBY_URL)
+    env = {"FLEET_LEAD_URLS": ",".join((LEAD_URL, *theirs))}
+    with monkeypatch.context() as m:
+        m.setattr(roster, "own_lead_urls",
+                  lambda fleet, lead_id, urls: roster.OwnLeadUrls(tuple(urls), (), None))
+        lead.build(settings.load(env), apaths)
+    broken = fleet_json(apaths)["lead_list"]
+    assert _active(apaths)["urls"] == [LEAD_URL, *theirs]
+    service, *_ = lead.build(settings.load(env), apaths)
+    fixed = fleet_json(apaths)["lead_list"]
+    assert _active(apaths)["urls"] == [LEAD_URL]
+    assert service.lead_urls == (LEAD_URL,)
+    assert "standby.example" not in _server_hosts(apaths)
+    assert fixed["urls"] == before["urls"] and fixed["current"] == LEAD_URL
+    if order == "list":
+        assert broken == before and fixed == before
+    else:
+        assert broken["epoch"] == before["epoch"] + 1
+        assert fixed["epoch"] == broken["epoch"] + 1

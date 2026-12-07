@@ -20,6 +20,8 @@ its status (``lead.store``).
 
 from __future__ import annotations
 
+import dataclasses
+
 import logging
 import os
 import sqlite3
@@ -241,6 +243,9 @@ def describe(cfg: settings.Settings, paths=None) -> tuple[dict, str]:
             line = (f"fleet lead: fleet {fleet['fleet_id']} is initialized here, but "
                     + problem + "; nothing is served. Idle.")
         else:
+            cfg, own = own_settings(cfg, fleet)
+            if own.problem:
+                problems.append(own.problem)
             if not cfg.lead_urls:
                 state = "no_urls"
                 problems.append("FLEET_LEAD_URLS is empty: nodes need to know where the lead is")
@@ -354,6 +359,19 @@ def directory_loop(directory: Directory, store: store_mod.Store, stop: threading
             return
 
 
+def own_settings(cfg: settings.Settings,
+                 fleet_file: dict) -> tuple[settings.Settings, roster.OwnLeadUrls]:
+    """``cfg`` with FLEET_LEAD_URLS as this lead takes it (roster.own_lead_urls):
+    the one value every reader on a lead uses: its roster entry, certificate,
+    service, store URL, step-down check and copy loop, and the admin commands
+    (join strings, catch-up)."""
+    own = roster.own_lead_urls(fleet_file, str(fleet_file.get("lead_id", "")),
+                               tuple(cfg.lead_urls))
+    if own.urls != tuple(cfg.lead_urls):
+        cfg = dataclasses.replace(cfg, lead_urls=own.urls)
+    return cfg, own
+
+
 def build(cfg: settings.Settings, paths: LeadPaths):
     """The WSGI service for a ``serving`` lead, and what housekeeping needs."""
     from .service import Fleet, LeadService
@@ -365,6 +383,14 @@ def build(cfg: settings.Settings, paths: LeadPaths):
         raise RuntimeError("build() is only called for a serving lead")
     fleet = Fleet(fleet_id=fleet_file["fleet_id"], lead_id=str(fleet_file.get("lead_id", "")),
                   name=str(fleet_file.get("name") or ""))
+    # FLEET_LEAD_URLS is this lead's own addresses: one the roster gives to
+    # another lead is never taken (v2.66.0's `fleet join --self` wrote the
+    # whole lead list there). Said at every start until the setting is fixed.
+    # From here on cfg.lead_urls is the effective value, and service.lead_urls
+    # carries it to the workers (start_workers).
+    cfg, own = own_settings(cfg, fleet_file)
+    if own.problem:
+        log.warning(own.problem)
     lead_state = roster.ensure(paths, fleet_file, registry, fleet.lead_id,
                                tuple(cfg.lead_urls), cfg.lead_mode,
                                pki.fingerprint(ca.intermediate))
@@ -415,6 +441,10 @@ def start_workers(service, paths: LeadPaths, cfg: settings.Settings, fleet, ca: 
     from . import standby, stepdown
     from .admin import node_views
 
+    # The lead's own addresses as build() took them (own_settings), never the
+    # raw setting: the step-down check and the copy loop skip these as "itself".
+    if tuple(cfg.lead_urls) != tuple(service.lead_urls):
+        cfg = dataclasses.replace(cfg, lead_urls=tuple(service.lead_urls))
     started = []
 
     def run(name, target, args, kwargs=None):

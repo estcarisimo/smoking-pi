@@ -1043,7 +1043,10 @@ list` (which reads the list itself) can show the next epoch a minute before
 
 On such a Pi, `FLEET_LEAD_URLS` now holds **its own** lead addresses (as
 it does on any lead); its agent goes on using the list the active lead gave
-it, as before.
+it, as before. `fleet join` on a Pi that runs a lead (a standby that
+becomes a probe, the active lead's `fleet join --self`) keeps the setting
+as it is and says so: the agent follows the lead list it was given at
+enrollment, and every move after it, never this setting first.
 
 The doctor on the standby (`smoking-pi doctor --live`, `fleet-lead-role`)
 warns when its copy of the registry is more than an hour old, and on any
@@ -2162,6 +2165,36 @@ probes report. A probe the other lead renewed that the kept one cannot
 accept joins again (`smoking-pi fleet status` on that probe says so).
 Data a probe sent to the other lead stays on that Pi.
 
+### A lead lists another lead's address as its own
+
+`smoking-pi fleet status` on the active lead says, under `problems:`:
+
+```text
+FLEET_LEAD_URLS names https://192.168.1.11:8443, https://100.64.0.11:8443, which the fleet's roster gives to another lead: the setting is ignored, and this lead serves under its roster's own addresses, https://192.168.1.10:8443, https://100.64.0.10:8443. Set them here: 'sudo smoking-pi fleet lead addresses https://192.168.1.10:8443,https://100.64.0.10:8443' (on this lead it sets FLEET_LEAD_URLS too)
+```
+
+This Pi's `FLEET_LEAD_URLS` names an address of another lead of the
+fleet. A lead's setting is its own addresses only, so the active lead
+ignores it and keeps the addresses its roster gives it, and says so at
+every start. `fleet join --self` in v2.66.0 left it this way on an active
+lead whose fleet had a standby: it wrote the whole lead list there.
+Probes were not affected (they hold the same addresses), and once this
+release starts the lead serves under its own addresses again; what is
+left is the setting. Run the command the line names, on the active lead:
+
+```bash
+sudo smoking-pi fleet lead addresses https://192.168.1.10:8443,https://100.64.0.10:8443
+```
+
+It sets `FLEET_LEAD_URLS` to exactly the addresses the lead already
+serves under: nothing restarts, and no probe sees a change. The line is
+gone at the next `fleet status`.
+
+On a standby or a retired lead the same line says the setting is used as
+it is (its copy of the roster may not have caught up with an address
+change yet). If the setting does name another lead's address, set its own:
+`sudo smoking-pi config set FLEET_LEAD_URLS <its own addresses>`.
+
 ### A lead restored from an older backup
 
 The lead hands its probes a list of lead addresses with a version number
@@ -2328,7 +2361,7 @@ In the env file's `## Fleet` section, changed with `smoking-pi config set`;
 | `FLEET_NODE_ID` | created once | every Pi | This installation's id. Never set by hand (`config set` refuses it). |
 | `FLEET_NODE_NAME` | `node-<first 8 of the id>` | every Pi | The name it proposes to the lead. |
 | `FLEET_SITE_NAME` | `default` | every Pi | The site it proposes. |
-| `FLEET_LEAD_URLS` | empty | both | On a probe: written by `fleet join`, cleared by `fleet leave`. On the lead: where probes reach it (`fleet init --url`); a change re-issues its certificate and is sent to every probe. On a standby lead: its own addresses (`fleet lead join --url`), also on a Pi that is a probe too; `fleet lead leave` puts the active lead's back. Kept by `disable fleet-lead`, so `enable fleet-lead` resumes ([What remains after disable](#what-remains-after-disable)). |
+| `FLEET_LEAD_URLS` | empty | both | On a probe: written by `fleet join`, cleared by `fleet leave`; on a Pi that runs a lead (or has one turned off, its state kept), both keep it. On the lead: where probes reach it (`fleet init --url`); a change re-issues its certificate and is sent to every probe. On a standby lead: its own addresses (`fleet lead join --url`), also on a Pi that is a probe too; `fleet lead leave` puts the active lead's back. Kept by `disable fleet-lead`, so `enable fleet-lead` resumes ([What remains after disable](#what-remains-after-disable)). |
 | `FLEET_LEAD_MODE` | `node` | lead | `node`: the lead measures too and shows itself in the Fleet views; its own agent is a probe of its fleet (`fleet init` and `fleet lead promote` join it), so its data follows the lead role when it moves. `dedicated`: its own data stays out of the Fleet views, and `fleet join --self` refuses. Switching a lead whose agent already joined to `dedicated` is safe: in either mode a lead gives this Pi's own node no store, so its data is never copied into a bucket of its own InfluxDB; there `fleet nodes` lists that node with no data (DATA `-`), and its measurements no longer reach the Fleet views. If the role moves, its agent still follows to the new lead, which stores its data like any probe's; to keep it out of the fleet altogether, `sudo smoking-pi fleet leave` on it first. |
 | `FLEET_LEAD_PORT` | `8443` | lead | The port probes connect to. It must be the port in `FLEET_LEAD_URLS`, unless something in front of the lead forwards another one to it; nothing checks that they match. |
 | `FLEET_STORE_RETENTION_DAYS` | `0` (keep forever) | lead | Days each probe's copy is kept. **Setting or lowering it deletes older data on the lead** (never on a probe) ([Retention](#retention-what-the-lead-keeps)). |

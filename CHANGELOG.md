@@ -9,6 +9,52 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`fleet join --self` no longer gives an active lead the standby's
+  addresses as its own.** On a lead whose fleet had a standby, v2.66.0's
+  join wrote the whole lead list from the join answer into this Pi's
+  `FLEET_LEAD_URLS`, which on a lead is its *own* addresses, read at each
+  start. At its next start the lead put the standby's addresses into its
+  own roster entry and into its TLS certificate, and took them as its own
+  in its step-down check and its copy loop. The lead list probes hold did
+  not change (it names each address once, the active lead's first), but
+  after a takeover by the standby this lead would not have recognized the
+  new lead's addresses as another lead's, and the roster showed one address
+  under two leads; it blocked a lead-loss drill. Now:
+  - `fleet join` on a Pi that runs a lead service, or has one turned off
+    with its state kept (the active lead's `--self`, a standby that is also
+    a probe), keeps `FLEET_LEAD_URLS` as it is and says so; `fleet leave`
+    now checks the same way. The agent does not need the setting: it
+    follows the lead list from its enrollment and every move after it
+    (tested with only the lead's own address set).
+  - The active lead never takes as its own an address the roster gives to
+    another lead. When its setting names one, the setting is ignored and
+    the lead serves under its roster's own addresses (less any another
+    lead also has), in its roster entry, certificate, join strings,
+    step-down check and copy loop alike. It logs a warning at every start,
+    and `fleet status` shows it under `problems:`, with the command that
+    sets exactly those addresses. A standby or retired lead uses its
+    setting as it is (its copy of the roster may be older than an address
+    change) and only says so; nothing at all when its setting is its own
+    roster entry (the other entry is then the one at fault). Whatever the
+    role, the copy loop and the step-down check never skip an address the
+    roster gives another lead as this lead's own: a replaced lead with such
+    a setting still asks the lead that replaced it.
+  - A lead that v2.66.0 left this way serves under its own addresses again
+    at its first start of this release. When the setting named the other
+    lead's addresses in the list's own order, as the join answer gives
+    them, the published list is the same and no new epoch is published;
+    in another order v2.66.0 had published a new epoch, and the repair
+    publishes one more, back to the list probes had. What is left is the
+    setting: `sudo smoking-pi fleet lead addresses <its own addresses>` on
+    the active lead (the ones the `problems:` line names) now sets it even
+    when the roster already has them, without a restart (Troubleshooting,
+    *A lead lists another lead's address as its own*, in `docs/fleet.md`).
+  - The existing tests missed it because every `join --self` test used a
+    fleet with one lead, where the join answer's list was the lead's own
+    address and the rewrite changed nothing.
+
 ## [2.66.0] — 2026-12-07
 
 A lead's own measurements now follow the lead role when it moves: the

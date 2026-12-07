@@ -349,3 +349,33 @@ def test_a_probe_that_is_its_own_standby_never_puts_itself_first(paths):
     fresh.cfg = a.cfg
     fresh.step()
     assert fresh.lead_order(fresh.local.endpoints)[0] == LEAD
+
+
+def test_the_old_leads_own_agent_follows_a_move_with_only_its_own_address_set(paths):
+    """On the active lead, FLEET_LEAD_URLS is that lead's own address alone
+    (`fleet join --self` keeps it so). Its agent finds the lead from the
+    list held in its enrollment, never from the setting: when the role
+    moves, the retired lead's 421 hands it the new list, it takes it, keeps
+    it across a restart, and reports to the new lead; its own (retired)
+    address stays last, a last resort only."""
+    lead = enrolled(paths, None, LEAD, LEAD2)
+    lead.directives.append([directive(two_leads())])
+    a = make(paths, lead)
+    a.cfg = settings.load({"FLEET_NODE_ID": NODE, "FLEET_LEAD_URLS": LEAD})
+    a.step()
+    a.next_attempt = 0
+    a.step()
+    assert a.lead_order(a.local.endpoints) == [LEAD, LEAD2]
+    moved = protocol.LeadEndpoints(epoch=3, current=LEAD2, urls=(LEAD2, LEAD),
+                                   lead_mode="node", lead_id="2e3d4c5b-6a7f-4e8d-9cab-1f2e3d4c5b6a",
+                                   lead_intermediates=("cd" * 32, "ab" * 32))
+    code, body = error("not_current_lead", lead_endpoints=moved)
+    lead.answer("POST", LEAD + "/fleet/heartbeat", code, body)
+    a.next_attempt = 0
+    a.step()
+    assert a.local.endpoints.epoch == 3 and a.local.endpoints.current == LEAD2
+    assert a.in_use == LEAD2
+    fresh = make(paths, lead)
+    fresh.cfg = a.cfg
+    fresh.step()
+    assert fresh.lead_order(fresh.local.endpoints) == [LEAD2, LEAD]
