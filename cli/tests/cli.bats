@@ -5328,7 +5328,7 @@ assert d["fleet_id"] == "0b1e2f3a-0000-4000-8000-000000000001", d
 @test "fleet: Pro only, every subcommand known, help reads nothing" {
     run "$CLI" fleet promote
     [ "$status" -eq 2 ]
-    [[ "$output" == *"unknown fleet command: promote (one of: status, join, leave, init, token, nodes, label, revoke, delete-data, ca, lead)"* ]]
+    [[ "$output" == *"unknown fleet command: promote (one of: status, join, leave, init, token, nodes, label, revoke, delete-data, ca, lead, doc-images)"* ]]
     run "$CLI" fleet
     [ "$status" -eq 0 ]
     [[ "$output" == *"fleet status [--json]"* ]]
