@@ -1606,7 +1606,7 @@ smoking-pi fleet status
 
 | Line | What it tells you |
 | --- | --- |
-| `store` | where the data goes, and since when. `none named by the lead yet`: the lead has no store (its InfluxDB is away, or it runs ClickHouse); `received, not set up yet`: the node's InfluxDB has not taken the replication (see `data error`); `this host's own InfluxDB`: a lead that measures sends nothing to itself |
+| `store` | where the data goes, and since when. A lead has several addresses, and a probe at another site may reach only some: `replication works through this address of the lead. The address the lead gave, ..., has not answered from this node since the agent started` is that, and nothing to fix when that address is on a network this site does not reach; `answered until <time> and not since` is an address that used to answer from here. `the lead answers through this address, but did not take the last write (HTTP <code>)`: see `refused` or `token`. `the last write did not get through`: one write lost on the way, which InfluxDB sends again. `NOT REACHING THE LEAD: the last <n> writes got through to none of its addresses` (three or more in a row) is a problem: the measurements stay queued on this node and InfluxDB keeps retrying (see `queue`, `unreachable` and `STALLED`). `none named by the lead yet`: the lead has no store (its InfluxDB is away, or it runs ClickHouse); `received, not set up yet`: the node's InfluxDB has not taken the replication (see `data error`); `this host's own InfluxDB`: a lead that measures sends nothing to itself |
 | `queue` | bytes waiting for the lead, and the last answer InfluxDB got (from the forwarder: `429` when held), as of the time shown; the agent looks once a minute, so right after a change it may lag by that much: `204` is fine; `none yet` means nothing was sent so far; `none (the store cannot be reached)` is a network or TLS failure; `429` is the write held (the `last error` line says why) |
 | `last error` | InfluxDB's own words about the last failed send |
 | `QUEUE FULL` | see above |
@@ -1619,8 +1619,11 @@ smoking-pi fleet status
 `latest_error`, `queue_full`), `seed`, `forwarder` (writes passed on, kept
 queued, unreachable; the last status; the lead's last refusal,
 `last_refused` and `last_refused_at`, and `last_accepted_at`, when the
-lead last took a write: a refusal older than that is shown as recovered)
-and `error`.
+lead last took a write: a refusal older than that is shown as recovered;
+`last_store`, the address of the lead the last write went through, and
+`store_answered_at`, when each current address last answered a write
+since the agent started, and `unreachable_streak`, writes in a row that
+got through to no address) and `error`.
 
 ### Leaving, with data
 

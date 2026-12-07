@@ -1005,6 +1005,8 @@ class Agent:
                   "last_saturated_at"):
             if out["forwarder"][k] is not None:
                 out["forwarder"][k] = iso(out["forwarder"][k])
+        out["forwarder"]["store_answered_at"] = {
+            url: iso(t) for url, t in out["forwarder"]["store_answered_at"].items()}
         out["seed"] = self.seeder.facts() if self.seeder is not None else None
         if out["seed"] is not None:
             out["seed"]["as_of"] = iso(self.clock())

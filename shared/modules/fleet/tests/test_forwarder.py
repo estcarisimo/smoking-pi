@@ -115,6 +115,26 @@ def test_a_store_that_cannot_be_reached_is_skipped_in_lead_order():
     assert fw.stats.as_dict()["last_store"] == "https://lead2.example/fleet/store"
 
 
+def test_each_address_of_the_lead_records_when_it_last_answered():
+    # `fleet status` tells an address that stopped answering from one that
+    # never answered from this node: the first keeps its last time.
+    t = [1000.0]
+    other = "https://lead2.example/fleet/store"
+    store = FakeStore()
+    fw = Forwarder(lambda: ROUTE, store, clock=lambda: t[0])
+    write(fw, gzip.compress(LP))
+    assert fw.stats.as_dict()["store_answered_at"] == {STORE: 1000.0}
+    t[0] = 1300.0
+    store.down = {STORE}
+    write(fw, gzip.compress(LP))
+    d = fw.stats.as_dict()
+    assert d["store_answered_at"] == {STORE: 1000.0, other: 1300.0}
+    assert d["last_store"] == other
+    # A copy: what status reads cannot change the forwarder's own record.
+    d["store_answered_at"].clear()
+    assert fw.stats.as_dict()["store_answered_at"]
+
+
 def test_no_store_at_all_is_a_network_failure_to_influxdb():
     store = FakeStore(down=set(ROUTE.targets))
     fw = Forwarder(lambda: ROUTE, store)
@@ -795,3 +815,36 @@ def test_a_trickling_peer_is_cut_at_the_deadline_whatever_the_socket_timeout(mon
         stop.set()
         client.close()
         server_side.close()
+
+
+
+def test_the_record_keeps_only_the_routes_current_addresses():
+    # The lead's addresses changed without an agent restart: the dropped one
+    # goes, and the new one is always recorded (no cap to run into).
+    t = [1000.0]
+    route = [ROUTE]
+    fw = Forwarder(lambda: route[0], FakeStore(), clock=lambda: t[0])
+    write(fw, gzip.compress(LP))
+    new = "https://lead3.example/fleet/store"
+    route[0] = Route(targets=(new,), tls=TLS, org_id=ROUTE.org_id,
+                     bucket_id=ROUTE.bucket_id)
+    t[0] = 1300.0
+    write(fw, gzip.compress(LP))
+    assert fw.stats.as_dict()["store_answered_at"] == {new: 1300.0}
+
+
+def test_writes_lost_in_a_row_are_counted_until_one_is_answered():
+    store = FakeStore(down=set(ROUTE.targets))
+    fw = Forwarder(lambda: ROUTE, store)
+    for n in (1, 2, 3):
+        write(fw, gzip.compress(LP))
+        assert fw.stats.as_dict()["unreachable_streak"] == n
+    store.down = set()
+    write(fw, gzip.compress(LP))
+    d = fw.stats.as_dict()
+    assert d["unreachable_streak"] == 0 and d["unreachable"] == 3
+    # A write cut after the connection counts too: it did not get through.
+    store.cut_after = 1
+    body = os.urandom(3 * forwarder.CHUNK_BYTES)
+    write(fw, body, gz=False)
+    assert fw.stats.as_dict()["unreachable_streak"] == 1

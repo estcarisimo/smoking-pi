@@ -328,15 +328,56 @@ if enrolled:
             store_text = "this host's own InfluxDB: nothing to send"
         elif data.get("applied"):
             # The store as the forwarder last reached it: the lead named one
-            # URL, and when that lead does not answer the forwarder sends to
-            # the same path under the next lead of the list (store_targets).
+            # URL, and the forwarder tries it first, then the same path under
+            # the lead's other addresses (store_targets). A lead publishes
+            # several addresses (LAN, overlay) and a probe at another site
+            # reaches only some: one that does not answer while another
+            # takes the writes is a fact about the network, not a fault.
+            # "Works" needs the lead to have taken the last write (a 2xx,
+            # last_accepted_at), not just answered it; "not reaching" needs
+            # a few writes in a row lost (unreachable_streak), not one cut.
+            # Times are the agent's own RFC 3339 UTC strings: they compare
+            # as text.
             enrolled = data.get("store_url") or "?"
             in_use = fwd.get("last_store") or enrolled
-            store_text = (f"{in_use} (bucket {data.get('bucket_name') or '?'}),"
-                          f" replicating since {data.get('applied_at') or '?'}")
-            if in_use != enrolled:
-                store_text += (f"; through the next lead of the list: the store the lead "
-                               f"named, {enrolled}, did not answer the last write")
+            bucket = data.get("bucket_name") or "?"
+            reached_at, cut_at = fwd.get("last_at"), fwd.get("last_unreachable_at")
+            accepted_at = fwd.get("last_accepted_at")
+            streak = fwd.get("unreachable_streak")
+            streak = streak if isinstance(streak, int) else 0
+            answered = fwd.get("store_answered_at")
+            answered = answered if isinstance(answered, dict) else {}
+            since = data.get("applied_at") or "?"
+            cut_last = bool(cut_at and (not reached_at or cut_at > reached_at))
+            if cut_last and streak >= 3:
+                store_text = (f"{enrolled} (bucket {bucket}), set up since {since}; NOT "
+                              f"REACHING THE LEAD: the last {streak} writes got through to "
+                              "none of its addresses (no connection, or cut on the way; last "
+                              f"at {cut_at}); the measurements stay queued on this node and "
+                              "InfluxDB keeps retrying")
+                if fwd.get("last_store") and reached_at:
+                    store_text += f" (last through {fwd['last_store']} at {reached_at})"
+            else:
+                store_text = (f"{in_use} (bucket {bucket}), "
+                              f"{'replicating' if reached_at else 'set up'} since {since}")
+                if in_use != enrolled:
+                    if accepted_at and reached_at and accepted_at >= reached_at:
+                        store_text += ": replication works through this address of the lead."
+                    else:
+                        store_text += (": the lead answers through this address, but did not "
+                                       "take the last write (HTTP "
+                                       f"{fwd.get('last_lead_status') or '?'}).")
+                    store_text += f" The address the lead gave, {enrolled}, "
+                    if answered.get(enrolled):
+                        store_text += (f"answered until {answered[enrolled]} and not since; "
+                                       "the writes take this one meanwhile")
+                    else:
+                        store_text += ("has not answered from this node since the agent "
+                                       "started; nothing to fix if it is on a network this "
+                                       "site does not reach")
+                if cut_last:
+                    store_text += (f"; the last write did not get through (at {cut_at}), "
+                                   "InfluxDB sends it again")
         else:
             store_text = "received, not set up yet"
         print(f"  store:      {store_text}")

@@ -32,6 +32,30 @@ version gets a matching GitHub release and git tag.
   rows written by the lead's own `fleet/directory.py`, headless Chromium
   at a fixed window size, then everything torn down.
 
+### Fixed
+
+- **Fleet: a probe's `store:` line no longer calls an address it cannot
+  reach a fault.** A lead publishes several addresses (a LAN one, an
+  overlay one), and a probe at another site reaches only some of them, by
+  design. On such a probe, `smoking-pi fleet status` said the address the
+  lead gave "did not answer the last write" while replication through the
+  other address was healthy (the queue moving, the doctor's
+  `fleet-probe-sending` ok): it read as a failure and sent the operator
+  looking for a problem that did not exist. The line now says replication
+  works through the address that took the last write, and that the
+  address the lead gave has not answered from this node since the agent
+  started, or, when it answered before, until when; an address that
+  answers but refused the last write is said to, with its HTTP status,
+  never as "works". One write that did not get through is mentioned
+  without alarm (InfluxDB sends it again); after three in a row reached no
+  address, the line says `NOT REACHING THE LEAD`, that the measurements
+  stay queued on this node and InfluxDB keeps retrying, and the last
+  address that took a write; before, that case still read "replicating".
+  The forwarder keeps, in memory only, when each current address last
+  answered and how many writes in a row got nowhere (`store_answered_at`
+  and `unreachable_streak` in `fleet status --json`). The doctor's
+  verdicts are unchanged.
+
 ## [2.65.0] — 2026-12-06
 
 A lead's addresses change in one command, and three rough edges of the
