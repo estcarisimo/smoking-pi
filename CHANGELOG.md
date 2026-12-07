@@ -32,8 +32,11 @@ version gets a matching GitHub release and git tag.
   agent joined minus `FLEET_STORE_SEED_DAYS`, the minutes of the move
   included (the old lead kept measuring into its own bucket). The Pi that
   takes the role reads its own data from its local bucket, as before. A
-  dedicated lead (`FLEET_LEAD_MODE=dedicated`) is left out, by choice. A
-  join that fails (the lead not answering within half a minute) is said
+  dedicated lead (`FLEET_LEAD_MODE=dedicated`) is left out, by choice, and
+  a lead switched to it after its agent joined still gives its own node no
+  store: its data is never copied into a bucket of its own InfluxDB. A join
+  that fails (no lead answering after 6 attempts, 6 s apart: on a running
+  lead, its own address not reachable from its own containers) is said
   with the command; it never fails `init` or `promote`. Nothing recorded is
   deleted, rewritten or expired.
 

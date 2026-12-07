@@ -210,10 +210,10 @@ terminal, it prints the line to run, with this Pi's address in it.
 Its exit status tells a script what happened: 0 done; 1 failed, or refused
 by the lead (a fleet already there, say); 2 a wrong option or no address;
 **3 created, but the lead's service did not start**, with the command that
-finishes it (`smoking-pi up`). If this Pi's own agent could not join (the
-lead did not answer within half a minute, say), it says so with the command
-to run, `sudo smoking-pi fleet join --self`, and still exits 0: the fleet
-is created and serving.
+finishes it (`smoking-pi up`). If this Pi's own agent could not join (its
+first attempt and 5 more, 6 s apart, found no lead answering, say), it says
+so with the command to run, `sudo smoking-pi fleet join --self`, and still
+exits 0: the fleet is created and serving.
 
 ### Reaching the lead
 
@@ -239,6 +239,17 @@ not arrange that for you.
       certificate the fleet issued ([Security in plain words](#security-in-plain-words)).
     - **Join the networks with a VPN** (WireGuard, Tailscale…), and use the
       lead's address on the VPN. Nothing is exposed to the Internet.
+- **From the lead's own containers too.** The lead's own agent is a probe
+  of its fleet (`fleet init` joins it), so the lead's address must also
+  answer from a container on the lead itself: its heartbeats take that
+  path, and so does a retired lead telling its own agent where the new
+  lead is. On one network that is the case by default. A host firewall that
+  drops what Docker's network sends to the host's own address, or an
+  address the lead reaches only from outside (a router that does not loop
+  a forwarded port back), breaks it: `fleet join --self` then says the
+  lead's own agent could not reach it. Give the lead a `--url` that works
+  from the lead too (its address on the local network, say), or allow it
+  in the firewall.
 - **Not a `.local` name.** Fleet's service runs in a container, and
   containers do not resolve multicast DNS names, so a probe would never
   find `smoking-pi.local`. Use an address, or a name your DNS answers. The
@@ -710,7 +721,7 @@ adds it, after which the agent's lines are those of any probe:
 ```text
   role:       active lead, lead mode node (its own measurements are in the Fleet views)
   leads:      https://192.168.1.10:8443
-  enrolled:   no: its own measurements would not follow the lead role to another Pi ('smoking-pi fleet join --self')
+  enrolled:   no, or its agent is off: its own measurements would not follow the lead role to another Pi ('smoking-pi fleet join --self' does both)
   lead:       serving fleet 0b1e2f3a-5c6d-4e7f-8a9b-0c1d2e3f4a5b (Home fleet) on port 8443: 2 active
   lead list:  epoch 3
   store:      ready: each node in its own bucket node-<id>, kept forever (smoking-pi fleet nodes)
@@ -1132,7 +1143,7 @@ Type the word (promote) to go ahead: promote
 The lead at https://192.168.1.10:8443 handed over: it is retired now, and serves no probe until this Pi finishes. If anything below fails, run 'smoking-pi fleet lead promote' again.
 This Pi is the fleet's lead (lead list epoch 9). Each probe takes the new list at its next report, renews its certificate from this lead, sends its new data here, and copies its history here at most 64 KiB/s ('smoking-pi fleet nodes', 'seeding NN %').
 The old lead, Home at https://192.168.1.10:8443, is retired: keep its Fleet service running until 'smoking-pi fleet lead list' here shows every probe on the new list (it tells late probes where to go). Its data and keys stay there.
-If the old lead measures and its own agent is not in the fleet: here 'smoking-pi fleet token --name NAME', there 'smoking-pi fleet join'. To move back: 'smoking-pi fleet lead promote' on the old lead.
+The old lead's own measurements follow it here if its agent is in the fleet ('smoking-pi fleet nodes' here lists it). A lead set up before this release whose agent never joined: here 'smoking-pi fleet token --name NAME', there 'smoking-pi fleet join'. To move back: 'smoking-pi fleet lead promote' on the old lead.
 ```
 
 What happens, on each Pi:
@@ -2312,7 +2323,7 @@ In the env file's `## Fleet` section, changed with `smoking-pi config set`;
 | `FLEET_NODE_NAME` | `node-<first 8 of the id>` | every Pi | The name it proposes to the lead. |
 | `FLEET_SITE_NAME` | `default` | every Pi | The site it proposes. |
 | `FLEET_LEAD_URLS` | empty | both | On a probe: written by `fleet join`, cleared by `fleet leave`. On the lead: where probes reach it (`fleet init --url`); a change re-issues its certificate and is sent to every probe. On a standby lead: its own addresses (`fleet lead join --url`), also on a Pi that is a probe too; `fleet lead leave` puts the active lead's back. Kept by `disable fleet-lead`, so `enable fleet-lead` resumes ([What remains after disable](#what-remains-after-disable)). |
-| `FLEET_LEAD_MODE` | `node` | lead | `node`: the lead measures too and shows itself in the Fleet views; `dedicated`: its own data stays out of the Fleet views. |
+| `FLEET_LEAD_MODE` | `node` | lead | `node`: the lead measures too and shows itself in the Fleet views; its own agent is a probe of its fleet (`fleet init` and `fleet lead promote` join it), so its data follows the lead role when it moves. `dedicated`: its own data stays out of the Fleet views, and `fleet join --self` refuses. Switching a lead whose agent already joined to `dedicated` is safe: in either mode a lead gives this Pi's own node no store, so its data is never copied into a bucket of its own InfluxDB; there `fleet nodes` lists that node with no data (DATA `-`), and its measurements no longer reach the Fleet views. If the role moves, its agent still follows to the new lead, which stores its data like any probe's; to keep it out of the fleet altogether, `sudo smoking-pi fleet leave` on it first. |
 | `FLEET_LEAD_PORT` | `8443` | lead | The port probes connect to. It must be the port in `FLEET_LEAD_URLS`, unless something in front of the lead forwards another one to it; nothing checks that they match. |
 | `FLEET_STORE_RETENTION_DAYS` | `0` (keep forever) | lead | Days each probe's copy is kept. **Setting or lowering it deletes older data on the lead** (never on a probe) ([Retention](#retention-what-the-lead-keeps)). |
 | `FLEET_STORE_QUEUE_MB` | `256` | lead | The queue, in MiB, each probe keeps for the lead while it is unreachable. |

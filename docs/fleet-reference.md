@@ -709,10 +709,25 @@ the active lead:
   dedicated lead's own data stays out of the fleet by choice). The join
   string is made by `fleet.admin token` and piped to `fleet.join`, never
   shown; a lead that does not answer yet is tried 5 more times, 6 s apart,
-  on `unreachable` or `lead_unavailable` only (the token is unused then).
-  A failure is said, with the command, and never fails the caller. On the
-  lead, that node is `Store.is_lead_self`: no store row, no bucket, no
-  token, and the store route refuses its writes (503). On the next lead
+  with the same string, on `unreachable` or `lead_unavailable` only. Those
+  codes usually mean the string was not used, but not always: `fleet.join`
+  also reports a read timeout of the enrollment itself as `unreachable`,
+  after which the lead may have enrolled the node and spent the string. A
+  retry then gets `token_invalid` (or `node_exists`), and only after such a
+  retry the command releases this Pi's own node id on the lead (`fleet
+  revoke`: a revoked node may enroll again) and joins once more with a new
+  string; refused at the first attempt, it is said and nothing is released
+  (another installation may hold that id). A final failure leaves the
+  string made for it unused on the lead until it expires (15 minutes).
+  An enrolled agent whose `fleet` profile is off is turned on; whether it
+  is enrolled not being known, nothing is tried. Every outcome is said,
+  with the step left, and never fails `init` or `promote`. On the
+  lead, that node is `Store.is_lead_self`, in **either lead mode**
+  (`Store.own_node_id`, its `FLEET_NODE_ID`): no store row, no bucket, no
+  token, and the store route refuses its writes (503). `lead_node_id`
+  (lead mode `node` only) says only whether `fleet nodes` shows it as the
+  lead's row reading the local bucket; on a `dedicated` lead it is a row
+  with no data, never "no store" (tested). On the next lead
   it is an ordinary probe: `Registry.import_snapshot` leaves a seed hint
   (its `enrolled_at` minus `FLEET_STORE_SEED_DAYS`), its first heartbeat
   there gets a `repoint_store` to its `node-<id>` bucket, and the next a

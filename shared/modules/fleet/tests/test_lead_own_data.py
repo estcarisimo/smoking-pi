@@ -188,17 +188,24 @@ def test_the_lead_that_hands_over_keeps_sending_and_the_new_one_reads_its_own(wo
     _assert_served_as_probe(w, STANDBY_URL, NODE_A, closed - store_mod.SEED_OVERLAP_SECONDS)
 
 
-def test_a_lead_that_never_joined_its_own_fleet_is_lost_to_the_new_lead(world, tmp_path):
-    """What the change is for: without its agent in the fleet, the lead's
-    own node is in no registry, so the lead that takes over never hears of
-    it; nothing of its data path exists there."""
+def test_a_lead_that_never_joined_its_own_fleet_is_lost_to_the_new_lead(tmp_path):
+    """What the change is for, driven through a move: without its agent in
+    the fleet, the lead's own node is in no registry, so the lead that takes
+    over never hears of it and nothing of its data path exists there."""
     clock = Clock()
-    apaths, la = make_lead(tmp_path / "solo", clock=clock)
-    views = admin.node_views(la.registry, _cfg(LEAD_URL), la.store, serving=True)
-    assert la.registry.node(NODE_A) is None
-    snapshot = la.registry.snapshot()
-    assert NODE_A not in {n["node_id"] for n in snapshot["nodes"]}
-    assert [v["node_id"] for v in views if not v["is_lead"]] == []
+    apaths, la = make_lead(tmp_path / "a", clock=clock)
+    spaths, _result, *_ = run_join(tmp_path, apaths, la, token(apaths))
+    w = {"clock": clock, "paths": {LEAD_URL: apaths, STANDBY_URL: spaths},
+         "fakes": {LEAD_URL: FakeInflux(), STANDBY_URL: FakeInflux()},
+         "leads": {}, "agents": {}}
+    _start(w, LEAD_URL)
+    assert _views(w["leads"][LEAD_URL], LEAD_URL)[NODE_A]["is_lead"]  # local, while it leads
+    promote.promote(_cfg(STANDBY_URL), spaths, Wsgi(**{LEAD_URL: w["leads"][LEAD_URL]}),
+                    lambda s: None, now=clock)
+    lb = _start(w, STANDBY_URL)
+    assert lb.registry.node(NODE_A) is None
+    assert NODE_A not in _views(lb, STANDBY_URL)
+    assert store_mod.bucket_name(NODE_A) not in _buckets(w, STANDBY_URL)
 
 
 def test_the_old_lead_lost_then_back_sends_what_it_measured_meanwhile(world):
@@ -243,16 +250,54 @@ def test_the_old_lead_lost_then_back_sends_what_it_measured_meanwhile(world):
     assert la_dead.registry.node_store(NODE_A) is None  # A never stored its own data
 
 
-def test_a_lead_agent_store_write_to_itself_is_refused_even_with_a_token(world):
-    """No double write on the lead even if its agent still held a store
-    from when it was a probe elsewhere: the store route refuses the lead's
-    own node before reading anything else."""
+def _own_write(w, url):
+    """A store write from this lead's own agent that would pass every other
+    check: its node given a store row and a token here by hand, the query
+    naming that bucket, a well-formed token. Only Store.is_lead_self stands
+    between it and this lead's InfluxDB."""
+    service, node = w["leads"][url], NODE_OF[url]
+    service.registry.update_store(node, bucket_id="b" * 16, bucket_name=store_mod.bucket_name(node),
+                                  org_id="o" * 16, created_at=int(w["clock"]()), closed_at=None)
+    service.registry.set_token(node, "a" * 16, "enroll", None)
+    status, *_ = store_write(service, w["agents"][url].cert, b"x",
+                             f"bucket={'b' * 16}&orgID={'o' * 16}", token="T" * 32)
+    return status
+
+
+def test_a_lead_agent_store_write_to_itself_is_refused_by_identity(world, monkeypatch):
+    """No double write on the lead even when its own node holds a store row
+    and a token (as it would from an older release): the store route
+    refuses this Pi's own node by its id. Without that check the same write
+    goes on to InfluxDB."""
+    assert _own_write(world, LEAD_URL) == 503
+    monkeypatch.setattr(store_mod.Store, "is_lead_self", lambda self, node_id: False)
+    assert _own_write(world, LEAD_URL) != 503
+
+
+def test_a_lead_switched_to_dedicated_never_gives_its_own_agent_a_store(world):
+    """FLEET_LEAD_MODE=dedicated after its agent joined (as `fleet init` now
+    does): its own measurements leave the Fleet views, and are not seeded or
+    replicated into a node- bucket of its own InfluxDB either. Its row is a
+    node with no data here; never a probe with no store."""
     w = world
-    la = w["leads"][LEAD_URL]
+    service, *_ = lead.build(settings.load({"FLEET_LEAD_URLS": LEAD_URL,
+                                            "FLEET_NODE_ID": NODE_A,
+                                            "FLEET_LEAD_MODE": "dedicated"}),
+                             w["paths"][LEAD_URL])
+    assert service.store.lead_node_id is None and service.store.own_node_id == NODE_A
+    service.clock = service.registry.clock = w["clock"]
+    attach_store(service, w["fakes"][LEAD_URL], clock=w["clock"], own_node_id=NODE_A)
+    service.store.check(force=True)
+    w["leads"][LEAD_URL] = service
     agent = w["agents"][LEAD_URL]
-    status, out = call(la, "POST", protocol.STORE_WRITE_PATH, None, cert_pem=agent.cert)
-    assert status == 503
-    status, *_ = store_write(la, agent.cert, b"x", f"bucket={store_mod.bucket_name(NODE_A)}"
-                             "&org=smokeping", token="anything")
-    assert status == 503
-    assert la.registry.node_store(NODE_A) is None
+    for _ in range(3):
+        assert not {"repoint_store", "start_seed"} & set(agent.beat(w["leads"]))
+    assert agent.store is None
+    assert service.registry.node_store(NODE_A) is None
+    assert store_mod.bucket_name(NODE_A) not in _buckets(w, LEAD_URL)
+    view = admin.node_views(service.registry, settings.load(
+        {"FLEET_LEAD_URLS": LEAD_URL, "FLEET_NODE_ID": NODE_A, "FLEET_LEAD_MODE": "dedicated"}),
+        service.store, serving=True)
+    mine = next(v for v in view if v["node_id"] == NODE_A)
+    assert not mine["is_lead"] and mine["data"]["state"] == "none"
+    assert _own_write(w, LEAD_URL) == 503

@@ -149,7 +149,7 @@ STORE_ENV = {"TSDB_TYPE": "influxdb", "INFLUX_URL": "http://influxdb:8086",
              "INFLUX_ORG": "smokeping", "INFLUX_BUCKET": "smokeping"}
 
 
-def attach_store(service, fake, env=None, lead_node_id=None, clock=None):
+def attach_store(service, fake, env=None, lead_node_id=None, clock=None, own_node_id=None):
     """Give ``service`` a store on the fake InfluxDB ``fake``; returns it."""
     from fakeinflux import ADMIN_TOKEN
 
@@ -161,7 +161,7 @@ def attach_store(service, fake, env=None, lead_node_id=None, clock=None):
     scfg = store_mod.load_config(values)
     s = store_mod.Store(scfg, service.registry, root_pem=pki.cert_pem(service.ca.root),
                         url=store_mod.store_url(service.endpoints.current),
-                        lead_node_id=lead_node_id,
+                        lead_node_id=lead_node_id, own_node_id=own_node_id,
                         influx=Influx(fake.send), connect=fake.connect,
                         clock=clock or service.clock)
     service.store = s

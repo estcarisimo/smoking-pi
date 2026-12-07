@@ -484,8 +484,12 @@ def node_views(registry: Registry, cfg: settings.Settings,
     serving = serving and store.configured
     if store_ready is None:
         store_ready = store.state == "ready"
+    # This Pi's own node is never given a store here (Store.is_lead_self):
+    # never "no store" on it, in either lead mode. A dedicated lead's own
+    # enrolled agent is a row with no data in the fleet, as its mode says.
+    own = getattr(store, "own_node_id", None) or store.lead_node_id
     views = [node_view(n, now, rows.get(n["node_id"]), store_id, silent, checked,
-                       serving and n["node_id"] != store.lead_node_id, store_ready)
+                       serving and n["node_id"] != own, store_ready)
              for n in registry.nodes()]
     # Taken in after an unplanned promotion: their certificate came from the
     # old lead after the copy (LeadService._adopt).
