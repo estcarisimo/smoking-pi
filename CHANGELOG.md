@@ -9,7 +9,52 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Changed
+
+- **The Fleet guide's pictures are made from invented data, and there is
+  one per view a reader opens first.** The three images in `docs/fleet.md`
+  were captures of a staging lead with one probe over 6 hours: two flat
+  lines that overlapped, empty charts, a "Views" cell cut to "Overvi…", and
+  no picture of a probe's Connectivity & quality or of what a wired probe
+  shows. A reader could not see what the Nodes table, Compare or a
+  per-probe view look like on a fleet with something to show, and a real
+  fleet's views cannot be used: they show private host names, sites,
+  addresses and networks. Fleet – Nodes, Fleet – Compare and Fleet – Node
+  overview are retaken, and Fleet – Node connectivity & quality is new,
+  from a week of synthetic measurements for three invented nodes at two
+  invented sites (an evening of loss at one site, a latency step and a
+  night off on the other, a queue that grows and drains); the overview is
+  a probe on a wired uplink, its Wi-Fi tiles reading "wired / not
+  measured", and Connectivity & quality one without the inference module.
+  `shared/scripts/fleet-doc-images.py` regenerates them after a dashboard
+  change: a throwaway InfluxDB and Grafana on loopback (compose project
+  `fleet-doc-images`) with the repository's Fleet dashboards, the fleet
+  rows written by the lead's own `fleet/directory.py`, headless Chromium
+  at a fixed window size, then everything torn down.
+
 ### Fixed
+
+- **Fleet: a probe's `store:` line no longer calls an address it cannot
+  reach a fault.** A lead publishes several addresses (a LAN one, an
+  overlay one), and a probe at another site reaches only some of them, by
+  design. On such a probe, `smoking-pi fleet status` said the address the
+  lead gave "did not answer the last write" while replication through the
+  other address was healthy (the queue moving, the doctor's
+  `fleet-probe-sending` ok): it read as a failure and sent the operator
+  looking for a problem that did not exist. The line now says replication
+  works through the address that took the last write, and that the
+  address the lead gave has not answered from this node since the agent
+  started, or, when it answered before, until when; an address that
+  answers but refused the last write is said to, with its HTTP status,
+  never as "works". One write that did not get through is mentioned
+  without alarm (InfluxDB sends it again); after three in a row reached no
+  address, the line says `NOT REACHING THE LEAD`, that the measurements
+  stay queued on this node and InfluxDB keeps retrying, and the last
+  address that took a write; before, that case still read "replicating".
+  The forwarder keeps, in memory only, when each current address last
+  answered and how many writes in a row got nowhere (`store_answered_at`
+  and `unreachable_streak` in `fleet status --json`). The doctor's
+  verdicts are unchanged.
 
 - **Fleet: a lead's own measurements follow the lead role when it moves.**
   A lead that measures keeps its own data in its local bucket, and its own
@@ -23,8 +68,8 @@ version gets a matching GitHub release and git tag.
   have the lead's own agent join the fleet it leads, with a single-use join
   string made on the spot and never shown (`smoking-pi fleet join --self`,
   also the command for a lead set up before this release; `fleet status`
-  on such a lead says `enrolled: no: its own measurements would not follow
-  the lead role…`). While the Pi leads nothing changes: a lead gives its own
+  on such a lead says `enrolled: no, or its agent is off: its own
+  measurements would not follow the lead role…`). While the Pi leads nothing changes: a lead gives its own
   node no store and refuses its writes, so no point is written twice. When
   the role moves, its agent follows the lead list like any probe's, under
   the same node id: the new lead gives it its `node-<id>` bucket, its new

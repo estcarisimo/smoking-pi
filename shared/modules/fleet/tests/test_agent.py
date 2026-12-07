@@ -610,3 +610,16 @@ def test_describe_still_reads_only_files(paths):
     report, line = agent.describe(settings.load({"FLEET_NODE_ID": NODE}), paths,
                                   now() + timedelta(days=1))
     assert report["state"] == "enrolled" and LEAD in line
+
+
+def test_fleet_status_gets_each_lead_addresss_last_answer_as_a_time(paths):
+    # The agent's report turns the forwarder's per-address times into the
+    # RFC 3339 strings `fleet status` compares as text.
+    ag = make(paths, FakeLead())
+    stats = ag.forwarder.stats
+    stats.store_answered_at = {"https://a.example/fleet/store": 1796246100.0}
+    stats.last_at, stats.unreachable_streak = 1796246100.0, 2
+    out = ag.data_report()["forwarder"]
+    assert out["store_answered_at"] == {"https://a.example/fleet/store":
+                                        "2026-12-02T21:15:00Z"}
+    assert out["last_at"] == "2026-12-02T21:15:00Z" and out["unreachable_streak"] == 2
