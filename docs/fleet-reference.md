@@ -161,7 +161,8 @@ That one is simply the node.
    last. Then the command records the lead list in `FLEET_LEAD_URLS` and turns
    the agent on (`enable fleet`). On a Pi that runs a lead service (the
    `fleet-lead` profile: an active lead's `fleet join --self`, a standby
-   that is also a probe) it leaves `FLEET_LEAD_URLS` as it is: there the
+   that is also a probe), or has one turned off with its state volume kept,
+   it leaves `FLEET_LEAD_URLS` as it is: there the
    setting is that lead's own addresses, read at each lead start, and the
    agent needs none of it (it follows the list in its enrollment, the
    setting only last). `fleet leave` keeps it there for the same reason.
@@ -742,22 +743,38 @@ the active lead:
   (`tests/test_lead_own_data.py`).
 - A lead that does not serve (standby, retired) names its **own roster
   URLs** in its TLS certificate, never `FLEET_LEAD_URLS`.
-- **A lead never takes another lead's address as its own.** At each start
-  (`lead.build`, and `fleet status` the same way), a URL of
-  `FLEET_LEAD_URLS` that the roster gives to another lead (compared like
-  every lead address: host lowercased, default port dropped) is ignored,
-  with a warning in the log and a `problems:` line in `fleet status` naming
-  the command to run (`roster.own_lead_urls`). Its certificate, its roster
-  entry, its step-down check and its copy loop use the rest; with nothing
-  left, its roster URLs. v2.66.0's `fleet join --self` wrote the whole lead
-  list there on an active lead whose fleet had a standby; the lead list it
-  published did not change (a list names each URL once, the active lead's
-  first), so probes saw nothing, but the lead's roster entry, its
-  certificate and its own-URL set named the standby's addresses. A start
-  of this release puts those back to its own, with no new epoch (the list's
-  content is the same); an own-address change made through the setting
-  still publishes a new epoch, as before. Tested
-  (`tests/test_lead_own_data.py`).
+- **A lead never takes another lead's address as its own**
+  (`roster.own_lead_urls`, applied by `lead.own_settings`). When
+  `FLEET_LEAD_URLS` names an address the roster gives to another lead
+  (compared like every lead address: host lowercased, default port
+  dropped):
+  - on the active, not replaced lead, whose roster is the fleet's, the
+    setting is ignored, and the lead runs with its roster's own addresses
+    less any another lead also has. That one value is what its roster
+    entry, certificate, `LeadService.lead_urls`, store URL, step-down check
+    and copy loop (`start_workers` takes it from the service, never from
+    the raw setting), join strings and `catch-up` use;
+  - on a lead missing from its roster, the setting less those addresses
+    when anything is left (it serves no probe; its certificate names the
+    rest), else the setting as it is;
+  - on a standby, a retired or replaced lead, the setting as it is: its
+    copy of the roster may be older than an address the active lead moved
+    to it (`fleet lead addresses`), so it is not the judge. Its certificate
+    names its roster addresses anyway, and its copy loop never counts an
+    address the roster gives to another lead as its own (asking an address
+    that is its own after all costs one refused request).
+
+  Each case logs a warning at every start and adds a `problems:` line to
+  `fleet status` that says what the lead does and what to run. v2.66.0's
+  `fleet join --self` wrote the whole lead list there on an active lead
+  whose fleet had a standby, and the next start put the standby's addresses
+  into the active lead's roster entry and certificate. The published list
+  names each URL once, the active lead's first, so with the join answer's
+  order it did not change and probes saw nothing; a start of this release
+  puts the entry back with no new epoch. In another order that start had
+  published a new epoch, and the repair publishes one more, back to the
+  same URLs. An own-address change made through the setting still
+  publishes a new epoch, as before. Tested (`tests/test_lead_own_data.py`).
 - An enrollment without a lead list is `state_corrupt`: the agent sends
   nothing, and never falls back to `FLEET_LEAD_URLS` (tested).
 

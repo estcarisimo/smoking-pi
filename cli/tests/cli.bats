@@ -6154,6 +6154,18 @@ TWO_LEADS_JOINED='{"joined": true, "fleet_id": "0b1e2f3a-0000-4000-8000-00000000
     run "$CLI" fleet join <<< "spfleet1_SELFSECRETxyz"
     [ "$status" -eq 0 ]
     grep -qx 'FLEET_LEAD_URLS=https://192.168.1.10:8443,https://100.64.0.10:8443,https://192.168.1.11:8443,https://100.64.0.11:8443' "$SMOKING_PI_ENV_FILE"
+    # A lead whose service is off but kept (its state volume; `disable
+    # fleet-lead` keeps the setting for `enable`): join and leave keep it too.
+    export STUB_LEAD_VOLUME=1
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.168.1.10:8443\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet join <<< "spfleet1_SELFSECRETxyz"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"FLEET_LEAD_URLS kept: https://192.168.1.10:8443"* ]]
+    grep -qx 'FLEET_LEAD_URLS=https://192.168.1.10:8443' "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_RESULT='{"left": true, "told_lead": true}'
+    run "$CLI" fleet leave
+    [ "$status" -eq 0 ]
+    grep -qx 'FLEET_LEAD_URLS=https://192.168.1.10:8443' "$SMOKING_PI_ENV_FILE"
 }
 
 @test "fleet join --self: a lead that does not answer is tried again with one string, then the likely cause is said" {
@@ -7695,9 +7707,14 @@ STUB
     [[ "$output" == *"FLEET_LEAD_URLS on this Pi now names them too (it named others). Nothing restarts"* ]]
     grep -qx 'FLEET_LEAD_URLS=https://100.64.0.10:8443' "$SMOKING_PI_ENV_FILE"
     if grep -q 'stop fleet-lead\|--apply\|up -d' "$DOCKER_LOG"; then false; fi
-    # Run again: nothing left to change.
+    # Run again: nothing left to change; nor when the setting differs only in
+    # spelling (compared as the lead compares addresses).
     run "$CLI" fleet lead addresses https://100.64.0.10:8443
     [[ "$output" == *"already has exactly these addresses: nothing to change"* ]]
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=HTTPS://100.64.0.10:8443/\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet lead addresses https://100.64.0.10:8443
+    [[ "$output" == *"already has exactly these addresses: nothing to change"* ]]
+    grep -qx 'FLEET_LEAD_URLS=HTTPS://100.64.0.10:8443/' "$SMOKING_PI_ENV_FILE"
 }
 
 @test "fleet lead addresses: refusals change nothing and say where to run it" {

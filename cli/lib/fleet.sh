@@ -1282,9 +1282,10 @@ if d.get("store_received"):
     echo "$summary"
     # Enrolled from here on: a step that fails now is said, with the command
     # that finishes it, and returns 3 ("joined, not running"), never 0.
-    if profile_on fleet-lead; then
+    if fleet_lead_host; then
         # A Pi that runs a lead (active, standby or retired; `fleet join
-        # --self` included): FLEET_LEAD_URLS is that lead's own addresses,
+        # --self` included), or whose lead service is off but kept (its
+        # state volume: `disable fleet-lead` keeps the setting for `enable`): FLEET_LEAD_URLS is that lead's own addresses,
         # read at each start of its service, never the fleet's lead list
         # (the rule `fleet leave` keeps too). The agent needs no setting: it
         # follows the list held in its enrollment, and FLEET_LEAD_URLS is
@@ -1364,7 +1365,7 @@ elif isinstance(r, int) and not isinstance(r, bool) and r >= 0:
     fi
     # The lead list was this node's; on a host that is also the lead, it is
     # the lead's own setting too, and stays.
-    profile_on fleet-lead || env_set FLEET_LEAD_URLS ""
+    fleet_lead_host || env_set FLEET_LEAD_URLS ""
     [ "$was_on" = 0 ] || cmd_services disable fleet
     echo "This installation is standalone again. Its measurements and history are untouched."
 }
@@ -1727,6 +1728,25 @@ fleet_lead() {
 # --- a second lead (docs/fleet.md, "A second lead") ---------------------------
 
 # The lead's state volume by its Docker name, as fleet_agent_volume.
+# fleet_url_keys URL[,URL...]: each lead URL as the lead compares them
+# (roster.url_key: host lowercased, default port and trailing / dropped),
+# in order: the first is the one the lead list names as current.
+fleet_url_keys() {
+    printf '%s' "$1" | awk -v RS=, '{
+        sub(/\/+$/, ""); i = index($0, "://"); rest = substr($0, i + 3)
+        j = index(rest, "/"); host = j ? substr(rest, 1, j - 1) : rest
+        path = j ? substr(rest, j) : ""; host = tolower(host); sub(/:443$/, "", host)
+        printf "%s%s://%s%s", (NR > 1 ? "," : ""), tolower(substr($0, 1, i - 1)), host, path
+    }'
+}
+
+# True on a Pi that runs a lead, or has one turned off with its state kept:
+# there FLEET_LEAD_URLS is that lead's own addresses (`fleet join` and
+# `fleet leave` leave it alone).
+fleet_lead_host() {
+    profile_on fleet-lead || [ -n "$(fleet_lead_volume)" ]
+}
+
 fleet_lead_volume() {
     local proj
     proj="$(project 2>/dev/null)" || proj=""
@@ -2322,7 +2342,7 @@ fleet_lead_addresses() {
         # The roster has them, but this Pi's setting may not: a lead whose
         # FLEET_LEAD_URLS named another lead's address serves under its own
         # anyway and says to run this. Setting it is all that is left.
-        if [ "$this" = True ] && [ "$(env_get FLEET_LEAD_URLS)" != "$urls" ]; then
+        if [ "$this" = True ] && [ "$(fleet_url_keys "$(env_get FLEET_LEAD_URLS)")" != "$(fleet_url_keys "$urls")" ]; then
             env_set FLEET_LEAD_URLS "$urls" || {
                 echo "FLEET_LEAD_URLS could not be set: '$(cli_name) config set FLEET_LEAD_URLS $urls'." >&2
                 return 1

@@ -16,6 +16,7 @@ stderr. Exit 0 done, 1 refused (with a sentence on stderr), 2 usage.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime as dt
 import hashlib
 import ipaddress
@@ -175,6 +176,16 @@ def parse_ttl(text: str) -> int:
     return seconds
 
 
+def _own(cfg: settings.Settings, fleet: dict) -> settings.Settings:
+    """``cfg`` with FLEET_LEAD_URLS as this lead takes it at start
+    (lead.own_settings, roster.own_lead_urls): a join string or a catch-up
+    names this lead's own addresses, never another lead's from the setting."""
+    own = roster.own_lead_urls(fleet, str(fleet.get("lead_id", "")), tuple(cfg.lead_urls))
+    if own.urls == tuple(cfg.lead_urls):
+        return cfg
+    return dataclasses.replace(cfg, lead_urls=own.urls)
+
+
 def token(paths: LeadPaths, cfg: settings.Settings, ttl: int, name: str | None,
           site: str | None) -> tuple[str, dict]:
     """A join string (returned, never stored) and what to say about it."""
@@ -183,6 +194,7 @@ def token(paths: LeadPaths, cfg: settings.Settings, ttl: int, name: str | None,
             raise Refusal(f"{label}: 1 to 64 letters, digits, spaces and . _ - ' ( )")
     fleet, ca, registry = _loaded(paths)
     _serving_roster(fleet)  # a node joins the active lead only
+    cfg = _own(cfg, fleet)
     if not cfg.lead_urls:
         raise Refusal("FLEET_LEAD_URLS is empty: a join string must say where the lead is.")
     secret, record = registry.add_token(ttl, name, site)
@@ -647,6 +659,7 @@ def catch_up(paths: LeadPaths, cfg: settings.Settings, confirm: str | None = Non
     epoch, one above the highest any active probe reported. The command
     stops the lead's service first and starts it after."""
     fleet, _ca, registry = _loaded(paths)
+    cfg = _own(cfg, fleet)
     if not cfg.lead_urls:
         raise Refusal("FLEET_LEAD_URLS is empty: this lead serves no probe.")
     lead_id = str(fleet.get("lead_id", ""))
@@ -880,6 +893,7 @@ def lead_token(paths: LeadPaths, cfg: settings.Settings, ttl: int,
         raise Refusal("--name: 1 to 64 letters, digits, spaces and . _ - ' ( )")
     fleet, ca, registry = _loaded(paths)
     _serving_roster(fleet, need_roster=True)
+    cfg = _own(cfg, fleet)
     if not cfg.lead_urls:
         raise Refusal("FLEET_LEAD_URLS is empty: a lead join string must say where this "
                       "lead is.")
