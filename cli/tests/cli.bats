@@ -145,7 +145,7 @@ case "$*" in
         # (STUB_FLEET_LEAD_SELF from the STUB_FLEET_LEAD_SELF_FROM-th
         # lead-self call on, 1 when unset; STUB_FLEET_TOKEN), each call
         # counted in $DOCKER_LOG.lead-self / .token; else as any admin call.
-        # (STUB_FLEET_REVOKE_RC: a revoke's exit status.)
+        # (STUB_FLEET_REVOKE_RC, when set: a revoke's exit status, no output.)
         case "$*" in
             *"fleet.admin lead-self"*)
                 n=$(cat "$DOCKER_LOG.lead-self" 2>/dev/null || echo 0); n=$((n + 1))
@@ -156,7 +156,7 @@ case "$*" in
             *"fleet.admin token"*)
                 n=$(cat "$DOCKER_LOG.token" 2>/dev/null || echo 0); echo $((n + 1)) > "$DOCKER_LOG.token"
                 [ -z "${STUB_FLEET_TOKEN:-}" ] || { printf '%s\n' "$STUB_FLEET_TOKEN"; exit 0; } ;;
-            *"fleet.admin revoke"*) exit "${STUB_FLEET_REVOKE_RC:-0}" ;;
+            *"fleet.admin revoke"*) [ -z "${STUB_FLEET_REVOKE_RC:-}" ] || exit "$STUB_FLEET_REVOKE_RC" ;;
         esac
         case "$*" in *-root-key*) cat >> "$DOCKER_LOG.stdin" ;; esac
         printf '%b' "${STUB_FLEET_ADMIN_OUT:-}"; printf '%b' "${STUB_FLEET_ADMIN_ERR:-}" >&2
