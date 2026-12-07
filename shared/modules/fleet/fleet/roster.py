@@ -786,6 +786,38 @@ def set_lead_urls(paths, lead_id: str, urls: list[str]) -> dict:
     return entry
 
 
+#: Said when FLEET_LEAD_URLS names another lead's address (a lead's own
+#: setting is its own addresses only).
+TAKEN_PROBLEM = ("FLEET_LEAD_URLS names {taken}, which the fleet's roster gives to another "
+                 "lead: ignored, this lead serves under {kept}. Set this lead's own addresses "
+                 "only: on the active lead, 'sudo smoking-pi fleet lead addresses {kept_csv}' "
+                 "(it also sets FLEET_LEAD_URLS here when run on this Pi), or 'sudo smoking-pi "
+                 "config set FLEET_LEAD_URLS {kept_csv}'")
+
+
+def own_lead_urls(fleet: dict, lead_id: str,
+                  urls: tuple[str, ...]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """(the URLs this lead takes as its own, those refused) from
+    FLEET_LEAD_URLS (``urls``). A URL the roster gives to another lead
+    (compared by url_key) is never taken: this lead's certificate would name
+    that lead's address, its step-down check and copy loop would skip that
+    lead as "itself", and the roster would list one address twice. When
+    nothing is left, the roster's own URLs for this lead are kept. Without a
+    roster (or this lead in it), the setting as it is."""
+    try:
+        leads = roster_of(fleet) or []
+    except RosterError:
+        return tuple(urls), ()
+    others = {url_key(u) for e in leads if e["lead_id"] != lead_id for u in e["urls"]}
+    taken = tuple(u for u in urls if url_key(u) in others)
+    if not taken:
+        return tuple(urls), ()
+    kept = tuple(u for u in urls if url_key(u) not in others)
+    if not kept:
+        kept = tuple(own_urls(fleet, lead_id) or ())
+    return kept, taken
+
+
 def own_urls(fleet: dict, lead_id: str) -> list[str] | None:
     """This lead's URLs as its roster has them (None without a roster or an
     entry): what a lead that does not serve names in its certificate."""

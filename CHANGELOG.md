@@ -9,6 +9,37 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`fleet join --self` no longer gives an active lead the standby's
+  addresses as its own.** On a lead whose fleet had a standby, v2.66.0's
+  join wrote the whole lead list from the join answer into this Pi's
+  `FLEET_LEAD_URLS`, which on a lead is its *own* addresses, read at each
+  start. At its next start the lead put the standby's addresses into its
+  own roster entry and into its TLS certificate, and took them as its own
+  in its step-down check and its copy loop. The lead list probes hold did
+  not change (it names each address once, the active lead's first), but
+  after a takeover by the standby this lead would not have recognized the
+  new lead's addresses as another lead's, and the roster showed one address
+  under two leads; it blocked a lead-loss drill. Now:
+  - `fleet join` on a Pi that runs a lead service (the active lead's
+    `--self`, a standby that is also a probe) keeps `FLEET_LEAD_URLS` as it
+    is and says so, the rule `fleet leave` already followed. The agent does
+    not need it: it follows the lead list from its enrollment and every
+    move after it (tested with only the lead's own address set).
+  - A lead never takes as its own an address the roster gives to another
+    lead: at start it ignores it, logs a warning with the command to run,
+    and `fleet status` shows it under `problems:`. A lead that v2.66.0 left
+    this way serves under its own addresses again at its first start of
+    this release, with no new epoch (the list's content is the same). What
+    is left is the setting: `sudo smoking-pi fleet lead addresses <its own
+    addresses>` on the active lead now sets it even when the roster already
+    has them, without a restart (Troubleshooting, *A lead lists another
+    lead's address as its own*, in `docs/fleet.md`).
+  - The existing tests missed it because every `join --self` test used a
+    fleet with one lead, where the join answer's list was the lead's own
+    address and the rewrite changed nothing.
+
 ## [2.66.0] — 2026-12-07
 
 A lead's own measurements now follow the lead role when it moves: the

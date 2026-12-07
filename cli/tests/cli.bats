@@ -6121,6 +6121,41 @@ no_self_token_anywhere() {
     if grep -q 'fleet.join\|fleet.admin token' "$DOCKER_LOG"; then false; fi
 }
 
+# A fleet with a standby: the join answer lists every lead, the standby's
+# addresses after the active lead's own.
+TWO_LEADS_JOINED='{"joined": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "site_id": "5e1e0000-0000-4000-8000-0000000000a1", "node_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "lead_urls": ["https://192.168.1.10:8443", "https://100.64.0.10:8443", "https://192.168.1.11:8443", "https://100.64.0.11:8443"], "lead_in_use": "https://192.168.1.10:8443", "not_after": "2027-02-25T12:00:00Z", "store_received": false}'
+
+@test "fleet join on a Pi that runs a lead keeps FLEET_LEAD_URLS: the lead's own addresses, never the whole list" {
+    # --self on an active lead whose fleet has a standby.
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.168.1.10:8443,https://100.64.0.10:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_TOKEN=spfleet1_SELFSECRETxyz
+    export STUB_FLEET_LEAD_SELF='{"state": "lead", "role": "active", "superseded": false}'
+    export STUB_FLEET_RESULT="$TWO_LEADS_JOINED"
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet join --self
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"FLEET_LEAD_URLS kept: https://192.168.1.10:8443,https://100.64.0.10:8443"* ]]
+    grep -qx 'FLEET_LEAD_URLS=https://192.168.1.10:8443,https://100.64.0.10:8443' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet-lead,fleet' "$SMOKING_PI_ENV_FILE"
+    # The lead is not restarted: nothing it reads changed.
+    if compose_calls | grep -q 'force-recreate\|up .* fleet-lead'; then false; fi
+    no_self_token_anywhere
+    # A plain join on a standby that is also a probe keeps its own addresses too.
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.168.1.11:8443,https://100.64.0.11:8443\n' > "$SMOKING_PI_ENV_FILE"
+    unset STUB_FLEET_LEAD_SELF
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet join <<< "spfleet1_SELFSECRETxyz"
+    [ "$status" -eq 0 ]
+    grep -qx 'FLEET_LEAD_URLS=https://192.168.1.11:8443,https://100.64.0.11:8443' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet-lead,fleet' "$SMOKING_PI_ENV_FILE"
+    if compose_calls | grep -q 'force-recreate\|up .* fleet-lead'; then false; fi
+    # A probe-only Pi still records the whole list (its last resort).
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet join <<< "spfleet1_SELFSECRETxyz"
+    [ "$status" -eq 0 ]
+    grep -qx 'FLEET_LEAD_URLS=https://192.168.1.10:8443,https://100.64.0.10:8443,https://192.168.1.11:8443,https://100.64.0.11:8443' "$SMOKING_PI_ENV_FILE"
+}
+
 @test "fleet join --self: a lead that does not answer is tried again with one string, then the likely cause is said" {
     printf "$LEAD_ENV" > "$SMOKING_PI_ENV_FILE"
     cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
@@ -7649,6 +7684,20 @@ STUB
     [[ "$output" == *"Keep a dropped address reachable until every probe and standby holds the new list"* ]]
     compose_calls | grep -q 'fleet.admin lead-addresses --ref 0ca55c2b-1111-4222-8333-444455556666 --apply https://100.64.0.10:8443'
     grep -qx 'FLEET_LEAD_URLS=https://100.64.0.10:8443' "$SMOKING_PI_ENV_FILE"
+    # The repair for a setting that named another lead's address too (v2.66.0's
+    # join --self): the roster already has these, so only the setting is
+    # written, and nothing stops or restarts.
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://100.64.0.10:8443,https://192.168.1.11:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "0ca55c2b-1111-4222-8333-444455556666", "name": null, "described": "lead 0ca55c2b at https://100.64.0.10:8443", "role": "active", "this_lead": true, "unchanged": true}\n'
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead addresses https://100.64.0.10:8443
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"FLEET_LEAD_URLS on this Pi now names them too (it named others). Nothing restarts"* ]]
+    grep -qx 'FLEET_LEAD_URLS=https://100.64.0.10:8443' "$SMOKING_PI_ENV_FILE"
+    if grep -q 'stop fleet-lead\|--apply\|up -d' "$DOCKER_LOG"; then false; fi
+    # Run again: nothing left to change.
+    run "$CLI" fleet lead addresses https://100.64.0.10:8443
+    [[ "$output" == *"already has exactly these addresses: nothing to change"* ]]
 }
 
 @test "fleet lead addresses: refusals change nothing and say where to run it" {

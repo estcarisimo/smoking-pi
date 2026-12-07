@@ -301,3 +301,87 @@ def test_a_lead_switched_to_dedicated_never_gives_its_own_agent_a_store(world):
     mine = next(v for v in view if v["node_id"] == NODE_A)
     assert not mine["is_lead"] and mine["data"]["state"] == "none"
     assert _own_write(w, LEAD_URL) == 503
+
+
+# -- FLEET_LEAD_URLS on a lead is its own addresses only -------------------------------
+
+
+def _server_hosts(paths):
+    from cryptography import x509
+    cert = x509.load_pem_x509_certificate(paths.server_cert.read_bytes())
+    san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    return set(san.get_values_for_type(x509.DNSName)) | {
+        str(a) for a in san.get_values_for_type(x509.IPAddress)}
+
+
+@pytest.mark.parametrize("standby_spelled", [STANDBY_URL, "https://STANDBY.example:8443/"])
+def test_an_active_lead_never_takes_a_standbys_address_from_its_setting(tmp_path,
+                                                                        standby_spelled):
+    """What v2.66.0's `fleet join --self` did: FLEET_LEAD_URLS on the active
+    lead rewritten with the whole lead list, the standby's addresses
+    included. At its next start the lead refuses them, in any spelling:
+    its roster entry, lead list, certificate and own-URL set stay its own,
+    and its status says what to run."""
+    apaths, la = make_lead(tmp_path / "a")
+    run_join(tmp_path, apaths, la, token(apaths))
+    env = {"FLEET_LEAD_URLS": f"{LEAD_URL},{standby_spelled}", "FLEET_NODE_ID": NODE_A}
+    service, *_ = lead.build(settings.load(env), apaths)
+    entry = next(e for e in fleet_json(apaths)["leads"] if e["role"] == "active")
+    assert entry["urls"] == [LEAD_URL]
+    assert service.lead_urls == (LEAD_URL,)
+    assert sorted(fleet_json(apaths)["lead_list"]["urls"]) == sorted([LEAD_URL, STANDBY_URL])
+    assert "standby.example" not in _server_hosts(apaths)
+    report, line = lead.describe(settings.load(env), apaths)
+    assert report["lead_urls"] == [LEAD_URL] and STANDBY_URL not in line
+    problem = next(p for p in report["problems"] if "another lead" in p)
+    assert "fleet lead addresses https://lead.example:8443" in problem
+
+
+def test_a_lead_whose_setting_names_only_other_leads_keeps_its_roster_urls(tmp_path):
+    apaths, la = make_lead(tmp_path / "a")
+    run_join(tmp_path, apaths, la, token(apaths))
+    service, *_ = lead.build(settings.load({"FLEET_LEAD_URLS": STANDBY_URL}), apaths)
+    assert service.lead_urls == (LEAD_URL,)
+    entry = next(e for e in fleet_json(apaths)["leads"] if e["role"] == "active")
+    assert entry["urls"] == [LEAD_URL]
+
+
+def test_own_lead_urls_takes_the_setting_as_it_is_without_a_conflict(tmp_path):
+    from fleet import roster
+    assert roster.own_lead_urls({}, "x", (LEAD_URL,)) == ((LEAD_URL,), ())
+    apaths, la = make_lead(tmp_path / "a")
+    run_join(tmp_path, apaths, la, token(apaths))
+    fleet = fleet_json(apaths)
+    me = next(e["lead_id"] for e in fleet["leads"] if e["role"] == "active")
+    new = "https://lead.example:9443"
+    assert roster.own_lead_urls(fleet, me, (LEAD_URL, new)) == ((LEAD_URL, new), ())
+    assert roster.own_lead_urls(fleet, me, (new, STANDBY_URL)) == ((new,), (STANDBY_URL,))
+
+
+def test_a_lead_started_by_v2_66_0_with_the_whole_list_is_repaired_at_its_next_start(
+        tmp_path, monkeypatch):
+    """The state v2.66.0 left: one start with FLEET_LEAD_URLS holding the
+    whole list (no filter then) put the standby's URL in the active lead's
+    roster entry. The lead list it published was the same as before (the
+    list drops a URL already named, and the active lead's own came first),
+    so probes saw nothing. The next start, with the setting still
+    unrepaired, serves under its own URLs only; the list is unchanged, so
+    no new epoch."""
+    from fleet import roster
+    apaths, la = make_lead(tmp_path / "a")
+    run_join(tmp_path, apaths, la, token(apaths))
+    before = fleet_json(apaths)["lead_list"]
+    env = {"FLEET_LEAD_URLS": f"{LEAD_URL},{STANDBY_URL}"}
+    with monkeypatch.context() as m:
+        m.setattr(roster, "own_lead_urls", lambda fleet, lead_id, urls: (tuple(urls), ()))
+        lead.build(settings.load(env), apaths)
+    broken = fleet_json(apaths)
+    active = next(e for e in broken["leads"] if e["role"] == "active")
+    assert active["urls"] == [LEAD_URL, STANDBY_URL]
+    assert broken["lead_list"] == before
+    service, *_ = lead.build(settings.load(env), apaths)
+    fixed = fleet_json(apaths)
+    assert next(e for e in fixed["leads"] if e["role"] == "active")["urls"] == [LEAD_URL]
+    assert fixed["lead_list"] == before
+    assert service.lead_urls == (LEAD_URL,)
+    assert "standby.example" not in _server_hosts(apaths)

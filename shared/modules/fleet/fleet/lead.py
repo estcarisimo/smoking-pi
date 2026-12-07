@@ -20,6 +20,8 @@ its status (``lead.store``).
 
 from __future__ import annotations
 
+import dataclasses
+
 import logging
 import os
 import sqlite3
@@ -241,6 +243,14 @@ def describe(cfg: settings.Settings, paths=None) -> tuple[dict, str]:
             line = (f"fleet lead: fleet {fleet['fleet_id']} is initialized here, but "
                     + problem + "; nothing is served. Idle.")
         else:
+            kept, taken = roster.own_lead_urls(fleet, str(fleet.get("lead_id", "")),
+                                               tuple(cfg.lead_urls))
+            if taken:
+                problems.append(roster.TAKEN_PROBLEM.format(
+                    taken=", ".join(taken), kept=", ".join(kept) or "none",
+                    kept_csv=",".join(kept) or "URL"))
+                if kept:
+                    cfg = dataclasses.replace(cfg, lead_urls=kept)
             if not cfg.lead_urls:
                 state = "no_urls"
                 problems.append("FLEET_LEAD_URLS is empty: nodes need to know where the lead is")
@@ -365,6 +375,16 @@ def build(cfg: settings.Settings, paths: LeadPaths):
         raise RuntimeError("build() is only called for a serving lead")
     fleet = Fleet(fleet_id=fleet_file["fleet_id"], lead_id=str(fleet_file.get("lead_id", "")),
                   name=str(fleet_file.get("name") or ""))
+    # FLEET_LEAD_URLS is this lead's own addresses: one the roster gives to
+    # another lead is never taken (v2.66.0's `fleet join --self` wrote the
+    # whole lead list there). Said at every start until the setting is fixed.
+    kept, taken = roster.own_lead_urls(fleet_file, fleet.lead_id, tuple(cfg.lead_urls))
+    if taken:
+        log.warning(roster.TAKEN_PROBLEM.format(taken=", ".join(taken),
+                                                kept=", ".join(kept) or "none",
+                                                kept_csv=",".join(kept) or "URL"))
+        if kept:  # (none only for a lead missing from its roster: it serves no probe)
+            cfg = dataclasses.replace(cfg, lead_urls=kept)
     lead_state = roster.ensure(paths, fleet_file, registry, fleet.lead_id,
                                tuple(cfg.lead_urls), cfg.lead_mode,
                                pki.fingerprint(ca.intermediate))
