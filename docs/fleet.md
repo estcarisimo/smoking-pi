@@ -460,14 +460,12 @@ few minutes of its first measurements reaching the lead.
 
 Every probe on one page.
 
-![Fleet – Nodes on a lead with one probe: the lead "Lead Pi · Home" and the probe "Cabin · Lake", state, last heartbeat, data, queue, newest point, median latency and loss, with the latency, loss and queue charts per probe below](img/fleet-nodes.png)
+![Fleet – Nodes over seven days on a lead with two probes: Cabin at the site Lake, Lead Pi and Office at the site Home, each with its state, last heartbeat, version, data, queue, newest point, median latency and loss, and an Open link; below, Cabin's latency well above the other two with a step up mid-week, an evening of loss on both Home nodes at once, and one spike in Cabin's queue](img/fleet-nodes.png)
 
-<!-- TODO(image): retake fleet-nodes.png at the release candidate: this
-capture predates the Views cell's "Open" text (it shows "Overvi…"). -->
-
-*Fleet – Nodes on a staging lead with one probe, last 6 hours. The lead's
-own row says "this lead" and its data is its "local bucket"; Cabin is
-"replicating".*
+*Fleet – Nodes over a week, made from invented data. The loss is on
+both Home nodes at once and not on Cabin: Home's network. Cabin's
+latency step is its own, and so is its queue spike: an afternoon when it
+measured but could not reach the lead, then sent it all.*
 
 | Column | What it says |
 | --- | --- |
@@ -501,10 +499,11 @@ One destination seen from every probe that measures it: pick a **Layer**
 (ICMP, TCP handshake, HTTP, DNS) and a **Target**, and see its latency and
 loss with one line per probe, on the same axes.
 
-![Fleet – Compare: Google over ICMP from two probes, one line each on the same axes, the "Who measures Google" table with each probe step, and the category section](img/fleet-compare.png)
+![Fleet – Compare: Google over ICMP from three nodes over seven days, one line each on the same axes, Cabin solid around 30 ms with a step up and a straight stretch where it was off, Lead Pi dashed and Office dotted near 10 ms; their loss on the right; the "Who measures Google" table with each node's site, state and probe step; and the Top sites category per node below](img/fleet-compare.png)
 
-*Fleet – Compare on a lead with two probes: one destination, one line per
-probe (the second dashed), and who measures it at which probe step.*
+*Fleet – Compare, made from invented data: one destination, one line per
+node, each in its own style. Cabin's straight stretch is the night it was
+off: the line joins the points either side of a gap.*
 
 - The **Target** picker offers every target some probe measured in the
   last three hours; **Nodes** offers only the probes that measure the
@@ -550,6 +549,12 @@ inference`, run on the probe); the path segment of a shared loss also needs
 its path meter (`smoking-pi enable pathmeter`). Without them those panels
 say so in plain words, in a neutral color, never a green "none found".
 
+![Fleet – Node connectivity & quality for the probe "Office · Home" over seven days: mean loss and the share of probe cycles with loss on two or more destinations, the two experimental tiles reading "none found / module may be off" in the text color, ICMP loss by category on a 0 to 10 % scale with two evenings above it marked in red, and ICMP latency by category](img/fleet-node-connectivity-quality.png)
+
+*Fleet – Node connectivity & quality for a probe without the inference
+module, made from invented data: the two experimental tiles say so in the
+text color, and the loss chart still shows both evenings.*
+
 **A probe on a wired uplink** (a server with no Wi-Fi at all) has no radio
 to measure. Its Overview's Wi-Fi tiles (network, signal, drops) read
 **wired / not measured**, in the text color: the uplink is wired
@@ -565,10 +570,11 @@ only when that probe's path meter is on (`smoking-pi enable pathmeter`, run
 on the probe): the path meter is off by default, and a probe without it
 records no traces, so its topology says so in every panel.
 
-![Fleet – Node overview for the probe "Cabin · Lake": where it is connected, right now, and over the selected range, read from its copy on the lead](img/fleet-node-overview.png)
+![Fleet – Node overview for the probe "Office · Home" on a wired uplink: Uplink eno1 (wired), and the Wi-Fi network, Wi-Fi signal and Wi-Fi drops tiles reading "wired / not measured" in the text color; its public address 203.0.113.10, network AS64500 EXAMPLE-NET and location; targets answering by layer, ISP gateway latency, and its ICMP latency and loss by category over seven days](img/fleet-node-overview.png)
 
-*Fleet – Node overview for one probe, from its data on the lead (the public
-address, network and location shown are invented for this picture).*
+*Fleet – Node overview for a probe on a wired uplink, read from its copy
+on the lead. Made from invented data: the address is a documentation
+address and the network a documentation AS number.*
 
 This is where the lead shows each probe's public address, network and
 approximate location: the reason a fleet is for probes of one person or
