@@ -9,6 +9,15 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.66.1] — 2026-12-07
+
+One fix for fleets with a second lead: v2.66.0's `fleet join --self`
+overwrote the active lead's own addresses with the whole lead list, so at
+its next start the lead claimed the standby's addresses as its own. An
+upgrade repairs the lead's roster entry and certificate at its first start;
+`sudo smoking-pi fleet lead addresses <its own addresses>` then fixes the
+setting. Fleets with one lead were not affected.
+
 ### Fixed
 
 - **`fleet join --self` no longer gives an active lead the standby's
