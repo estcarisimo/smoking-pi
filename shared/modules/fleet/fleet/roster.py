@@ -852,6 +852,21 @@ def own_lead_urls(fleet: dict, lead_id: str, urls: tuple[str, ...]) -> OwnLeadUr
                 f"FLEET_LEAD_URLS {','.join(kept)}'"))
     what = ("lead missing from its roster" if me is None else "replaced lead"
             if fleet.get("superseded") else me["role"])
+    if me is not None and me["role"] != "active":
+        own_keys = [url_key(u) for u in me["urls"]]
+        if [url_key(u) for u in urls] == own_keys:
+            # Its setting is its roster entry: the address is in another
+            # lead's entry too, which is that entry's fault (a v2.66.0 active
+            # lead's, until it starts with this release), not this setting's.
+            return OwnLeadUrls(urls, (), None)
+        if all(url_key(u) in own_keys for u in taken):
+            return OwnLeadUrls(urls, taken, (
+                f"{said}, in FLEET_LEAD_URLS and in this lead's roster entry, is also in "
+                f"another lead's entry of this lead's copy of the roster. That entry is "
+                f"likely the one at fault (an active lead that v2.66.0's 'fleet join "
+                f"--self' left listing this lead's addresses): it clears once that lead "
+                f"starts with this release and this lead copies its roster again. As a "
+                f"{what} this lead uses its setting as it is"))
     return OwnLeadUrls(urls, taken, (
         f"FLEET_LEAD_URLS names {said}, which this lead's copy of the roster gives to "
         f"another lead; as a {what} it uses the setting as it is. A lead's setting is its own addresses only: "

@@ -36,8 +36,11 @@ version gets a matching GitHub release and git tag.
     and `fleet status` shows it under `problems:`, with the command that
     sets exactly those addresses. A standby or retired lead uses its
     setting as it is (its copy of the roster may be older than an address
-    change) and only says so; its copy loop never skips another lead's
-    address as its own.
+    change) and only says so; nothing at all when its setting is its own
+    roster entry (the other entry is then the one at fault). Whatever the
+    role, the copy loop and the step-down check never skip an address the
+    roster gives another lead as this lead's own: a replaced lead with such
+    a setting still asks the lead that replaced it.
   - A lead that v2.66.0 left this way serves under its own addresses again
     at its first start of this release. When the setting named the other
     lead's addresses in the list's own order, as the join answer gives

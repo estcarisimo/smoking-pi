@@ -760,12 +760,25 @@ the active lead:
   - on a standby, a retired or replaced lead, the setting as it is: its
     copy of the roster may be older than an address the active lead moved
     to it (`fleet lead addresses`), so it is not the judge. Its certificate
-    names its roster addresses anyway, and its copy loop never counts an
-    address the roster gives to another lead as its own (asking an address
-    that is its own after all costs one refused request).
+    names its roster addresses anyway. When its setting is its own roster
+    entry, nothing is said (the other lead's entry is the one at fault, as
+    a v2.66.0 active lead's is until it starts with this release); when the
+    disputed addresses are also in its own entry, the problem names that
+    other entry as the likely culprit.
 
-  Each case logs a warning at every start and adds a `problems:` line to
-  `fleet status` that says what the lead does and what to run. v2.66.0's
+  Whatever the role, the copy loop (`standby.copy_once`) and the step-down
+  check (`stepdown.check_once`, compared by `url_key`) never count an
+  address the roster gives to another lead as this lead's own, whatever
+  `own_urls` they are handed: a lead a probe already replaced keeps the
+  role `active` and its step-down check with its setting as it is, and
+  still asks the lead that replaced it. Asking an address that is its own
+  after all costs one refused request.
+
+  Where there is something to say, the lead logs a warning at every start
+  and adds a `problems:` line to `fleet status` that says what it does and
+  what to run. Its certificate is re-issued whenever its hosts differ from
+  the wanted ones in any way, fewer included (`pki.ensure_server_cert`), so
+  the repair below drops the other lead's hosts from it. v2.66.0's
   `fleet join --self` wrote the whole lead list there on an active lead
   whose fleet had a standby, and the next start put the standby's addresses
   into the active lead's roster entry and certificate. The published list

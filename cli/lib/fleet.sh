@@ -1285,11 +1285,12 @@ if d.get("store_received"):
     if fleet_lead_host; then
         # A Pi that runs a lead (active, standby or retired; `fleet join
         # --self` included), or whose lead service is off but kept (its
-        # state volume: `disable fleet-lead` keeps the setting for `enable`): FLEET_LEAD_URLS is that lead's own addresses,
-        # read at each start of its service, never the fleet's lead list
-        # (the rule `fleet leave` keeps too). The agent needs no setting: it
-        # follows the list held in its enrollment, and FLEET_LEAD_URLS is
-        # only its last resort, after that list.
+        # state volume: `disable fleet-lead` keeps the setting for `enable`).
+        # There FLEET_LEAD_URLS is that lead's own addresses, read at each
+        # start of its service, never the fleet's lead list (the rule `fleet
+        # leave` keeps too). The agent needs no setting: it follows the list
+        # held in its enrollment, and FLEET_LEAD_URLS is only its last
+        # resort, after that list.
         echo "FLEET_LEAD_URLS kept: $(env_get FLEET_LEAD_URLS) (this Pi's own lead addresses; its agent follows the lead list it was given)"
         if profile_on fleet; then
             compose up -d --no-deps fleet-agent >/dev/null 2>&1 \
@@ -1733,7 +1734,9 @@ fleet_lead() {
 # in order: the first is the one the lead list names as current.
 fleet_url_keys() {
     printf '%s' "$1" | awk -v RS=, '{
-        sub(/\/+$/, ""); i = index($0, "://"); rest = substr($0, i + 3)
+        sub(/\/+$/, ""); i = index($0, "://")
+        if (!i) { printf "%s%s", (NR > 1 ? "," : ""), $0; next }  # not a URL: as it is
+        rest = substr($0, i + 3)
         j = index(rest, "/"); host = j ? substr(rest, 1, j - 1) : rest
         path = j ? substr(rest, j) : ""; host = tolower(host); sub(/:443$/, "", host)
         printf "%s%s://%s%s", (NR > 1 ? "," : ""), tolower(substr($0, 1, i - 1)), host, path
