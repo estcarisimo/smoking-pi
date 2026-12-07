@@ -52,6 +52,12 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      a terminal it first asks this node's name and site if
                      unset, and shows what joining shares with the lead for
                      you to agree to; --yes skips both.
+  fleet join --self  On the fleet's active lead (lead mode node): its own
+                     agent joins the fleet it leads, with a join string made
+                     here and never shown. While it leads, its data stays its
+                     own bucket; if the lead role moves, its measurements
+                     follow it like any probe's. 'fleet init' and 'fleet lead
+                     promote' run it; run it by hand on a lead set up before.
   fleet leave [--force] [--wait SECONDS]
                      Leave the fleet: wait (up to --wait, default 900 s) for
                      what is queued for the fleet store to be sent, tell the

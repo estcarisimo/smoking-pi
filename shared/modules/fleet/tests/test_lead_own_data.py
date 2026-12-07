@@ -1,0 +1,258 @@
+"""A lead's own measurements when the lead role moves (docs/fleet.md, "The
+old lead's own probe").
+
+A lead that measures (FLEET_LEAD_MODE=node) keeps its own data in its local
+bucket and never replicates to itself. Its agent joins its own fleet
+(`smoking-pi fleet join --self`, run by `fleet init` and `fleet lead
+promote`), so that when the role moves it is a probe like any other: it
+follows the lead list to the new lead, is given a store there, sends its
+new data and copies its history. The Pi that takes the role stops
+replicating (the command drops its store) and reads its own data from its
+local bucket.
+
+Driven through the real service loop: heartbeats, directives and store
+writes, in both directions, for the planned move and for `--old-lead-gone`
+with the old lead coming back. What is checked on every lead at every step:
+its own node has no store row, no bucket and no write accepted (no point is
+written twice), and every other lead's node is served there."""
+
+import pytest
+from fakeinflux import FakeInflux
+from leadkit import (LEAD_URL, Clock, attach_store, call, enroll_body, make_lead, new_join,
+                     store_write)
+from test_recovery import Probe
+from test_standby import STANDBY_URL, Wsgi, fleet_json, run_join, token
+
+from fleet import admin, lead, promote, protocol, registry, settings, standby, stepdown
+from fleet import store as store_mod
+
+NODE_A = "a1b2c3d4-0000-4000-8000-00000000000a"  # the first lead's own installation
+NODE_B = "b1c2d3e4-0000-4000-8000-00000000000b"  # the standby's
+NODE_OF = {LEAD_URL: NODE_A, STANDBY_URL: NODE_B}
+
+
+def _instance(node_id):
+    return node_id[:24] + "cccccccccccc"
+
+
+def _cfg(url):
+    """The settings of the Pi at ``url``: its own node id, lead mode node."""
+    return settings.load({"FLEET_LEAD_URLS": url, "FLEET_NODE_ID": NODE_OF[url],
+                          "FLEET_NODE_NAME": "Home" if url == LEAD_URL else "Staging"})
+
+
+def _start(w, url):
+    """That Pi's lead service started (after a promote, or a restart), with
+    its own InfluxDB and its own node id, as `lead.build` gives it."""
+    service, *_ = lead.build(_cfg(url), w["paths"][url])
+    service.clock = service.registry.clock = w["clock"]
+    since = getattr(service.store, "active_since", None)
+    store = attach_store(service, w["fakes"][url], lead_node_id=NODE_OF[url],
+                         clock=w["clock"])
+    store.active_since = since
+    store.check(force=True)
+    w["leads"][url] = service
+    return service
+
+
+def _self_join(w, url):
+    """`smoking-pi fleet join --self` on the lead at ``url``: its agent
+    enrolls in its own fleet. Given no store: its data is its local bucket."""
+    service = w["leads"][url]
+    node = NODE_OF[url]
+    # The token is made as `fleet token` makes it, with the real clock: a
+    # day, so the tests' clock (moved hours ahead) does not expire it.
+    _key, body = enroll_body(new_join(w["paths"][url], ttl=86400, urls=(url,)),
+                             node_id=node, instance=_instance(node))
+    status, out = call(service, "POST", "/fleet/enroll", body)
+    assert status == 200, out
+    resp = protocol.decode(protocol.EnrollResponse, out)
+    assert resp.store is None
+    agent = Probe(node, resp)
+    agent.instance = _instance(node)
+    w["agents"][url] = agent
+    return agent
+
+
+@pytest.fixture
+def world(tmp_path):
+    """A: the active lead, its agent joined to its own fleet. B: a standby
+    that is no probe (its agent joins once it leads)."""
+    clock = Clock()
+    apaths, la = make_lead(tmp_path / "a", clock=clock)
+    spaths, _result, *_ = run_join(tmp_path, apaths, la, token(apaths))
+    w = {"clock": clock, "paths": {LEAD_URL: apaths, STANDBY_URL: spaths},
+         "fakes": {LEAD_URL: FakeInflux(), STANDBY_URL: FakeInflux()},
+         "leads": {}, "agents": {}}
+    _start(w, LEAD_URL)
+    _self_join(w, LEAD_URL)
+    return w
+
+
+def _buckets(w, url):
+    return {b["name"] for b in w["fakes"][url].buckets.values()}
+
+
+def _views(service, url):
+    return {v["node_id"]: v for v in admin.node_views(service.registry, _cfg(url),
+                                                      service.store, serving=True)}
+
+
+def _assert_lead_reads_its_own(w, url):
+    """On the active lead at ``url``: its own node is the lead's row, its
+    data the local bucket; no store row, no bucket, no directive, and its
+    agent's writes are refused (nothing is written twice)."""
+    service, node = w["leads"][url], NODE_OF[url]
+    agent = w["agents"][url]
+    for _ in range(3):  # (a renewal from this lead may come first: any probe's)
+        assert not {"repoint_store", "start_seed"} & set(agent.beat(w["leads"]))
+    assert agent.served_by == url and agent.store is None
+    assert service.registry.node_store(node) is None
+    assert store_mod.bucket_name(node) not in _buckets(w, url)
+    view = _views(service, url)[node]
+    assert view["is_lead"] and view["state"] == "active"
+    assert view["data"]["location"] == "local" and view["data"]["bucket_name"] == "smokeping"
+    status, *_ = store_write(service, agent.cert, b"", "bucket=x&org=y", token="t")
+    assert status == 503
+
+
+def _assert_served_as_probe(w, url, node, seed_since):
+    """On the active lead at ``url``: the agent of the Pi ``node`` (a lead
+    that handed over) follows the list here, is given a store in its own
+    ``node-`` bucket, writes, and copies its history once, from
+    ``seed_since``."""
+    service = w["leads"][url]
+    agent = next(a for a in w["agents"].values() if a.node_id == node)
+    agent.seeds.clear()
+    agent.settle(w["leads"])
+    assert agent.served_by == url
+    assert agent.store["store_id"] == service.registry.store_id()
+    assert agent.store["bucket_name"] == store_mod.bucket_name(node)
+    assert agent.write(w["leads"]) == 204
+    assert [protocol.parse_time(s["since"]).timestamp() for s in agent.seeds] == [seed_since]
+    seed = agent.seeds[0]
+    view = _views(service, url)[node]
+    assert not view["is_lead"] and view["data"]["state"] == "replicating"
+    # The copy reaches up to when it was asked: the time the role was
+    # moving is in it (the old lead measured into its own bucket meanwhile).
+    return protocol.parse_time(seed["until"]).timestamp()
+
+
+def test_the_lead_that_hands_over_keeps_sending_and_the_new_one_reads_its_own(world):
+    w, clock = world, world["clock"]
+    seed_days = store_mod.load_config().seed_days
+    # Before: A reads its own data from its local bucket.
+    _assert_lead_reads_its_own(w, LEAD_URL)
+    enrolled_a = w["leads"][LEAD_URL].registry.node(NODE_A)["enrolled_at"]
+
+    # A -> B, planned. B's agent was no probe: it joins once B leads.
+    clock.advance(600)
+    moved_at = int(clock())
+    promote.promote(_cfg(STANDBY_URL), w["paths"][STANDBY_URL],
+                    Wsgi(**{LEAD_URL: w["leads"][LEAD_URL]}), lambda s: None, now=clock)
+    _start(w, STANDBY_URL)
+    clock.advance(300)  # the move takes a while: A measures into its own bucket
+    until = _assert_served_as_probe(w, STANDBY_URL, NODE_A,
+                                    enrolled_a - seed_days * 86400)
+    assert until > moved_at
+    _self_join(w, STANDBY_URL)
+    _assert_lead_reads_its_own(w, STANDBY_URL)
+    # On the retired A: nothing of A's own was ever a store there.
+    assert w["leads"][LEAD_URL].registry.node_store(NODE_A) is None
+
+    # B -> A, the move back. The command drops A's store at B first
+    # (fleet.dropstore): A's agent holds none.
+    clock.advance(600)
+    enrolled_b = w["leads"][STANDBY_URL].registry.node(NODE_B)["enrolled_at"]
+    promote.promote(_cfg(LEAD_URL), w["paths"][LEAD_URL],
+                    Wsgi(**{STANDBY_URL: w["leads"][STANDBY_URL]}), lambda s: None,
+                    now=clock)
+    w["agents"][LEAD_URL].store = None
+    la = _start(w, LEAD_URL)
+    assert la.registry.seed_hint(NODE_A) is None  # never a copy of its own data
+    _assert_lead_reads_its_own(w, LEAD_URL)
+    _assert_served_as_probe(w, LEAD_URL, NODE_B, enrolled_b - seed_days * 86400)
+    # A's copy on B stays there, closed: nothing is deleted by a move.
+    lb = registry.Registry(w["paths"][STANDBY_URL].registry)
+    assert lb.node_store(NODE_A)["closed_at"] is not None
+    assert store_mod.bucket_name(NODE_A) in _buckets(w, STANDBY_URL)
+
+    # A -> B again: A's bucket on B is reopened and only the gap is copied.
+    clock.advance(600)
+    closed = lb.node_store(NODE_A)["closed_at"]
+    promote.promote(_cfg(STANDBY_URL), w["paths"][STANDBY_URL],
+                    Wsgi(**{LEAD_URL: w["leads"][LEAD_URL]}), lambda s: None, now=clock)
+    w["agents"][STANDBY_URL].store = None
+    _start(w, STANDBY_URL)
+    _assert_lead_reads_its_own(w, STANDBY_URL)
+    _assert_served_as_probe(w, STANDBY_URL, NODE_A, closed - store_mod.SEED_OVERLAP_SECONDS)
+
+
+def test_a_lead_that_never_joined_its_own_fleet_is_lost_to_the_new_lead(world, tmp_path):
+    """What the change is for: without its agent in the fleet, the lead's
+    own node is in no registry, so the lead that takes over never hears of
+    it; nothing of its data path exists there."""
+    clock = Clock()
+    apaths, la = make_lead(tmp_path / "solo", clock=clock)
+    views = admin.node_views(la.registry, _cfg(LEAD_URL), la.store, serving=True)
+    assert la.registry.node(NODE_A) is None
+    snapshot = la.registry.snapshot()
+    assert NODE_A not in {n["node_id"] for n in snapshot["nodes"]}
+    assert [v["node_id"] for v in views if not v["is_lead"]] == []
+
+
+def test_the_old_lead_lost_then_back_sends_what_it_measured_meanwhile(world):
+    """--old-lead-gone: B takes the role from its copy, which holds A's own
+    node (A's agent joined before the copy). A was not gone for good: back,
+    it steps down, and its agent follows to B, which copies A's history,
+    the time A was away included."""
+    w, clock = world, world["clock"]
+    seed_days = store_mod.load_config().seed_days
+    enrolled_a = w["leads"][LEAD_URL].registry.node(NODE_A)["enrolled_at"]
+    sb = _start(w, STANDBY_URL)
+    copy = standby.CopyState()
+    standby.copy_once(w["paths"][STANDBY_URL], sb.lead, sb.fleet.fleet_id, sb.ca,
+                      Wsgi(**{LEAD_URL: w["leads"][LEAD_URL]}), copy, (STANDBY_URL,))
+    assert copy.state == "ok", copy.last_error
+    la_dead = w["leads"].pop(LEAD_URL)
+    clock.advance(1800)
+    name = promote.promote_unplanned(_cfg(STANDBY_URL), w["paths"][STANDBY_URL], Wsgi(),
+                                     lambda s: None, None, now=clock)["fleet_name"]
+    out = promote.promote_unplanned(_cfg(STANDBY_URL), w["paths"][STANDBY_URL], Wsgi(),
+                                    lambda s: None, name, now=clock)
+    assert out["promoted"] and out["unplanned"]
+    lb = _start(w, STANDBY_URL)
+    assert lb.registry.seed_hint(NODE_B) is None
+    _self_join(w, STANDBY_URL)
+    _assert_lead_reads_its_own(w, STANDBY_URL)
+    # A's own agent cannot reach anyone while A is away (its Pi is off).
+    assert lb.registry.node_store(NODE_A) is None
+
+    # A is back an hour later and steps down; its agent follows to B.
+    clock.advance(3600)
+    back_at = int(clock())
+    la = _start(w, LEAD_URL)
+    assert stepdown.check_once(w["paths"][LEAD_URL], la.lead, la.ca, la.registry,
+                               Wsgi(**{STANDBY_URL: lb}), (LEAD_URL,),
+                               la.store) == lb.lead.lead_id
+    assert fleet_json(w["paths"][LEAD_URL])["lead_list"]["current"] == STANDBY_URL
+    clock.advance(60)
+    until = _assert_served_as_probe(w, STANDBY_URL, NODE_A,
+                                    enrolled_a - seed_days * 86400)
+    assert until > back_at
+    assert la_dead.registry.node_store(NODE_A) is None  # A never stored its own data
+
+
+def test_a_lead_agent_store_write_to_itself_is_refused_even_with_a_token(world):
+    """No double write on the lead even if its agent still held a store
+    from when it was a probe elsewhere: the store route refuses the lead's
+    own node before reading anything else."""
+    w = world
+    la = w["leads"][LEAD_URL]
+    agent = w["agents"][LEAD_URL]
+    status, out = call(la, "POST", protocol.STORE_WRITE_PATH, None, cert_pem=agent.cert)
+    assert status == 503
+    status, *_ = store_write(la, agent.cert, b"x", f"bucket={store_mod.bucket_name(NODE_A)}"
+                             "&org=smokeping", token="anything")
+    assert status == 503
+    assert la.registry.node_store(NODE_A) is None
