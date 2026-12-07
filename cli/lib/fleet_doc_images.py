@@ -36,6 +36,7 @@ import os
 import random
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -465,6 +466,14 @@ CAPTURES = (
 )
 
 
+def _give_back(path: Path) -> None:
+    """Under sudo, the PNG belongs to whoever ran sudo, not root: they are
+    files of that person's clone (the command needs no sudo, only Docker)."""
+    uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
+    if os.geteuid() == 0 and uid and gid and uid.isdigit() and gid.isdigit():
+        os.chown(path, int(uid), int(gid))
+
+
 def capture(chromium: str, out_dir: Path) -> None:
     profile = Path(tempfile.mkdtemp(prefix="fleet-doc-images-chromium-"))
     try:
@@ -484,6 +493,7 @@ def capture(chromium: str, out_dir: Path) -> None:
             subprocess.run(["magick", str(raw), "-crop", f"{WINDOW[0]}x{height}+0+0", "+repage",
                             "-strip", "-dither", "None", "-colors", "256",
                             f"PNG8:{out_dir / name}"], check=True)
+            _give_back(out_dir / name)
             print(f"  {out_dir / name}: {(out_dir / name).stat().st_size // 1024} KB")
     finally:
         shutil.rmtree(profile, ignore_errors=True)
@@ -500,6 +510,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--chromium", default=os.environ.get("CHROMIUM") or shutil.which(
         "chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome"))
     args = parser.parse_args(argv)
+    # A kill (SIGTERM) unwinds like Ctrl-C does, through the teardown below.
+    signal.signal(signal.SIGTERM, lambda _sig, _frame: sys.exit(143))
     if not shutil.which("docker"):
         print("needs Docker with Compose (no `docker` on the PATH)", file=sys.stderr)
         return 2

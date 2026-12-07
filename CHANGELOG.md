@@ -24,8 +24,14 @@ version gets a matching GitHub release and git tag.
   `fleet-doc-images`, loopback ports, everything removed at the end,
   `--keep`/`--down` to look first), refuses in one sentence on a package
   or anywhere that is not a clone, works whatever the edition, and is
-  tested in `cli/tests/cli.bats`. The Python is the command's internals
-  (`cli/lib/`), run only by it; the script is gone.
+  tested in `cli/tests/cli.bats`. It checks `--out` before anything
+  starts, refuses when `SMOKING_PI_HOME` is another clone than the one the
+  command belongs to (it would have written into that tree), tears the
+  stack down on a `kill` as on Ctrl-C, and needs no sudo (under sudo the
+  PNGs stay the invoking user's). The Python is the command's internals
+  (`cli/lib/`), run only by it; the script is gone. The `.deb` leaves it
+  out; Homebrew installs the release tree whole, so it is there too, and
+  refused like on any package.
 
 ### Fixed
 

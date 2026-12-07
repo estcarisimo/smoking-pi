@@ -7757,11 +7757,15 @@ STUB
 
 # ── fleet doc-images: a maintainer command, from a clone only ──
 
-# A clone of the stub tree (a .git and the fleet module the tool imports),
-# and a python3 that records how it was called instead of running the tool.
+# A clone of the stub tree (a .git, the fleet module the tool imports, and
+# the command itself: the tool runs only on the clone its command is in),
+# run as $CLONE_CLI, and a python3 that records how it was called instead
+# of running the tool.
 doc_images_clone() {
-    mkdir -p "$STUB_HOME/.git" "$STUB_HOME/shared/modules/fleet/fleet"
+    mkdir -p "$STUB_HOME/.git" "$STUB_HOME/shared/modules/fleet/fleet" "$STUB_HOME/cli"
     : > "$STUB_HOME/shared/modules/fleet/fleet/directory.py"
+    cp -r "$REPO/cli/smoking-pi" "$REPO/cli/lib" "$STUB_HOME/cli/"
+    CLONE_CLI="$STUB_HOME/cli/smoking-pi"
     printf '#!/bin/sh\necho "PYTHON3 $*" >> "%s"\nexit "${STUB_PY_RC:-0}"\n' "$DOCKER_LOG" > "$BATS_TEST_TMPDIR/bin/python3"
     chmod +x "$BATS_TEST_TMPDIR/bin/python3"
 }
@@ -7793,24 +7797,61 @@ doc_images_clone() {
 
 @test "fleet doc-images: from a clone, the tool gets the clone and the options, whatever the edition" {
     doc_images_clone
+    mkdir -p "$BATS_TEST_TMPDIR/img"
     # Basic has no Fleet: this is about the repository, not the install.
-    SMOKING_PI_EDITION=basic run "$CLI" fleet doc-images --out "$BATS_TEST_TMPDIR/img" --chromium=/opt/chromium --keep
+    SMOKING_PI_EDITION=basic run "$CLONE_CLI" fleet doc-images --out "$BATS_TEST_TMPDIR/img" --chromium=/opt/chromium --keep
     [ "$status" -eq 0 ]
-    grep -qx "PYTHON3 $REPO/cli/lib/fleet_doc_images.py --root $STUB_HOME --out $BATS_TEST_TMPDIR/img --chromium=/opt/chromium --keep" "$DOCKER_LOG"
+    grep -qx "PYTHON3 $STUB_HOME/cli/lib/fleet_doc_images.py --root $STUB_HOME --out $BATS_TEST_TMPDIR/img --chromium=/opt/chromium --keep" "$DOCKER_LOG"
     # The command itself runs no docker: the tool's own project, nothing else.
     if grep -q '^docker' "$DOCKER_LOG"; then false; fi
     : > "$DOCKER_LOG"
-    run "$CLI" fleet doc-images --down
+    run "$CLONE_CLI" fleet doc-images --down
     [ "$status" -eq 0 ]
-    grep -qx "PYTHON3 $REPO/cli/lib/fleet_doc_images.py --root $STUB_HOME --down" "$DOCKER_LOG"
+    grep -qx "PYTHON3 $STUB_HOME/cli/lib/fleet_doc_images.py --root $STUB_HOME --down" "$DOCKER_LOG"
+    : > "$DOCKER_LOG"
+    run "$CLONE_CLI" fleet doc-images --out="$BATS_TEST_TMPDIR/img"
+    [ "$status" -eq 0 ]
+    grep -qx "PYTHON3 $STUB_HOME/cli/lib/fleet_doc_images.py --root $STUB_HOME --out=$BATS_TEST_TMPDIR/img" "$DOCKER_LOG"
     # The tool's failure is the command's.
-    STUB_PY_RC=1 run "$CLI" fleet doc-images
+    STUB_PY_RC=1 run "$CLONE_CLI" fleet doc-images
     [ "$status" -eq 1 ]
+}
+
+@test "fleet doc-images: --out must be a directory it can write into, refused before anything starts" {
+    doc_images_clone
+    run "$CLONE_CLI" fleet doc-images --out "$BATS_TEST_TMPDIR/missing"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"--out $BATS_TEST_TMPDIR/missing is not a directory this user can write into"* ]]
+    : > "$BATS_TEST_TMPDIR/a-file"
+    run "$CLONE_CLI" fleet doc-images --out="$BATS_TEST_TMPDIR/a-file"
+    [ "$status" -eq 2 ]
+    if [ "$(id -u)" != 0 ]; then
+        mkdir -p "$BATS_TEST_TMPDIR/ro" && chmod 555 "$BATS_TEST_TMPDIR/ro"
+        run "$CLONE_CLI" fleet doc-images --out "$BATS_TEST_TMPDIR/ro"
+        chmod 755 "$BATS_TEST_TMPDIR/ro"
+        [ "$status" -eq 2 ]
+    fi
+    if grep -q 'PYTHON3\|^docker' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet doc-images: refused when SMOKING_PI_HOME is another clone than the command's" {
+    # The command of one clone, SMOKING_PI_HOME at another: its code would
+    # write into the other tree. Refused, naming the clone it belongs to.
+    doc_images_clone
+    run "$CLI" fleet doc-images
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"runs on the clone it belongs to ($REPO)"* ]]
+    if grep -q PYTHON3 "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet doc-images: the package leaves its internals out" {
+    grep -q "':(exclude)lib/fleet_doc_images.py'" "$REPO/packaging/deb/build.sh"
+    grep -q 'fleet_doc_images.py' "$REPO/packaging/tests/check-package.sh"
 }
 
 @test "fleet doc-images: options are checked before the tool runs, and --help reads nothing" {
     doc_images_clone
-    run "$CLI" fleet doc-images --bogus
+    run "$CLONE_CLI" fleet doc-images --bogus
     [ "$status" -eq 2 ]
     [[ "$output" == *"unknown option --bogus (--keep, --down, --out DIR, --chromium PATH)"* ]]
     run "$CLI" fleet doc-images --keep --down

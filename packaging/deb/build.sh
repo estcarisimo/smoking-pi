@@ -31,9 +31,12 @@ case "$VERSION" in
 esac
 # The command: cli/ as /usr/lib/smoking-pi (its entry and lib/ modules),
 # with /usr/bin/smoking-pi a link to the entry, which finds lib/ through it.
-# From the committed tree, like everything else in the package.
+# From the committed tree, like everything else in the package. Not
+# fleet_doc_images.py: the internals of `fleet doc-images`, which runs only
+# from a clone and refuses on a package (check-package.sh asserts it is out).
 mkdir -p "$PKG/usr/lib/smoking-pi"
-( cd "$ROOT" && git archive --format=tar HEAD:cli -- smoking-pi lib ) | tar -C "$PKG/usr/lib/smoking-pi" -xf -
+( cd "$ROOT" && git archive --format=tar HEAD:cli -- smoking-pi lib ':(exclude)lib/fleet_doc_images.py' ) \
+    | tar -C "$PKG/usr/lib/smoking-pi" -xf -
 chmod 0755 "$PKG/usr/lib/smoking-pi/smoking-pi"
 ln -s ../lib/smoking-pi/smoking-pi "$PKG/usr/bin/smoking-pi"
 install -m 0644 "$ROOT/packaging/systemd/smoking-pi.service" "$PKG/lib/systemd/system/smoking-pi.service"

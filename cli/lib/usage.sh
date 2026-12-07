@@ -171,7 +171,9 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      the installed stack. Needs Docker, Chromium (--chromium or
                      CHROMIUM) and ImageMagick. --keep leaves it up to look at
                      (http://127.0.0.1:13000); --down removes a kept one; --out
-                     writes the PNGs elsewhere.
+                     writes the PNGs into another existing directory. No sudo
+                     needed, only access to Docker (under sudo the PNGs are
+                     still the invoking user's).
   tunnel [status | start [--yes] | stop]
                      Cloudflare quick tunnels: public trycloudflare.com URLs
                      for the web pages, no account needed. Anyone with a URL
