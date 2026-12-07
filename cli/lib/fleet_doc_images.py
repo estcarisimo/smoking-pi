@@ -1,19 +1,15 @@
-#!/usr/bin/env python3
 """Regenerate the Fleet docs' dashboard images from invented data.
 
-Maintainer tool (docs/fleet.md, "Seeing the fleet"). The real fleet's
-dashboards show private host names, sites, addresses and networks, so the
-docs' pictures are never captures of it. This brings up a THROWAWAY
-InfluxDB and Grafana on loopback (compose project ``fleet-doc-images``,
-nothing shared with an installed stack), provisions the repository's Fleet
-dashboards, writes a week of synthetic measurements for three invented
-nodes at two invented sites, captures each view with headless Chromium at a
-fixed window size, and tears everything down (containers, volumes,
-network).
-
-    python3 shared/scripts/fleet-doc-images.py            # all of it
-    python3 shared/scripts/fleet-doc-images.py --keep     # leave it up to look
-    python3 shared/scripts/fleet-doc-images.py --down     # tear a kept one down
+The internals of ``smoking-pi fleet doc-images`` (cli/lib/fleet.sh), which
+checks that it runs in a repository clone and calls this with ``--root``;
+never run on its own. The real fleet's dashboards show private host names,
+sites, addresses and networks, so the docs' pictures are never captures of
+it. This brings up a THROWAWAY InfluxDB and Grafana on loopback (compose
+project ``fleet-doc-images``, nothing shared with an installed stack),
+provisions the repository's Fleet dashboards, writes a week of synthetic
+measurements for three invented nodes at two invented sites, captures each
+view with headless Chromium at a fixed window size, and tears everything
+down (containers, volumes, network).
 
 Needs Docker with Compose, Chromium (``--chromium`` or $CHROMIUM) and
 ImageMagick (``magick``) to quantize the PNGs. Writes docs/img/fleet-*.png.
@@ -40,6 +36,7 @@ import os
 import random
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -49,7 +46,19 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+
+def _root(argv: list[str]) -> Path:
+    """The clone the command runs in (``--root``): its Fleet dashboards, its
+    Dockerfiles' images, its docs/img, its fleet/directory.py."""
+    for i, arg in enumerate(argv):
+        if arg == "--root" and i + 1 < len(argv):
+            return Path(argv[i + 1]).resolve()
+        if arg.startswith("--root="):
+            return Path(arg.split("=", 1)[1]).resolve()
+    raise SystemExit("run by `smoking-pi fleet doc-images`, which passes --root")
+
+
+ROOT = _root(sys.argv[1:])
 sys.path.insert(0, str(ROOT / "shared/modules/fleet"))
 
 from fleet import directory  # noqa: E402  (standard library only)
@@ -457,6 +466,14 @@ CAPTURES = (
 )
 
 
+def _give_back(path: Path) -> None:
+    """Under sudo, the PNG belongs to whoever ran sudo, not root: they are
+    files of that person's clone (the command needs no sudo, only Docker)."""
+    uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
+    if os.geteuid() == 0 and uid and gid and uid.isdigit() and gid.isdigit():
+        os.chown(path, int(uid), int(gid))
+
+
 def capture(chromium: str, out_dir: Path) -> None:
     profile = Path(tempfile.mkdtemp(prefix="fleet-doc-images-chromium-"))
     try:
@@ -476,13 +493,16 @@ def capture(chromium: str, out_dir: Path) -> None:
             subprocess.run(["magick", str(raw), "-crop", f"{WINDOW[0]}x{height}+0+0", "+repage",
                             "-strip", "-dither", "None", "-colors", "256",
                             f"PNG8:{out_dir / name}"], check=True)
+            _give_back(out_dir / name)
             print(f"  {out_dir / name}: {(out_dir / name).stat().st_size // 1024} KB")
     finally:
         shutil.rmtree(profile, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(prog="smoking-pi fleet doc-images",
+                                     description=__doc__.split("\n")[0])
+    parser.add_argument("--root", type=Path, required=True, help="the repository clone")
     parser.add_argument("--keep", action="store_true",
                         help=f"leave the stack up (http://127.0.0.1:{GRAFANA_PORT}) after capturing")
     parser.add_argument("--down", action="store_true", help="only tear a kept stack down")
@@ -490,6 +510,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--chromium", default=os.environ.get("CHROMIUM") or shutil.which(
         "chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome"))
     args = parser.parse_args(argv)
+    # A kill (SIGTERM) unwinds like Ctrl-C does, through the teardown below.
+    signal.signal(signal.SIGTERM, lambda _sig, _frame: sys.exit(143))
     if not shutil.which("docker"):
         print("needs Docker with Compose (no `docker` on the PATH)", file=sys.stderr)
         return 2
@@ -517,6 +539,9 @@ def main(argv: list[str] | None = None) -> int:
         capture(args.chromium, args.out)
     finally:
         torn_down = args.keep or down()
+    if args.keep:
+        print(f"left up at http://127.0.0.1:{GRAFANA_PORT}; "
+              "`smoking-pi fleet doc-images --down` removes it")
     return 0 if torn_down else 1
 
 

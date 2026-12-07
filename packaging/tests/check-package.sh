@@ -177,6 +177,7 @@ echo "$out" | grep -q 'home:     /opt/smoking-pi' || fail "home is not /opt/smok
 # The command's layout (packaging/deb/build.sh): a link into /usr/lib.
 [ "$(readlink /usr/bin/smoking-pi)" = ../lib/smoking-pi/smoking-pi ] || fail "/usr/bin/smoking-pi is not the link to /usr/lib/smoking-pi"
 [ -f /usr/lib/smoking-pi/lib/core.sh ] || fail "the command's modules are not in /usr/lib/smoking-pi/lib"
+[ ! -e /usr/lib/smoking-pi/lib/fleet_doc_images.py ] || fail "a clone-only tool (fleet doc-images) is in the package"
 echo "$out" | grep -q 'mode:     packaged' || fail "not in packaged mode"
 echo "$out" | grep -q 'env:      /etc/smoking-pi/env' || fail "env file not relocated"
 echo "$out" | grep -q "/<service>:$v" || fail "images do not follow the installed tree's version ($v)"

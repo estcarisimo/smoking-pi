@@ -1969,6 +1969,19 @@ query the lead runs itself against a real InfluxDB 2 (`--fixture` on a
 throwaway one, twice: a fleet with probes, then a lead no probe has joined;
 read-only on a lead), since no unit test can run Flux.
 
+The pictures of the Fleet views in these guides are never captures of a
+real fleet, whose views show private host names, sites, addresses and
+networks. After a change to a Fleet dashboard, a maintainer retakes them
+from a clone of the repository with `smoking-pi fleet doc-images`: a
+throwaway InfluxDB and Grafana on loopback (compose project
+`fleet-doc-images`, ports 18086 and 13000) provisioned with the clone's
+Fleet dashboards, a week of invented measurements for three invented nodes
+at two invented sites (documentation addresses and AS numbers), the fleet
+rows written by the lead's own code, headless Chromium at a fixed window
+size, and then everything removed. It never touches an installed stack,
+and on an installed package it refuses: there are no docs to write into.
+`--keep` leaves the scratch stack up to look at and `--down` removes it.
+
 The lead's own row carries the release the lead runs (`SMOKING_PI_VERSION`
 on the `fleet-lead` service), current even while its own agent is
 stopped or not yet restarted after an upgrade; only on a source checkout

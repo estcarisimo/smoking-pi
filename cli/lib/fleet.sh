@@ -2722,7 +2722,66 @@ print("\t".join(str(a[k]).replace("\t", " ") for k in ("node_id", "node_name", "
     echo "Deleted bucket $bucket."
 }
 
+# fleet doc-images: the Fleet docs' four dashboard images (docs/img/fleet-*.png),
+# retaken from invented data on a throwaway stack (fleet_doc_images.py). For
+# whoever changes a Fleet dashboard, so only from a repository clone: a
+# package has no docs to write into, and the tool reads the clone's
+# dashboards and Dockerfiles. Never touches the installed stack: its own
+# compose project, loopback ports, everything removed at the end.
+fleet_doc_images() {
+    local a keep=0 down=0 out="" args=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --keep) keep=1; args+=(--keep) ;;
+            --down) down=1; args+=(--down) ;;
+            --out|--chromium)
+                [ $# -ge 2 ] && [ -n "$2" ] || { echo "$1 needs a value" >&2; return 2; }
+                [ "$1" != --out ] || out="$2"
+                args+=("$1" "$2"); shift ;;
+            --out=?*) out="${1#--out=}"; args+=("$1") ;;
+            --chromium=?*) args+=("$1") ;;
+            -h|--help)
+                usage | awk '/^  [^ ]/ { on = ($0 ~ /^  fleet doc-images/) } on'
+                return 0 ;;
+            *) echo "unknown option $1 (--keep, --down, --out DIR, --chromium PATH)" >&2; return 2 ;;
+        esac
+        shift
+    done
+    if [ "$keep" = 1 ] && [ "$down" = 1 ]; then
+        echo "--keep and --down do not go together: --down removes what --keep left up" >&2
+        return 2
+    fi
+    if [ ! -e "$SMOKING_PI_HOME/.git" ] || [ "${SMOKING_PI_PACKAGED:-0}" = 1 ]; then
+        echo "fleet doc-images regenerates the repository's docs images, so it runs only from a clone of the repository, not from an installed package." >&2
+        return 1
+    fi
+    # One tree: the tool's code comes from this command's clone (CLI_DIR),
+    # and so must what it reads and writes (--root). With SMOKING_PI_HOME
+    # at another clone, it would run this clone's code against that one's
+    # dashboards and write that one's docs/img, without saying so.
+    if [ "$(readlink -f "$CLI_DIR/..")" != "$(readlink -f "$SMOKING_PI_HOME")" ]; then
+        echo "fleet doc-images runs on the clone it belongs to ($(readlink -f "$CLI_DIR/..")), not on SMOKING_PI_HOME=$SMOKING_PI_HOME: run that clone's cli/smoking-pi." >&2
+        return 1
+    fi
+    # Checked before anything starts: a directory that cannot take the PNGs
+    # would otherwise fail only after the images are pulled and the data
+    # is seeded.
+    if [ -n "$out" ] && { [ ! -d "$out" ] || [ ! -w "$out" ]; }; then
+        echo "--out $out is not a directory this user can write into" >&2
+        return 2
+    fi
+    for a in "$CLI_DIR/lib/fleet_doc_images.py" "$SMOKING_PI_HOME/shared/modules/fleet/fleet/directory.py"; do
+        [ -f "$a" ] || { echo "$SMOKING_PI_HOME is not a complete clone: no $a" >&2; return 1; }
+    done
+    command -v python3 >/dev/null 2>&1 || { echo "fleet doc-images needs python3" >&2; return 1; }
+    # exec: a kill (SIGTERM) reaches the tool itself, which tears its stack
+    # down; nothing follows it here.
+    PYTHONDONTWRITEBYTECODE=1 exec python3 "$CLI_DIR/lib/fleet_doc_images.py" --root "$SMOKING_PI_HOME" ${args[@]+"${args[@]}"}
+}
+
 cmd_fleet() {
+    # Not about this installation: needs a clone, not an edition.
+    if [ "${1:-}" = doc-images ]; then shift; fleet_doc_images "$@"; return; fi
     need_edition
     if ! edition_has_profile fleet; then
         echo "Fleet is part of the Pro edition; this is $SMOKING_PI_EDITION." >&2
@@ -2746,6 +2805,6 @@ cmd_fleet() {
         ca) fleet_ca "$@" ;;
         lead) fleet_lead "$@" ;;
         ""|-h|--help) command_help fleet ;;
-        *) echo "unknown fleet command: $sub (one of: status, join, leave, init, token, nodes, label, revoke, delete-data, ca, lead)" >&2; return 2 ;;
+        *) echo "unknown fleet command: $sub (one of: status, join, leave, init, token, nodes, label, revoke, delete-data, ca, lead, doc-images)" >&2; return 2 ;;
     esac
 }

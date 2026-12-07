@@ -297,6 +297,8 @@ jobs:
           # is that apt takes the package from the repository, verified.
           sudo apt-get install -y -qq --no-install-recommends smoking-pi >/dev/null
           smoking-pi version
+          # fleet doc-images runs only from a clone: its internals are not packaged.
+          [ ! -e /usr/lib/smoking-pi/lib/fleet_doc_images.py ] || { echo "fleet_doc_images.py is in the package"; exit 1; }
           sudo apt-get remove -y -qq smoking-pi >/dev/null
 
   module-tests:
