@@ -1848,7 +1848,8 @@ themselves.
   the probe's queue has emptied since, so data still on its way is never
   taken for a hole), the probe counts that hour's measurements and sends
   the counts with its next report (a few hundred bytes). The lead counts
-  the same hour in its copy and answers `complete` or `missing`.
+  the same hour in its copy and answers `complete` (it holds at least as
+  many values of every measurement) or `missing`.
 - **Repair.** A missing hour goes again through the same path as the
   history copy, at the same pace (at most 64 KiB/s), only while the
   replication has nothing waiting and after any history copy: it never
@@ -1863,6 +1864,11 @@ themselves.
 - **Up to when.** The result is one time: the lead's copy is **verified
   complete up to** it. Nothing is deleted because of it, on the probe or on
   the lead.
+- **What a count cannot see.** The check compares how many values each
+  measurement holds in an hour, not which: a lead that lacks one target's
+  points but holds as many extra of another's in the same measurement and
+  hour would pass. Replication loses whole batches, not a target's points
+  swapped for another's, so this does not happen in the holes above.
 
 Where to see it:
 
@@ -1874,8 +1880,10 @@ Where to see it:
 | `smoking-pi doctor --live` | on the probe, `fleet-probe-verified` warns when an hour stays missing for a day, or is unrepairable; on the lead, `fleet-lead-role` lists such probes |
 
 The first check after joining (or after a new lead takes over) covers the
-whole range the lead holds, by default the history copy's 30 days, in a
-few minutes; after that, each new hour once. A probe or a lead of an
+whole range the lead holds, by default the history copy's 30 days, within
+about an hour (48 hours per report, one report a minute, the lead's answer
+the minute after); after that, each new hour once, and the last 48 hours
+again every 6 hours, which catches points written late. A probe or a lead of an
 older release does not take part: the probe's `fleet status` says `not
 yet: no lead has asked to verify its copy`, and nothing else changes.
 

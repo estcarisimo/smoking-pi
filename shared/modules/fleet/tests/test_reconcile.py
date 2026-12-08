@@ -84,6 +84,7 @@ class World:
         self.down = False
         self.refuse = False
         self.queries = 0
+        self.count_down = False
         self.rec = self.make()
 
     def make(self):
@@ -91,6 +92,8 @@ class World:
                                     clock=lambda: self.now)
 
     def count(self, start, stop):
+        if self.count_down:
+            raise reconcile.Later("InfluxDB could not be reached")
         self.queries += 1
         return {h: dict(c) for h, c in self.probe.items() if start <= h < stop and c}
 
@@ -595,3 +598,122 @@ def test_without_a_lead_that_asks_the_probe_reports_nothing(tmp_path):
     assert w.rec.report(STORE) is None and w.rec.facts() is None
     w.rec.note_queue(NOW, 0)
     assert w.rec.step() == 3600.0 and w.queries == 0
+
+
+# -- the review's cases ----------------------------------------------------------
+
+
+def _verdicts(w):
+    """One heartbeat: the report, the lead's verdicts back."""
+    report = w.rec.report(STORE)
+    w.rec.configure(w.directive(verdicts=w.judge(report)), STORE)
+
+
+def test_a_recheck_with_nothing_settled_does_not_spend_its_turn(tmp_path):
+    w = World(tmp_path, hours(30))
+    w.rec.configure(w.directive(), STORE)
+    w.run()
+    w.now += reconcile.RECHECK_SECONDS
+    w.rec = w.make()                     # a restart: the queue not yet seen
+    before = w.rec.ledger.rechecked_at
+    assert w.rec.step() == reconcile.IDLE_SECONDS
+    assert w.rec.ledger.rechecked_at == before
+    w.rec.note_queue(w.now, 0)
+    while w.rec.step() == reconcile.BETWEEN_QUERIES_SECONDS:
+        pass                             # the new hours, then the recheck
+    assert w.rec.ledger.rechecked_at == w.now
+
+
+def test_a_permanent_hole_does_not_grow_the_ledger(tmp_path):
+    lead = hours(40)
+    del lead[T0 + H]
+    w = World(tmp_path, hours(40), lead)
+    w.refuse = True
+    w.rec.configure(w.directive(), STORE)
+    w.run()
+    facts = w.rec.facts()
+    assert facts["unrepairable"] == 1 and facts["verified_through"] == iso(T0 + H)
+    # Only the hole is kept; the 38 verified hours after it are implied.
+    windows = statefile.read_object(w.paths.reconcile)["windows"]
+    assert list(windows) == [str(T0 + H)]
+
+
+def test_late_points_in_an_empty_verified_hour_reopen_it(tmp_path):
+    probe = hours(30)
+    del probe[T0 + 20 * H]
+    w = World(tmp_path, probe, dict(probe))
+    w.rec.configure(w.directive(), STORE)
+    w.run()
+    assert w.rec.facts()["verified_through"] == end(w)
+    w.probe[T0 + 20 * H] = {"latency": 5}          # written late, never replicated
+    w.now += reconcile.RECHECK_SECONDS
+    w.run()
+    assert w.sent == [T0 + 20 * H]
+    assert w.lead[T0 + 20 * H] == {"latency": 5}
+    assert w.rec.facts()["verified_through"] == end(w)
+
+
+def test_a_repair_whose_recount_fails_still_counts_as_a_try(tmp_path):
+    lead = hours(4)
+    del lead[T0 + 2 * H]
+    w = World(tmp_path, hours(4), lead)
+    w.rec.configure(w.directive(), STORE)
+    w.rec.note_queue(w.now, 0)
+    while w.rec.step() == reconcile.BETWEEN_QUERIES_SECONDS:
+        pass
+    _verdicts(w)
+    w.count_down = True
+    for _ in range(reconcile.MAX_REPAIRS + 2):
+        w.rec.note_queue(w.now, 0)
+        w.rec.step()
+    # Sent MAX_REPAIRS times, then rested for a day; never a loop.
+    assert w.sent == [T0 + 2 * H] * reconcile.MAX_REPAIRS
+    assert w.rec.facts()["unrepairable"] == 1
+
+
+def test_a_hole_stays_visible_between_its_repair_and_the_verdict(tmp_path):
+    lead = hours(4)
+    del lead[T0 + 2 * H]
+    w = World(tmp_path, hours(4), lead)
+    w.rec.configure(w.directive(), STORE)
+    w.rec.note_queue(w.now, 0)
+    while w.rec.step() == reconcile.BETWEEN_QUERIES_SECONDS:
+        pass
+    _verdicts(w)
+    found = w.rec.facts()["hole_found_at"]
+    w.rec.step()                                   # the repair: sent, recounted
+    assert w.sent == [T0 + 2 * H]
+    facts = w.rec.facts()
+    assert facts["missing"] == 1 and facts["hole_found_at"] == found
+    report = w.rec.report(STORE)
+    assert report.holes == 1
+    w.rec.configure(w.directive(verdicts=w.judge(report)), STORE)
+    facts = w.rec.facts()
+    assert facts["missing"] == 0 and facts["hole_found_at"] is None
+
+
+def test_the_lead_judges_against_its_unfolded_counts():
+    named = {f"m{i:02d}": 10 for i in range(70)}
+    probe = reconcile.fold(named)                  # 63 named + _other
+    # The lead holds the same, plus more of measurements the probe did
+    # not name: folded, they would push a probe-named one into _other.
+    lead_raw = dict(named, **{f"x{i}": 1000 for i in range(5)})
+    rows = [{"_measurement": m, "_time": iso(T0 + H), "_value": str(n)}
+            for m, n in lead_raw.items()]
+    assert reconcile.parse_counts(rows, folded=False)[T0] == lead_raw
+    assert reconcile.complete(probe, reconcile.parse_counts(rows, folded=False)[T0])
+    assert not reconcile.complete(probe, reconcile.parse_counts(rows)[T0])
+
+
+def test_a_ledger_file_is_checked_and_an_older_one_still_reads():
+    base = {"store_id": STORE, "since": T0, "rate": 65536, "cursor": T0 + 3 * H,
+            "verified_through": T0}
+    old = dict(base, windows={str(T0): {"s": "verified"},
+                              str(T0 + H): {"s": "missing", "c": {"latency": 3}},
+                              str(T0 + 2 * H): {"s": "verified"}})
+    led = reconcile.Ledger.from_dict(old)
+    assert list(led.windows) == [T0 + H] and led.verified_through == T0 + H
+    assert reconcile.Ledger.from_dict(
+        dict(base, windows={str(T0): {"s": "counted"}})) is None
+    assert reconcile.Ledger.from_dict(
+        dict(base, windows={str(T0 + 5 * H): {"s": "missing", "c": {}}})) is None

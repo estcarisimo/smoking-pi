@@ -816,7 +816,13 @@ class Registry:
 
     def reconcile_take(self, node_id: str, limit: int) -> list[dict]:
         """The judged hours of a node, oldest first, removed: the heartbeat
-        answer carries them (a lost answer costs the probe one resend)."""
+        answer carries them (a lost answer costs the probe one resend).
+        A read first: most heartbeats have nothing judged, and a write
+        transaction on each would contend with the registry's writers."""
+        with self._db() as conn:
+            if conn.execute("SELECT 1 FROM reconcile_windows WHERE node_id = ?"
+                            " AND verdict IS NOT NULL LIMIT 1", (node_id,)).fetchone() is None:
+                return []
         with self._db(write=True) as conn:
             rows = conn.execute("SELECT start, total, verdict, lead_total FROM"
                                 " reconcile_windows WHERE node_id = ? AND verdict IS NOT NULL"

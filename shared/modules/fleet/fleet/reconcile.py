@@ -107,9 +107,12 @@ def count_flux(bucket: str, start: int, stop: int) -> str:
             ' |> keep(columns: ["_measurement", "_time", "_value"])')
 
 
-def parse_counts(rows: list[dict[str, str]]) -> dict[int, dict[str, int]]:
+def parse_counts(rows: list[dict[str, str]],
+                 folded: bool = True) -> dict[int, dict[str, int]]:
     """Rows of :func:`count_flux` -> {hour start: {measurement: count}},
-    names folded (:func:`fold`). Rows that do not parse are skipped."""
+    names folded (:func:`fold`) unless ``folded`` is False (the lead's
+    side: it compares against whatever names the probe kept). Rows that
+    do not parse are skipped."""
     out: dict[int, dict[str, int]] = {}
     for row in rows:
         try:
@@ -122,7 +125,7 @@ def parse_counts(rows: list[dict[str, str]]) -> dict[int, dict[str, int]]:
             continue
         hour = out.setdefault(end - WINDOW_SECONDS, {})
         hour[name] = hour.get(name, 0) + n
-    return {start: fold(c) for start, c in out.items()}
+    return {start: fold(c) for start, c in out.items()} if folded else out
 
 
 def fold(counts: dict[str, int]) -> dict[str, int]:
@@ -176,9 +179,12 @@ STATES = ("counted", "verified", "missing", "unrepairable")
 
 class Ledger:
     """What is verified, what waits, what to repair. Pure: no I/O, no
-    clock of its own; every method takes ``now``. Holds one entry per hour
-    in [verified_through, cursor) (verified ones without their counts) and
-    the counts of the verified hours of the last RECHECK_HOURS."""
+    clock of its own; every method takes ``now``. ``windows`` holds only
+    the hours not verified (counted, missing, unrepairable): an hour below
+    ``cursor`` and absent from it is verified, and ``verified_through`` is
+    the oldest of them (or ``cursor``). ``recent`` holds the counts of the
+    verified hours of the last RECHECK_HOURS ({} for an empty hour), so a
+    recheck can tell one that changed."""
 
     def __init__(self, store_id: str, since: int, rate: int):
         self.store_id = store_id
@@ -209,7 +215,14 @@ class Ledger:
             led = cls(str(d["store_id"]), int(d["since"]), int(d["rate"]))
             led.cursor = int(d["cursor"])
             led.verified_through = int(d["verified_through"])
-            led.windows = {int(k): dict(v) for k, v in dict(d.get("windows") or {}).items()}
+            for k, v in dict(d.get("windows") or {}).items():
+                w = dict(v)
+                if w.get("s") == "verified":
+                    continue  # an older file's verified hour: now implied
+                if w.get("s") not in STATES or not isinstance(w.get("c"), dict):
+                    return None
+                w["c"] = {str(m): int(n) for m, n in w["c"].items()}
+                led.windows[int(k)] = w
             led.recent = {int(k): {str(m): int(n) for m, n in dict(v).items()}
                           for k, v in dict(d.get("recent") or {}).items()}
             led.rechecked_at = float(d.get("rechecked_at") or 0)
@@ -220,8 +233,9 @@ class Ledger:
             return None
         if not (protocol.valid_uuid(led.store_id)
                 and led.since <= led.verified_through <= led.cursor
-                and all(w.get("s") in STATES for w in led.windows.values())):
+                and all(led.since <= h < led.cursor for h in led.windows)):
             return None
+        led.verified_through = min(led.windows, default=led.cursor)
         return led
 
     # -- the work -----------------------------------------------------------
@@ -237,8 +251,9 @@ class Ledger:
             if c:
                 self.windows[h] = {"s": "counted", "c": c, "sent": None, "tries": 0}
             else:
-                # Nothing here: the lead cannot lack any of it.
-                self.windows[h] = {"s": "verified"}
+                # Nothing here: the lead cannot lack any of it. Remembered
+                # as empty, so a late point here is seen by the recheck.
+                self.recent[h] = {}
         self.cursor = max(self.cursor, stop)
         self._advance(now)
 
@@ -252,20 +267,17 @@ class Ledger:
         for h in range(start, min(stop, self.cursor), WINDOW_SECONDS):
             c = counts.get(h) or {}
             w = self.windows.get(h)
-            if h < self.verified_through or (w is not None and w["s"] == "verified"):
+            if w is None:  # verified
                 before = self.recent.get(h)
                 if before is None or c == before or not c:
                     continue  # unknown, the same, or nothing left here
-                if h < self.verified_through:
-                    for back in range(h, self.verified_through, WINDOW_SECONDS):
-                        self.windows[back] = {"s": "verified"}
-                    self.verified_through = h
                 self.windows[h] = {"s": "counted", "c": c, "sent": None, "tries": 0}
                 self.recent.pop(h, None)
                 reopened.append(h)
-            elif w is not None and w["s"] in ("counted", "missing"):
+            elif w["s"] in ("counted", "missing"):
                 if not c:
-                    self.windows[h] = {"s": "verified"}
+                    del self.windows[h]
+                    self.recent[h] = {}
                 elif c != w.get("c"):
                     w.update(c=c, sent=None)
                     if w["s"] == "missing":
@@ -310,7 +322,7 @@ class Ledger:
             if lead_total is not None and lead_total > probe_total:
                 self.lead_more += 1
             self.recent[start] = w["c"]
-            self.windows[start] = {"s": "verified"}
+            del self.windows[start]
             self._advance(now)
             return "verified"
         if status == "missing":
@@ -326,6 +338,11 @@ class Ledger:
         """The oldest hour to send again now, if any."""
         for h in sorted(self.windows):
             w = self.windows[h]
+            if w["s"] == "missing" and w.get("tries", 0) >= MAX_REPAIRS:
+                # Sent MAX_REPAIRS times without a verdict that it arrived
+                # (its recount kept failing): rest a day, like a refusal.
+                w["s"], w["retry"] = "unrepairable", now + UNREPAIRABLE_RETRY_SECONDS
+                continue
             if w["s"] == "missing":
                 return h
             if w["s"] == "unrepairable" and now >= w.get("retry", 0):
@@ -354,19 +371,18 @@ class Ledger:
             del self.recent[h]
 
     def _advance(self, now: float) -> None:
-        while self.verified_through < self.cursor:
-            w = self.windows.get(self.verified_through)
-            if w is None or w["s"] != "verified":
-                break
-            del self.windows[self.verified_through]
-            self.verified_through += WINDOW_SECONDS
+        self.verified_through = min(self.windows, default=self.cursor)
         self.prune(now)
 
     # -- what it says ---------------------------------------------------------
 
     def holes(self) -> list[tuple[int, dict]]:
+        """Hours the lead was found to lack and that it has not yet
+        confirmed: missing, unrepairable, and those sent again and waiting
+        for the verdict on their new count (so the count does not drop to
+        0 between a repair and its verdict)."""
         return sorted((h, w) for h, w in self.windows.items()
-                      if w["s"] in ("missing", "unrepairable"))
+                      if w["s"] in ("missing", "unrepairable") or w.get("found"))
 
     def facts(self) -> dict:
         holes = self.holes()
@@ -375,7 +391,7 @@ class Ledger:
                 "verified_through": _iso(self.verified_through),
                 "counted_through": _iso(self.cursor),
                 "waiting": self.outstanding(),
-                "missing": sum(1 for _h, w in holes if w["s"] == "missing"),
+                "missing": sum(1 for _h, w in holes if w["s"] != "unrepairable"),
                 "unrepairable": sum(1 for _h, w in holes if w["s"] == "unrepairable"),
                 "oldest_hole": _iso(holes[0][0]) if holes else None,
                 "hole_found_at": _iso(min(found)) if found else None,
@@ -426,7 +442,13 @@ class Reconciler:
 
     def _load(self) -> Ledger | None:
         data = statefile.read_object(self.paths.reconcile)
-        return Ledger.from_dict(data) if isinstance(data, dict) else None
+        if data == statefile.ABSENT:
+            return None
+        led = Ledger.from_dict(data) if isinstance(data, dict) else None
+        if led is None:
+            log.warning("the record of the copy's verification does not read; it starts "
+                        "over when the lead next asks (every hour is counted again)")
+        return led
 
     def _save(self) -> None:
         if self.ledger is None:
@@ -436,11 +458,6 @@ class Reconciler:
         except OSError as err:
             log.warning("cannot record the copy's verification (%s); it would count some "
                         "hours again", type(err).__name__)
-
-    def forget(self) -> None:
-        with self._lock:
-            self.ledger = None
-        statefile.remove(self.paths.reconcile)
 
     # -- the agent's loop -----------------------------------------------------
 
@@ -567,10 +584,12 @@ class Reconciler:
                         self._save()
                 self.error = None
                 return BETWEEN_QUERIES_SECONDS
-            if now - led.rechecked_at >= RECHECK_SECONDS and led.cursor > led.since:
-                lo = max(led.since, hour_floor(now) - RECHECK_HOURS * WINDOW_SECONDS)
-                hi = min(led.cursor, max(settled, lo))
-                counts = self.count(lo, hi) if lo < hi else {}
+            lo = max(led.since, hour_floor(now) - RECHECK_HOURS * WINDOW_SECONDS)
+            hi = min(led.cursor, settled)
+            if now - led.rechecked_at >= RECHECK_SECONDS and lo < hi:
+                # Only when there is something settled to recount: a recheck
+                # before the queue was seen drained would spend its turn.
+                counts = self.count(lo, hi)
                 with self._lock:
                     if self.ledger is led:
                         reopened = led.recounted(lo, hi, counts, self.clock())
@@ -598,17 +617,23 @@ class Reconciler:
                 led.repair_failed(start, now)
                 self._save()
             return BETWEEN_QUERIES_SECONDS
+        with self._lock:
+            # The try is recorded before the count: a count that fails
+            # (Later) must not let the hour be sent again for free.
+            if self.ledger is led:
+                led.repair_tried(start, sent)
+                self._save()
         counts = self.count(start, stop)
         with self._lock:
             if self.ledger is led:
-                led.repair_tried(start, sent)
                 w = led.windows.get(start)
                 if w is not None and w["s"] == "missing":
                     c = counts.get(start) or {}
                     if c:
                         w.update(s="counted", c=c, sent=None)
                     else:
-                        led.windows[start] = {"s": "verified"}
+                        del led.windows[start]
+                        led.recent[start] = {}
                         led._advance(now)
                 self._save()
         log.info("hour %s sent to the lead again (%d bytes); its count goes to the lead "

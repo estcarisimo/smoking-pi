@@ -1781,22 +1781,32 @@ verdict, or after a heartbeat that failed). The lead records them
 (`reconcile_windows` in the registry) and answers at once; its
 `fleet-reconcile` thread counts the same hours in `node-<id>` and writes a
 verdict per hour: `complete` when, for every measurement, it holds at
-least as many values, else `missing`. The next heartbeat's answer carries
+least as many values, else `missing`. The lead compares with its own
+counts unfolded, so a measurement the node named is never hidden in the
+lead's `_other`. A count per measurement does not tell which series the
+values belong to; replication loses whole batches, so that is enough for
+the holes it leaves. The next heartbeat's answer carries
 the verdicts (a `reconcile` directive) and the rows are deleted. A verdict
 on a count the node has since changed is ignored.
 
 **The watermark.** `verified_through`: every hour from `since` to it is
 confirmed complete. The node's ledger (`reconcile.json`, no secret) holds
-the hours past it, so only those are counted again. An hour with nothing on
-the node is complete without asking.
+only the hours not yet confirmed (so a permanent hole does not grow it),
+and the counts of the last 48 confirmed hours for the recheck, which
+recounts those every 6 hours and reopens one that changed (points written
+late, also into an hour that was empty). An hour with nothing on the node
+is complete without asking. A ledger that does not read is logged and
+started over at the lead's next ask.
 
 **Repair.** A `missing` hour is sent again with the seed's own code (one
 hour, gzip batches, the store route), paced like the seed (the lower of
 the directive's `max_bytes_per_second` and `FLEET_SEED_KIBPS`), on the
 seed's thread after the seed, and only while the replication queue was
 seen drained in the last 10 minutes. Then it is counted again and judged
-again. After three tries it is `unrepairable` (it stays a hole, the doctor
-warns) and is tried again once a day. A point sent twice is still one
+again. After three tries (a try counts even when the recount after it fails) it
+is `unrepairable` (it stays a hole, the doctor warns) and is tried again
+once a day. A repaired hour stays counted as a hole until the lead's
+verdict on its new count. A point sent twice is still one
 point.
 
 **Authority.** The node decides what is missing, never what the lead may
@@ -1810,7 +1820,7 @@ the capability and the field and never sends the directive; an older node
 does not hold the capability, so it is never asked (and would answer an
 unknown directive `ignored`).
 
-| Cost (estimates; see the PR for the staging measurements) | |
+| Cost (estimates, before a staging measurement) | |
 | --- | --- |
 | Count queries on the node | one per 24 hours of the lead's range, once; then about one per hour, plus the 48-hour recount every 6 hours |
 | Count queries on the lead | the same, per node |

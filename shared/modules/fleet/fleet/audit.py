@@ -70,7 +70,8 @@ class Auditor:
             lo, hi = batch[0][0], batch[-1][0] + reconcile.WINDOW_SECONDS
             try:
                 found = reconcile.parse_counts(self.influx.query(
-                    org_id, reconcile.count_flux(row["bucket_name"], lo, hi)))
+                    org_id, reconcile.count_flux(row["bucket_name"], lo, hi)),
+                    folded=False)
             except InfluxUnreachable:
                 raise
             except InfluxError as err:
