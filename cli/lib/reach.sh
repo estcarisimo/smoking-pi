@@ -149,9 +149,16 @@ cmd_url() {
     # edition's compose file maps them: Pro's web admin and Grafana are
     # fixed there, the others read the env file.
     port="$(ui_port)"
+    local lead=0
+    [ "$(host_role)" = lead ] && lead=1
     case "$SMOKING_PI_EDITION" in
         basic) label="SmokePing"; login="no login" ;;
-        *) label="Web admin"; login="user $(env_value WEB_ADMIN_USERNAME | grep . || echo admin)" ;;
+        # A dedicated lead has no web admin: its page is Grafana's Fleet views.
+        *) if [ "$lead" = 1 ]; then
+               label="Grafana"; login="user $(env_value GF_SECURITY_ADMIN_USER | grep . || echo admin)"
+           else
+               label="Web admin"; login="user $(env_value WEB_ADMIN_USERNAME | grep . || echo admin)"
+           fi ;;
     esac
     url="http://$host$([ "$port" = 80 ] || echo ":$port")/"
     if [ "$wait" -gt 0 ]; then
@@ -163,7 +170,7 @@ cmd_url() {
     fi
     echo "Open Smoking Pi:"
     printf '  %-10s %s   (%s)\n' "$label" "$url" "$login"
-    if [ "$SMOKING_PI_EDITION" = pro ]; then
+    if [ "$SMOKING_PI_EDITION" = pro ] && [ "$lead" = 0 ]; then
         printf '  %-10s %s   (user %s)\n' "Grafana" "http://$host:3000/" "$(env_value GF_SECURITY_ADMIN_USER | grep . || echo admin)"
     fi
     if [ "$SMOKING_PI_EDITION" != basic ]; then

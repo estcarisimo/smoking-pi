@@ -832,6 +832,9 @@ services:
       - FLEET_NODE_NAME=${FLEET_NODE_NAME:-}
       - FLEET_LEAD_URLS=${FLEET_LEAD_URLS:-}
       - FLEET_LEAD_MODE=${FLEET_LEAD_MODE:-node}
+      # What this host is for (`smoking-pi role`): all, or lead (a dedicated
+      # lead: docker-compose.role-lead.yml leaves measurement out).
+      - SMOKING_PI_ROLE=${SMOKING_PI_ROLE:-all}
       - FLEET_SITE_NAME=${FLEET_SITE_NAME:-}
       # The release this lead runs, for its own row in `fleet nodes` and the
       # Fleet – Nodes view (a probe's comes from its heartbeats).

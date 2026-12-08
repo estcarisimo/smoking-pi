@@ -327,6 +327,57 @@ def test_a_shell_less_image_is_skipped_not_flagged(repo, host_resolv):
     assert res.status is Status.SKIP
 
 
+# -- a dedicated lead (docs/fleet.md, "A dedicated lead") ----------------------------------
+
+
+@pytest.mark.parametrize("name", sorted(live_checks.LEAD_ABSENT))
+def test_a_dedicated_lead_excuses_what_it_does_not_run(repo, name, monkeypatch):
+    """Each check of a service a lead lacks by design is skipped with the
+    reason, and never run: no SmokePing, config API, PostgreSQL or traffic
+    meter there to fail on."""
+    def must_not_run(*args, **kwargs):
+        raise AssertionError(f"{name} ran on a dedicated lead")
+    function = "check_" + name.replace("-", "_")
+    monkeypatch.setattr(live_checks, function, must_not_run)
+    results = {r.name: r for r in live_checks.run_all(
+        repo, FakeDocker({}, present=False), environ={"SMOKING_PI_ROLE": "lead"})}
+    assert results[name].status is Status.SKIP
+    assert results[name].summary.startswith("absent by design on a dedicated lead (")
+
+
+def test_a_dedicated_lead_keeps_every_other_check(repo, monkeypatch):
+    lead = live_checks.run_all(repo, FakeDocker({}, present=False),
+                               environ={"SMOKING_PI_ROLE": "lead"})
+    every = live_checks.run_all(repo, FakeDocker({}, present=False), environ={})
+    # The same checks, in the same order: only the reasons differ.
+    assert [r.name for r in lead] == [r.name for r in every]
+    for result in lead:
+        if result.name in live_checks.LEAD_ABSENT:
+            continue
+        assert "dedicated lead" not in result.summary, result.name
+    # Every Fleet check still runs on a lead.
+    assert {"fleet-lead-role", "fleet-lead-credential", "fleet-node-certificates",
+            "fleet-probe-sending",
+            "fleet-probe-renewal", "dashboard-queries-run"} <= {r.name for r in lead}
+    assert not any(n.startswith("fleet-") for n in live_checks.LEAD_ABSENT)
+    # With the role `all` nothing is excused.
+    assert not any("dedicated lead" in r.summary for r in every)
+
+
+def test_host_role_from_the_command_or_the_env_file(tmp_path):
+    env = tmp_path / "editions/pro/.env"
+    env.parent.mkdir(parents=True)
+    repo = type("R", (), {"root": tmp_path})()
+    assert live_checks.host_role(repo, environ={}) == "all"
+    env.write_text("SMOKING_PI_ROLE=lead\n")
+    assert live_checks.host_role(repo, environ={}) == "lead"
+    assert live_checks.host_role(repo, environ={"SMOKING_PI_ROLE": "all"}) == "all"
+    other = tmp_path / "elsewhere.env"
+    other.write_text("SMOKING_PI_ROLE='lead'\n")
+    env.write_text("SMOKING_PI_ROLE=all\n")
+    assert live_checks.host_role(repo, environ={"SMOKING_PI_ENV_FILE": str(other)}) == "lead"
+
+
 def test_unreadable_host_resolv_skips(repo, tmp_path):
     docker = _dns_docker({"c1": "nameserver 1.1.1.1\n"})
     missing = tmp_path / "nope.conf"
@@ -351,6 +402,7 @@ def test_run_all_returns_every_check(repo, host_resolv):
         "avahi-host-name",
         "disk-free",
         "fleet-lead-role",
+        "fleet-lead-credential",
         "fleet-probe-sending",
         "fleet-probe-renewal",
         "fleet-node-certificates",
@@ -1920,3 +1972,24 @@ def test_whole_counters_or_another_interface_pass_and_no_state_skips():
     assert live_checks.check_uplink_counters(_uplink({}, rc=1)).status is Status.SKIP
     assert live_checks.check_uplink_counters(
         FakeDocker({PS_SMOKEPING: (0, "")})).status is Status.SKIP
+
+
+@pytest.mark.parametrize("store,status,said", [
+    ({"state": "ready", "credential": "operator"}, Status.WARN,
+     "sudo smoking-pi fleet lead credential"),
+    ({"state": "ready", "credential": "own"}, Status.OK, "its own InfluxDB credential"),
+    ({"state": "unreachable", "credential": None}, Status.SKIP, "has not said"),
+    ({"state": "off"}, Status.SKIP, "ClickHouse"),
+    (None, Status.SKIP, "ClickHouse"),
+])
+def test_a_lead_on_the_operator_token_is_a_warning(store, status, said):
+    res = live_checks.check_fleet_lead_credential(_lead({"role": "active", "store": store}))
+    assert res.status is status
+    assert said in (res.summary + " ".join(f.message for f in res.findings))
+
+
+def test_a_dedicated_lead_on_the_operator_token_is_warned_too(repo, monkeypatch):
+    docker = _lead({"role": "active", "store": {"state": "ready", "credential": "operator"}})
+    results = {r.name: r for r in live_checks.run_all(repo, docker,
+                                                       environ={"SMOKING_PI_ROLE": "lead"})}
+    assert results["fleet-lead-credential"].status is Status.WARN

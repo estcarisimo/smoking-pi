@@ -948,23 +948,59 @@ def _is_ipv6(host: str) -> bool:
         return False
 
 
-def run_all(repo, docker: Docker | None = None) -> list[CheckResult]:
+#: On a dedicated lead (SMOKING_PI_ROLE=lead, docs/fleet.md "A dedicated
+#: lead"), the checks of what it does not run by design, and why: skipped
+#: with that reason, never failed. Every Fleet check still runs.
+LEAD_ABSENT = {
+    "config-manager-database": "no config-manager or PostgreSQL here",
+    "targets-measured": "no SmokePing here: this host measures nothing",
+    "targets-labeled": "no config-manager here: no targets of its own",
+    "silent-series": "this host measures nothing, so it has no series of its own",
+    "targets-in-tsdb": "no SmokePing here: no measurements of its own to store",
+    "monitor-radio": "this host measures nothing, so no uplink radio is sampled",
+    "uplink-counters": "no traffic meter here",
+}
+
+
+def host_role(repo=None, environ=os.environ) -> str:
+    """This host's role (cli/lib/role.sh): what `smoking-pi doctor` passes,
+    else the env file's, else ``all``."""
+    if environ.get(dashboard_queries.ROLE_ENV, "").strip():
+        return dashboard_queries.host_role(environ=environ)
+    try:
+        env = dashboard_queries.read_env_file(dashboard_queries._env_path(repo, environ))
+    except (OSError, ValueError):
+        return "all"
+    return dashboard_queries.host_role(env, environ={})
+
+
+def lead_excused(name: str) -> CheckResult:
+    return skipped(name, f"absent by design on a dedicated lead ({LEAD_ABSENT[name]})")
+
+
+def run_all(repo, docker: Docker | None = None, environ=os.environ) -> list[CheckResult]:
     docker = docker or Docker()
+    lead = host_role(repo, environ) == "lead"
+
+    def unless_lead(name, check, *args):
+        return lead_excused(name) if lead else check(*args)
+
     return [
         check_deployed_code_current(repo, docker),
         check_container_dns_fresh(repo, docker),
-        check_config_manager_database(docker),
-        check_targets_measured(docker, repo),
-        check_targets_labeled(docker),
-        check_silent_series(docker),
-        check_targets_in_tsdb(docker, repo),
-        check_monitor_radio(docker, repo),
+        unless_lead("config-manager-database", check_config_manager_database, docker),
+        unless_lead("targets-measured", check_targets_measured, docker, repo),
+        unless_lead("targets-labeled", check_targets_labeled, docker),
+        unless_lead("silent-series", check_silent_series, docker),
+        unless_lead("targets-in-tsdb", check_targets_in_tsdb, docker, repo),
+        unless_lead("monitor-radio", check_monitor_radio, docker, repo),
         check_uplink_interface(),
         check_public_address(),
-        check_uplink_counters(docker),
+        unless_lead("uplink-counters", check_uplink_counters, docker),
         check_avahi_host_name(),
         check_disk_free(docker),
         check_fleet_lead_role(docker),
+        check_fleet_lead_credential(docker),
         check_fleet_probe_sending(docker),
         check_fleet_probe_renewal(docker),
         check_fleet_node_certificates(docker),
@@ -1195,6 +1231,49 @@ FLEET_TWO_LEADS_WHY = {
     "refused": "its answer did not pass this lead's checks (smoking-pi logs fleet-lead says "
                "which)",
 }
+
+
+def check_fleet_lead_credential(docker: Docker | None = None) -> CheckResult:
+    """The fleet lead runs on its own InfluxDB credential, not the operator
+    token (docs/fleet-reference.md, "Who holds which credential").
+
+    The lead is the one service the probes reach; on the operator token,
+    whoever takes it over administers InfluxDB. ``smoking-pi`` gives it its
+    own at ``enable fleet-lead``, ``role lead`` and every ``upgrade``, and
+    falls back to the operator token, so that the store never stops, when
+    that fails: this says so. A warning, on every role: a dedicated lead
+    runs this service too.
+    """
+    name = "fleet-lead-credential"
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, "docker is not available here")
+    container = docker.container_for_service("fleet-lead")
+    if not container:
+        return skipped(name, "no fleet lead runs here")
+    code, out = docker.run(["exec", container, "cat", FLEET_LEAD_STATUS])
+    try:
+        report = json.loads(out) if code == 0 else None
+    except ValueError:
+        report = None
+    if not isinstance(report, dict):
+        return result(name, [Finding("could not read the fleet lead's status; see "
+                                     "smoking-pi logs fleet-lead")], "", status=Status.WARN)
+    store = (report.get("lead") or {}).get("store")
+    if not isinstance(store, dict) or store.get("state") == "off":
+        return skipped(name, "this lead has no InfluxDB store (ClickHouse)")
+    credential = store.get("credential")
+    if credential == "operator":
+        return result(name, [Finding(
+            "the fleet lead runs on InfluxDB's operator token, not a credential of its own: "
+            "whoever takes that container over administers InfluxDB. sudo smoking-pi fleet "
+            "lead credential gives it its own, and says why when it cannot "
+            "(docs/fleet-reference.md, \"Who holds which credential\")")], "",
+            status=Status.WARN)
+    if credential != "own":
+        return skipped(name, "the fleet lead has not said whose InfluxDB token it runs on "
+                             "yet (its store is not ready, or an older release)")
+    return result(name, [], "the fleet lead runs on its own InfluxDB credential")
 
 
 def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckResult:

@@ -168,6 +168,19 @@ def read_env_file(path: pathlib.Path) -> dict[str, str]:
     return values
 
 
+#: What this host is for (cli/lib/role.sh): `smoking-pi doctor` passes it in
+#: the environment; run by hand, the env file says it. Unset: ``all``.
+ROLE_ENV = "SMOKING_PI_ROLE"
+
+
+def host_role(env: dict[str, str] | None = None, environ=os.environ) -> str:
+    """``all`` (the default) or ``lead`` (a dedicated lead: measures nothing)."""
+    role = environ.get(ROLE_ENV, "").strip()
+    if not role and env:
+        role = env.get(ROLE_ENV, "").strip()
+    return role or "all"
+
+
 def host_timezone(localtime: pathlib.Path = pathlib.Path("/etc/localtime")) -> str:
     """The host's IANA zone name (what a browser would send), else UTC."""
     tz = os.environ.get("TZ", "").lstrip(":")
@@ -1058,8 +1071,8 @@ def _check_all(run: _Run, repo, env, started, now, timezone, budget,
     return CheckResult(NAME, status, summary, fails + warns)
 
 
-def _env_path(repo) -> pathlib.Path:
-    configured = os.environ.get("SMOKING_PI_ENV_FILE")
+def _env_path(repo, environ=os.environ) -> pathlib.Path:
+    configured = environ.get("SMOKING_PI_ENV_FILE")
     if configured:
         return pathlib.Path(configured)
     root = pathlib.Path(getattr(repo, "root", "."))
@@ -1078,6 +1091,11 @@ def _repo_tree(repo, env: dict[str, str]):
     profiles = {p.strip() for p in env.get("COMPOSE_PROFILES", "").split(",")}
     if not clickhouse and "fleet-lead" in profiles:
         trees.append("dashboards-fleet")
+        # A dedicated lead provisions the Fleet tree only: its local
+        # dashboards would read measurements it does not take (the grafana
+        # entrypoint leaves their provider out).
+        if host_role(env) == "lead":
+            trees = ["dashboards-fleet"]
     out = []
     for tree in trees:
         dashboards, _ = sources.load_dashboards(pathlib.Path(provisioning), tree)
