@@ -47,8 +47,8 @@ from typing import Any, Callable
 
 from . import protocol
 from .registry import RegistryRetired
-from .influx import (Influx, InfluxError, InfluxUnreachable, connector, http_sender,
-                     split_url)
+from .influx import (Influx, InfluxError, InfluxRefused, InfluxUnreachable, connector,
+                     http_sender, split_url, valid_id)
 from .protocol import Secret
 from .registry import Registry
 
@@ -97,6 +97,18 @@ TOKEN_DESCRIPTION = "smoking-pi fleet store {store_id}: node {node_id}"
 #: How often housekeeping looks for untracked write tokens.
 RECONCILE_SECONDS = 3600
 
+#: The InfluxDB user that owns the lead's own credential and the write
+#: tokens it mints (fleet/credential.py). A lead whose token is another
+#: user's (the operator's, before that release, or an env file nobody
+#: migrated) says so in `fleet status` (``store.credential``).
+LEAD_USER = "smoking-pi-fleet-lead"
+
+#: InfluxDB's answers to a token delete that this credential may not do:
+#: a token another user owns (one an earlier release minted as the
+#: operator). Not a store failure; the token stays queued, and
+#: `smoking-pi upgrade` (credential settle) deletes it as the operator.
+NOT_ALLOWED = (401, 403)
+
 
 class NotANodeBucket(Exception):
     """A store row whose bucket is not ``node-<node_id>``: never deleted."""
@@ -133,6 +145,9 @@ class StoreConfig:
     queue_bytes: int
     seed_days: int
     problems: tuple[str, ...] = field(default=())
+    #: FLEET_LEAD_INFLUX_USER: the InfluxDB user the command minted the
+    #: lead's credential for (fleet/credential.py); "" when not recorded.
+    lead_user_id: str = ""
 
     @property
     def retention_seconds(self) -> int:
@@ -162,8 +177,10 @@ def load_config(env: dict[str, str] | None = None) -> StoreConfig:
                             problems)
     seed_days = _int_setting(env, "FLEET_STORE_SEED_DAYS", DEFAULT_SEED_DAYS, 0, 36500,
                              problems)
+    lead_user_id = (env.get("FLEET_LEAD_INFLUX_USER") or "").strip()
     return StoreConfig(backend, url, token, org, local_bucket, retention, queue_mb << 20,
-                       seed_days, tuple(problems))
+                       seed_days, tuple(problems),
+                       lead_user_id if valid_id(lead_user_id) else "")
 
 
 def store_url(lead_url: str) -> str:
@@ -195,6 +212,10 @@ class Store:
         self._store_id: str | None = None
         self._lock = threading.Lock()
         self._checked_at = 0.0
+        #: ``own`` (the lead's own user's token), ``operator`` (another
+        #: user's: the operator token), or None (not asked yet, or InfluxDB
+        #: would not say).
+        self.credential: str | None = None
         self._reconciled_at: float | None = None
         #: The node directory's facts, set by its thread (Directory._publish).
         self.directory_facts: dict | None = None
@@ -243,8 +264,9 @@ class Store:
         # Literal sentences, chosen by the exception's type (never built
         # from the exception or what InfluxDB answered).
         self.detail = ("InfluxDB did not answer" if isinstance(err, InfluxUnreachable)
-                       else "InfluxDB refused the lead's request; is INFLUX_TOKEN this "
-                       "InfluxDB's operator token, and INFLUX_ORG its organization?")
+                       else "InfluxDB refused the lead's request; is its credential "
+                       "valid ('smoking-pi fleet lead credential' makes a new one when "
+                       "it is not) and INFLUX_ORG its organization?")
 
     def org_id(self) -> str:
         """The lead's InfluxDB organization id (cached once found)."""
@@ -259,7 +281,28 @@ class Store:
             raise
         self._org_id = org
         self.state, self.detail = "ready", "InfluxDB answers"
+        self._whose()
         return org
+
+    def _whose(self) -> None:
+        """Which user this lead's token is (``credential``): asked once each
+        time InfluxDB is found again. Never a reason not to serve."""
+        try:
+            user_id, name = self.influx.me()
+        except InfluxError:
+            self.credential = None
+            return
+        # The id the command recorded when it minted the credential; by name
+        # only for an env file from before it recorded one.
+        own = (user_id == self.cfg.lead_user_id if self.cfg.lead_user_id
+               else name == LEAD_USER)
+        credential = "own" if own else "operator"
+        if credential == "operator" and self.credential != "operator":
+            log.warning("this lead runs with an InfluxDB token of another user than %s "
+                        "(the operator's): whoever takes this container over administers "
+                        "InfluxDB. 'smoking-pi fleet lead credential' gives it its own",
+                        LEAD_USER)
+        self.credential = credential
 
     def check(self, force: bool = False) -> str:
         """Ask InfluxDB again when not ready (at most every RETRY_SECONDS
@@ -275,7 +318,7 @@ class Store:
 
     def facts(self) -> dict:
         """What `fleet status` shows about the store (never a secret)."""
-        return {"state": self.state, "detail": self.detail,
+        return {"state": self.state, "detail": self.detail, "credential": self.credential,
                 "retention_days": self.cfg.retention_days,
                 "queue_mb": self.cfg.queue_bytes >> 20, "seed_days": self.cfg.seed_days,
                 "url": self.url or None,
@@ -379,7 +422,8 @@ class Store:
         now = int(self.clock())
         with self._lock:
             row = self.registry.node_store(node_id)
-            if row is not None and not self._needs_repoint(row, reported, now, moved):
+            if row is not None and not self._needs_repoint(row, reported, now, moved) \
+                    and not self._token_gone(row):
                 return []
             directive = new_id()
             issued = self._issue_locked(node_id, "repoint", directive)
@@ -413,6 +457,35 @@ class Store:
         wait = MOVED_REISSUE_SECONDS if moved else REISSUE_SECONDS
         return (row["token_issued_at"] is None
                 or now - int(row["token_issued_at"]) >= wait)
+
+    def _token_gone(self, row: dict) -> bool:
+        """Whether the node's current token is no longer one this lead's
+        credential sees in InfluxDB: deleted under it (``smoking-pi``
+        replacing the operator-minted tokens of an older release, a rotation
+        deleting the lead's user with its tokens, or by hand), so the node
+        cannot be applying it and waiting out REISSUE_SECONDS would hold its
+        writes for up to that long for nothing. Asked only of a node that
+        does not report this store; False when InfluxDB cannot say (the
+        wait then applies, as before; issuing would fail on the same outage
+        and mark the store then).
+
+        A token this credential cannot read counts as gone: InfluxDB lists
+        only the tokens whose owner the caller may read. That is the
+        operator-minted token of an older release, between the lead's
+        restart on its own credential and ``settle`` (seconds), and only for
+        a node that does not report the store then (one writing with it
+        does). It then gets one token of the lead's own user a little
+        sooner than the limit, once: deliberate, and the deletion of the
+        old one waits for ``settle``."""
+        try:
+            listed = {auth_id for auth_id, _ in self.influx.list_tokens(row["org_id"])}
+        except InfluxError:
+            return False
+        if row["auth_id"] in listed:
+            return False
+        log.info("node %s: its write token is gone from InfluxDB; issuing a new one now",
+                 row["node_id"])
+        return True
 
     def for_enroll(self, node_id: str) -> protocol.StoreDescriptor | None:
         """``EnrollResponse.store``: None for the lead itself, without a
@@ -501,6 +574,19 @@ class Store:
     def _delete_token(self, auth_id: str) -> bool:
         try:
             self.influx.delete_token(auth_id)
+        except InfluxRefused as err:
+            if err.status not in NOT_ALLOWED:
+                self._failed(err)
+                return False
+            # Not allowed: another user's token, or this lead's credential
+            # itself refused (deleted, or an env file restored onto another
+            # InfluxDB). Asking whose it is tells them apart: only the
+            # second is a store failure.
+            try:
+                self.influx.me()
+            except InfluxError as whose:
+                self._failed(whose)
+            return False
         except InfluxError as err:
             self._failed(err)
             return False

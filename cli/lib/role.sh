@@ -148,9 +148,13 @@ role_to_lead() {
     echo "SMOKING_PI_ROLE=lead, FLEET_LEAD_MODE=dedicated, COMPOSE_PROFILES=$next"
     [ "${#off[@]}" -eq 0 ] || echo "Turned off (a lead does not run them): ${off[*]}"
     if ! config_apply COMPOSE_PROFILES; then
-        echo "The role is written, but the stack did not apply it (see above): $cli up" >&2
+        echo "The role is written, but the stack did not apply it (see above): $cli up, then $cli fleet lead credential" >&2
         return 3
     fi
+    # The lead service on its own InfluxDB credential, never the operator
+    # token, as `enable fleet-lead` does (cli/lib/fleet.sh). A failure is
+    # said; the lead runs on the operator token until it is done.
+    fleet_lead_credential_ensure || true
     echo
     echo "This host is a dedicated lead: it stores, leads and shows a fleet, and measures nothing."
     if [ "$rc" = 0 ]; then

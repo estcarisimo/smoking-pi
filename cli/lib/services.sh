@@ -144,6 +144,10 @@ cmd_services() {
             fleet) [ -n "${FLEET_JUST_JOINED:-}" ] \
                        || echo "If this node has not joined a fleet, the agent idles until it does: '$(cli_name) fleet join'. '$(cli_name) fleet status' shows which." ;;
             fleet-lead) echo "The lead serves nodes once a fleet exists ('$(cli_name) fleet init' creates one); '$(cli_name) fleet status' shows it."
+                        # Its own InfluxDB credential, never the operator token
+                        # (cli/lib/fleet.sh). A failure is said; the lead runs
+                        # on the operator token until it is done.
+                        fleet_lead_credential_ensure || true
                         profile_on clickhouse || echo "Grafana was restarted once to add the Fleet folder (Fleet – Nodes, Fleet – Compare): docs/fleet.md, \"Seeing the fleet\"." ;;
         esac
     done
@@ -153,6 +157,9 @@ cmd_services() {
     # and so does FLEET_LEAD_URLS, so that enabling the lead resumes it.
     if [ "$action" = disable ] && [[ " ${changed[*]} " == *" fleet-lead "* ]]; then
         profile_on clickhouse || fleet_views_folder_cleanup || true
+        # The lead's own InfluxDB credential goes with the service; enabling
+        # it again mints a new one.
+        fleet_lead_credential_remove || true
         echo "The fleet stays in the lead's volume (its certificates, its probes, their data in InfluxDB),"
         echo "and FLEET_LEAD_URLS stays set: '$(cli_name) enable fleet-lead' serves it again. The probes keep"
         echo "measuring on their own meanwhile (docs/fleet.md, \"What remains after disable\")."

@@ -417,6 +417,14 @@ leaves them out. So:
   lead from its own containers ([Reaching the lead](#reaching-the-lead))
   does not apply.
 
+The lead service's own InfluxDB credential (`role lead` gives it one, as
+`enable fleet-lead` does) can read and delete every bucket of the org. On
+a lead that measures that includes its own history; on a dedicated lead it
+reaches no measurements of its own, only the probes' data and, on a host
+converted with `--stop-measuring`, the history it kept from before, which
+Grafana no longer shows but the credential can still reach
+([Who holds which credential](fleet-reference.md#who-holds-which-credential)).
+
 ### A standby that measures
 
 A second lead does not have to be dedicated too. A measuring Pi can be the
@@ -1938,10 +1946,18 @@ probe, a new join string from the lead, `smoking-pi fleet join`.
 
 What to protect:
 
-- **The lead.** Whoever controls the lead's Fleet service controls the
-  lead's InfluxDB, with every probe's data in it. It is the one service
-  exposed to the probes, which is why it runs with no privileges and a
-  read-only filesystem.
+- **The lead.** Whoever controls the lead's Fleet service can read, change
+  and delete every bucket in the lead's InfluxDB: every probe's data, and on
+  a lead that also measures, the lead's own. It is the one service exposed
+  to the probes, which is why it runs with no privileges, a read-only
+  filesystem, and an InfluxDB credential of its own rather than the
+  administrator's: it cannot create users, change another user's password,
+  or make itself an administrator. Whoever holds that credential can also
+  give its InfluxDB user a password and sign in with the same rights. If
+  you think it was taken over, `sudo smoking-pi fleet lead credential
+  --rotate` replaces that user and deletes the old one, which ends every
+  token and login made with it; an upgrade does not ([Who holds which
+  credential](fleet-reference.md#who-holds-which-credential)).
 - **The lead's Grafana.** Whoever can open it sees every probe's
   measurements and where each is connected.
 - **Backups.** `smoking-pi backup` copies the volumes of the services that
@@ -2151,7 +2167,8 @@ then a new join.
 | Lead join string | nowhere on the new lead: read from the terminal or stdin, sent until approved; the active lead keeps a fingerprint only | arguments, the environment, the env file, logs, status |
 | A standby's keys (its signing key, TLS key, client key) | the standby's `fleet-lead-state` volume, mode 0600 | any message |
 | The lead's own keys (its signing key, its TLS key) | the lead's `fleet-lead-state` volume, mode 0600 | any message |
-| Each Pi's InfluxDB administrator token (`INFLUX_TOKEN`) | its env file, given to its Fleet service as to every service that writes InfluxDB | logs, status, any message |
+| Each Pi's InfluxDB administrator token (`INFLUX_TOKEN`) | its env file, given to a probe's Fleet service as to every service that writes InfluxDB; on a lead, **not** to its Fleet service | logs, status, any message |
+| The lead's own InfluxDB credential (`FLEET_LEAD_INFLUX_TOKEN`) | the lead's env file, written by `smoking-pi` (`enable fleet-lead`, `upgrade`, `fleet lead credential`), never by hand; buckets and bucket tokens only | logs, status, any message |
 
 The [reference](fleet-reference.md#secrets-in-detail) has the file paths
 and how the code keeps secrets out of logs.
@@ -2175,6 +2192,11 @@ expected situations, not faults:
 Any other error in a Fleet dashboard is a real failure. (On a Pi on its
 own, an empty Overview is a failure too: there it means the Pi stopped
 measuring.)
+
+The doctor warns when the lead service still runs on InfluxDB's operator
+token (`fleet-lead-credential`, [doctor](doctor.md#fleet-lead-credential)):
+`sudo smoking-pi fleet lead credential` gives it its own, or says why it
+cannot.
 
 The doctor also checks that the lead is the fleet's current one
 (`fleet-lead-role`, [doctor](doctor.md#fleet-lead-role)):
@@ -2574,7 +2596,17 @@ Fleet's two services are Compose profiles, handled by the fleet commands:
 - **A probe's Fleet service holds that probe's InfluxDB administrator
   token**, which can read and change everything in the probe's InfluxDB. It
   uses it only to set up and watch the sending, and to read history for the
-  copy, and never sends it anywhere. A narrower token is planned.
+  copy, and never sends it anywhere. A narrower token is planned (the lead
+  already runs on one of its own).
+- **The lead's own InfluxDB credential still reaches every bucket.**
+  InfluxDB cannot limit a token to buckets that do not exist yet, so the
+  lead's credential may read, change and delete every bucket of the org,
+  the lead's own measurements included when it also measures. It cannot
+  touch users, passwords, the administrator token or anything else
+  ([Who holds which
+  credential](fleet-reference.md#who-holds-which-credential)). Until
+  `smoking-pi upgrade` or `smoking-pi fleet lead credential` has made it,
+  the lead runs on the administrator token, and `fleet status` says so.
 - **The lead's charts of headline latency and loss start when the lead
   does.** The history copy fills each probe's own views, not those charts.
 - **Some problems are visible only on the probe.** A probe whose writes are

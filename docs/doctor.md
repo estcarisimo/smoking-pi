@@ -541,6 +541,21 @@ needs the env file, so run it as `sudo smoking-pi doctor --live`; it
 skips without Docker, where no Grafana runs (Basic and Standard), when
 Grafana does not answer, and without an admin password.
 
+### `fleet-lead-credential`
+
+On a [fleet](fleet.md) lead only (it skips where no `fleet-lead` service
+runs, and on ClickHouse, where a lead has no store): whether the lead
+service runs on its own InfluxDB credential. It reads the lead's status.
+It **warns** when the lead still runs on InfluxDB's operator token (the
+command falls back to it when giving the lead its own credential failed,
+so that the store never stops): whoever took that container over would
+administer InfluxDB. It runs on a dedicated lead too.
+
+```text
+[warn] fleet-lead-credential          1 problem
+          - the fleet lead runs on InfluxDB's operator token, not a credential of its own: whoever takes that container over administers InfluxDB. sudo smoking-pi fleet lead credential gives it its own, and says why when it cannot (docs/fleet-reference.md, "Who holds which credential")
+```
+
 ### `fleet-lead-role`
 
 On a [fleet](fleet.md) lead only (it skips where no `fleet-lead` service
@@ -651,6 +666,7 @@ to for over two weeks. `fleet-probe-renewal` on that probe says why.
 | `uplink-counters` | skips (no meter) | skips (no meter) | yes | yes |
 | `avahi-host-name` | where Avahi runs | where Avahi runs | where Avahi runs | where Avahi runs |
 | `disk-free` | yes | yes | yes | yes |
+| `fleet-lead-credential` | skips (no Fleet) | skips (no Fleet) | on a fleet lead | skips (no store) |
 | `fleet-lead-role` | skips (no Fleet) | skips (no Fleet) | on a fleet lead | on a fleet lead |
 | `fleet-probe-sending` | skips (no Fleet) | skips (no Fleet) | on a fleet probe | skips (no data sent) |
 | `fleet-probe-renewal` | skips (no Fleet) | skips (no Fleet) | on a fleet probe | on a fleet probe |

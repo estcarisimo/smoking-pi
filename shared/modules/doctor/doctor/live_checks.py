@@ -1000,6 +1000,7 @@ def run_all(repo, docker: Docker | None = None, environ=os.environ) -> list[Chec
         check_avahi_host_name(),
         check_disk_free(docker),
         check_fleet_lead_role(docker),
+        check_fleet_lead_credential(docker),
         check_fleet_probe_sending(docker),
         check_fleet_probe_renewal(docker),
         check_fleet_node_certificates(docker),
@@ -1230,6 +1231,51 @@ FLEET_TWO_LEADS_WHY = {
     "refused": "its answer did not pass this lead's checks (smoking-pi logs fleet-lead says "
                "which)",
 }
+
+
+def check_fleet_lead_credential(docker: Docker | None = None) -> CheckResult:
+    """The fleet lead runs on its own InfluxDB credential, not the operator
+    token (docs/fleet-reference.md, "Who holds which credential").
+
+    The lead is the one service the probes reach; on the operator token,
+    whoever takes it over administers InfluxDB. ``smoking-pi`` gives it its
+    own at ``enable fleet-lead``, ``role lead`` and every ``upgrade``, and
+    falls back to the operator token, so that the store never stops, when
+    that fails: this says so. A warning, on every role: a dedicated lead
+    runs this service too.
+    """
+    name = "fleet-lead-credential"
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, "docker is not available here")
+    container = docker.container_for_service("fleet-lead")
+    if not container:
+        return skipped(name, "no fleet lead runs here")
+    code, out = docker.run(["exec", container, "cat", FLEET_LEAD_STATUS])
+    try:
+        report = json.loads(out) if code == 0 else None
+    except ValueError:
+        report = None
+    if not isinstance(report, dict):
+        return result(name, [Finding("could not read the fleet lead's status; see "
+                                     "smoking-pi logs fleet-lead")], "", status=Status.WARN)
+    store = (report.get("lead") or {}).get("store")
+    if not isinstance(store, dict):
+        return skipped(name, "the fleet lead does not report a store")
+    if store.get("state") == "off":
+        return skipped(name, "this lead has no InfluxDB store (ClickHouse)")
+    credential = store.get("credential")
+    if credential == "operator":
+        return result(name, [Finding(
+            "the fleet lead runs on InfluxDB's operator token, not a credential of its own: "
+            "whoever takes that container over administers InfluxDB. sudo smoking-pi fleet "
+            "lead credential gives it its own, and says why when it cannot "
+            "(docs/fleet-reference.md, \"Who holds which credential\")")], "",
+            status=Status.WARN)
+    if credential != "own":
+        return skipped(name, "the fleet lead has not said whose InfluxDB token it runs on "
+                             "yet (its store is not ready, or an older release)")
+    return result(name, [], "the fleet lead runs on its own InfluxDB credential")
 
 
 def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckResult:

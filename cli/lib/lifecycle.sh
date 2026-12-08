@@ -379,6 +379,10 @@ cmd_upgrade() {
     # Only the services whose image or config changed are recreated.
     compose up -d --remove-orphans
     remove_disabled
+    # A lead upgraded from a release that ran it on the operator token gets
+    # its own InfluxDB credential here, with no step of its own (and keeps
+    # the one it has otherwise): cli/lib/fleet.sh.
+    fleet_lead_credential_ensure || true
     upgrade_mark_end ok
     retire_dashboards
     retire_folders

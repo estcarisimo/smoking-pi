@@ -171,6 +171,14 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      restored from an older backup), or another lead's at its
                      epoch: publish one above it (asks first; the lead's Fleet
                      service restarts). Never while another lead still serves.
+  fleet lead credential [--rotate]
+                     On a lead: give its service its own InfluxDB credential
+                     (buckets and bucket write tokens, nothing else) instead
+                     of the operator token, or check the one it has; --rotate
+                     replaces its InfluxDB user: the old one is deleted with
+                     every token it held and any login made with it (probes
+                     get new tokens at their next heartbeat).
+                     enable fleet-lead and upgrade do this.
   fleet lead dismiss-differences [LEAD] [--yes]
                      On the active lead: drop what a lead that stepped down to
                      it had and it lacks ('fleet status', DIFFERS), once

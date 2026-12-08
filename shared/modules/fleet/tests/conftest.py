@@ -13,6 +13,7 @@ SCRUB_ENV_VARS = [
     "FLEET_SITE_NAME",
     "FLEET_LEAD_URLS",
     "FLEET_LEAD_MODE",
+    "FLEET_LEAD_INFLUX_USER",
     "FLEET_STATE_DIR",
     # The lead's store (fleet/store.py): the stack's InfluxDB settings and
     # its own.
