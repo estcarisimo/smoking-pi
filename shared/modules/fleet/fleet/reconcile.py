@@ -8,8 +8,9 @@ while the replication did not exist is ever sent. This finds those holes
 and fills them.
 
 * **Counted, not shipped twice.** Each hour of the probe's bucket is
-  counted per measurement (:data:`COUNT_FLUX`, one query per span of at most
-  :data:`COUNT_SPAN_HOURS`); the counts go to the lead in the heartbeat
+  counted per measurement (:func:`count_flux`, one query per hour: a bare
+  ``count()`` the storage engine answers per series, so a query's cost and
+  memory stay those of one hour); the counts go to the lead in the heartbeat
   (``ReconcileReport.digests``); the lead counts the same hours in the
   node's bucket (fleet/audit.py) and answers per hour, ``complete`` (it
   holds at least as much of every measurement) or ``missing``.
@@ -18,11 +19,17 @@ and fills them.
   drained (:data:`DRAINED_BYTES` or less): whatever was written for it has
   gone through the queue by then (delivered, or dropped). Replication lag
   and late exporter writes are never called a hole. The last
-  :data:`RECHECK_HOURS` are counted again every :data:`RECHECK_SECONDS`, so
+  :data:`RECHECK_HOURS` are counted again every :data:`RECHECK_SECONDS`
+  (hour by hour, paced), so
   points written into an hour already verified reopen it.
 * **The watermark.** ``verified_through``: every hour from ``since`` to it
   is confirmed complete by the lead. Only hours past it are counted again,
   so the cost is per new hour, never per month of history.
+* **Paced.** Count queries take at most :data:`DUTY` of the wall time
+  (:class:`Pace`: after a query that took d seconds, the next starts no
+  sooner than d / DUTY after it began), on the probe and on the lead alike:
+  the first pass over a month, the recount and the repairs' counts all
+  draw on that one budget. A Pi under load takes longer, never harder.
 * **Repair** is the seed's path (fleet/seed.py ``Seeder._window``), on the
   seed's thread after the seed itself, one hour at a time, paced, and only
   while the replication queue is drained: it never competes with live
@@ -36,6 +43,11 @@ and fills them.
 
 The ledger (``reconcile.json`` in the agent's volume, no secret) makes all
 of it resumable.
+
+**Test-only timings.** :func:`load_timings` reads ``FLEET_TEST_RECONCILE_*``
+from the environment so a staging acceptance resolves in minutes instead of
+hours (docs/fleet-reference.md never lists them: they are not settings, and
+a node running with any of them logs a warning at start).
 """
 
 from __future__ import annotations
@@ -43,9 +55,11 @@ from __future__ import annotations
 import json
 import logging
 import re
+import os
 import threading
 import time
-from typing import Callable
+from dataclasses import dataclass, fields, replace
+from typing import Callable, Mapping
 
 from . import protocol, statefile
 from .layout import NodePaths
@@ -53,15 +67,14 @@ from .layout import NodePaths
 log = logging.getLogger("fleet")
 
 WINDOW_SECONDS = 3600
-#: One count query covers at most this many hours.
-COUNT_SPAN_HOURS = 24
 #: An hour is settled this long after its end, if the queue drained since.
 #: The exporters write a cycle's points up to about 15 minutes late.
 SETTLE_SECONDS = 1800
 #: The replication queue counts as drained at or below this (InfluxDB keeps
 #: a few bytes of an empty queue).
 DRAINED_BYTES = 64 << 10
-#: Repairs wait for a queue seen drained this recently.
+#: Counting and repairs wait for a queue seen drained this recently (a
+#: point written late with an old timestamp is in flight while it waits).
 REPAIR_DRAINED_SECONDS = 600
 #: Hours counted and not yet answered, at most (counting waits beyond).
 MAX_OUTSTANDING = 96
@@ -69,9 +82,10 @@ MAX_OUTSTANDING = 96
 MAX_DIGESTS = 48
 #: An hour sent without a verdict is sent again after this long.
 RESEND_SECONDS = 900
-#: The last this-many hours are counted again every RECHECK_SECONDS.
-RECHECK_HOURS = 48
-RECHECK_SECONDS = 6 * 3600
+#: The last this-many hours are counted again every RECHECK_SECONDS (one
+#: query per hour, paced like the rest).
+RECHECK_HOURS = 24
+RECHECK_SECONDS = 12 * 3600
 #: Tries per hour before it is ``unrepairable``, and how often one is
 #: tried again after that.
 MAX_REPAIRS = 3
@@ -80,6 +94,10 @@ UNREPAIRABLE_RETRY_SECONDS = 86400
 IDLE_SECONDS = 300.0
 RETRY_SECONDS = 60.0
 BETWEEN_QUERIES_SECONDS = 5.0
+#: The share of wall time count queries may take (:class:`Pace`).
+DUTY = 0.05
+#: A count query slower than this is logged (once an hour at most).
+SLOW_QUERY_SECONDS = 30.0
 #: Measurements per hour sent by name; the rest are summed as ``_other``.
 MAX_NAMED = 63
 #: A count answer larger than this is a failure, never a shorter answer.
@@ -89,43 +107,123 @@ _NAME = re.compile(protocol.MEASUREMENT_PATTERN, re.ASCII)
 
 
 # ---------------------------------------------------------------------------
+# Timings, and their test-only overrides
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Timings:
+    settle: float = SETTLE_SECONDS
+    recheck_hours: int = RECHECK_HOURS
+    recheck_seconds: float = RECHECK_SECONDS
+    duty: float = DUTY
+    pause: float = BETWEEN_QUERIES_SECONDS
+    max_repairs: int = MAX_REPAIRS
+    unrepairable_retry: float = UNREPAIRABLE_RETRY_SECONDS
+    resend: float = RESEND_SECONDS
+
+
+DEFAULT_TIMINGS = Timings()
+#: TEST ONLY, never a setting: ``FLEET_TEST_RECONCILE_<FIELD>`` (upper
+#: case) overrides that field, so a staging acceptance runs in minutes.
+TEST_ENV_PREFIX = "FLEET_TEST_RECONCILE_"
+_TIMING_MIN = {"settle": 0, "recheck_hours": 1, "recheck_seconds": 1, "duty": 0.001,
+               "pause": 0, "max_repairs": 1, "unrepairable_retry": 1, "resend": 1}
+
+
+def load_timings(env: Mapping[str, str] | None = None) -> Timings:
+    """The defaults, with any test-only override from the environment (a
+    value that does not parse, or is out of range, is ignored, logged)."""
+    env = os.environ if env is None else env
+    changes: dict[str, float | int] = {}
+    for f in fields(Timings):
+        name = TEST_ENV_PREFIX + f.name.upper()
+        raw = env.get(name)
+        if raw is None or not raw.strip():
+            continue
+        try:
+            value = (int if f.type in (int, "int") else float)(raw.strip())
+        except ValueError:
+            value = None
+        if value is None or value < _TIMING_MIN[f.name] or (f.name == "duty" and value > 1):
+            log.warning("%s is not a valid value; ignored", name)
+            continue
+        changes[f.name] = value
+    if not changes:
+        return DEFAULT_TIMINGS
+    log.warning("TEST-ONLY timing overrides for verifying the lead's copy are in effect "
+                "(%s): never on a fleet that measures for real",
+                ", ".join(f"{k}={v}" for k, v in sorted(changes.items())))
+    return replace(DEFAULT_TIMINGS, **changes)
+
+
+class Pace:
+    """At most ``duty`` of the wall time in count queries: after a query
+    that began at t and took d seconds, the next waits until t + d / duty.
+    ``timer`` is monotonic (a test passes a fixed one: no wait)."""
+
+    def __init__(self, duty: float, timer: Callable[[], float] = time.monotonic):
+        self.duty = duty
+        self.timer = timer
+        self.not_before = 0.0
+        self.last: float | None = None
+
+    def wait(self) -> float:
+        return max(0.0, self.not_before - self.timer())
+
+    def measure(self, fn: Callable[[], object]):
+        began = self.timer()
+        try:
+            return fn()
+        finally:
+            took = max(0.0, self.timer() - began)
+            self.last = took
+            self.not_before = began + took / self.duty
+
+
+# ---------------------------------------------------------------------------
 # Counting (the same on the probe and on the lead)
 # ---------------------------------------------------------------------------
 
 
 def count_flux(bucket: str, start: int, stop: int) -> str:
-    """Field values per measurement and hour in [start, stop) (both hour
-    starts). ``count`` is pushed down to the storage engine and answers an
-    integer whatever the field's type, so the tables merge after ``group``.
-    Each row's ``_time`` is its hour's END (aggregateWindow's default)."""
+    """Field values per measurement in [start, stop) (always one hour).
+
+    A bare ``range |> count()``: the storage engine counts each series
+    (the bare-aggregate pushdown), so Flux holds one row per series, never
+    the points; only those rows are grouped and summed. One hour per query
+    keeps a query's memory and time bounded on a Pi (a 6-hour
+    ``aggregateWindow`` took 22 s on one; docs/fleet-reference.md).
+    ``count`` answers an integer whatever the field's type, so the series'
+    tables merge after ``group``."""
     return (f"from(bucket: {json.dumps(bucket)})"
             f" |> range(start: {_iso(start)}, stop: {_iso(stop)})"
-            " |> aggregateWindow(every: 1h, fn: count, createEmpty: false)"
-            ' |> group(columns: ["_measurement", "_time"])'
+            " |> count()"
+            ' |> group(columns: ["_measurement"])'
             " |> sum()"
             " |> group()"
-            ' |> keep(columns: ["_measurement", "_time", "_value"])')
+            ' |> keep(columns: ["_measurement", "_value"])')
 
 
-def parse_counts(rows: list[dict[str, str]],
+def parse_counts(rows: list[dict[str, str]], start: int,
                  folded: bool = True) -> dict[int, dict[str, int]]:
-    """Rows of :func:`count_flux` -> {hour start: {measurement: count}},
-    names folded (:func:`fold`) unless ``folded`` is False (the lead's
-    side: it compares against whatever names the probe kept). Rows that
-    do not parse are skipped."""
-    out: dict[int, dict[str, int]] = {}
+    """Rows of :func:`count_flux` for the hour ``start`` -> {start:
+    {measurement: count}} ({} when it holds nothing), names folded
+    (:func:`fold`) unless ``folded`` is False (the lead's side: it compares
+    against whatever names the probe kept). Rows that do not parse are
+    skipped."""
+    out: dict[str, int] = {}
     for row in rows:
         try:
-            end = _epoch(row["_time"])
             n = int(row["_value"])
         except (KeyError, ValueError):
             continue
         name = row.get("_measurement") or ""
-        if n <= 0 or end % WINDOW_SECONDS:
-            continue
-        hour = out.setdefault(end - WINDOW_SECONDS, {})
-        hour[name] = hour.get(name, 0) + n
-    return {start: fold(c) for start, c in out.items()} if folded else out
+        if n > 0:
+            out[name] = out.get(name, 0) + n
+    if not out:
+        return {}
+    return {start: fold(out) if folded else out}
 
 
 def fold(counts: dict[str, int]) -> dict[str, int]:
@@ -155,11 +253,6 @@ def _iso(ts: int | float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(ts)))
 
 
-def _epoch(text: str) -> int:
-    """An RFC 3339 UTC time (any fraction) as whole seconds."""
-    return int(protocol.parse_time(text[:19] + "Z").timestamp())
-
-
 def hour_floor(ts: float) -> int:
     return int(ts) // WINDOW_SECONDS * WINDOW_SECONDS
 
@@ -186,7 +279,9 @@ class Ledger:
     verified hours of the last RECHECK_HOURS ({} for an empty hour), so a
     recheck can tell one that changed."""
 
-    def __init__(self, store_id: str, since: int, rate: int):
+    def __init__(self, store_id: str, since: int, rate: int,
+                 t: Timings = DEFAULT_TIMINGS):
+        self.t = t
         self.store_id = store_id
         self.since = since
         self.rate = rate
@@ -198,6 +293,12 @@ class Ledger:
         self.repaired = 0
         self.lead_more = 0
         self.repair_bytes = 0
+        #: The recount under way: the next hour, and where it ends.
+        self.recheck_pos: int | None = None
+        self.recheck_hi = 0
+        #: Count queries run, and the seconds they took (the Pi's cost).
+        self.queries = 0
+        self.query_seconds = 0.0
 
     # -- persistence --------------------------------------------------------
 
@@ -207,12 +308,14 @@ class Ledger:
                 "windows": {str(k): v for k, v in self.windows.items()},
                 "recent": {str(k): v for k, v in self.recent.items()},
                 "rechecked_at": self.rechecked_at, "repaired": self.repaired,
-                "lead_more": self.lead_more, "repair_bytes": self.repair_bytes}
+                "lead_more": self.lead_more, "repair_bytes": self.repair_bytes,
+                "recheck_pos": self.recheck_pos, "recheck_hi": self.recheck_hi,
+                "queries": self.queries, "query_seconds": round(self.query_seconds, 3)}
 
     @classmethod
-    def from_dict(cls, d: dict) -> "Ledger | None":
+    def from_dict(cls, d: dict, t: Timings = DEFAULT_TIMINGS) -> "Ledger | None":
         try:
-            led = cls(str(d["store_id"]), int(d["since"]), int(d["rate"]))
+            led = cls(str(d["store_id"]), int(d["since"]), int(d["rate"]), t)
             led.cursor = int(d["cursor"])
             led.verified_through = int(d["verified_through"])
             for k, v in dict(d.get("windows") or {}).items():
@@ -229,6 +332,11 @@ class Ledger:
             led.repaired = int(d.get("repaired") or 0)
             led.lead_more = int(d.get("lead_more") or 0)
             led.repair_bytes = int(d.get("repair_bytes") or 0)
+            pos = d.get("recheck_pos")
+            led.recheck_pos = None if pos is None else int(pos)
+            led.recheck_hi = int(d.get("recheck_hi") or 0)
+            led.queries = int(d.get("queries") or 0)
+            led.query_seconds = float(d.get("query_seconds") or 0)
         except (KeyError, TypeError, ValueError, AttributeError):
             return None
         if not (protocol.valid_uuid(led.store_id)
@@ -293,7 +401,7 @@ class Ledger:
             w = self.windows[h]
             if w["s"] != "counted":
                 continue
-            if w.get("sent") is not None and now - w["sent"] < RESEND_SECONDS:
+            if w.get("sent") is not None and now - w["sent"] < self.t.resend:
                 continue
             w["sent"] = now
             out.append((h, dict(w["c"])))
@@ -327,8 +435,8 @@ class Ledger:
             return "verified"
         if status == "missing":
             w["found"] = w.get("found") or now
-            if w.get("tries", 0) >= MAX_REPAIRS:
-                w["s"], w["retry"] = "unrepairable", now + UNREPAIRABLE_RETRY_SECONDS
+            if w.get("tries", 0) >= self.t.max_repairs:
+                w["s"], w["retry"] = "unrepairable", now + self.t.unrepairable_retry
                 return "unrepairable"
             w["s"] = "missing"
             return "missing"
@@ -338,15 +446,15 @@ class Ledger:
         """The oldest hour to send again now, if any."""
         for h in sorted(self.windows):
             w = self.windows[h]
-            if w["s"] == "missing" and w.get("tries", 0) >= MAX_REPAIRS:
-                # Sent MAX_REPAIRS times without a verdict that it arrived
+            if w["s"] == "missing" and w.get("tries", 0) >= self.t.max_repairs:
+                # Sent max_repairs times without a verdict that it arrived
                 # (its recount kept failing): rest a day, like a refusal.
-                w["s"], w["retry"] = "unrepairable", now + UNREPAIRABLE_RETRY_SECONDS
+                w["s"], w["retry"] = "unrepairable", now + self.t.unrepairable_retry
                 continue
             if w["s"] == "missing":
                 return h
             if w["s"] == "unrepairable" and now >= w.get("retry", 0):
-                w["s"], w["tries"] = "missing", MAX_REPAIRS - 1
+                w["s"], w["tries"] = "missing", self.t.max_repairs - 1
                 return h
         return None
 
@@ -362,13 +470,34 @@ class Ledger:
         if w is None:
             return
         w["tries"] = w.get("tries", 0) + 1
-        if w["tries"] >= MAX_REPAIRS:
-            w["s"], w["retry"] = "unrepairable", now + UNREPAIRABLE_RETRY_SECONDS
+        if w["tries"] >= self.t.max_repairs:
+            w["s"], w["retry"] = "unrepairable", now + self.t.unrepairable_retry
 
     def prune(self, now: float) -> None:
-        horizon = hour_floor(now) - (RECHECK_HOURS + 1) * WINDOW_SECONDS
+        horizon = hour_floor(now) - (self.t.recheck_hours + 1) * WINDOW_SECONDS
         for h in [h for h in self.recent if h < horizon]:
             del self.recent[h]
+
+    def recheck_next(self, now: float, settled: int) -> int | None:
+        """The next hour of the recount, starting one when it is due and
+        something is settled to recount (one hour per query, paced)."""
+        if self.recheck_pos is None:
+            if now - self.rechecked_at < self.t.recheck_seconds:
+                return None
+            lo = max(self.since, hour_floor(now) - self.t.recheck_hours * WINDOW_SECONDS)
+            hi = min(self.cursor, settled)
+            if lo >= hi:
+                return None  # nothing settled yet: the recount keeps its turn
+            self.recheck_pos, self.recheck_hi = lo, hi
+        if self.recheck_pos >= min(self.recheck_hi, self.cursor):
+            self.recheck_pos, self.rechecked_at = None, now
+            return None
+        return self.recheck_pos
+
+    def rechecked(self, hour: int, now: float) -> None:
+        self.recheck_pos = hour + WINDOW_SECONDS
+        if self.recheck_pos >= min(self.recheck_hi, self.cursor):
+            self.recheck_pos, self.rechecked_at = None, now
 
     def _advance(self, now: float) -> None:
         self.verified_through = min(self.windows, default=self.cursor)
@@ -396,7 +525,8 @@ class Ledger:
                 "oldest_hole": _iso(holes[0][0]) if holes else None,
                 "hole_found_at": _iso(min(found)) if found else None,
                 "repaired": self.repaired, "lead_more": self.lead_more,
-                "repair_bytes": self.repair_bytes}
+                "repair_bytes": self.repair_bytes, "queries": self.queries,
+                "query_seconds": round(self.query_seconds, 1)}
 
 
 # ---------------------------------------------------------------------------
@@ -418,7 +548,8 @@ class Reconciler:
     :meth:`facts` on the agent's loop. They share one lock and never wait
     on InfluxDB or the lead.
 
-    ``count(start, stop)`` counts the probe's hours [start, stop);
+    ``count(start, stop)`` counts the probe's hour [start, stop) (always
+    one hour; {start: counts}, or {} when empty), paced by :class:`Pace`;
     ``send(start, stop, rate)`` sends the probe's points of that hour to
     the store and answers the bytes sent (raising :class:`Later` or
     :class:`Refused`). Both run only on the seed's thread."""
@@ -426,7 +557,12 @@ class Reconciler:
     def __init__(self, paths: NodePaths, count: Callable[[int, int], dict[int, dict[str, int]]],
                  send: Callable[[int, int, int], int], max_rate: int,
                  clock: Callable[[], float] = time.time,
-                 wake: Callable[[], None] = lambda: None):
+                 wake: Callable[[], None] = lambda: None,
+                 timings: Timings = DEFAULT_TIMINGS,
+                 timer: Callable[[], float] = time.monotonic):
+        self.t = timings
+        self.pace = Pace(timings.duty, timer)
+        self._slow_logged = -1e18
         self.paths = paths
         self.count = count
         self.send = send
@@ -444,7 +580,7 @@ class Reconciler:
         data = statefile.read_object(self.paths.reconcile)
         if data == statefile.ABSENT:
             return None
-        led = Ledger.from_dict(data) if isinstance(data, dict) else None
+        led = Ledger.from_dict(data, self.t) if isinstance(data, dict) else None
         if led is None:
             log.warning("the record of the copy's verification does not read; it starts "
                         "over when the lead next asks (every hour is counted again)")
@@ -480,7 +616,7 @@ class Reconciler:
                 else:
                     log.info("verifying the copy on store %s from %s", d.store_id,
                              _iso(since))
-                led = self.ledger = Ledger(d.store_id, since, rate)
+                led = self.ledger = Ledger(d.store_id, since, rate, self.t)
             led.rate = rate
             for v in d.verdicts:
                 start = int(protocol.parse_time(v.start).timestamp())
@@ -493,7 +629,7 @@ class Reconciler:
                 log.warning("the lead lacks points of hour %s: it is sent again", hour)
             else:
                 log.warning("hour %s: the lead still lacks points after %d tries; it is "
-                            "tried again once a day", hour, MAX_REPAIRS)
+                            "tried again once a day", hour, self.t.max_repairs)
         if changed:
             self.wake()
         return True
@@ -554,55 +690,83 @@ class Reconciler:
             drained = self.drained_at
         if drained is None:
             return 0
-        return hour_floor(min(now, drained) - SETTLE_SECONDS)
+        return hour_floor(min(now, drained) - self.t.settle)
+
+    def _count(self, led: Ledger, hour: int) -> dict[int, dict[str, int]]:
+        """One hour counted, measured and paced (raises :class:`Later`)."""
+        began = self.clock()
+        try:
+            return self.pace.measure(lambda: self.count(hour, hour + WINDOW_SECONDS))
+        finally:
+            took = self.pace.last or 0.0
+            with self._lock:
+                led.queries += 1
+                led.query_seconds += took
+            if took >= SLOW_QUERY_SECONDS and began - self._slow_logged >= 3600:
+                self._slow_logged = began
+                log.warning("counting one hour of this node's data took %.0f s; the next "
+                            "count waits %.0f s (at most %.0f%% of the time is spent "
+                            "counting)", took, self.pace.wait(), self.t.duty * 100)
+
+    def _pause(self) -> float:
+        return max(self.t.pause, self.pace.wait())
 
     def step(self) -> float:
-        """One piece of work; seconds until the next."""
+        """One piece of work (at most one count query); seconds until the
+        next. Called early (a wake), it waits out the pace first."""
         with self._lock:
             led = self.ledger
         if led is None:
             return 3600.0
+        wait = self.pace.wait()
+        if wait > 0:
+            return max(wait, 1.0)
         now = self.clock()
         try:
-            # A repair first: the hour, then its new count, for a verdict.
+            # Nothing is counted or sent unless the queue was seen drained
+            # just now: a point written late with an old timestamp may still
+            # be in the queue, and its hour, however old, is then in flight.
             with self._lock:
                 drained = self.drained_at
-                start = (led.next_repair(now) if drained is not None
-                         and now - drained <= REPAIR_DRAINED_SECONDS else None)
+            if drained is None:
+                return IDLE_SECONDS
+            if now - drained > REPAIR_DRAINED_SECONDS:
+                return RETRY_SECONDS
+            # A repair first: the hour, then its new count, for a verdict.
+            with self._lock:
+                start = led.next_repair(now)
             if start is not None:
                 return self._repair(led, start, now)
             settled = self.settled_until(now)
             with self._lock:
                 todo = led.cursor < settled and led.outstanding() < MAX_OUTSTANDING
-                lo, hi = led.cursor, min(settled, led.cursor
-                                         + COUNT_SPAN_HOURS * WINDOW_SECONDS)
+                hour = led.cursor
             if todo:
-                counts = self.count(lo, hi)
+                counts = self._count(led, hour)
                 with self._lock:
-                    if self.ledger is led:
-                        led.counted(lo, hi, counts, self.clock())
+                    if self.ledger is led and led.cursor == hour:
+                        led.counted(hour, hour + WINDOW_SECONDS, counts, self.clock())
                         self._save()
                 self.error = None
-                return BETWEEN_QUERIES_SECONDS
-            lo = max(led.since, hour_floor(now) - RECHECK_HOURS * WINDOW_SECONDS)
-            hi = min(led.cursor, settled)
-            if now - led.rechecked_at >= RECHECK_SECONDS and lo < hi:
-                # Only when there is something settled to recount: a recheck
-                # before the queue was seen drained would spend its turn.
-                counts = self.count(lo, hi)
+                return self._pause()
+            with self._lock:
+                hour = led.recheck_next(now, settled)
+            if hour is not None:
+                counts = self._count(led, hour)
                 with self._lock:
                     if self.ledger is led:
-                        reopened = led.recounted(lo, hi, counts, self.clock())
-                        led.rechecked_at = now
+                        reopened = led.recounted(hour, hour + WINDOW_SECONDS, counts,
+                                                 self.clock())
+                        led.rechecked(hour, now)
                         self._save()
                 if reopened:
-                    log.info("%d verified hour(s) changed here since (late points): sent "
-                             "to the lead again", len(reopened))
+                    log.info("hour %s changed here since it was verified (late points): "
+                             "sent to the lead again", _iso(hour))
                 self.error = None
-                return BETWEEN_QUERIES_SECONDS
+                return self._pause()
         except Later as later:
             self.error = str(later)
-            return RETRY_SECONDS
+            return max(RETRY_SECONDS, self.pace.wait())
         return IDLE_SECONDS
 
     def _repair(self, led: Ledger, start: int, now: float) -> float:
@@ -616,14 +780,14 @@ class Reconciler:
             with self._lock:
                 led.repair_failed(start, now)
                 self._save()
-            return BETWEEN_QUERIES_SECONDS
+            return self._pause()
         with self._lock:
             # The try is recorded before the count: a count that fails
             # (Later) must not let the hour be sent again for free.
             if self.ledger is led:
                 led.repair_tried(start, sent)
                 self._save()
-        counts = self.count(start, stop)
+        counts = self._count(led, start)
         with self._lock:
             if self.ledger is led:
                 w = led.windows.get(start)
@@ -638,4 +802,4 @@ class Reconciler:
                 self._save()
         log.info("hour %s sent to the lead again (%d bytes); its count goes to the lead "
                  "for a verdict", _iso(start), sent)
-        return BETWEEN_QUERIES_SECONDS
+        return self._pause()

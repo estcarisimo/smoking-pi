@@ -11,9 +11,12 @@ heartbeat carries the verdicts back (a ``reconcile`` directive). So a slow
 or absent InfluxDB never delays a heartbeat, and the lead never deletes
 anything: holding more than the probe is complete.
 
-One query per node and round, over at most COUNT_SPAN_HOURS of its
-waiting hours; a node whose bucket the query fails for is tried again the
-next round; an InfluxDB that does not answer ends the round.
+One query per hour (the probe's own query, a bare ``count()``), the nodes
+taken in turn, paced like the probe (fleet/reconcile.py ``Pace``: at most
+``DUTY`` of the wall time counting): a round stops when the pace says
+wait, and the next round, TICK_SECONDS later, goes on. A node whose bucket
+the query fails for is tried again the next round; an InfluxDB that does
+not answer ends the round.
 """
 
 from __future__ import annotations
@@ -42,10 +45,15 @@ class Auditor:
     registry: Any
     influx: Influx | None = None
     clock: Callable[[], float] = time.time
+    timer: Callable[[], float] = time.monotonic
+    timings: reconcile.Timings | None = None
     #: node id -> the error id logged when its query began failing.
     _failing: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self):
+        if self.timings is None:
+            self.timings = reconcile.load_timings()
+        self.pace = reconcile.Pace(self.timings.duty, self.timer)
         if self.influx is None and self.store.configured:
             self.influx = Influx(http_sender(self.store.cfg.url, self.store.cfg.token,
                                              max_bytes=reconcile.COUNT_MAX_BYTES, timeout=60))
@@ -59,26 +67,32 @@ class Auditor:
             return 0
         org_id = self.store.org_id()
         rows = self.registry.node_stores()
-        judged = 0
+        queue: dict[str, list[tuple[int, dict[str, int]]]] = {}
         for node_id, hours in waiting.items():
             row = rows.get(node_id)
             if row is None or row.get("closed_at") is not None:
                 self.registry.reconcile_forget(node_id)
-                continue
-            span_end = hours[0][0] + reconcile.COUNT_SPAN_HOURS * reconcile.WINDOW_SECONDS
-            batch = [(h, c) for h, c in hours if h < span_end]
-            lo, hi = batch[0][0], batch[-1][0] + reconcile.WINDOW_SECONDS
-            try:
-                found = reconcile.parse_counts(self.influx.query(
-                    org_id, reconcile.count_flux(row["bucket_name"], lo, hi)),
-                    folded=False)
-            except InfluxUnreachable:
-                raise
-            except InfluxError as err:
-                self._failed(node_id, err.status)
-                continue
-            self._worked(node_id)
-            for h, counts in batch:
+            else:
+                queue[node_id] = list(hours)
+        judged = 0
+        # The nodes in turn, one hour each, while the pace allows.
+        while queue:
+            for node_id in list(queue):
+                if self.pace.wait() > 0:
+                    return judged
+                h, counts = queue[node_id].pop(0)
+                bucket = rows[node_id]["bucket_name"]
+                try:
+                    found = self.pace.measure(lambda: reconcile.parse_counts(
+                        self.influx.query(org_id, reconcile.count_flux(
+                            bucket, h, h + reconcile.WINDOW_SECONDS)), h, folded=False))
+                except InfluxUnreachable:
+                    raise
+                except InfluxError as err:
+                    self._failed(node_id, err.status)
+                    del queue[node_id]
+                    continue
+                self._worked(node_id)
                 lead = found.get(h, {})
                 ok = reconcile.complete(counts, lead)
                 if not ok:
@@ -89,6 +103,8 @@ class Auditor:
                                               "complete" if ok else "missing",
                                               sum(lead.values()))
                 judged += 1
+                if not queue[node_id]:
+                    del queue[node_id]
         return judged
 
     def _failed(self, node_id: str, status: int) -> None:

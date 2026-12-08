@@ -34,25 +34,24 @@ def iso(ts):
 # -- counting --------------------------------------------------------------------
 
 
-def test_the_count_query_is_hourly_counts_per_measurement_pushed_down():
-    q = reconcile.count_flux("node-x", T0, T0 + 2 * H)
+def test_the_count_query_is_one_hour_and_a_bare_count_pushed_down():
+    q = reconcile.count_flux("node-x", T0, T0 + H)
+    # count right after range: the storage engine's bare aggregate, one row
+    # per series reaches Flux; no aggregateWindow (22 s for 6 h on a Pi).
     assert q.startswith(f'from(bucket: "node-x") |> range(start: {iso(T0)}, '
-                        f"stop: {iso(T0 + 2 * H)})")
-    # count right after range: the storage engine's window aggregate.
-    assert "|> aggregateWindow(every: 1h, fn: count, createEmpty: false)" in q
-    assert 'group(columns: ["_measurement", "_time"]) |> sum()' in q
+                        f"stop: {iso(T0 + H)}) |> count()")
+    assert "aggregateWindow" not in q
+    assert 'group(columns: ["_measurement"]) |> sum()' in q
 
 
 def test_counts_are_keyed_by_the_hours_start_and_folded():
-    rows = [{"_measurement": "latency", "_time": iso(T0 + H), "_value": "120"},
-            {"_measurement": "latency", "_time": iso(T0 + 2 * H)[:-1] + ".000000000Z",
-             "_value": "7"},
-            {"_measurement": "wifi link", "_time": iso(T0 + H), "_value": "3"},
-            {"_measurement": "dns_latency", "_time": "2026-12-01T00:30:00Z", "_value": "9"},
-            {"_measurement": "bad", "_time": "nonsense", "_value": "1"}]
-    counts = reconcile.parse_counts(rows)
-    # _time is the hour's end; a name the protocol cannot carry goes to _other.
-    assert counts == {T0: {"latency": 120, "_other": 3}, T0 + H: {"latency": 7}}
+    rows = [{"_measurement": "latency", "_value": "120"},
+            {"_measurement": "wifi link", "_value": "3"},
+            {"_measurement": "dns_latency", "_value": "0"},
+            {"_measurement": "bad", "_value": "nonsense"}]
+    # A name the protocol cannot carry goes to _other; zero is nothing.
+    assert reconcile.parse_counts(rows, T0) == {T0: {"latency": 120, "_other": 3}}
+    assert reconcile.parse_counts([], T0) == {}
     many = {f"m{i:03d}": i + 1 for i in range(70)}
     folded = reconcile.fold(many)
     assert len(folded) == 64 and folded["_other"] == sum(range(1, 8))
@@ -89,7 +88,7 @@ class World:
 
     def make(self):
         return reconcile.Reconciler(self.paths, self.count, self.send, 1 << 20,
-                                    clock=lambda: self.now)
+                                    clock=lambda: self.now, timer=lambda: 0.0)
 
     def count(self, start, stop):
         if self.count_down:
@@ -272,7 +271,7 @@ def test_an_hour_the_lead_keeps_refusing_becomes_unrepairable_and_is_tried_daily
 
 
 def test_late_points_reopen_a_verified_hour_and_move_the_watermark_back(tmp_path):
-    w = World(tmp_path, hours(10))
+    w = World(tmp_path, hours(10), now=T0 + 12 * H)
     w.rec.configure(w.directive(), STORE)
     w.run()
     assert w.rec.facts()["verified_through"] == end(w)
@@ -340,7 +339,8 @@ def test_empty_hours_are_complete_without_asking(tmp_path):
     w = World(tmp_path, {T0 + 2 * H: {"latency": 3}})
     w.rec.configure(w.directive(), STORE)
     w.rec.note_queue(NOW, 0)
-    w.rec.step()
+    while w.rec.step() == reconcile.BETWEEN_QUERIES_SECONDS:
+        pass                                     # one hour per query
     report = w.rec.report(STORE)
     assert [d.start for d in report.digests] == [iso(T0 + 2 * H)]
     assert report.verified_through == iso(T0 + 2 * H)
@@ -415,8 +415,7 @@ def test_a_repair_is_the_seeds_window_paced_and_the_seed_goes_first(tmp_path):
 
 
 def test_the_probes_count_reads_a_small_answer_and_refuses_a_large_one(tmp_path):
-    body = flux_csv(["_measurement", "_time", "_value"],
-                    [["latency", iso(T0 + H), "120"], ["wifi_link", iso(T0 + H), "12"]])
+    body = flux_csv(["_measurement", "_value"], [["latency", "120"], ["wifi_link", "12"]])
 
     class Db(FakeInflux):
         answer = body
@@ -497,15 +496,19 @@ def test_the_lead_asks_judges_on_its_own_thread_and_answers_at_the_next_heartbea
     last = json.loads(service.registry.node(NODE)["last_heartbeat"])
     assert "digests" not in last["reconcile"] and last["reconcile"]["since"] == since
     # The lead's bucket holds hour 0 whole and hour 1 without its Wi-Fi.
+    asked = []
+
     def answer(_fake, flux):
         assert f'from(bucket: "{row["bucket_name"]}")' in flux
-        assert f"range(start: {iso(t)}, stop: {iso(t + 2 * H)})" in flux
-        return Answer(200, flux_csv(["_measurement", "_time", "_value"], [
-            ["latency", iso(t + H), "120"], ["latency", iso(t + 2 * H), "120"]]))
+        asked.append(flux)
+        return Answer(200, flux_csv(["_measurement", "_value"], [["latency", "120"]]))
     fake.query_answer = answer
     auditor = audit.Auditor(service.store, service.registry, influx=Influx(fake.send),
-                            clock=clock)
+                            clock=clock, timer=lambda: 0.0)
     assert auditor.tick() == 2
+    # One query per hour.
+    assert [f"range(start: {iso(t + i * H)}, stop: {iso(t + (i + 1) * H)})" in q
+            for i, q in enumerate(asked)] == [True, True]
     assert auditor.tick() == 0
     out = [d for d in _beat(service, NEW, reconcile=dict(report, digests=[]))
            if d["type"] == "reconcile"]
@@ -547,7 +550,7 @@ def test_a_closed_node_has_nothing_judged_and_its_rows_go(lead):
     service.registry.reconcile_report(NODE, [(T0, {"latency": 1})])
     service.registry.update_store(NODE, closed_at=int(clock()))
     auditor = audit.Auditor(service.store, service.registry, influx=Influx(fake.send),
-                            clock=clock)
+                            clock=clock, timer=lambda: 0.0)
     assert auditor.tick() == 0 and fake.queries == []
     assert service.registry.reconcile_unjudged() == {}
 
@@ -559,7 +562,7 @@ def test_a_failing_count_query_judges_nothing_and_is_retried(lead):
     service.registry.reconcile_report(NODE, [(T0, {"latency": 1})])
     fake.query_answer = lambda _f, _q: Answer(400, b'{"code":"invalid"}')
     auditor = audit.Auditor(service.store, service.registry, influx=Influx(fake.send),
-                            clock=clock)
+                            clock=clock, timer=lambda: 0.0)
     assert auditor.tick() == 0
     assert service.registry.reconcile_unjudged() == {NODE: [(T0, {"latency": 1})]}
     fake.query_answer = lambda _f, _q: Answer(200, b"\r\n")
@@ -641,7 +644,7 @@ def test_a_permanent_hole_does_not_grow_the_ledger(tmp_path):
 def test_late_points_in_an_empty_verified_hour_reopen_it(tmp_path):
     probe = hours(30)
     del probe[T0 + 20 * H]
-    w = World(tmp_path, probe, dict(probe))
+    w = World(tmp_path, probe, dict(probe), now=T0 + 32 * H)
     w.rec.configure(w.directive(), STORE)
     w.run()
     assert w.rec.facts()["verified_through"] == end(w)
@@ -698,11 +701,10 @@ def test_the_lead_judges_against_its_unfolded_counts():
     # The lead holds the same, plus more of measurements the probe did
     # not name: folded, they would push a probe-named one into _other.
     lead_raw = dict(named, **{f"x{i}": 1000 for i in range(5)})
-    rows = [{"_measurement": m, "_time": iso(T0 + H), "_value": str(n)}
-            for m, n in lead_raw.items()]
-    assert reconcile.parse_counts(rows, folded=False)[T0] == lead_raw
-    assert reconcile.complete(probe, reconcile.parse_counts(rows, folded=False)[T0])
-    assert not reconcile.complete(probe, reconcile.parse_counts(rows)[T0])
+    rows = [{"_measurement": m, "_value": str(n)} for m, n in lead_raw.items()]
+    assert reconcile.parse_counts(rows, T0, folded=False)[T0] == lead_raw
+    assert reconcile.complete(probe, reconcile.parse_counts(rows, T0, folded=False)[T0])
+    assert not reconcile.complete(probe, reconcile.parse_counts(rows, T0)[T0])
 
 
 def test_a_ledger_file_is_checked_and_an_older_one_still_reads():
@@ -717,3 +719,150 @@ def test_a_ledger_file_is_checked_and_an_older_one_still_reads():
         dict(base, windows={str(T0): {"s": "counted"}})) is None
     assert reconcile.Ledger.from_dict(
         dict(base, windows={str(T0 + 5 * H): {"s": "missing", "c": {}}})) is None
+
+
+# -- the cost on a Pi: one hour per query, paced --------------------------------
+
+
+class Ticking:
+    """A monotonic timer each count query moves forward by ``took``."""
+
+    def __init__(self, took):
+        self.t = 1000.0
+        self.took = took
+
+    def __call__(self):
+        return self.t
+
+
+def test_counting_is_paced_to_a_share_of_the_time(tmp_path):
+    timer = Ticking(2.0)
+    w = World(tmp_path, hours(6))
+    base_count = w.count
+
+    def slow_count(start, stop):
+        assert stop - start == H                  # one hour per query, always
+        timer.t += timer.took
+        return base_count(start, stop)
+    w.count = slow_count
+    w.rec = reconcile.Reconciler(w.paths, w.count, w.send, 1 << 20, clock=lambda: w.now,
+                                 timer=timer)
+    w.rec.configure(w.directive(), STORE)
+    w.rec.note_queue(w.now, 0)
+    # A 2 s query at 5%: the next one 40 s after the first began.
+    assert w.rec.step() == pytest.approx(38.0)
+    assert w.queries == 1
+    # Woken early (a verdict arrived): no query, the rest of the wait.
+    timer.t += 10
+    assert w.rec.step() == pytest.approx(28.0) and w.queries == 1
+    timer.t += 28
+    w.rec.step()
+    assert w.queries == 2
+    facts = w.rec.facts()
+    assert facts["queries"] == 2 and facts["query_seconds"] == pytest.approx(4.0)
+
+
+def test_a_slow_count_is_logged_and_spaced_further(tmp_path, caplog):
+    timer = Ticking(40.0)
+    w = World(tmp_path, hours(3))
+    base_count = w.count
+
+    def slow_count(start, stop):
+        timer.t += timer.took
+        return base_count(start, stop)
+    w.count = slow_count
+    w.rec = reconcile.Reconciler(w.paths, w.count, w.send, 1 << 20, clock=lambda: w.now,
+                                 timer=timer)
+    w.rec.configure(w.directive(), STORE)
+    w.rec.note_queue(w.now, 0)
+    assert w.rec.step() == pytest.approx(760.0)
+    assert "took 40 s" in caplog.text
+
+
+def test_the_recount_goes_hour_by_hour_and_ends_once(tmp_path):
+    w = World(tmp_path, hours(30), now=T0 + 32 * H)
+    w.rec.configure(w.directive(), STORE)
+    w.run()
+    w.now += reconcile.RECHECK_SECONDS
+    asked = []
+    base_count = w.count
+
+    def count(start, stop):
+        asked.append((start, stop))
+        return base_count(start, stop)
+    w.rec.count = count
+    w.rec.note_queue(w.now, 0)
+    while w.rec.step() == reconcile.BETWEEN_QUERIES_SECONDS:
+        pass
+    led = w.rec.ledger
+    assert led.recheck_pos is None and led.rechecked_at == w.now
+    assert all(stop - start == H for start, stop in asked)
+    # The new hours first, then each settled hour of the last RECHECK_HOURS.
+    lo = reconcile.hour_floor(w.now) - reconcile.RECHECK_HOURS * H
+    settled = reconcile.hour_floor(w.now - reconcile.SETTLE_SECONDS)
+    recount = [start for start, _ in asked if start >= lo]
+    assert recount[-(settled - lo) // H:] == list(range(lo, settled, H))
+    # Done: nothing until the next one is due.
+    assert w.rec.step() == reconcile.IDLE_SECONDS
+
+
+def test_test_only_timings_come_from_the_environment(caplog):
+    env = {"FLEET_TEST_RECONCILE_SETTLE": "0", "FLEET_TEST_RECONCILE_RECHECK_SECONDS": "60",
+           "FLEET_TEST_RECONCILE_RECHECK_HOURS": "3", "FLEET_TEST_RECONCILE_DUTY": "0.5",
+           "FLEET_TEST_RECONCILE_MAX_REPAIRS": "1", "FLEET_TEST_RECONCILE_PAUSE": "x",
+           "FLEET_TEST_RECONCILE_RESEND": "-4"}
+    t = reconcile.load_timings(env)
+    assert (t.settle, t.recheck_seconds, t.recheck_hours, t.duty, t.max_repairs) == (
+        0, 60, 3, 0.5, 1)
+    assert t.pause == reconcile.BETWEEN_QUERIES_SECONDS     # did not parse
+    assert t.resend == reconcile.RESEND_SECONDS             # out of range
+    assert "TEST-ONLY" in caplog.text and "FLEET_TEST_RECONCILE_PAUSE" in caplog.text
+    assert reconcile.load_timings({}) is reconcile.DEFAULT_TIMINGS
+    assert reconcile.load_timings({"FLEET_TEST_RECONCILE_DUTY": "2"}).duty == reconcile.DUTY
+
+
+def test_with_no_settle_delay_the_last_hour_counts_at_once(tmp_path):
+    w = World(tmp_path, hours(3), now=T0 + 3 * H + 120)
+    w.rec = reconcile.Reconciler(w.paths, w.count, w.send, 1 << 20, clock=lambda: w.now,
+                                 timer=lambda: 0.0,
+                                 timings=reconcile.Timings(settle=0, max_repairs=1))
+    w.rec.configure(w.directive(), STORE)
+    w.run()
+    assert w.rec.facts()["verified_through"] == iso(T0 + 3 * H)
+
+
+def test_the_lead_takes_the_nodes_in_turn_and_is_paced(lead):
+    from leadkit import NODE
+    clock, _paths, service, fake = lead
+    _beat(service, NEW)
+    service.registry.reconcile_report(NODE, [(T0, {"latency": 1}), (T0 + H, {"latency": 1})])
+    timer = Ticking(1.0)
+
+    def answer(_fake, flux):
+        timer.t += timer.took
+        return Answer(200, flux_csv(["_measurement", "_value"], [["latency", "1"]]))
+    fake.query_answer = answer
+    auditor = audit.Auditor(service.store, service.registry, influx=Influx(fake.send),
+                            clock=clock, timer=timer)
+    # 1 s per query at 5%: one hour this round, the next 20 s after.
+    assert auditor.tick() == 1
+    timer.t += 10
+    assert auditor.tick() == 0
+    timer.t += 10
+    assert auditor.tick() == 1
+
+
+def test_an_old_hour_is_not_recounted_while_the_queue_holds_data(tmp_path):
+    # A point written late with an old timestamp is in the queue: its hour,
+    # however old, is in flight until the queue drains.
+    w = World(tmp_path, hours(10), now=T0 + 12 * H)
+    w.rec.configure(w.directive(), STORE)
+    w.run()
+    w.probe[T0 + 7 * H]["latency"] += 30          # on its way, not yet at the lead
+    w.now += reconcile.RECHECK_SECONDS
+    queries = w.queries
+    w.rec.note_queue(w.now, 5 << 20)              # the queue holds it
+    assert w.rec.step() == reconcile.RETRY_SECONDS and w.queries == queries
+    w.lead[T0 + 7 * H]["latency"] += 30           # delivered; the queue drains
+    w.run()
+    assert w.sent == [] and w.rec.facts()["verified_through"] == end(w)

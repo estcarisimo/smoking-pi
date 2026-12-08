@@ -68,7 +68,9 @@ version gets a matching GitHub release and git tag.
   the lead's graphs, comparisons and alerts silently lacked them, for good.
   The probe and the lead now compare per-hour counts of each measurement
   (a few hundred bytes an hour over the heartbeat; the lead counts on its
-  own thread), and the probe sends any hour the lead lacks again through
+  own thread). Counting is one hour per query and at most 5% of the time,
+  on both sides: a day-long count query took over 90 s on a loaded Pi 4.
+  The probe sends any hour the lead lacks again through
   the history copy's path, paced and only once its queue is empty. An hour
   is checked only once it has settled, so data on its way is never a hole.
   `fleet status` on the probe says how far the lead's copy is verified
@@ -77,7 +79,8 @@ version gets a matching GitHub release and git tag.
   lead) warn on a hole that lasts a day. The lead never deletes anything
   because a probe holds less, and nothing expires: this only records "the
   lead holds everything up to T". A probe or lead of an older release does
-  not take part and works as before.
+  not take part and works as before. Not covered: points the lead loses
+  after an hour was verified (only the probe's counts reopen an hour).
 
 - **A dedicated lead: a host that stores, leads and shows a fleet, and
   measures nothing (`smoking-pi role lead`).** Until now every lead was a

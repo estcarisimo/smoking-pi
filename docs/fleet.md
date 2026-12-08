@@ -1869,6 +1869,10 @@ themselves.
   points but holds as many extra of another's in the same measurement and
   hour would pass. Replication loses whole batches, not a target's points
   swapped for another's, so this does not happen in the holes above.
+- **What it does not see.** Only the probe's counts reopen an hour. Points
+  the lead loses after an hour was verified (deleted by hand, or a lead
+  disk restored from an older backup) go unnoticed. A new lead or a store
+  set up again starts the check over from the beginning.
 
 Where to see it:
 
@@ -1880,10 +1884,11 @@ Where to see it:
 | `smoking-pi doctor --live` | on the probe, `fleet-probe-verified` warns when an hour stays missing for a day, or is unrepairable; on the lead, `fleet-lead-role` lists such probes |
 
 The first check after joining (or after a new lead takes over) covers the
-whole range the lead holds, by default the history copy's 30 days, within
-about an hour (48 hours per report, one report a minute, the lead's answer
-the minute after); after that, each new hour once, and the last 48 hours
-again every 6 hours, which catches points written late. A probe or a lead of an
+whole range the lead holds, by default the history copy's 30 days. It
+counts one hour per query and spends at most 5% of the time counting, so
+on a Raspberry Pi the first check takes a few hours, in the background;
+after that, each new hour once, and the last 24 hours again every 12
+hours, which catches points written late. A probe or a lead of an
 older release does not take part: the probe's `fleet status` says `not
 yet: no lead has asked to verify its copy`, and nothing else changes.
 

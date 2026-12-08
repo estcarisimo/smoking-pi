@@ -1746,30 +1746,54 @@ counts, hour by hour, and the node sends again what the lead lacks
 (`fleet/reconcile.py` on the node, `fleet/audit.py` and `store.py` on the
 lead).
 
-**Counting.** Both sides run the same Flux on their bucket, at most 24
-hours per query:
+**Counting.** Both sides run the same Flux on their bucket, **one hour per
+query** (`S` and `E` one hour apart, on the hour):
 
 ```flux
-from(bucket: B) |> range(start: S, stop: E)
-  |> aggregateWindow(every: 1h, fn: count, createEmpty: false)
-  |> group(columns: ["_measurement", "_time"]) |> sum()
-  |> group() |> keep(columns: ["_measurement", "_time", "_value"])
+from(bucket: B) |> range(start: S, stop: E) |> count()
+  |> group(columns: ["_measurement"]) |> sum()
+  |> group() |> keep(columns: ["_measurement", "_value"])
 ```
 
-`count` right after `range` is pushed down to the storage engine and
-answers an integer whatever the field's type (so the tables merge without
-a schema collision); a row's `_time` is its hour's **end**. The count is of
-field values per measurement and hour. Up to 63 measurements are sent by
-name, the largest first; the rest are summed as `_other`.
+A bare `count()` right after `range` is meant to be pushed down to the
+storage engine, which then hands Flux one row per series, never the
+points; only those rows are grouped and summed. `count` answers an integer
+whatever the field's type, so the series' tables merge without a schema
+collision. The count is of field values per measurement. Up to 63
+measurements are sent by name, the largest first; the rest are summed as
+`_other`.
+
+Why one hour, and not a day at once: on a staging Raspberry Pi 4 under its
+usual load, the first design's query (an `aggregateWindow(every: 1h, fn:
+count)` over the whole span, then a `group` by measurement and hour) took
+1.2 s for one hour of a probe's bucket, 21.9 s for six hours, and more than
+90 s for a day. The cost grew faster than the span, and a Pi short of
+memory paid it at once. One hour per query keeps each query's memory and
+time to that of one hour.
+
+**Paced.** Count queries take at most 5% of the wall time
+(`DUTY`): after a query that began at t and took d seconds, the next starts
+no sooner than t + d / 0.05 (a 1.2-second count: the next 24 seconds after
+it began; never sooner than 5 seconds). On the node, the first pass, the
+recount and the repairs' counts all draw on that one budget; on the lead,
+the `fleet-reconcile` thread paces its own queries the same way and takes
+the nodes in turn, one hour each. A slower Pi makes the work take longer,
+never weigh more. A count slower than 30 seconds is logged (once an hour
+at most); the ledger keeps the number of queries and the seconds they took
+(`queries`, `query_seconds` in `reconcile.json`).
 
 **Settled hours only.** The node counts an hour once its end is 30 minutes
 (`SETTLE_SECONDS`) before a moment at which it saw its replication queue
 drained (64 KiB or less waiting): every write for that hour has then gone
 through the queue, delivered or dropped. While the queue does not drain
 (the lead away, a stall), nothing is counted, so a delay is never a hole.
+And nothing is counted, recounted or repaired unless the queue was seen
+drained in the last 10 minutes: a point written late with an old timestamp
+(an exporter catching up) sits in the queue like any other, so its hour,
+however old, is in flight until the queue drains.
 While a history seed is pending, running or paused, verification waits
-for it. Every 6 hours the node counts the last 48 hours again: points
-written late into an hour already verified reopen it.
+for it. Every 12 hours the node counts the last 24 hours again, one hour per
+query: points written late into an hour already verified reopen it.
 
 **The exchange.** The lead sends a `reconcile` directive to a node whose
 capabilities hold `reconcile`, with `since` (where its copy is meant to
@@ -1792,8 +1816,8 @@ on a count the node has since changed is ignored.
 **The watermark.** `verified_through`: every hour from `since` to it is
 confirmed complete. The node's ledger (`reconcile.json`, no secret) holds
 only the hours not yet confirmed (so a permanent hole does not grow it),
-and the counts of the last 48 confirmed hours for the recheck, which
-recounts those every 6 hours and reopens one that changed (points written
+and the counts of the last 24 confirmed hours for the recheck, which
+recounts those every 12 hours and reopens one that changed (points written
 late, also into an hour that was empty). An hour with nothing on the node
 is complete without asking. A ledger that does not read is logged and
 started over at the lead's next ask.
@@ -1815,15 +1839,24 @@ hours complete (`lead_more`), and the lead keeps its history. Nothing here
 deletes or expires a point anywhere; `verified_through` is only a fact a
 later, opt-in feature could use.
 
+**Not covered: points lost on the lead after the hour was verified.** Only
+the node's counts reopen an hour. If the lead loses points of an hour it
+had confirmed (deleted by hand, a disk restored from an older backup into
+the same store), nothing notices: the node's count did not change, and the
+lead does not recount on its own. A new store (another `store_id`) or a new
+`since` starts the check over from the beginning, so a lead replaced or a
+store set up again is covered; a lead that keeps its store id but not its
+data is not.
+
 **Versions.** Nothing here needs a protocol version: an older lead ignores
 the capability and the field and never sends the directive; an older node
 does not hold the capability, so it is never asked (and would answer an
 unknown directive `ignored`).
 
-| Cost (estimates, before a staging measurement) | |
+| Cost (one-hour count measured at 1.2 s on a loaded Pi 4 with the first design's query; the new query's time to be measured on staging) | |
 | --- | --- |
-| Count queries on the node | one per 24 hours of the lead's range, once; then about one per hour, plus the 48-hour recount every 6 hours |
-| Count queries on the lead | the same, per node |
+| Count queries on the node | one per hour of the lead's range, once (720 for the default 30 days: at 1.2 s each, about 15 minutes of counting spread over about 5 hours); then one per new hour, plus the 24-hour recount every 12 hours: about 72 queries a day, under 2 minutes of counting a day |
+| Count queries on the lead | the same, per node, paced on the lead's own budget |
 | Wire | about 30 bytes per measurement and hour each way (~11 KB a day with 15 measurements); the first pass over 30 days ~0.3 MB |
 | Repair | the bytes of the missing hours, gzip-compressed |
 

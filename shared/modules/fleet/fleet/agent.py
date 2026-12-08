@@ -335,7 +335,7 @@ class Agent:
             self.reconciler = reconcile.Reconciler(
                 self.paths, lambda start, stop: _count_local(influx, start, stop),
                 self.seeder.repair_window, self.data.seed_bytes_per_second, clock,
-                wake=self.seeder.wake)
+                wake=self.seeder.wake, timings=reconcile.load_timings(env))
             self.seeder.reconciler = self.reconciler
         self.data_retry_at = 0.0
         self.data_error: str | None = None
@@ -1116,13 +1116,13 @@ class Agent:
 
 
 def _count_local(influx: Influx, start: int, stop: int) -> dict[int, dict[str, int]]:
-    """The node's hours [start, stop), counted (fleet/reconcile.py)."""
+    """The node's hour [start, stop), counted (fleet/reconcile.py)."""
     try:
         rows = influx.query_rows(reconcile.count_flux(influx.bucket, start, stop),
                                  reconcile.COUNT_MAX_BYTES)
     except InfluxError as err:
         raise reconcile.Later(err.reason) from None
-    return reconcile.parse_counts(rows)
+    return reconcile.parse_counts(rows, start)
 
 
 def main(argv: list[str] | None = None, *, stop: threading.Event | None = None,
