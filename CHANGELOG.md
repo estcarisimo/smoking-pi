@@ -9,6 +9,39 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Added
+
+- **A dedicated lead: a host that stores, leads and shows a fleet, and
+  measures nothing (`smoking-pi role lead`).** Until now every lead was a
+  full Pro installation that measured: `FLEET_LEAD_MODE=dedicated` only
+  kept its data out of the Fleet views, and the docs said a lead that only
+  leads was "not built yet". So the fleet's storage and Grafana had to sit
+  on a measuring Pi's SD card, and putting them on a server meant also
+  measuring that server's network, which nobody wanted to read. A new
+  setting, `SMOKING_PI_ROLE` (`all`, the default, or `lead`), written only
+  by the new `smoking-pi role` command, chooses. With `lead` the command
+  adds `editions/pro/docker-compose.role-lead.yml`, which leaves every
+  measuring service out of the host whatever `COMPOSE_PROFILES` says
+  (SmokePing, the traffic and path meters, inference, the DNS observer,
+  the config API, PostgreSQL, the web admin, the MCP server, the alerter
+  and the fleet agent): what runs is InfluxDB, Grafana, the fleet lead and
+  mDNS, on any Linux with Docker, arm64 or amd64. Its Grafana shows the
+  Fleet folder only, opens on Fleet – Nodes, and has no PostgreSQL
+  datasource; `FLEET_LEAD_MODE` is `dedicated`. Because this is a
+  measurement system, `role lead` refuses a host that has measured until
+  `--stop-measuring` says so, refuses while the DNS observer runs (the
+  house's DNS may go through it) and on ClickHouse (no fleet store), and
+  deletes nothing: InfluxDB, the SmokePing and PostgreSQL volumes stay,
+  and `role all` measures again over them. On a lead, `enable` of a
+  measuring service, `dns enable`, `fleet join`, `disable fleet-lead`,
+  `config set SMOKING_PI_ROLE` and any lead mode but `dedicated` are
+  refused with what to do instead; `status`, `fleet status`, `url` and
+  `smoking-pi` alone say the role and point at Grafana instead of the web
+  admin; `doctor --live` skips the checks of what a lead lacks by design,
+  with the reason, and runs every Fleet check. With the role `all` the
+  stack renders exactly as before. Guide: docs/fleet.md, "A dedicated
+  lead"; internals: docs/fleet-reference.md, "The lead role".
+
 ### Changed
 
 - **The Fleet docs' images are retaken with `smoking-pi fleet

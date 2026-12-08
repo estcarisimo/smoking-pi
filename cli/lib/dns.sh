@@ -160,6 +160,8 @@ cmd_dns() {
         *) echo "unknown dns action: $action (status, test, adopt, config-restore, enable, disable)" >&2; return 2 ;;
     esac
 
+    # A dedicated lead measures nothing (cli/lib/role.sh).
+    if [ "$action" = enable ] && role_refuses_profile dns; then return 2; fi
     if [ "$action" = disable ]; then
         echo "If the router forwards DNS to this Pi, point it back at its previous DNS first:"
         echo "with the observer gone, a router with no secondary DNS leaves the house offline."

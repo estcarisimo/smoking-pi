@@ -13,7 +13,7 @@ the others.
     Raspberry Pi that is a probe and a standby lead, and a wired Ubuntu
     server at another site. The lead role has moved between the two Pis and
     back. Some things have **not** been tried yet: taking the role without
-    the old lead, more than two probes, a lead that does not measure, a
+    the old lead, more than two probes, a dedicated lead on a real host, a
     certificate renewal by the clock alone (about 60 days after a probe
     joins; no fleet is that old yet), and the root key's password-manager
     commands. [What has and has not been tried](#what-has-and-has-not-been-tried)
@@ -33,7 +33,8 @@ A few words, used the same way on this page and in every command:
 - The **lead** is the one probe that the others report to. It keeps a copy
   of every probe's measurements and shows them together in its Grafana, in a
   folder called **Fleet**. The lead normally measures too: it is a probe like
-  the others, with one more job.
+  the others, with one more job. A [dedicated lead](#a-dedicated-lead)
+  only leads: it stores and shows, and measures nothing.
 - A **site** is a label for where a probe is: a house, an office, a city.
   Several probes can share a site.
 - A **join string** is a one-time code that the lead prints for one new
@@ -270,6 +271,170 @@ pins), so it answers without a certificate:
 dig +short fleet.example.net
 curl -sk -o /dev/null -w '%{http_code}\n' https://fleet.example.net:8443/fleet/root   # 200
 ```
+
+## A dedicated lead
+
+By default the lead is one of the Pis: it measures its own network like
+every probe, and leads the fleet on top. A **dedicated lead** only does
+the second job. It stores every probe's data, leads the fleet and shows
+the Fleet views in its Grafana, and **measures nothing**: no SmokePing, no
+web admin, no targets of its own. It is still a Smoking Pi Pro
+installation, set to the role `lead` with one command.
+
+### When you want one
+
+- **The lead should live somewhere else than a measuring Pi.** A small
+  server, a NAS that runs Docker, a virtual machine, a rented server: any
+  Linux machine with Docker, arm64 or amd64. It holds every probe's
+  history (about 1.7 GiB per probe per year, [Retention](#retention-what-the-lead-keeps)),
+  so a disk you trust more than a Pi's SD card is a good reason.
+- **Every place you measure has its own Pi**, and none of them should
+  carry the whole fleet's storage and Grafana.
+- **The lead's own network is not one you want measured**, or its
+  measurements would mean nothing (a data center's uplink, say).
+
+With one house and one Pi, or when the lead's own network is worth
+measuring, keep the default: a lead that measures shows itself in the
+Fleet views and needs no second machine.
+
+### Making one
+
+On a new machine, install Pro as usual, then give it the role and create
+the fleet. `192.168.1.10` stands for the lead's address that every probe
+can reach ([Reaching the lead](#reaching-the-lead)):
+
+```bash
+sudo smoking-pi install --edition pro --yes
+sudo smoking-pi role lead --stop-measuring
+sudo smoking-pi fleet init --url https://192.168.1.10:8443
+```
+
+The install starts SmokePing like on any Pro host, so by the time `role`
+runs, the host has measured for a few minutes; `--stop-measuring` says
+that is intended. `role lead` then:
+
+- writes `SMOKING_PI_ROLE=lead` and `FLEET_LEAD_MODE=dedicated` to the env
+  file, and turns the `fleet-lead` profile on;
+- turns off the optional services a lead does not run (it names them);
+- stops and removes every container that measures, and recreates Grafana
+  with the Fleet folder only;
+- ends on Grafana's address, and the `fleet init` line when there is no
+  fleet yet.
+
+The probes join exactly as they would join any lead ([Joining a
+fleet](#joining-a-fleet)): `sudo smoking-pi fleet token --name Cabin` on
+the lead, `sudo smoking-pi fleet join` on the probe.
+
+Check it:
+
+```bash
+sudo smoking-pi role             # Role: lead: this host stores a fleet's data, ...
+sudo smoking-pi fleet status     # host role:  lead ...; role: active lead, lead mode dedicated
+sudo smoking-pi doctor --live    # the checks of what a lead does not run say "skip", with the reason
+```
+
+Open `http://192.168.1.10:3000/`: Grafana opens on **Fleet – Nodes**.
+
+### Turning a measuring lead into a dedicated one
+
+On a host that has measured, `role lead` refuses and changes nothing until
+you say so:
+
+```text
+$ sudo smoking-pi role lead
+This host has measured: its SmokePing data volume exists (created 2026-11-02T10:00:00Z).
+As a dedicated lead it stops measuring: SmokePing, the web admin, the config API, PostgreSQL and
+the traffic meter stop and are removed from this host, with every optional measuring service.
+What it measured is kept: InfluxDB keeps its data, and the SmokePing and PostgreSQL volumes stay;
+'smoking-pi role all' measures again over them. While it leads, Grafana shows only the Fleet folder,
+so this host's own history is not on screen.
+Nothing was changed. To go ahead: smoking-pi role lead --stop-measuring
+```
+
+Nothing is deleted, ever: its measurements stay in InfluxDB, its targets
+in PostgreSQL, its RRD files in SmokePing's volume. They are only not shown
+while the host is a dedicated lead.
+
+Two things are refused until you deal with them first:
+
+- **The DNS observer.** If the house's router sends its DNS to this host,
+  removing the observer would take the house offline. `sudo smoking-pi dns
+  disable` says what to change on the router; then `role lead`.
+- **ClickHouse.** A lead keeps the fleet in InfluxDB; a ClickHouse host has
+  no fleet store and cannot lead.
+
+If the lead measured as a probe of its own fleet (`FLEET_LEAD_MODE=node`,
+the default), its own node stays in `fleet nodes` and goes silent:
+`sudo smoking-pi fleet revoke NAME` marks it revoked. Its data on the lead
+is not touched.
+
+### What a dedicated lead runs, and what it does not
+
+| Runs | Does not run |
+| --- | --- |
+| `influxdb`: the store, with every probe's data | `smokeping`, `netmeter`: it measures nothing |
+| `grafana`: the Fleet folder only, opening on Fleet – Nodes, with the InfluxDB datasource only | `web-admin`, `config-manager`, `postgres`: there are no targets to manage |
+| `fleet-lead`: the fleet's CA, registry and the port probes connect to | `mcp-server`, `alerter`: they answer and alert about this host's own measurements |
+| `mdns`: its name on the network | `inference`, `pathmeter`, `dns-observer`, `fleet-agent`: measuring services, and a dedicated lead is no probe |
+
+Whatever `COMPOSE_PROFILES` says, the services on the right never start on
+a lead: the role adds a compose file (`docker-compose.role-lead.yml`) that
+leaves them out. So:
+
+- **There is no web admin.** Grafana, on port 3000, is the lead's page;
+  `smoking-pi url` and `smoking-pi` alone say so. Settings change with
+  `smoking-pi config set`, as everywhere.
+- **The commands that would measure are refused**, each with what to do
+  instead: `enable mcp`, `alerts`, `inference`, `pathmeter`, `fleet` and
+  `dns`, `dns enable`, `fleet join`, and `disable fleet-lead` (a lead
+  without its lead would be an empty Grafana). `config set` refuses
+  `SMOKING_PI_ROLE` (only `role` changes it) and any lead mode but
+  `dedicated`.
+- **The doctor excuses what is absent by design.** `doctor --live` skips
+  the checks of SmokePing, the config API, PostgreSQL, the radio and the
+  traffic meter, saying "absent by design on a dedicated lead", and runs
+  every Fleet check as on any lead. Its dashboard check runs the Fleet
+  dashboards only.
+- **`backup` covers what the lead runs**: InfluxDB (every probe's copy),
+  Grafana and the lead's state, its CA included. The volumes a converted
+  host kept from when it measured are not in it; `role all`, then
+  `backup`, if you want them saved too.
+- **The watchdog** has no SmokePing to restart; its network check works as
+  on any host.
+- **The lead's own address only has to answer from the probes.** A
+  dedicated lead has no agent of its own, so the note about reaching the
+  lead from its own containers ([Reaching the lead](#reaching-the-lead))
+  does not apply.
+
+### A standby that measures
+
+A second lead does not have to be dedicated too. A measuring Pi can be the
+dedicated lead's standby: it stays a probe, keeps a copy of the registry,
+and is in every probe's list ([A second lead](#a-second-lead)):
+
+```bash
+sudo smoking-pi fleet lead token          # on the dedicated lead
+sudo smoking-pi fleet lead join           # on the measuring Pi: paste it when asked
+```
+
+If the dedicated lead is lost, that Pi takes the role ([When the lead is
+lost](#when-the-lead-is-lost)) and leads as a measuring lead, with its own
+measurements in the Fleet views. The other way round works too: a
+dedicated host can be the standby of a lead that measures.
+
+### Measuring again
+
+```bash
+sudo smoking-pi role all
+```
+
+SmokePing, the web admin and Grafana's own dashboards come back over the
+data the host kept; the gap while it led is a gap. It still leads its
+fleet (`fleet-lead` stays on), and its lead mode stays `dedicated`, so its
+new measurements stay out of the Fleet views until you put them in:
+`sudo smoking-pi config set FLEET_LEAD_MODE node`, then `sudo smoking-pi
+fleet join --self`. The optional services `role lead` turned off stay off;
+`smoking-pi enable` lists them.
 
 ## Joining a fleet
 
@@ -2362,7 +2527,8 @@ In the env file's `## Fleet` section, changed with `smoking-pi config set`;
 | `FLEET_NODE_NAME` | `node-<first 8 of the id>` | every Pi | The name it proposes to the lead. |
 | `FLEET_SITE_NAME` | `default` | every Pi | The site it proposes. |
 | `FLEET_LEAD_URLS` | empty | both | On a probe: written by `fleet join`, cleared by `fleet leave`; on a Pi that runs a lead (or has one turned off, its state kept), both keep it. On the lead: where probes reach it (`fleet init --url`); a change re-issues its certificate and is sent to every probe. On a standby lead: its own addresses (`fleet lead join --url`), also on a Pi that is a probe too; `fleet lead leave` puts the active lead's back. Kept by `disable fleet-lead`, so `enable fleet-lead` resumes ([What remains after disable](#what-remains-after-disable)). |
-| `FLEET_LEAD_MODE` | `node` | lead | `node`: the lead measures too and shows itself in the Fleet views; its own agent is a probe of its fleet (`fleet init` and `fleet lead promote` join it), so its data follows the lead role when it moves. `dedicated`: its own data stays out of the Fleet views, and `fleet join --self` refuses. Switching a lead whose agent already joined to `dedicated` is safe: in either mode a lead gives this Pi's own node no store, so its data is never copied into a bucket of its own InfluxDB; there `fleet nodes` lists that node with no data (DATA `-`), and its measurements no longer reach the Fleet views. If the role moves, its agent still follows to the new lead, which stores its data like any probe's; to keep it out of the fleet altogether, `sudo smoking-pi fleet leave` on it first. |
+| `SMOKING_PI_ROLE` | `all` | every Pi | In the `## Role` section. `all`: the host measures, stores and shows. `lead`: a [dedicated lead](#a-dedicated-lead), which measures nothing. Changed only by `smoking-pi role` (`config set` refuses it). |
+| `FLEET_LEAD_MODE` | `node` | lead | `node`: the lead measures too and shows itself in the Fleet views; its own agent is a probe of its fleet (`fleet init` and `fleet lead promote` join it), so its data follows the lead role when it moves. `dedicated`: its own data stays out of the Fleet views, and `fleet join --self` refuses; a dedicated lead (`SMOKING_PI_ROLE=lead`) has this mode, and keeps it. Switching a lead whose agent already joined to `dedicated` is safe: in either mode a lead gives this Pi's own node no store, so its data is never copied into a bucket of its own InfluxDB; there `fleet nodes` lists that node with no data (DATA `-`), and its measurements no longer reach the Fleet views. If the role moves, its agent still follows to the new lead, which stores its data like any probe's; to keep it out of the fleet altogether, `sudo smoking-pi fleet leave` on it first. |
 | `FLEET_LEAD_PORT` | `8443` | lead | The port probes connect to. It must be the port in `FLEET_LEAD_URLS`, unless something in front of the lead forwards another one to it; nothing checks that they match. |
 | `FLEET_STORE_RETENTION_DAYS` | `0` (keep forever) | lead | Days each probe's copy is kept. **Setting or lowering it deletes older data on the lead** (never on a probe) ([Retention](#retention-what-the-lead-keeps)). |
 | `FLEET_STORE_QUEUE_MB` | `256` | lead | The queue, in MiB, each probe keeps for the lead while it is unreachable. |
@@ -2407,9 +2573,12 @@ Fleet's two services are Compose profiles, handled by the fleet commands:
   asked for again (it shows in `fleet nodes --json`), and a gap from a full
   queue is not copied later; a rejoin copies only from the time the probe
   left. The probe's own data stays complete.
-- **`FLEET_LEAD_MODE=dedicated` does not stop the lead from measuring.** The
-  lead is always a full Pro installation; `dedicated` only keeps its own
-  data out of the Fleet views.
+- **`FLEET_LEAD_MODE=dedicated` alone does not stop the lead from
+  measuring**: it only keeps its own data out of the Fleet views. The role
+  does: `smoking-pi role lead` ([A dedicated lead](#a-dedicated-lead)).
+- **A dedicated lead is still a Pro installation.** It needs the Pro
+  install first, which starts SmokePing for the few minutes before `role
+  lead`; the install does not ask for the role yet.
 - **Revoked and departed probes stay listed** in `fleet nodes`; there is no
   command to forget them, and a `conflict` is resolved only by revoking.
 
@@ -2468,8 +2637,9 @@ them.
 
 - the install's Fleet screen on a real Pi;
 - more than two probes;
-- a lead with `FLEET_LEAD_MODE=dedicated`, and a lead with no probe of its
-  own;
+- a dedicated lead (`smoking-pi role lead`) on a real host, and a lead with
+  no probe of its own (tested with a stubbed Docker, in-process and
+  with `docker compose config`);
 - a certificate renewal by the clock alone (60 days after joining; no
   fleet is that old yet);
 - `smoking-pi fleet ca offline-root FILE` to a real USB stick, and its
@@ -2493,18 +2663,19 @@ Stated plainly, so nothing here is mistaken for a feature:
   toward the same destination at the same time, the cause is more likely
   on the destination's side than in any one house. The views already put
   the lines side by side; a detector that says so is not built.
-- **Decoupled planes.** Grafana and the stored data on a separate machine
-  (a rented server, say), with every Pi only measuring and sending. Today
-  the lead is a Smoking Pi, and the views live on it.
+- **A light probe.** Grafana and the stored data on a separate machine is
+  built ([A dedicated lead](#a-dedicated-lead)); a Pi that only measures
+  and sends, without a Grafana and a full history of its own, is not.
+  Every probe is still a full installation.
 - **An elected lead**: the lead role taken over automatically, by an
   election among several candidates (etcd style), with no person running a
   command. Today a standby takes the role by command: while the active lead
   is up ([Moving the lead](#moving-the-lead)), or once a person decides it
   is gone for good ([When the lead is lost](#when-the-lead-is-lost)).
 - **Fleet views for ClickHouse**, and sending data from a ClickHouse probe.
-- **A lead that does not measure at all**, and **remote access to the lead
-  set up for you** (it is explained in [Reaching the lead](#reaching-the-lead),
-  not automated).
+- **Remote access to the lead set up for you** (it is explained in
+  [Reaching the lead](#reaching-the-lead), not automated), and **a role
+  chosen at install** (today `role lead` follows the install).
 - **A narrower InfluxDB token** for each probe's Fleet service.
 - **Reports the probes do not send yet**: their doctor's counts, whether
   they are measuring, and their uplink.

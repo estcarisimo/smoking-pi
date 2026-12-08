@@ -162,6 +162,8 @@ sudo smoking-pi fleet nodes                   # on the lead: every probe and whe
   <img src="docs/img/fleet-nodes.png" alt="Fleet – Nodes on a lead: every probe's state, last report, data, latency and loss" width="720"/>
 </div>
 
+The lead measures too, by default. A **dedicated lead** stores the fleet and shows its views and measures nothing: any Linux machine with Docker (arm64 or amd64, a small server or a VM), installed as Pro and then given the role with `sudo smoking-pi role lead --stop-measuring`, before `fleet init`. See [A dedicated lead](docs/fleet.md#a-dedicated-lead).
+
 The probes connect to the lead on one port (8443), over mutual TLS, and each can write only its own data there. The lead keeps every probe's copy forever unless you set a limit. Fleet is built but **not released yet**, and not yet tried across two physical sites: the [Fleet guide](docs/fleet.md) says what was tested, and covers requirements, joining, the views, leaving, retention and troubleshooting; the [Fleet reference](docs/fleet-reference.md) has the protocol.
 
 ### Remote Access

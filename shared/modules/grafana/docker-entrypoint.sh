@@ -119,6 +119,25 @@ fi
 # dashboard provider. Its dashboards read the node buckets of this host's
 # InfluxDB: a ClickHouse lead has no store, so it gets no Fleet folder.
 FLEET_PROV_SRC="/etc/grafana/provisioning/dashboards-fleet/dashboard.yaml"
+LEAD_ONLY=0
+[ "${SMOKING_PI_ROLE:-}" = lead ] && LEAD_ONLY=1
+
+# A datasource file with every `type: postgres` item left out (each item
+# starts at "  - "; the keys before the list are kept as they are).
+without_postgres() {
+    awk '
+        function flush() { if (item && !pg) printf "%s", buf; buf = ""; item = 0; pg = 0 }
+        /^  - / { flush(); item = 1; buf = $0 "\n"; next }
+        item && /^[^ #]/ { flush() }
+        item { buf = buf $0 "\n"; if ($0 ~ /^ +type: *postgres *$/) pg = 1; next }
+        { print }
+        END { flush() }'
+}
+
+if [ "$LEAD_ONLY" = 1 ] && [ "${FLEET_VIEWS:-}" != "on" ]; then
+    echo "grafana-entrypoint: WARNING — dedicated lead, but the Fleet views are off (the fleet-lead profile is off?): Grafana shows its local dashboards, which this host does not feed" >&2
+    LEAD_ONLY=0
+fi
 if [ "${FLEET_VIEWS:-}" = "on" ]; then
     if [ "$TSDB_TYPE" = clickhouse ]; then
         echo "grafana-entrypoint: FLEET_VIEWS is on, but this lead runs ClickHouse (no fleet store): no Fleet folder"
@@ -132,11 +151,23 @@ if [ "${FLEET_VIEWS:-}" = "on" ]; then
             name="$(basename "$extra")"
             case "$name" in
                 dashboards-clickhouse|dashboards-fleet) continue ;;
-                # Only the provider file: its path still points at the
-                # dashboards in /etc/grafana/provisioning, so the JSON (and
-                # its bind mount on a clone) is read where it always was.
+                # A dedicated lead (SMOKING_PI_ROLE=lead, set only by
+                # docker-compose.role-lead.yml) measures nothing: no local
+                # dashboards, whose every panel would be empty, and no
+                # PostgreSQL datasource, whose database is not on this host.
                 dashboards) mkdir -p "$ACTIVE_PROV/dashboards"
+                            [ "$LEAD_ONLY" = 1 ] && continue
+                            # Only the provider file: its path still points
+                            # at the dashboards in /etc/grafana/provisioning,
+                            # so the JSON (and its bind mount on a clone) is
+                            # read where it always was.
                             cp "$extra"dashboard.yaml "$ACTIVE_PROV/dashboards/" ;;
+                datasources) if [ "$LEAD_ONLY" = 1 ]; then
+                                 mkdir -p "$ACTIVE_PROV/datasources"
+                                 without_postgres < "$extra"influxdb.yaml > "$ACTIVE_PROV/datasources/influxdb.yaml"
+                             else
+                                 cp -r "$extra" "$ACTIVE_PROV/$name"
+                             fi ;;
                 # Datasources too, as the selection above left them (every
                 # file of a read-only mount; the selected one otherwise): the
                 # lead's datasources are the same as before it led.
@@ -144,6 +175,7 @@ if [ "${FLEET_VIEWS:-}" = "on" ]; then
             esac
         done
         cp "$FLEET_PROV_SRC" "$ACTIVE_PROV/dashboards/fleet-dashboards.yaml"
+        [ "$LEAD_ONLY" = 0 ] || echo "grafana-entrypoint: dedicated lead — the Fleet folder only, and the InfluxDB datasource only"
         export GF_PATHS_PROVISIONING="$ACTIVE_PROV"
     fi
 fi

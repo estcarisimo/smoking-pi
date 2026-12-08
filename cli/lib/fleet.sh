@@ -98,7 +98,7 @@ fleet_status() {
     FLEET_ID="$id" FLEET_NAME="$name" FLEET_SITE="$site" FLEET_URLS="$urls" \
     FLEET_MODE="$mode" FLEET_ROLE="$role" FLEET_AGENT="$agent_json" FLEET_JSON="$json" \
     FLEET_AGENT_ON="$(profile_on fleet && echo 1 || echo 0)" FLEET_CLI="$(cli_name)" \
-    FLEET_LEAD="$lead_json" FLEET_PORT="$port" \
+    FLEET_LEAD="$lead_json" FLEET_PORT="$port" FLEET_HOST_ROLE="$(host_role)" \
     python3 - <<'PY'
 import json, os, time
 
@@ -133,6 +133,9 @@ out = {
     "node_name": e["FLEET_NAME"],
     "site_name": e["FLEET_SITE"],
     "role": role,
+    # What this host is for (`smoking-pi role`): all, or lead (a dedicated
+    # lead, which measures nothing).
+    "host_role": e["FLEET_HOST_ROLE"],
     "lead_mode": e["FLEET_MODE"] if "lead" in role else None,
     "lead_urls": urls,
     "agent": agent_state,
@@ -291,6 +294,9 @@ elif lead_facts.get("role") == "active" and lead_facts.get("superseded"):
 elif lead_facts.get("role") == "active":
     roles[role] = roles[role].replace("lead, lead mode", "active lead, lead mode", 1)
 print(f"  role:       {roles[role]}")
+if e["FLEET_HOST_ROLE"] == "lead":
+    print(f"  host role:  lead: a dedicated lead, it stores, leads and shows, and measures nothing"
+          f" ({cli} role)")
 if not urls:
     print("  leads:      none set")
 elif role == "none":
@@ -1157,6 +1163,13 @@ fleet_join() {
             *) echo "unknown option $1" >&2; return 2 ;;
         esac
     done
+    # A dedicated lead is no probe (cli/lib/role.sh): its agent does not
+    # run here. Checked first, so the refusal changes nothing.
+    if [ "$(host_role)" = lead ]; then
+        echo "This host is a dedicated lead (SMOKING_PI_ROLE=lead): it measures nothing, so it joins no fleet as a probe. Nothing was changed." >&2
+        echo "A probe is another host: '$(cli_name) fleet token' here, then '$(cli_name) fleet join' there." >&2
+        return 1
+    fi
     # --self: checked before anything else (the node id included), so a
     # refusal changes nothing.
     if [ "$self" = 1 ]; then

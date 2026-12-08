@@ -34,6 +34,20 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      COMPOSE_PROFILES and starts or removes them -- the one
                      way to change that list, so a later 'up' or 'down'
                      keeps what you chose. dns hands over to 'dns enable'.
+  role [all | lead [--stop-measuring]]
+                     What this installation is for (Pro, docs/fleet.md, "A
+                     dedicated lead"). No argument: the role now. all (the
+                     default): it measures, stores and shows. lead: a
+                     dedicated lead -- it stores a fleet's data, leads the
+                     fleet and shows the Fleet views in Grafana (which opens
+                     on Fleet – Nodes), and measures nothing: no SmokePing,
+                     web admin, config API, PostgreSQL, traffic meter, MCP,
+                     alerts, inference, path meter or fleet agent here. It
+                     turns fleet-lead on and sets FLEET_LEAD_MODE=dedicated.
+                     A host that has measured is refused unless
+                     --stop-measuring says so; the DNS observer must be
+                     turned off first ('dns disable'). Nothing is deleted:
+                     'role all' measures again over the data it kept.
   fleet status [--json]
                      This installation's place in a Fleet (Pro, docs/fleet.md):
                      its node id (the first run creates it and writes it to
@@ -444,7 +458,12 @@ brief() {
         case "$SMOKING_PI_EDITION" in
             basic) echo "Open:     http://$(host_address):$(env_value SMOKEPING_PORT | grep . || echo 8080)/" ;;
             standard) echo "Open:     http://$(host_address):$(env_value WEB_ADMIN_PORT | grep . || echo 8080)/" ;;
-            *) echo "Open:     http://$(host_address):8080/   (Grafana on :3000)" ;;
+            *) if [ "$(host_role)" = lead ]; then
+                   echo "Role:     lead -- a dedicated lead: stores, leads and shows a fleet, measures nothing"
+                   echo "Open:     http://$(host_address):3000/   (Grafana, on Fleet – Nodes)"
+               else
+                   echo "Open:     http://$(host_address):8080/   (Grafana on :3000)"
+               fi ;;
         esac
     fi
     cat <<'COMMON'

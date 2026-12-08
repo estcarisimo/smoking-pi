@@ -46,6 +46,10 @@ services_list() {
         edition_has_profile "$name" || continue
         any=1
         if profile_on "$name"; then state=on; else state=off; fi
+        # (A dedicated lead runs none of these whatever the list says.)
+        case " $ROLE_LEAD_EXCLUDED_PROFILES " in
+            *" $name "*) [ "$(host_role)" != lead ] || { state=off; desc="$desc -- not on a dedicated lead"; } ;;
+        esac
         printf '  %-10s %-4s %s\n' "$name" "$state" "$desc"
     done < <(optional_profiles)
     if [ "$any" = 0 ]; then
@@ -92,6 +96,10 @@ cmd_services() {
             echo "$name is not part of the $SMOKING_PI_EDITION edition; Pro has it." >&2
             return 2
         fi
+        # A dedicated lead measures nothing (cli/lib/role.sh): its
+        # measuring services are refused, and so is turning the lead off.
+        if [ "$action" = enable ] && role_refuses_profile "$name"; then return 2; fi
+        if [ "$action" = disable ] && [ "$name" = fleet-lead ] && role_refuses_lead_off; then return 2; fi
         # The DNS observer takes over port 53 and the house's DNS may come
         # to depend on it: its own command checks the port first and says
         # what to change on the router, before and after.

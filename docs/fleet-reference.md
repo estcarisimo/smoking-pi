@@ -36,23 +36,66 @@ compose file; there is nothing to set for them.
 
 Which one is a matter of configuration, not of a different install:
 
-1. **A dedicated lead** that does not measure: a host running the
-   `fleet-lead` service with `FLEET_LEAD_MODE=dedicated`. Every other
-   installation runs `fleet-agent`. (Today that host is still a Pro
-   installation, which measures: `dedicated` keeps its data out of the
-   fleet's views. An install that only leads is
-   [not built yet](#not-built-yet-in-detail).)
+1. **A dedicated lead** that does not measure: a Pro installation with the
+   role `lead` (`smoking-pi role lead`, [the guide](fleet.md#a-dedicated-lead)),
+   which runs `influxdb`, `grafana`, `fleet-lead` and `mdns` only, with
+   `FLEET_LEAD_MODE=dedicated`. Every other installation runs
+   `fleet-agent`. See [The lead role](#the-lead-role) below.
 2. **A measuring node that holds the lead role**: one installation runs both
    services (`FLEET_LEAD_MODE=node`, the default) and is a node of its own
    fleet. The role can move to another node by command (later).
 3. **A lead elected among candidate nodes** (later, with etcd): needs at
    least three candidates that reach each other directly.
 
-This release lets you choose 1 or 2 (`FLEET_LEAD_MODE` offers `dedicated` and
-`node`). The protocol already serves 3: the lead mode travels as an open
+This release lets you choose 1 or 2 (`smoking-pi role lead` for 1;
+`FLEET_LEAD_MODE=node`, the default, for 2). The protocol already serves 3: the lead mode travels as an open
 value, agents never assume a single lead (they hold a list of lead endpoints,
 follow the current one, and take a newer list from any lead), and the lead
 tells each node where to replicate, so the store can move with the role.
+
+### The lead role
+
+A host's role is `SMOKING_PI_ROLE` in its env file: `all` (the default, and
+every install before roles existed) or `lead`. Only `smoking-pi role`
+writes it (`cli/lib/role.sh`). The role is not a set of Compose profiles:
+it is one more compose file. With the role `lead`, the command adds
+`editions/pro/docker-compose.role-lead.yml` after the base file (and the
+ClickHouse overlay, which a lead never has) and before the Fleet views'
+overlay and packaged mode's override. With `all` that file is never read,
+so the stack renders from `docker-compose.yml` exactly as before.
+
+The overlay gives every measuring service a profile nothing enables,
+`profiles: !override [role-lead-excluded]`: `smokeping`, `netmeter`,
+`pathmeter`, `inference`, `dns-observer`, `config-manager`, `postgres`,
+`web-admin`, `mcp-server`, `alerter` and `fleet-agent`. `!override`
+matters: Compose merges profile lists across files, and a `pathmeter`
+still in `COMPOSE_PROFILES` would otherwise start the path meter. What is
+left is `influxdb`, `grafana`, `fleet-lead` and `mdns`, whatever
+`COMPOSE_PROFILES` says (CI renders it with every profile on and checks
+exactly that). Volumes are untouched: a converted host keeps its data, and
+`role all` brings the services back over it. Why not new `measure`/`view`
+profiles in the base file: an existing `COMPOSE_PROFILES` would lack them,
+and the first `up` after an upgrade would stop measuring.
+
+The overlay also sets `SMOKING_PI_ROLE=lead` and Grafana's home dashboard
+(`dashboards-fleet/Fleet/fleet_nodes.json`) on the `grafana` service. The
+entrypoint, building its provisioning tree for the Fleet views as on any
+lead ([The lead's views, inside](#the-leads-views-inside)), then leaves out
+the local dashboards' provider and keeps only the InfluxDB datasource: it
+copies `influxdb.yaml` without its `type: postgres` item, since there is no
+PostgreSQL on the host. Grafana drops the dashboards of a provider that
+is gone; `role lead` deletes their folders once empty, and names any that
+still holds a dashboard of yours.
+
+`role lead` refuses a host on ClickHouse (no fleet store), a host whose
+DNS observer is on (the house's DNS may go through it), and a host that
+has measured unless `--stop-measuring` is given. "Has measured" is the
+existence of the SmokePing data volume (`<project>_smokeping-data`),
+which Compose creates the first time SmokePing starts; when Docker cannot
+answer, the command refuses too. `smoking-pi doctor` passes the role to
+the doctor (`SMOKING_PI_ROLE` in its environment; by hand it reads the env
+file), which skips the live checks of absent services with the reason and
+checks the Fleet tree only against Grafana.
 
 ## Identity
 
@@ -2686,7 +2729,11 @@ The guide's [Planned, not built](fleet.md#planned-not-built) is the short list. 
   log, which the agent does not read; a queue that filled and emptied
   between two looks (one a minute) goes unseen.
 - **Fleet views on a ClickHouse lead**, a **consensus signal** across
-  nodes and **decoupled planes** ([Later](fleet.md#planned-not-built)).
+  nodes and **a light probe** that only measures and sends
+  ([Later](fleet.md#planned-not-built)). The storage-and-views half of
+  decoupled planes is the dedicated lead ([The lead role](#the-lead-role)).
+- **A role chosen at install**: the install's screens do not ask for it;
+  `role lead` follows a Pro install.
 - **Re-asking for a history copy** that failed: the lead asks once per
   bucket (and once after a rejoin); a failed copy is shown in
   `fleet nodes --json` but not retried.

@@ -404,6 +404,50 @@ def test_a_clickhouse_lead_has_no_fleet_folder(tmp_path):
     assert not (active / "dashboards-fleet").exists()
 
 
+def test_a_dedicated_lead_shows_the_fleet_folder_only_and_no_postgresql(tmp_path):
+    # docs/fleet.md, "A dedicated lead": docker-compose.role-lead.yml sets
+    # SMOKING_PI_ROLE=lead; with the Fleet views on, the local provider and
+    # the PostgreSQL datasource (no database on that host) are left out.
+    output, started, data = _run_entrypoint(
+        tmp_path, {"FLEET_VIEWS": "on", "SMOKING_PI_ROLE": "lead"})
+    active = data / "provisioning-active"
+    assert started["GF_PATHS_PROVISIONING"] == str(active)
+    assert "dedicated lead — the Fleet folder only" in output
+    assert sorted(p.name for p in (active / "dashboards").iterdir()) == [
+        "fleet-dashboards.yaml"]
+    assert sorted(p.name for p in (active / "datasources").iterdir()) == ["influxdb.yaml"]
+    kept = (active / "datasources/influxdb.yaml").read_text()
+    whole = (PROVISIONING / "datasources/influxdb.yaml").read_text()
+    assert re.findall(r"(?m)^    type: (\w+)$", whole) == ["influxdb", "postgres"]
+    # Everything before the PostgreSQL item, byte for byte: the InfluxDB
+    # datasource exactly as a lead that measures has it, and nothing after.
+    assert kept == whole[:whole.index("  - name: PostgreSQL")]
+    assert re.findall(r"(?m)^    type: (\w+)$", kept) == ["influxdb"]
+
+
+def test_the_lead_role_without_the_fleet_views_changes_nothing_but_says_so(tmp_path):
+    output, started, data = _run_entrypoint(tmp_path, {"SMOKING_PI_ROLE": "lead"})
+    assert "GF_PATHS_PROVISIONING" not in started
+    assert "the Fleet views are off" in output
+
+
+def test_the_lead_role_overlay_and_its_home_dashboard():
+    overlay = (PRO / "docker-compose.role-lead.yml").read_text()
+    assert "SMOKING_PI_ROLE: lead" in overlay
+    home = re.search(r"GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: (\S+)", overlay).group(1)
+    prefix = "/etc/grafana/provisioning/dashboards-fleet/"
+    assert home.startswith(prefix)
+    nodes = json.loads((PROVISIONING / "dashboards-fleet" / home[len(prefix):]).read_text())
+    assert nodes["uid"] == "fleet-nodes-v1"
+    # Only the command adds it, and only for the lead role.
+    core = (ROOT / "cli/lib/core.sh").read_text()
+    assert '[ "$(host_role)" = lead ] && [ -f "$EDITION_DIR/docker-compose.role-lead.yml" ]' in core
+    # The base file names no role overlay setting for Grafana.
+    base = (PRO / "docker-compose.yml").read_text()
+    grafana = re.search(r"\n  grafana:\n(.*?)\n  [a-z][\w-]*:\n", base, re.DOTALL).group(1)
+    assert "SMOKING_PI_ROLE" not in grafana
+
+
 # -- Compare: what the pickers send is what the directory writes ------------------------
 
 
