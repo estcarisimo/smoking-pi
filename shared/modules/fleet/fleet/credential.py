@@ -34,15 +34,19 @@ and the current lead credential come on stdin as JSON (``operator``,
     exactly :func:`wanted`; otherwise mint one. Prints ``{"action":
     "kept"|"minted", "auth_id": ..., "token": ...}`` (the token only when
     minted: stdout is the CLI's pipe to the env file).
-``settle --keep AUTH_ID``
+``settle --keep AUTH_ID [--evict]``
     Once the lead runs with AUTH_ID: delete the user's other lead
-    credentials, and the probe tokens an earlier release minted as the
-    operator (the lead's own user cannot delete those). A probe whose token
+    credentials, any token of the user that is not a probe's (one minted
+    with a taken-over credential), and the probe tokens an earlier release
+    minted as the operator (the lead's own user cannot delete those).
+    ``--evict`` (``fleet lead credential --rotate``) deletes every token of
+    the user but AUTH_ID, probe tokens included. A probe whose token
     is deleted is held, not dropped (its writes stay queued), and gets a
     new one from the lead at its next heartbeat.
 ``remove``
-    Delete every lead credential (``disable fleet-lead``, ``fleet lead
-    leave``). Probe tokens stay: revoke deletes them, as before.
+    Delete every token of the lead user (``disable fleet-lead``, ``fleet
+    lead leave``): its credential, the probes' tokens (re-issued when the
+    lead is enabled again), anything minted with it.
 
 Errors are literal sentences on stderr, exit 1; nothing printed or logged
 is built from an exception or holds a token but the minted one on stdout.
@@ -139,9 +143,17 @@ def ensure(op: Influx, scoped: Callable[[Secret], Influx], org: str,
     return {"action": "minted", "auth_id": auth_id, "token": token.reveal()}
 
 
-def settle(op: Influx, org: str, keep: str) -> dict:
-    """``settle``'s answer: how many old credentials and operator-owned
-    probe tokens were deleted."""
+def settle(op: Influx, org: str, keep: str, evict: bool = False) -> dict:
+    """``settle``'s answer: how many old credentials (``retired``),
+    operator-owned probe tokens (``adopted``) and other tokens of the lead
+    user (``evicted``) were deleted.
+
+    The credential may mint tokens as wide as itself, so whoever took the
+    lead over could have left one behind. Every run deletes the lead user's
+    tokens that are neither a lead credential nor a probe token; with
+    ``evict`` (``--rotate``) every one of its tokens but ``keep`` goes,
+    probe tokens included: each probe gets a new one at its next heartbeat,
+    its writes held meanwhile."""
     org_id = op.org_id(org)
     user_id = op.find_user(USER_NAME)
     if user_id is None:
@@ -149,24 +161,32 @@ def settle(op: Influx, org: str, keep: str) -> dict:
     auths = op.authorizations(org_id)
     if not any(a["id"] == keep for a in credentials(auths, user_id)):
         raise CredentialError("the credential to keep is not the lead's: nothing deleted")
-    retired = adopted = 0
+    retired = adopted = evicted = 0
     for a in auths:
         if a["id"] == keep:
             continue
-        if a["description"] == DESCRIPTION and a["user_id"] == user_id:
+        probe = a["description"].startswith(STORE_TOKEN_PREFIX)
+        if a["user_id"] != user_id:
+            if probe:
+                adopted += op.delete_token(a["id"])
+        elif a["description"] == DESCRIPTION:
             retired += op.delete_token(a["id"])
-        elif a["description"].startswith(STORE_TOKEN_PREFIX) and a["user_id"] != user_id:
-            adopted += op.delete_token(a["id"])
-    return {"retired": retired, "adopted": adopted}
+        elif evict or not probe:
+            evicted += op.delete_token(a["id"])
+    return {"retired": retired, "adopted": adopted, "evicted": evicted}
 
 
 def remove(op: Influx, org: str) -> dict:
+    """Every token of the lead user: its credential, anything minted with
+    it, and the probes' tokens (the lead service is off, so nothing writes
+    with them; enabling it again re-issues each probe's)."""
     org_id = op.org_id(org)
     user_id = op.find_user(USER_NAME)
     removed = 0
     if user_id is not None:
-        for a in credentials(op.authorizations(org_id), user_id):
-            removed += op.delete_token(a["id"])
+        for a in op.authorizations(org_id):
+            if a["user_id"] == user_id:
+                removed += op.delete_token(a["id"])
     return {"removed": removed}
 
 
@@ -194,6 +214,7 @@ def _parser() -> argparse.ArgumentParser:
     e.add_argument("--rotate", action="store_true")
     s = sub.add_parser("settle")
     s.add_argument("--keep", required=True)
+    s.add_argument("--evict", action="store_true")
     sub.add_parser("remove")
     return p
 
@@ -236,7 +257,7 @@ def main(argv: list[str] | None = None, stdin=None, env=None,
         if args.action == "ensure":
             out = ensure(op, lambda t: Influx(sender(url, t)), org, current, args.rotate)
         elif args.action == "settle":
-            out = settle(op, org, args.keep)
+            out = settle(op, org, args.keep, args.evict)
         else:
             out = remove(op, org)
     except CredentialError as err:

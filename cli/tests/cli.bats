@@ -138,7 +138,9 @@ case "$*" in
         cat >> "$DOCKER_LOG.cred-stdin"; echo >> "$DOCKER_LOG.cred-stdin"
         case "$*" in
             *"credential ensure"*) printf '%s\n' "${STUB_CRED_ENSURE:-}"; exit "${STUB_CRED_ENSURE_RC:-0}" ;;
-            *"credential settle"*) printf '%s\n' "${STUB_CRED_SETTLE:-{\"retired\": 0, \"adopted\": 0\}}"; exit "${STUB_CRED_SETTLE_RC:-0}" ;;
+            *"credential settle"*)
+                settled='{"retired": 0, "adopted": 0, "evicted": 0}'
+                printf '%s\n' "${STUB_CRED_SETTLE:-$settled}"; exit "${STUB_CRED_SETTLE_RC:-0}" ;;
             *"credential remove"*) printf '{"removed": 1}\n'; exit "${STUB_CRED_REMOVE_RC:-0}" ;;
         esac ;;
     *"ps -q --status running influxdb"*) printf '%b' "${STUB_INFLUX_ID:-}" ;;
@@ -8003,7 +8005,7 @@ lead_env() {
     [ "$status" -eq 0 ]
     grep -qx 'FLEET_LEAD_INFLUX_TOKEN=KEPT-SENTINEL' "$SMOKING_PI_ENV_FILE"
     [[ "$output" != *"now runs on its own"* ]]
-    grep -q 'fleet.credential settle --keep 0aaa000000000001' "$DOCKER_LOG"
+    grep -q 'fleet.credential settle --keep 0aaa000000000001$' "$DOCKER_LOG"
     # The current one went on stdin, for InfluxDB to check.
     grep -q '"current": "KEPT-SENTINEL"' "$DOCKER_LOG.cred-stdin"
 }
@@ -8043,9 +8045,13 @@ lead_env() {
     [[ "$output" == *"InfluxDB is not running"* ]]
     export STUB_INFLUX_ID=i1
     export STUB_CRED_ENSURE='{"action": "minted", "auth_id": "0aaa000000000002", "token": "NEW-SENTINEL"}'
+    export STUB_CRED_SETTLE='{"retired": 1, "adopted": 0, "evicted": 2}'
     run "$CLI" fleet lead credential --rotate </dev/null
     [ "$status" -eq 0 ]
     grep -q 'fleet.credential ensure --rotate' "$DOCKER_LOG"
+    # A rotation evicts every token made with the old credential.
+    grep -q 'fleet.credential settle --keep 0aaa000000000002 --evict' "$DOCKER_LOG"
+    [[ "$output" == *"2 other token(s) of the lead's InfluxDB user were deleted, probe tokens included"* ]]
     grep -qx 'FLEET_LEAD_INFLUX_TOKEN=NEW-SENTINEL' "$SMOKING_PI_ENV_FILE"
     # The lead service is not running: not started by this command.
     if grep -q 'up -d --no-deps fleet-lead' "$DOCKER_LOG"; then false; fi
@@ -8091,4 +8097,14 @@ lead_env() {
     export STUB_FLEET_LEAD="${STUB_FLEET_LEAD/\"operator\"/\"own\"}"
     run "$CLI" fleet status </dev/null
     [[ "$output" != *"credential:"* ]]
+}
+
+@test "an upgrade that finds a stray token of the lead user deletes it and says to rotate" {
+    lead_env 'FLEET_LEAD_INFLUX_TOKEN=KEPT-SENTINEL\n'
+    export STUB_INFLUX_ID=i1 STUB_FLEET_LEAD_ID=l1
+    export STUB_CRED_ENSURE='{"action": "kept", "auth_id": "0aaa000000000001"}'
+    export STUB_CRED_SETTLE='{"retired": 0, "adopted": 0, "evicted": 1}'
+    run "$CLI" upgrade --skip-doctor </dev/null
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"1 token(s) of the lead's InfluxDB user that are neither"*"fleet lead credential --rotate"* ]]
 }

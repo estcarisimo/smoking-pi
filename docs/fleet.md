@@ -1767,8 +1767,10 @@ What to protect:
   a lead that also measures, the lead's own. It is the one service exposed
   to the probes, which is why it runs with no privileges, a read-only
   filesystem, and an InfluxDB credential of its own rather than the
-  administrator's: it cannot create users, change passwords, or make
-  itself an administrator ([Who holds which
+  administrator's: it cannot create users, change another user's password,
+  or make itself an administrator. If you think it was taken over, `sudo
+  smoking-pi fleet lead credential --rotate` deletes every token made with
+  its credential ([Who holds which
   credential](fleet-reference.md#who-holds-which-credential)).
 - **The lead's Grafana.** Whoever can open it sees every probe's
   measurements and where each is connected.

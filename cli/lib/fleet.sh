@@ -1761,7 +1761,11 @@ print(json.dumps({"operator": os.environ["FLEET_OP"], "current": os.environ["FLE
 # Nothing to do (status 0) without the lead profile, on ClickHouse, or with
 # InfluxDB not running (said).
 fleet_lead_credential_ensure() {
-    local out action auth token
+    local out action auth token evict=()
+    # A rotation is what follows a lead that may have been taken over: every
+    # token its user holds goes, the probes' too (re-issued at their next
+    # heartbeat), so nothing minted with the old credential survives it.
+    [ "${1:-}" = --rotate ] && evict=(--evict)
     profile_on fleet-lead || return 0
     [ "$(env_get TSDB_TYPE)" != clickhouse ] || return 0
     if [ -z "$(compose ps -q --status running influxdb 2>/dev/null)" ]; then
@@ -1795,7 +1799,7 @@ fleet_lead_credential_ensure() {
         echo "The lead service could not be restarted on its own InfluxDB credential ('$(cli_name) logs fleet-lead'); the old tokens were left in place." >&2
         return 1
     fi
-    if ! out="$(fleet_lead_credential_run settle --keep "$auth")"; then
+    if ! out="$(fleet_lead_credential_run settle --keep "$auth" ${evict[@]+"${evict[@]}"})"; then
         echo "The lead runs on its own InfluxDB credential, but older tokens could not be deleted yet: '$(cli_name) fleet lead credential' tries again." >&2
         return 1
     fi
@@ -1805,11 +1809,20 @@ fleet_lead_credential_ensure() {
     if [ "$(fleet_json_get "$out" adopted)" != 0 ] && [ -n "$(fleet_json_get "$out" adopted)" ]; then
         echo "$(fleet_json_get "$out" adopted) probe write token(s) made with the operator token were replaced: each probe gets a new one at its next heartbeat; its data waits queued meanwhile."
     fi
+    local evicted; evicted="$(fleet_json_get "$out" evicted)"
+    if [ -n "$evicted" ] && [ "$evicted" != 0 ]; then
+        if [ ${#evict[@]} -gt 0 ]; then
+            echo "$evicted other token(s) of the lead's InfluxDB user were deleted, probe tokens included: each probe gets a new one at its next heartbeat."
+        else
+            echo "warning: $evicted token(s) of the lead's InfluxDB user that are neither its credential nor a probe's were deleted. The lead makes no such token: if this lead may have been taken over, run '$(cli_name) fleet lead credential --rotate'." >&2
+        fi
+    fi
 }
 
-# fleet_lead_credential_remove: delete the lead's own credential (the lead
-# service off: `disable fleet-lead`, which `fleet lead leave` runs) and
-# clear the setting. The probes' tokens stay (revoke deletes them).
+# fleet_lead_credential_remove: delete every token of the lead's InfluxDB
+# user (the lead service off: `disable fleet-lead`, which `fleet lead
+# leave` runs): its credential, and the probes' tokens, which only the lead
+# writes with (enabling it again re-issues each one); then clear the setting.
 fleet_lead_credential_remove() {
     [ -n "$(env_get FLEET_LEAD_INFLUX_TOKEN)" ] || return 0
     if [ -z "$(compose ps -q --status running influxdb 2>/dev/null)" ] \

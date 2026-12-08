@@ -260,8 +260,8 @@ class Store:
         # from the exception or what InfluxDB answered).
         self.detail = ("InfluxDB did not answer" if isinstance(err, InfluxUnreachable)
                        else "InfluxDB refused the lead's request; is its credential "
-                       "valid (smoking-pi fleet lead credential --rotate) and "
-                       "INFLUX_ORG its organization?")
+                       "valid ('smoking-pi fleet lead credential' makes a new one when "
+                       "it is not) and INFLUX_ORG its organization?")
 
     def org_id(self) -> str:
         """The lead's InfluxDB organization id (cached once found)."""
@@ -538,8 +538,15 @@ class Store:
         except InfluxRefused as err:
             if err.status not in NOT_ALLOWED:
                 self._failed(err)
-            # Not allowed: another user's token (NOT_ALLOWED). InfluxDB
-            # answers the rest of the store's calls; it stays queued.
+                return False
+            # Not allowed: another user's token, or this lead's credential
+            # itself refused (deleted, or an env file restored onto another
+            # InfluxDB). Asking whose it is tells them apart: only the
+            # second is a store failure.
+            try:
+                self.influx.me()
+            except InfluxError as whose:
+                self._failed(whose)
             return False
         except InfluxError as err:
             self._failed(err)

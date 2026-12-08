@@ -73,7 +73,7 @@ def test_a_valid_credential_is_kept_and_rotate_replaces_it():
     # Both live until settle, run once the lead uses the new one.
     assert {first["auth_id"], rotated["auth_id"]} <= set(fake.auths)
     out = credential.settle(op_of(fake), ORG, rotated["auth_id"])
-    assert out == {"retired": 1, "adopted": 0}
+    assert out == {"retired": 1, "adopted": 0, "evicted": 0}
     assert first["auth_id"] not in fake.auths and rotated["auth_id"] in fake.auths
 
 
@@ -109,7 +109,7 @@ def test_settle_replaces_probe_tokens_the_operator_minted_and_nothing_else():
         scoped.delete_token(legacy)
     assert refused.value.status == 401
     out = credential.settle(op_of(fake), ORG, made["auth_id"])
-    assert out == {"retired": 0, "adopted": 1}
+    assert out == {"retired": 0, "adopted": 1, "evicted": 0}
     assert legacy not in fake.auths
     assert {grafana, made["auth_id"], "00000000000b0001"} <= set(fake.auths)
 
@@ -122,14 +122,46 @@ def test_settle_refuses_to_keep_a_token_that_is_not_the_leads():
     assert len(fake.auths) == 2
 
 
-def test_remove_deletes_the_lead_credential_only():
-    fake = AuthInflux()
+def lead_with_tokens(fake):
+    """A minted credential, a probe token it made, and a stray token minted
+    with it (what a taken-over lead could leave behind, as wide as itself)."""
     made = mint(fake)
     lead = Influx(fake.sender(made["token"]))
     bucket, _ = lead.ensure_bucket(ORG_ID, f"node-{NODE}", 0)
     probe, _ = lead.create_write_token(ORG_ID, bucket.id, "smoking-pi fleet store x: node y")
-    assert credential.remove(op_of(fake), ORG) == {"removed": 1}
-    assert made["auth_id"] not in fake.auths and probe in fake.auths
+    user_id = lead.me()[0]
+    stray, _ = lead.create_authorization(ORG_ID, user_id, "backup job",
+                                         credential.wanted(ORG_ID, user_id))
+    grafana, _ = op_of(fake).create_write_token(ORG_ID, bucket.id, "grafana writer")
+    return made, probe, stray, grafana
+
+
+def test_every_settle_deletes_a_stray_token_the_credential_minted():
+    fake = AuthInflux()
+    made, probe, stray, grafana = lead_with_tokens(fake)
+    out = credential.settle(op_of(fake), ORG, made["auth_id"])
+    assert out == {"retired": 0, "adopted": 0, "evicted": 1}
+    assert stray not in fake.auths
+    assert {made["auth_id"], probe, grafana} <= set(fake.auths)
+
+
+def test_a_rotation_evicts_every_token_of_the_lead_user_but_the_new_one():
+    fake = AuthInflux()
+    made, probe, stray, grafana = lead_with_tokens(fake)
+    new = mint(fake, made["token"], rotate=True)
+    out = credential.settle(op_of(fake), ORG, new["auth_id"], evict=True)
+    assert out == {"retired": 1, "adopted": 0, "evicted": 2}
+    lead_user = fake.holder(new["token"])["user_id"]
+    assert [aid for aid, a in fake.auths.items() if a["user_id"] == lead_user] == [new["auth_id"]]
+    assert grafana in fake.auths and ADMIN_TOKEN in fake.tokens()
+
+
+def test_remove_deletes_every_token_of_the_lead_user_and_nothing_else():
+    fake = AuthInflux()
+    made, probe, stray, grafana = lead_with_tokens(fake)
+    assert credential.remove(op_of(fake), ORG) == {"removed": 3}
+    assert not {made["auth_id"], probe, stray} & set(fake.auths)
+    assert grafana in fake.auths and ADMIN_TOKEN in fake.tokens()
     assert credential.remove(op_of(fake), ORG) == {"removed": 0}
 
 
@@ -290,7 +322,7 @@ def test_main_ensure_prints_the_token_on_stdout_only():
     assert json.loads(out) == {"action": "kept", "auth_id": made["auth_id"]}
     code, out, _ = run(fake, ["settle", "--keep", made["auth_id"]],
                        {"operator": ADMIN_TOKEN, "current": made["token"]})
-    assert code == 0 and json.loads(out) == {"retired": 0, "adopted": 0}
+    assert code == 0 and json.loads(out) == {"retired": 0, "adopted": 0, "evicted": 0}
     code, out, _ = run(fake, ["remove"], {"operator": ADMIN_TOKEN})
     assert code == 0 and json.loads(out) == {"removed": 1}
 
@@ -335,3 +367,18 @@ def test_unreachable_is_raised_not_retried_inside_ensure():
     fake.down = True
     with pytest.raises(InfluxUnreachable):
         mint(fake)
+
+
+def test_a_refused_credential_is_a_store_failure_another_users_token_is_not(scoped_lead):
+    clock, paths, service, fake, token = scoped_lead
+    join_node(service, paths, NODE2)
+    bucket = service.registry.node_store(NODE2)["bucket_id"]
+    legacy, _ = op_of(fake).create_write_token(ORG_ID, bucket, "smoking-pi fleet store old")
+    service.registry.queue_token_deletion(legacy, NODE2)
+    service.store.flush_deletions()
+    assert service.store.state == "ready"
+    # The credential itself deleted (an env restored onto another InfluxDB):
+    # the same 401 on a delete now says the store cannot work.
+    del fake.auths[next(aid for aid, a in fake.auths.items() if a["token"] == token)]
+    service.store.flush_deletions()
+    assert service.store.state == "unreachable"

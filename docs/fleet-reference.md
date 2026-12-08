@@ -2102,9 +2102,11 @@ lead's credential is therefore:
 
 **What it cannot do**: mint a token wider than itself (InfluxDB lets a
 token grant only permissions it holds), so no all-access or operator token;
-read or change users, passwords, the operator token, orgs, tasks, checks,
-notification endpoints, secrets, dashboards, Telegraf configs, remotes or
-replications; see any token but its own user's (the probes' and its own).
+read or change any **other** user or its password, the operator token,
+orgs, tasks, checks, notification endpoints, secrets, dashboards, Telegraf
+configs, remotes or replications; see any token but its own user's (the
+probes' and its own). Its own user it can rename or give a password; that
+user belongs to no org, so a login as it sees nothing.
 
 **What it still allows (residual risk)**: whoever takes over the
 `fleet-lead` container can **read, overwrite and delete every bucket in the
@@ -2112,7 +2114,11 @@ org**: every probe's data (the lead's job), the `fleet` directory, and on a
 lead that also measures (`FLEET_LEAD_MODE=node`) **the host's own
 measurement history** (`INFLUX_BUCKET`), which deletion would lose for good
 (`smoking-pi backup` is the remedy); and mint write or read tokens for any
-of them. On a dedicated lead (`FLEET_LEAD_MODE=dedicated`) that bucket
+of them, **including tokens as wide as itself**, which would outlive a
+takeover. Every `upgrade` deletes any token of the lead user that is
+neither its credential nor a probe's (and warns), and `fleet lead
+credential --rotate` deletes every one but the new credential, probe
+tokens included: after a suspected takeover, rotate. On a dedicated lead (`FLEET_LEAD_MODE=dedicated`) that bucket
 holds almost nothing, so the credential covers little beyond the fleet's
 own data. A narrower design was weighed and not built: a small privileged
 "minter" service, unexposed, holding the bucket/authorization rights and
@@ -2128,8 +2134,8 @@ reads the directory makes would still need read on every node bucket.
 | --- | --- |
 | `enable fleet-lead` (also run by `fleet init` and `fleet lead join`) | minted, written to `FLEET_LEAD_INFLUX_TOKEN`, the lead service started or recreated on it |
 | `smoking-pi upgrade` | kept when InfluxDB says it is still the lead user's, unique, with this release's permissions; minted otherwise. A lead upgraded from v2.66.1 or older is moved to it here, with no step of its own (below) |
-| `fleet lead credential [--rotate]` | checks it, mints it when missing or wrong; `--rotate` replaces it. The new one is in use before the old one is deleted |
-| `disable fleet-lead` (also run by `fleet lead leave`) | deleted in InfluxDB, the setting cleared; the probes' tokens stay (revoke deletes those, as before) |
+| `fleet lead credential [--rotate]` | checks it, mints it when missing, refused (deleted, an env file restored onto another InfluxDB) or wrong; `--rotate` replaces it and deletes **every** other token of the lead user, the probes' included (each gets a new one at its next heartbeat). The new one is in use before anything is deleted |
+| `disable fleet-lead` (also run by `fleet lead leave`) | every token of the lead user deleted in InfluxDB (its credential and the probes' tokens, which only the lead writes with; enabling it again re-issues them), the setting cleared |
 | `fleet lead promote`, `--old-lead-gone` | nothing new: a standby got its credential when its lead service was enabled (`fleet lead join`) or upgraded; it mints every probe's new token on it |
 
 **Moving an existing lead.** The probes' tokens a v2.66.1-or-older lead
@@ -2144,8 +2150,9 @@ compose file falls back to `INFLUX_TOKEN` (an empty
 `FLEET_LEAD_INFLUX_TOKEN`), so the store never stops; the lead then logs a
 warning and `fleet status` says `credential: this lead holds InfluxDB's
 operator token`. A lead whose credential cannot delete a token (another
-user's) keeps it queued and keeps serving; it never counts as InfluxDB
-being unreachable.
+user's) keeps it queued and keeps serving; it counts as a store failure
+only when InfluxDB refuses the credential itself (the lead asks `/me` to
+tell the two apart).
 
 **Downgrading** to v2.66.1 works: its compose file ignores
 `FLEET_LEAD_INFLUX_TOKEN` and gives the lead the operator token, which can
