@@ -287,7 +287,8 @@ class Store:
         except InfluxError:
             self.credential = None
             return
-        credential = "own" if name == LEAD_USER else "operator"
+        # (A rotation renames the old user until the lead switches.)
+        credential = "own" if name.startswith(LEAD_USER) else "operator"
         if credential == "operator" and self.credential != "operator":
             log.warning("this lead runs with an InfluxDB token of another user than %s "
                         "(the operator's): whoever takes this container over administers "

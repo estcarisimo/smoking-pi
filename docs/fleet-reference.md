@@ -2105,8 +2105,7 @@ token grant only permissions it holds), so no all-access or operator token;
 read or change any **other** user or its password, the operator token,
 orgs, tasks, checks, notification endpoints, secrets, dashboards, Telegraf
 configs, remotes or replications; see any token but its own user's (the
-probes' and its own). Its own user it can rename or give a password; that
-user belongs to no org, so a login as it sees nothing.
+probes' and its own).
 
 **What it still allows (residual risk)**: whoever takes over the
 `fleet-lead` container can **read, overwrite and delete every bucket in the
@@ -2128,14 +2127,60 @@ request, with `fleet-lead` keeping write on existing node buckets and
 of a second long-running service and an internal API between the two; the
 reads the directory makes would still need read on every node bucket.
 
+**What a holder of the credential can do**, all of it measured on InfluxDB
+2.9.1 (staging, 2026-12-08):
+
+- everything the lead does: read, write, change and delete every bucket of
+  the org, and mint and delete tokens of its own user up to its own
+  permissions (probe write tokens, or copies of itself);
+- **give its own user a password and sign in** (the credential holds write
+  on that user, which InfluxDB needs for token management and which also
+  covers the password). That login carries what the user's tokens carry:
+  InfluxDB rebuilds a session's permissions on **every request** from the
+  user's current tokens (`session/service.go`), so it sees and does what the
+  credential does, and no more (creating users, another user's password,
+  a wider token, joining the org, reading its secrets: all refused). It
+  also **follows the user**: a new token of the same user would hand its
+  permissions to that login. Nothing in InfluxDB lists or ends another
+  user's sessions, and a password change ends none.
+
+**What ends it**: InfluxDB looks a request's user up on every request, by
+session or token, and refuses it (403) when the user is gone or inactive
+(`http/authentication_middleware.go`). So the command never just replaces
+the token; it replaces the **user**:
+
+- `fleet lead credential --rotate` renames the current lead user, creates a
+  new `smoking-pi-fleet-lead`, mints the credential for it, moves the lead
+  to it, then deletes every token of the old user and **the old user
+  itself**. From then on every session and token of the old user is refused
+  on its next request, and the old password signs in as nobody (the name
+  belongs to the new user, which has none). The session records stay in
+  InfluxDB's memory, unusable, until they expire (60 minutes by default,
+  `--session-length`; renewed by activity) or InfluxDB restarts.
+- `disable fleet-lead` (and `fleet lead leave`) deletes every lead user
+  with all its tokens.
+- Every `upgrade` (and `fleet lead credential` without `--rotate`) keeps the
+  user. It replaces it only when the credential's user is not the lead user
+  any more (a holder renamed it to hide it; the old one is then deleted),
+  and it deletes stray tokens. **It cannot see a password**: InfluxDB has
+  no call that says whether a user has one. So after a suspected takeover,
+  `--rotate` is the step that evicts, not an upgrade.
+
+**What rotation guarantees**: once `--rotate` succeeds, nothing minted,
+set or opened with the old credential works: no token of the old user (the
+lead credential, copies, the probes' old write tokens, which are re-issued
+at each probe's next heartbeat), no session, no password. It does not undo
+what was done with it meanwhile: data read, written or deleted, tokens
+handed to probes before (a probe token is write-only to its own bucket).
+
 **Lifecycle**:
 
 | When | What happens |
 | --- | --- |
 | `enable fleet-lead` (also run by `fleet init` and `fleet lead join`) | minted, written to `FLEET_LEAD_INFLUX_TOKEN`, the lead service started or recreated on it |
 | `smoking-pi upgrade` | kept when InfluxDB says it is still the lead user's, unique, with this release's permissions; minted otherwise. A lead upgraded from v2.66.1 or older is moved to it here, with no step of its own (below) |
-| `fleet lead credential [--rotate]` | checks it, mints it when missing, refused (deleted, an env file restored onto another InfluxDB) or wrong; `--rotate` replaces it and deletes **every** other token of the lead user, the probes' included (each gets a new one at its next heartbeat). The new one is in use before anything is deleted |
-| `disable fleet-lead` (also run by `fleet lead leave`) | every token of the lead user deleted in InfluxDB (its credential and the probes' tokens, which only the lead writes with; enabling it again re-issues them), the setting cleared |
+| `fleet lead credential [--rotate]` | checks it, mints it when missing, refused (deleted, an env file restored onto another InfluxDB) or wrong; `--rotate` replaces the lead's InfluxDB **user** and deletes the old one with every token it holds, the probes' included (each gets a new one at its next heartbeat), ending any login made with it. The new one is in use before anything is deleted |
+| `disable fleet-lead` (also run by `fleet lead leave`) | every lead user deleted in InfluxDB with all its tokens (its credential and the probes' tokens, which only the lead writes with; enabling it again creates a new user and re-issues them) and any login; the setting cleared |
 | `fleet lead promote`, `--old-lead-gone` | nothing new: a standby got its credential when its lead service was enabled (`fleet lead join`) or upgraded; it mints every probe's new token on it |
 
 **Moving an existing lead.** The probes' tokens a v2.66.1-or-older lead

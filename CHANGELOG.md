@@ -35,9 +35,13 @@ version gets a matching GitHub release and git tag.
   docs/fleet-reference.md ("Who holds which credential"): read, change and
   delete every bucket of the org, the lead's own measurements included on
   a lead that also measures, since InfluxDB cannot scope a token to
-  buckets that do not exist yet; and mint tokens as wide as itself, which
-  every `upgrade` deletes (with a warning) and `--rotate` evicts along with
-  every probe token. A lead that cannot delete a token another
+  buckets that do not exist yet; mint tokens as wide as itself, which
+  every `upgrade` deletes (with a warning); and give its own InfluxDB user
+  a password and sign in, a login that InfluxDB re-grants whatever that
+  user's tokens hold on every request (measured on 2.9.1). So `--rotate`
+  replaces the user, not only the token: the old user is deleted with all
+  its tokens, which InfluxDB then refuses on every request, sessions
+  included; `disable fleet-lead` deletes it too. A lead that cannot delete a token another
   user owns now keeps serving instead of reporting InfluxDB unreachable.
 
 ### Changed

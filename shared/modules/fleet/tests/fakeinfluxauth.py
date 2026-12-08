@@ -25,6 +25,13 @@ tokens that carry permissions, checked the way InfluxDB 2.x OSS checks them
   org lookup needs read on that org (``middleware_org_auth.go``); setting a
   user's password needs write on that user (``middleware_user_auth.go``).
 
+* sessions (``session/service.go``, ``http/authentication_middleware.go``):
+  a sign-in with the user's password opens one; its permissions are
+  rebuilt on every request from the user's tokens (and its own user), so
+  they follow the user to a new token; a password change ends no session;
+  every request, by session or token, is refused 403 when its user no
+  longer exists or is inactive.
+
 What the source did not settle is assumed here and listed in the PR's
 staging recipe: ``/api/v2/me`` and ``/api/v2/users?name=`` need read on the
 user, creating a user needs type-wide write on users, a Flux query needs
@@ -87,12 +94,35 @@ class AuthInflux(FakeInflux):
             "description": "admin's Token", "status": "active", "bucket": None,
             "perms": [perm(a, t) for t in self.TYPES for a in ("read", "write")]}
         self.passwords: dict[str, str] = {}
+        #: session id -> user id (sessions live until the user is gone).
+        self.sessions: dict[str, str] = {}
 
     # -- helpers ---------------------------------------------------------------
 
     def holder(self, token: str) -> dict | None:
+        """The authorization a request acts as: a token's, or a session's
+        (``session:<id>``), its permissions those of every token of the
+        user plus its own user. None: unknown (401)."""
+        if token.startswith("session:"):
+            uid = self.sessions.get(token[len("session:"):])
+            if uid is None:
+                return None
+            perms = [p for a in self.auths.values() if a["user_id"] == uid
+                     for p in a["perms"]]
+            perms += [perm("read", "users", uid), perm("write", "users", uid)]
+            return {"token": token, "user_id": uid, "org_id": ORG_ID, "perms": perms,
+                    "status": "active", "description": "session", "bucket": None}
         return next((a for a in self.auths.values()
                      if a["token"] == token and a.get("status") == "active"), None)
+
+    def signin(self, name: str, password: str) -> str | None:
+        """``POST /api/v2/signin``: a session credential, or None (401)."""
+        uid = next((u for u, n in self.users.items() if n == name), None)
+        if uid is None or not password or self.passwords.get(uid) != password:
+            return None
+        sid = secrets.token_hex(8)
+        self.sessions[sid] = uid
+        return "session:" + sid
 
     @staticmethod
     def allowed(auth: dict, want: tuple) -> bool:
@@ -124,6 +154,11 @@ class AuthInflux(FakeInflux):
         if a is None:
             self.calls.append((method, path))
             return DENIED
+        if a["user_id"] not in self.users:
+            # The authentication middleware: the user is looked up on
+            # every request, a deleted one refused (InactiveUserError).
+            self.calls.append((method, path))
+            return Answer(403, b'{"code":"forbidden","message":"user is inactive"}')
         url = urlsplit(path)
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
         p = url.path
@@ -138,8 +173,33 @@ class AuthInflux(FakeInflux):
         if method == "GET" and p == "/api/v2/users":
             self.calls.append((method, path))
             items = [{"id": uid, "name": name} for uid, name in self.users.items()
-                     if name == q.get("name") and ok(perm("read", "users", uid))]
+                     if ("name" not in q or name == q["name"])
+                     and ok(perm("read", "users", uid))]
+            if "name" not in q:
+                return Answer(200, json.dumps({"users": _go(items)}).encode())
             return Answer(200 if items else 404, json.dumps({"users": _go(items)}).encode())
+        if method in ("PATCH", "DELETE") and p.startswith("/api/v2/users/") \
+                and p.count("/") == 4:
+            self.calls.append((method, path))
+            uid = p.rsplit("/", 1)[1]
+            need = [perm("write", "users", uid)]
+            if method == "PATCH":
+                need.append(perm("read", "users", uid))
+            if not all(ok(w) for w in need):
+                return DENIED
+            if uid not in self.users:
+                return Answer(404, b"{}")
+            if method == "DELETE":
+                # The user, its password and mappings; NOT its tokens or
+                # sessions (tenant/storage_user.go): those are refused from
+                # now on by the per-request user check above.
+                del self.users[uid]
+                self.passwords.pop(uid, None)
+                return Answer(204, b"")
+            if body.get("name") in self.users.values():
+                return Answer(422, b'{"code":"conflict"}')
+            self.users[uid] = body["name"]
+            return Answer(200, json.dumps({"id": uid, "name": body["name"]}).encode())
         if method == "POST" and p == "/api/v2/users":
             self.calls.append((method, path))
             if not ok(perm("write", "users")):

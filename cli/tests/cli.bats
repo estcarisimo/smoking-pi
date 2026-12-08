@@ -8044,13 +8044,15 @@ lead_env() {
     [ "$status" -eq 1 ]
     [[ "$output" == *"InfluxDB is not running"* ]]
     export STUB_INFLUX_ID=i1
-    export STUB_CRED_ENSURE='{"action": "minted", "auth_id": "0aaa000000000002", "token": "NEW-SENTINEL"}'
-    export STUB_CRED_SETTLE='{"retired": 1, "adopted": 0, "evicted": 2}'
+    export STUB_CRED_ENSURE='{"action": "minted", "auth_id": "0aaa000000000002", "token": "NEW-SENTINEL", "retire": "0bbb000000000009"}'
+    export STUB_CRED_SETTLE='{"retired": 1, "adopted": 0, "evicted": 2, "users_deleted": 1}'
     run "$CLI" fleet lead credential --rotate </dev/null
     [ "$status" -eq 0 ]
     grep -q 'fleet.credential ensure --rotate' "$DOCKER_LOG"
     # A rotation evicts every token made with the old credential.
-    grep -q 'fleet.credential settle --keep 0aaa000000000002 --evict' "$DOCKER_LOG"
+    # ...and retires the user it ran as: its tokens, and any login made with it.
+    grep -q 'fleet.credential settle --keep 0aaa000000000002 --evict --retire 0bbb000000000009' "$DOCKER_LOG"
+    [[ "$output" == *"former InfluxDB user was deleted, with its tokens and any login made with it"* ]]
     [[ "$output" == *"2 other token(s) of the lead's InfluxDB user were deleted, probe tokens included"* ]]
     grep -qx 'FLEET_LEAD_INFLUX_TOKEN=NEW-SENTINEL' "$SMOKING_PI_ENV_FILE"
     # The lead service is not running: not started by this command.

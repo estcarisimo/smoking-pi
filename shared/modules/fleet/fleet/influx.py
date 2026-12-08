@@ -354,6 +354,23 @@ class Influx:
             raise InfluxRefused(201)
         return data["id"]
 
+    def users(self) -> list[tuple[str, str]]:
+        """(id, name) of every user this token may read."""
+        data = _json(self._call("GET", "/api/v2/users", None, (200,)))
+        return [(u["id"], u.get("name") if isinstance(u.get("name"), str) else "")
+                for u in data.get("users") or []
+                if isinstance(u, dict) and valid_id(u.get("id"))]
+
+    def rename_user(self, user_id: str, name: str) -> None:
+        self._call("PATCH", f"/api/v2/users/{user_id}", {"name": name}, (200,))
+
+    def delete_user(self, user_id: str) -> bool:
+        """True when deleted now, False when it was already gone. InfluxDB
+        then refuses (403) every request of that user's sessions and
+        tokens: the authentication middleware looks the user up on each."""
+        return self._call("DELETE", f"/api/v2/users/{user_id}", None,
+                          (204, 404)).status == 204
+
     def authorizations(self, org_id: str) -> list[dict]:
         """The org's authorizations this token may read, as dicts with
         ``id``, ``description``, ``user_id``, ``status`` and

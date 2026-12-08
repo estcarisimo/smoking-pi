@@ -1768,9 +1768,11 @@ What to protect:
   to the probes, which is why it runs with no privileges, a read-only
   filesystem, and an InfluxDB credential of its own rather than the
   administrator's: it cannot create users, change another user's password,
-  or make itself an administrator. If you think it was taken over, `sudo
-  smoking-pi fleet lead credential --rotate` deletes every token made with
-  its credential ([Who holds which
+  or make itself an administrator. Whoever holds that credential can also
+  give its InfluxDB user a password and sign in with the same rights. If
+  you think it was taken over, `sudo smoking-pi fleet lead credential
+  --rotate` replaces that user and deletes the old one, which ends every
+  token and login made with it; an upgrade does not ([Who holds which
   credential](fleet-reference.md#who-holds-which-credential)).
 - **The lead's Grafana.** Whoever can open it sees every probe's
   measurements and where each is connected.

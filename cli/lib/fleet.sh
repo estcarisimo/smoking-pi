@@ -1752,6 +1752,9 @@ print(json.dumps({"operator": os.environ["FLEET_OP"], "current": os.environ["FLE
 ' | compose run --rm --no-deps -T fleet-lead python -m fleet.credential "$@"
 }
 
+# fleet_valid_hex16 VALUE: whether VALUE is an InfluxDB id (16 lowercase hex).
+fleet_valid_hex16() { [[ "$1" =~ ^[0-9a-f]{16}$ ]]; }
+
 # fleet_lead_credential_ensure [--rotate]: this lead's service on its own
 # credential: kept when InfluxDB says it is still the lead user's with the
 # permissions this release wants, minted otherwise (written to the env
@@ -1761,7 +1764,7 @@ print(json.dumps({"operator": os.environ["FLEET_OP"], "current": os.environ["FLE
 # Nothing to do (status 0) without the lead profile, on ClickHouse, or with
 # InfluxDB not running (said).
 fleet_lead_credential_ensure() {
-    local out action auth token evict=()
+    local out action auth token retire evict=()
     # A rotation is what follows a lead that may have been taken over: every
     # token its user holds goes, the probes' too (re-issued at their next
     # heartbeat), so nothing minted with the old credential survives it.
@@ -1778,6 +1781,12 @@ fleet_lead_credential_ensure() {
     fi
     action="$(fleet_json_get "$out" action)"
     auth="$(fleet_json_get "$out" auth_id)"
+    # The InfluxDB user the lead ran as until now, when it is replaced (a
+    # rotation): deleted, with its tokens and any login made with it, once
+    # the lead runs on the new one. An id, not a secret.
+    retire="$(fleet_json_get "$out" retire)"
+    fleet_valid_hex16 "$retire" || retire=""
+    fleet_valid_hex16 "$auth" || auth=""
     case "$action:$auth" in
         kept:?*) ;;
         minted:?*)
@@ -1799,7 +1808,7 @@ fleet_lead_credential_ensure() {
         echo "The lead service could not be restarted on its own InfluxDB credential ('$(cli_name) logs fleet-lead'); the old tokens were left in place." >&2
         return 1
     fi
-    if ! out="$(fleet_lead_credential_run settle --keep "$auth" ${evict[@]+"${evict[@]}"})"; then
+    if ! out="$(fleet_lead_credential_run settle --keep "$auth" ${evict[@]+"${evict[@]}"} ${retire:+--retire "$retire"})"; then
         echo "The lead runs on its own InfluxDB credential, but older tokens could not be deleted yet: '$(cli_name) fleet lead credential' tries again." >&2
         return 1
     fi
@@ -1808,6 +1817,10 @@ fleet_lead_credential_ensure() {
     fi
     if [ "$(fleet_json_get "$out" adopted)" != 0 ] && [ -n "$(fleet_json_get "$out" adopted)" ]; then
         echo "$(fleet_json_get "$out" adopted) probe write token(s) made with the operator token were replaced: each probe gets a new one at its next heartbeat; its data waits queued meanwhile."
+    fi
+    local users; users="$(fleet_json_get "$out" users_deleted)"
+    if [ -n "$users" ] && [ "$users" != 0 ]; then
+        echo "The lead's former InfluxDB user was deleted, with its tokens and any login made with it."
     fi
     local evicted; evicted="$(fleet_json_get "$out" evicted)"
     if [ -n "$evicted" ] && [ "$evicted" != 0 ]; then
