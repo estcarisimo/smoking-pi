@@ -2058,7 +2058,107 @@ as the node's own Grafana reads its own.
 | Lead TLS key | `fleet-lead-state`: `lead/tls/server-key.pem`, 0600 | any message |
 | Join tokens | the lead's registry (`lead/registry.db`, 0600), as SHA-256 only | logs, status |
 | Store write token (lead side) | nowhere on the lead: InfluxDB keeps it hashed and shows it only when created; the lead hands it to the node in the same exchange and keeps only InfluxDB's id for it, to delete it | the registry, logs, status, `fleet nodes` |
-| InfluxDB operator token | the env file (`INFLUX_TOKEN`), passed to `fleet-lead` as to every service that writes InfluxDB; it creates and deletes buckets and tokens. **The `fleet-lead` container holds it, so whoever takes over that container is InfluxDB's administrator on the lead host**: every node's data and the lead's own. It is the one service exposed to nodes, which is why it runs with no capability, a read-only root, and refuses everything but the routes above | logs, status, any message |
+| The lead's InfluxDB credential | the env file (`FLEET_LEAD_INFLUX_TOKEN`), written by the command, never by hand; passed to `fleet-lead` as its `INFLUX_TOKEN`. A token of the InfluxDB user `smoking-pi-fleet-lead` that may create, change and delete the org's buckets and bucket tokens and nothing else ([Who holds which credential](#who-holds-which-credential)) | logs, status, any message |
+| InfluxDB operator token (lead side) | the env file (`INFLUX_TOKEN`), passed to the host's other services that write InfluxDB, **not** to `fleet-lead`; the command hands it, on stdin, to the one-off container that mints and retires the lead's credential | logs, status, any message, the serving `fleet-lead` container |
+
+### Who holds which credential {#who-holds-which-credential}
+
+The `fleet-lead` container is the one service the probes reach, so it is
+the one whose takeover matters most. Until this release it ran on the
+host's InfluxDB **operator** token: whoever took it over administered
+InfluxDB (every user, token, bucket, task and setting). It now runs on a
+credential of its own, minted by `smoking-pi` as the operator in a one-off
+container (`fleet/credential.py`), never inside the serving one.
+
+What the lead does in InfluxDB, and what each call needs (InfluxDB 2.x
+OSS, `authorization/middleware_auth.go`, `tenant/middleware_*_auth.go`,
+`authz.go`):
+
+| The lead's call | Where | InfluxDB 2 permission it needs |
+| --- | --- | --- |
+| Find the org by name (`GET /api/v2/orgs?org=`) | `store.py`, `directory.py` | read `orgs/<org id>` |
+| Find, create a node's bucket and the `fleet` bucket; set retention; delete a node's bucket (`fleet delete-data`) | `store.py`, `directory.py` | read and write the org's `buckets` (an update needs both; a find drops what it cannot read) |
+| Create a node's write-only token | `store.py` | write the org's `authorizations`, write the token owner's user, and hold the permission it grants (write on that bucket) |
+| List and delete the store's tokens (revoke, re-issue, reconcile) | `store.py` | read/write the org's `authorizations`, read/write the token owner's user |
+| Write the node directory (`POST /api/v2/write`) | `directory.py` | write on the `fleet` bucket |
+| Query node buckets and its own bucket (Flux) | `directory.py` | read on those buckets |
+| Pass a probe's write through | `service.py` | none of the lead's: the probe's own token rides in the request |
+| Say whose token it runs on (`GET /api/v2/me`) | `store.py` | read its own user |
+
+InfluxDB 2 matches a permission on a resource **type in an org**, or on
+**one id**, never on a name or a prefix. A probe's `node-<id>` bucket is
+created when it enrolls (and again on a standby that takes over), so its id
+cannot be named in advance: the narrowest credential that does the job
+holds read and write on **all** the org's buckets and authorizations. The
+lead's credential is therefore:
+
+- read `orgs/<org>`; read and write `buckets` in the org; read and write
+  `authorizations` in the org;
+- read and write **its own user**, `users/<id>` of `smoking-pi-fleet-lead`.
+  InfluxDB checks write on a token's owner to create or delete it. That is
+  why the credential belongs to a user of its own, with no password and no
+  org membership: write on the operator's user would include setting the
+  operator's password.
+
+**What it cannot do**: mint a token wider than itself (InfluxDB lets a
+token grant only permissions it holds), so no all-access or operator token;
+read or change users, passwords, the operator token, orgs, tasks, checks,
+notification endpoints, secrets, dashboards, Telegraf configs, remotes or
+replications; see any token but its own user's (the probes' and its own).
+
+**What it still allows (residual risk)**: whoever takes over the
+`fleet-lead` container can **read, overwrite and delete every bucket in the
+org**: every probe's data (the lead's job), the `fleet` directory, and on a
+lead that also measures (`FLEET_LEAD_MODE=node`) **the host's own
+measurement history** (`INFLUX_BUCKET`), which deletion would lose for good
+(`smoking-pi backup` is the remedy); and mint write or read tokens for any
+of them. On a dedicated lead (`FLEET_LEAD_MODE=dedicated`) that bucket
+holds almost nothing, so the credential covers little beyond the fleet's
+own data. A narrower design was weighed and not built: a small privileged
+"minter" service, unexposed, holding the bucket/authorization rights and
+creating only `node-<uuid>` buckets and their write tokens on the lead's
+request, with `fleet-lead` keeping write on existing node buckets and
+`fleet` only. It would take the host's own bucket out of reach, at the cost
+of a second long-running service and an internal API between the two; the
+reads the directory makes would still need read on every node bucket.
+
+**Lifecycle**:
+
+| When | What happens |
+| --- | --- |
+| `enable fleet-lead` (also run by `fleet init` and `fleet lead join`) | minted, written to `FLEET_LEAD_INFLUX_TOKEN`, the lead service started or recreated on it |
+| `smoking-pi upgrade` | kept when InfluxDB says it is still the lead user's, unique, with this release's permissions; minted otherwise. A lead upgraded from v2.66.1 or older is moved to it here, with no step of its own (below) |
+| `fleet lead credential [--rotate]` | checks it, mints it when missing or wrong; `--rotate` replaces it. The new one is in use before the old one is deleted |
+| `disable fleet-lead` (also run by `fleet lead leave`) | deleted in InfluxDB, the setting cleared; the probes' tokens stay (revoke deletes those, as before) |
+| `fleet lead promote`, `--old-lead-gone` | nothing new: a standby got its credential when its lead service was enabled (`fleet lead join`) or upgraded; it mints every probe's new token on it |
+
+**Moving an existing lead.** The probes' tokens a v2.66.1-or-older lead
+minted belong to the operator's user, and the lead's own user may not
+delete them. After the lead runs on its credential, the command deletes
+them as the operator (`settle`): each probe's next write is held (InfluxDB
+answers 401, the forwarder holds the batch, nothing is dropped), its
+heartbeat reports no store, and the lead mints it a new token at once (or,
+for a token issued in the last 15 minutes, once those pass: the lead's
+re-issue limit). Until the move succeeds, the
+compose file falls back to `INFLUX_TOKEN` (an empty
+`FLEET_LEAD_INFLUX_TOKEN`), so the store never stops; the lead then logs a
+warning and `fleet status` says `credential: this lead holds InfluxDB's
+operator token`. A lead whose credential cannot delete a token (another
+user's) keeps it queued and keeps serving; it never counts as InfluxDB
+being unreachable.
+
+**Downgrading** to v2.66.1 works: its compose file ignores
+`FLEET_LEAD_INFLUX_TOKEN` and gives the lead the operator token, which can
+delete any token, the lead user's included. Upgrading again keeps the
+credential when it is still valid, and moves any probe token the downgraded
+lead minted.
+
+**The probe side** still gives `fleet-agent` the probe's operator token
+([Known limits](fleet.md#known-limits)). The same approach applies there and
+is narrower: the agent touches ids it knows in advance (its measurement
+bucket, read; one remote and one replication, which InfluxDB scopes per
+org), so it needs no org-wide bucket rights, though it would also need its
+own user for the remote's and replication's permissions.
 
 `fleet/layout.py` is the one list of these paths. The protocol types the two
 secrets that do travel (`Secret`): their `repr` and `str` are redacted, a

@@ -840,12 +840,18 @@ services:
       # host's own InfluxDB, reached over the compose network; nodes never
       # reach it themselves: their writes come through the lead's one
       # HTTPS port.
-      # The operator token is the stack's own (it creates each node's
-      # bucket and its write-only token). On a ClickHouse install the lead
-      # has no store and says so.
+      # The lead's own InfluxDB credential, never the operator token: it
+      # may create and delete buckets and write-only bucket tokens in the
+      # org, and nothing else (docs/fleet-reference.md, "Who holds which
+      # credential"). The CLI mints it as the operator, outside this
+      # container (`enable fleet-lead`, `upgrade`, `fleet lead credential`).
+      # Empty -- an install whose upgrade could not mint it yet -- falls
+      # back to the operator token, so the store keeps working; `fleet
+      # status` then says so. On a ClickHouse install the lead has no store
+      # and says so.
       - TSDB_TYPE=${TSDB_TYPE:-influxdb}
       - INFLUX_URL=http://influxdb:8086
-      - INFLUX_TOKEN=${INFLUX_TOKEN:-}
+      - INFLUX_TOKEN=${FLEET_LEAD_INFLUX_TOKEN:-${INFLUX_TOKEN:-}}
       - INFLUX_ORG=${INFLUX_ORG:-smokeping}
       - INFLUX_BUCKET=${INFLUX_BUCKET:-smokeping}
       - FLEET_STORE_RETENTION_DAYS=${FLEET_STORE_RETENTION_DAYS:-0}

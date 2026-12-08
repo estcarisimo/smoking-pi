@@ -80,6 +80,10 @@ class FakeInflux:
         self.calls.append((method, path))
         url = urlsplit(path)
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
+        if method == "GET" and url.path == "/api/v2/me":
+            # The token these tests send is the operator's (tests/
+            # fakeinfluxauth.py checks a lead credential's permissions).
+            return Answer(200, b'{"id":"00000000000a0001","name":"admin"}')
         if method == "GET" and url.path == "/api/v2/orgs":
             orgs = [{"id": ORG_ID, "name": ORG}] if q.get("org") == ORG else []
             return Answer(200 if orgs else 404, json.dumps({"orgs": _go(orgs)}).encode())

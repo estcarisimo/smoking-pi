@@ -9,6 +9,35 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Security
+
+- **The Fleet lead no longer runs on InfluxDB's administrator token.** The
+  `fleet-lead` container is the one service the probes reach, and it held
+  the host's operator token: whoever took it over (one bug in the code
+  that answers probes) administered the lead's InfluxDB: every user and
+  password, every token, every bucket, task and setting, and could have
+  made it permanent with a token or a user of its own. That mattered more
+  with a lead about to live outside the home. The lead now runs on a
+  credential of its own (`FLEET_LEAD_INFLUX_TOKEN`), a token of the
+  InfluxDB user `smoking-pi-fleet-lead` that may read the org and read and
+  write its buckets and bucket tokens, and nothing else. It needs a user
+  of its own because InfluxDB checks write on a token's owner to create or
+  delete it, and write on the operator's user would include its password.
+  `smoking-pi` mints it as the operator in a one-off container, never in
+  the serving one, at `enable fleet-lead` and `upgrade`; `smoking-pi fleet
+  lead credential [--rotate]` checks or replaces it; `disable fleet-lead`
+  (and `fleet lead leave`) deletes it. An existing lead moves at
+  `smoking-pi upgrade` with no step of its own: the probes' old tokens
+  (the operator's) are replaced at their next heartbeat, their writes held
+  meanwhile, none dropped. Until then, or if it cannot be made, the lead
+  falls back to the operator token, logs a warning and `fleet status`
+  says so. What the credential still allows, stated plainly in
+  docs/fleet-reference.md ("Who holds which credential"): read, change and
+  delete every bucket of the org, the lead's own measurements included on
+  a lead that also measures, since InfluxDB cannot scope a token to
+  buckets that do not exist yet. A lead that cannot delete a token another
+  user owns now keeps serving instead of reporting InfluxDB unreachable.
+
 ### Changed
 
 - **The Fleet docs' images are retaken with `smoking-pi fleet

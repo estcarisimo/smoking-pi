@@ -207,7 +207,9 @@ def _update_rules(retention_seconds: int) -> list[dict]:
 
 
 class Influx:
-    """The management calls, on an all-access (operator) token."""
+    """The management calls, on the token ``send`` carries: the lead's own
+    credential (fleet/credential.py) in the service, the operator token only
+    in the one-off ``python -m fleet.credential`` the CLI runs."""
 
     def __init__(self, send: Callable[[str, str, Any], Answer]):
         self.send = send
@@ -319,3 +321,79 @@ class Influx:
         """True when deleted now, False when it was already gone."""
         return self._call("DELETE", f"/api/v2/authorizations/{auth_id}", None,
                           (204, 404)).status == 204
+
+    # -- the lead's own credential (fleet/credential.py) -------------------------
+
+    def me(self) -> tuple[str, str]:
+        """(user id, user name) of the token this client sends."""
+        data = _json(self._call("GET", "/api/v2/me", None, (200,)))
+        user_id, name = data.get("id"), data.get("name")
+        if not valid_id(user_id) or not isinstance(name, str):
+            raise InfluxRefused(200)
+        return user_id, name
+
+    def find_user(self, name: str) -> str | None:
+        """The id of the user called ``name``; None when there is none
+        (InfluxDB answers a missing name 404, or 200 with no users)."""
+        answer = self.send("GET", "/api/v2/users?name=" + quote(name, safe=""), None)
+        if answer.status == 404:
+            return None
+        if answer.status != 200:
+            raise InfluxRefused(answer.status)
+        for u in _json(answer).get("users") or []:
+            if isinstance(u, dict) and u.get("name") == name and valid_id(u.get("id")):
+                return u["id"]
+        return None
+
+    def create_user(self, name: str) -> str:
+        """A new user with no password and no organization membership: it
+        exists only to own tokens. Its id."""
+        data = _json(self._call("POST", "/api/v2/users",
+                                {"name": name, "status": "active"}, (200, 201)))
+        if not valid_id(data.get("id")):
+            raise InfluxRefused(201)
+        return data["id"]
+
+    def authorizations(self, org_id: str) -> list[dict]:
+        """The org's authorizations this token may read, as dicts with
+        ``id``, ``description``, ``user_id``, ``status`` and
+        ``permissions`` (normalized: :func:`permission_key`); never the
+        token (2.9 does not show it anyway)."""
+        data = _json(self._call("GET", f"/api/v2/authorizations?orgID={org_id}", None,
+                                (200,)))
+        out = []
+        for a in data.get("authorizations") or []:
+            if not isinstance(a, dict) or not valid_id(a.get("id")):
+                continue
+            description = a.get("description")
+            user_id = a.get("userID")
+            out.append({"id": a["id"],
+                        "description": description if isinstance(description, str) else "",
+                        "user_id": user_id if valid_id(user_id) else None,
+                        "status": a.get("status") if isinstance(a.get("status"), str)
+                        else "active",
+                        "permissions": frozenset(permission_key(p)
+                                                 for p in a.get("permissions") or []
+                                                 if isinstance(p, dict))})
+        return out
+
+    def create_authorization(self, org_id: str, user_id: str, description: str,
+                             permissions: list[dict]) -> tuple[str, Secret]:
+        """(authorization id, token) of a new token owned by ``user_id``.
+        The token is in this answer only."""
+        data = _json(self._call("POST", "/api/v2/authorizations", {
+            "orgID": org_id, "userID": user_id, "description": description,
+            "permissions": permissions}, (200, 201)))
+        auth_id, token = data.get("id"), data.get("token")
+        if not valid_id(auth_id) or not isinstance(token, str) or not token:
+            raise InfluxRefused(201)
+        return auth_id, Secret(token)
+
+
+def permission_key(p: dict) -> tuple:
+    """A permission as a comparable tuple: (action, type, id, orgID), with
+    None for what it does not name (InfluxDB also answers ``name`` and
+    ``org``, which do not change what it allows)."""
+    resource = p.get("resource") if isinstance(p.get("resource"), dict) else {}
+    return (p.get("action"), resource.get("type"), resource.get("id") or None,
+            resource.get("orgID") or None)
