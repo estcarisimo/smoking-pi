@@ -8094,14 +8094,17 @@ lead_env() {
     if grep -v '^STUB_' "$DOCKER_LOG.env" | grep -q 'SENTINEL' || grep -q 'SENTINEL' "$DOCKER_LOG"; then false; fi
 }
 
-@test "disable fleet-lead clears the lead credential even when InfluxDB cannot delete it, and says so" {
+@test "disable fleet-lead keeps the lead credential and its user's id when InfluxDB cannot delete them, and says so" {
     stub_grafana
-    lead_env 'FLEET_LEAD_INFLUX_TOKEN=LEAD-CRED-SENTINEL\nGF_SECURITY_ADMIN_PASSWORD=pw\n'
+    lead_env 'FLEET_LEAD_INFLUX_TOKEN=LEAD-CRED-SENTINEL\nFLEET_LEAD_INFLUX_USER=0ccc000000000001\nGF_SECURITY_ADMIN_PASSWORD=pw\n'
     export STUB_INFLUX_ID=i1 STUB_CRED_REMOVE_RC=1
     run "$CLI" disable fleet-lead </dev/null
     [ "$status" -eq 0 ]
-    [[ "$output" == *"could not be deleted"*"smoking-pi-fleet-lead"* ]]
-    grep -qx 'FLEET_LEAD_INFLUX_TOKEN=' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"could not be deleted"*"0ccc000000000001 (smoking-pi-fleet-lead)"* ]]
+    # The id is the only way to a user a holder renamed: never dropped
+    # before the user is gone.
+    grep -qx 'FLEET_LEAD_INFLUX_USER=0ccc000000000001' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_INFLUX_TOKEN=LEAD-CRED-SENTINEL' "$SMOKING_PI_ENV_FILE"
 }
 
 @test "fleet status says when the lead still holds the operator token" {

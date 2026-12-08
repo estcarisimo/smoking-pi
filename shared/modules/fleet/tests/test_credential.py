@@ -240,16 +240,62 @@ def test_a_recorded_user_renamed_and_without_a_credential_is_still_deleted():
         assert get(fake, session, BUCKETS) == 403
 
 
-def test_settle_sweeps_the_tokens_of_deleted_users():
+def test_settle_sweeps_the_lead_and_probe_tokens_of_deleted_users_only():
     fake = AuthInflux()
     gone = op_of(fake).create_user("gone")
-    orphan, _ = op_of(fake).create_authorization(
-        ORG_ID, gone, "x", [{"action": "read", "resource": {"type": "buckets",
-                                                            "orgID": ORG_ID}}])
+    read = [{"action": "read", "resource": {"type": "buckets", "orgID": ORG_ID}}]
+    orphan, _ = op_of(fake).create_authorization(ORG_ID, gone, credential.DESCRIPTION, read)
+    theirs, _ = op_of(fake).create_authorization(ORG_ID, gone, "someone's job", read)
     del fake.users[gone]
     made = mint(fake)
     assert settle(fake, made["auth_id"]) == dict(NOTHING, orphans=1)
-    assert orphan not in fake.auths and ADMIN_TOKEN in fake.tokens()
+    assert orphan not in fake.auths and theirs in fake.auths
+    assert ADMIN_TOKEN in fake.tokens()
+
+
+def test_a_wide_token_under_a_probes_description_is_evicted():
+    # Review 3: a holder parks a copy of the credential under a probe
+    # token's description; only one bucket write is a probe's.
+    fake = AuthInflux()
+    made, probe, stray, grafana = lead_with_tokens(fake)
+    lead = Influx(fake.sender(made["token"]))
+    parked, _ = lead.create_authorization(ORG_ID, made["user_id"],
+                                          "smoking-pi fleet store x: node z",
+                                          credential.wanted(ORG_ID, made["user_id"]))
+    assert settle(fake, made["auth_id"]) == dict(NOTHING, evicted=2)
+    assert not {parked, stray} & set(fake.auths) and probe in fake.auths
+
+
+class Failing(Influx):
+    """The operator's client, refused once at one call."""
+
+    def __init__(self, send, fail):
+        super().__init__(send)
+        self.fail = fail
+
+    def create_authorization(self, *a, **k):
+        if self.fail == "mint":
+            self.fail = None
+            raise InfluxRefused(500)
+        return super().create_authorization(*a, **k)
+
+
+def test_a_rotation_that_fails_after_the_delete_says_so_and_the_next_run_recovers():
+    fake = AuthInflux()
+    made = mint(fake)
+    op = Failing(fake.sender(ADMIN_TOKEN), "mint")
+    with pytest.raises(credential.CredentialError) as said:
+        credential.ensure(op, scoped_of(fake), ORG, Secret(made["token"]), made["user_id"],
+                          rotate=True)
+    assert "previous InfluxDB user was already deleted" in said.value.args[0]
+    assert made["user_id"] not in fake.users
+    # The rerun (`smoking-pi fleet lead credential`, nothing changed in the
+    # env file): the old id is gone, the new empty user found by name.
+    again = credential.ensure(op, scoped_of(fake), ORG, Secret(made["token"]),
+                              made["user_id"])
+    assert again["action"] == "minted" and again["user_id"] != made["user_id"]
+    assert fake.users[again["user_id"]] == credential.USER_NAME
+    assert Influx(fake.sender(again["token"])).org_id(ORG) == ORG_ID
 
 
 # -- what the credential can and cannot do ----------------------------------------------

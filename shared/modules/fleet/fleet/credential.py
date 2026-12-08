@@ -185,6 +185,8 @@ def ensure(op: Influx, scoped: Callable[[Secret], Influx], org: str,
             users_deleted += 1
         ours = []
         auths = op.authorizations(org_id)
+    gone = (" The lead's previous InfluxDB user was already deleted: the lead is refused "
+            "until 'smoking-pi fleet lead credential' succeeds.") if users_deleted else ""
     if ours:
         user_id = ours[0]
     else:
@@ -192,17 +194,31 @@ def ensure(op: Influx, scoped: Callable[[Secret], Influx], org: str,
             user_id = op.create_user(USER_NAME)
         except InfluxRefused:
             raise CredentialError("InfluxDB refused to create the user smoking-pi-fleet-lead "
-                                  "(is the name taken?): nothing was minted") from None
+                                  "(is the name taken?): nothing was minted." + gone) from None
     mine = credentials(auths, user_id)
     if holder == user_id and not users_deleted and len(mine) == 1 \
             and mine[0]["status"] == "active" \
             and mine[0]["permissions"] == wanted_keys(org_id, user_id):
         return {"action": "kept", "auth_id": mine[0]["id"], "user_id": user_id,
                 "users_deleted": 0}
-    auth_id, token = op.create_authorization(org_id, user_id, DESCRIPTION,
-                                             wanted(org_id, user_id))
+    try:
+        auth_id, token = op.create_authorization(org_id, user_id, DESCRIPTION,
+                                                 wanted(org_id, user_id))
+    except InfluxRefused:
+        raise CredentialError("InfluxDB refused to mint the lead's credential: nothing was "
+                              "minted." + gone) from None
     return {"action": "minted", "auth_id": auth_id, "token": token.reveal(),
             "user_id": user_id, "users_deleted": users_deleted}
+
+
+def _probe_token(a: dict) -> bool:
+    """A probe write token as the lead mints it: its description, and one
+    permission, write on one bucket. Anything wider under a probe's
+    description is not one (a holder could park a copy of itself there)."""
+    if not a["description"].startswith(STORE_TOKEN_PREFIX) or len(a["permissions"]) != 1:
+        return False
+    action, kind, rid, _org = next(iter(a["permissions"]))
+    return action == "write" and kind == "buckets" and rid is not None
 
 
 def settle(op: Influx, org: str, keep: str) -> dict:
@@ -217,14 +233,18 @@ def settle(op: Influx, org: str, keep: str) -> dict:
     if kept is None or kept["description"] != DESCRIPTION or not kept["user_id"]:
         raise CredentialError("the credential to keep is not the lead's: nothing deleted")
     user_id = kept["user_id"]
-    exists = {u: op.user_exists(u) for u in {a["user_id"] for a in auths if a["user_id"]}}
+    ours = {a["id"]: a["user_id"] for a in auths if a["description"] == DESCRIPTION
+            or a["description"].startswith(STORE_TOKEN_PREFIX)}
+    exists = {u: op.user_exists(u) for u in set(ours.values()) if u}
     retired = adopted = evicted = orphans = 0
     for a in auths:
         if a["id"] == keep:
             continue
-        probe = a["description"].startswith(STORE_TOKEN_PREFIX)
-        if a["user_id"] and not exists[a["user_id"]]:
-            # Refused on every request already; deleted for good.
+        probe = _probe_token(a)
+        if ours.get(a["id"]) and not exists[a["user_id"]]:
+            # A lead or probe token of a user that no longer exists (a lead
+            # user deleted by hand, or an older release's): refused on every
+            # request already; deleted for good. Nobody else's is touched.
             orphans += op.delete_token(a["id"])
         elif a["user_id"] == user_id:
             if a["description"] == DESCRIPTION:

@@ -43,8 +43,8 @@ version gets a matching GitHub release and git tag.
   with all its tokens, which InfluxDB then refuses on every request,
   sessions included; `disable fleet-lead` deletes it too. That user is
   found by the id the command records (`FLEET_LEAD_INFLUX_USER`), so
-  renaming it does not hide it, and no other user is ever deleted. A lead that cannot delete a token another
-  user owns now keeps serving instead of reporting InfluxDB unreachable.
+  renaming it does not hide it, and no other user is ever deleted. A lead
+  that cannot delete a token another user owns now keeps serving instead of reporting InfluxDB unreachable.
 
 ### Changed
 

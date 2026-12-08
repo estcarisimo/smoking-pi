@@ -1779,7 +1779,11 @@ fleet_lead_credential_ensure() {
         return 0
     fi
     if ! out="$(fleet_lead_credential_run ensure "$@")"; then
-        echo "The lead's own InfluxDB credential could not be made (above says why): the lead keeps the operator token until '$(cli_name) fleet lead credential' succeeds." >&2
+        if [ -n "$(env_get FLEET_LEAD_INFLUX_TOKEN)" ]; then
+            echo "The lead's own InfluxDB credential could not be checked or made (above says why): '$(cli_name) fleet lead credential' tries again." >&2
+        else
+            echo "The lead's own InfluxDB credential could not be made (above says why): the lead keeps the operator token until '$(cli_name) fleet lead credential' succeeds." >&2
+        fi
         return 1
     fi
     action="$(fleet_json_get "$out" action)"
@@ -1791,6 +1795,7 @@ fleet_lead_credential_ensure() {
     user="$(fleet_json_get "$out" user_id)"
     fleet_valid_hex16 "$user" || auth=""
     users="$(fleet_json_get "$out" users_deleted)"
+    [[ "$users" =~ ^[0-9]+$ ]] || users=0
     case "$action:$auth" in
         kept:?*)
             [ "$(env_get FLEET_LEAD_INFLUX_USER)" = "$user" ] \
@@ -1801,8 +1806,10 @@ fleet_lead_credential_ensure() {
                 echo "The lead's new InfluxDB credential came back empty: nothing changed." >&2
                 return 1
             fi
-            env_set FLEET_LEAD_INFLUX_TOKEN "$token"
+            # The user first: a token recorded with an older user's id would
+            # read as the operator's until the next run.
             env_set FLEET_LEAD_INFLUX_USER "$user"
+            env_set FLEET_LEAD_INFLUX_TOKEN "$token"
             token="" ;;
         *) echo "The lead's InfluxDB credential: an answer this command does not understand; nothing changed." >&2
            return 1 ;;
@@ -1822,14 +1829,15 @@ fleet_lead_credential_ensure() {
     if [ "$action" = minted ]; then
         echo "The lead service now runs on its own InfluxDB credential, not the operator token."
     fi
-    if [ "$(fleet_json_get "$out" adopted)" != 0 ] && [ -n "$(fleet_json_get "$out" adopted)" ]; then
-        echo "$(fleet_json_get "$out" adopted) probe write token(s) made with the operator token were replaced: each probe gets a new one at its next heartbeat; its data waits queued meanwhile."
+    local adopted; adopted="$(fleet_json_get "$out" adopted)"
+    if [[ "$adopted" =~ ^[1-9][0-9]*$ ]]; then
+        echo "$adopted probe write token(s) made with the operator token were replaced: each probe gets a new one at its next heartbeat; its data waits queued meanwhile."
     fi
     if [ -n "$users" ] && [ "$users" != 0 ]; then
         echo "The lead's former InfluxDB user was deleted, with every token it held (the probes' too: each gets a new one at its next heartbeat; its data waits queued meanwhile) and any login made with it."
     fi
     local evicted; evicted="$(fleet_json_get "$out" evicted)"
-    if [ -n "$evicted" ] && [ "$evicted" != 0 ]; then
+    if [[ "$evicted" =~ ^[1-9][0-9]*$ ]]; then
         echo "warning: $evicted token(s) of the lead's InfluxDB user that are neither its credential nor a probe's were deleted. The lead makes no such token: if this lead may have been taken over, run '$(cli_name) fleet lead credential --rotate'." >&2
     fi
 }
@@ -1838,12 +1846,16 @@ fleet_lead_credential_ensure() {
 # token it holds (the lead service off: `disable fleet-lead`, which `fleet
 # lead leave` runs): its credential, the probes' tokens, which only the lead
 # writes with (enabling it again re-issues each one), and any login made
-# with it; then clear the settings.
+# with it; then clear the settings. When InfluxDB does not take it, both are
+# kept (the recorded id is the only way to a user a holder renamed): the
+# next `upgrade` with the lead on, or this again, deletes it.
 fleet_lead_credential_remove() {
-    [ -n "$(env_get FLEET_LEAD_INFLUX_TOKEN)$(env_get FLEET_LEAD_INFLUX_USER)" ] || return 0
+    local user; user="$(env_get FLEET_LEAD_INFLUX_USER)"
+    [ -n "$(env_get FLEET_LEAD_INFLUX_TOKEN)$user" ] || return 0
     if [ -z "$(compose ps -q --status running influxdb 2>/dev/null)" ] \
             || ! fleet_lead_credential_run remove >/dev/null; then
-        echo "The lead's own InfluxDB credential could not be deleted (InfluxDB did not take it); the settings are cleared, and the token is the InfluxDB user smoking-pi-fleet-lead's: delete that user in InfluxDB if you no longer want it." >&2
+        echo "The lead's own InfluxDB credential could not be deleted (InfluxDB did not take it): it is kept in the env file, unused with the lead off. Delete the InfluxDB user ${user:-smoking-pi-fleet-lead}${user:+ (smoking-pi-fleet-lead)} in InfluxDB, or enable fleet-lead again with InfluxDB running and then disable it." >&2
+        return 1
     fi
     env_set FLEET_LEAD_INFLUX_TOKEN ""
     env_set FLEET_LEAD_INFLUX_USER ""

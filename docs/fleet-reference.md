@@ -2128,8 +2128,8 @@ request, with `fleet-lead` keeping write on existing node buckets and
 of a second long-running service and an internal API between the two; the
 reads the directory makes would still need read on every node bucket.
 
-**What a holder of the credential can do**, all of it measured on InfluxDB
-2.9.1 (staging, 2026-12-08):
+**What a holder of the credential can do**, measured on InfluxDB 2.9.1
+(staging, 2026-12-08) unless marked as read from InfluxDB's source:
 
 - everything the lead does: read, write, change and delete every bucket of
   the org, and mint and delete tokens of its own user up to its own
@@ -2147,7 +2147,8 @@ reads the directory makes would still need read on every node bucket.
 
 **What ends it**: InfluxDB looks a request's user up on every request, by
 session or token, and refuses it (403) when the user is gone or inactive
-(`http/authentication_middleware.go`). So the command never just replaces
+(read from `http/authentication_middleware.go`; staging recipe A15–A17
+measures it). So the command never just replaces
 the token; it replaces the **user**:
 
 - `fleet lead credential --rotate` deletes the lead's InfluxDB user, with
@@ -2169,14 +2170,29 @@ the token; it replaces the **user**:
   operator's, never another user's: a token of another user pasted into the
   env file is replaced and that user left alone.
 - `disable fleet-lead` (and `fleet lead leave`) deletes that user with all
-  its tokens, and so any login made with it.
+  its tokens, and so any login made with it. When InfluxDB does not take it
+  (stopped, refusing), both settings are kept and the command says so: the
+  recorded id is the only way to a user a holder renamed, so it is cleared
+  only once the user is gone.
+- A rotation that fails after deleting the old user (InfluxDB refuses the
+  new one) leaves the lead refused, its probes' writes queued, and says so;
+  running `fleet lead credential` again creates the user and mints.
 - Every `upgrade` (and `fleet lead credential` without `--rotate`) keeps the
   user. It replaces it (deleted first, as above) only when the recorded user
   is no longer named `smoking-pi-fleet-lead` (a holder renamed it to hide
   it) or there are two, and it deletes stray tokens and the tokens of users
-  that no longer exist. **It cannot see a password**: InfluxDB has no call
+  that no longer exist (lead and probe tokens only). A probe token is one
+  with a probe's description and exactly one permission, write on one
+  bucket; anything wider under that description is deleted as a stray.
+  **It cannot see a password**: InfluxDB has no call
   that says whether a user has one. So after a suspected takeover,
   `--rotate` is the step that evicts, not an upgrade.
+- "Kept" proves the env file's token is a token of the lead user, not that
+  it is the one the command minted: `/me` names the user, not the
+  authorization, and a token's value is not compared (with hashed tokens
+  InfluxDB does not keep it). A holder's token swapped into
+  the env file would itself be the "credential" after an upgrade; a
+  rotation mints a fresh one and deletes the rest.
 - Why not a new random password instead: InfluxDB ends no session when a
   password changes, and the user's next token would hand its permissions to
   a session opened before. Only deleting the user ends both.
