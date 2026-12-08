@@ -19,8 +19,8 @@ services:
       # Add back the init scripts but with simplified config
       - ../../shared/modules/clickhouse/init:/docker-entrypoint-initdb.d:ro
     ports:
-      - "${CLICKHOUSE_HTTP_PORT:-8123}:8123"
-      - "${CLICKHOUSE_TCP_PORT:-9000}:9000"
+      - "${SMOKING_PI_LISTEN_ADDRESS:+${SMOKING_PI_LISTEN_ADDRESS}:}${CLICKHOUSE_HTTP_PORT:-8123}:8123"
+      - "${SMOKING_PI_LISTEN_ADDRESS:+${SMOKING_PI_LISTEN_ADDRESS}:}${CLICKHOUSE_TCP_PORT:-9000}:9000"
     healthcheck:
       test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
       interval: 30s

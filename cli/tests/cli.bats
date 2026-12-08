@@ -225,6 +225,19 @@ case "$*" in
     "-4 route get 1.1.1.1") [ -z "$STUB_V4" ] || echo "1.1.1.1 via 192.0.2.1 dev wlan0 src $STUB_V4 uid 1000" ;;
     "route get "*[a-z]*) echo "Error: any valid prefix is expected rather than \"$3\"." >&2; exit 1 ;;
     "route get "*) echo "$3 dev eth0 src 198.51.100.7 uid 0" ;;
+    # The host's IPv4 addresses (STUB_ADDRS, space-separated; unset = the
+    # default route's source and loopback). STUB_ADDR_LATE: an address that
+    # appears only from the STUB_ADDR_AFTER-th listing on (a tailnet
+    # address at boot), counted in $DOCKER_LOG.addr.
+    "-4 -o addr show")
+        n=$(cat "$DOCKER_LOG.addr" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$DOCKER_LOG.addr"
+        i=1
+        for a in 127.0.0.1 ${STUB_ADDRS-$STUB_V4}; do
+            echo "$i: if$i    inet $a/24 brd + scope global if$i"; i=$((i + 1))
+        done
+        if [ -n "${STUB_ADDR_LATE:-}" ] && [ "$n" -ge "${STUB_ADDR_AFTER:-1}" ]; then
+            echo "9: tailscale0    inet $STUB_ADDR_LATE/32 scope global tailscale0"
+        fi ;;
 esac
 STUB
     printf '#!/bin/sh
@@ -7786,6 +7799,294 @@ doc_images_clone() {
     CLONE_CLI="$STUB_HOME/cli/smoking-pi"
     printf '#!/bin/sh\necho "PYTHON3 $*" >> "%s"\nexit "${STUB_PY_RC:-0}"\n' "$DOCKER_LOG" > "$BATS_TEST_TMPDIR/bin/python3"
     chmod +x "$BATS_TEST_TMPDIR/bin/python3"
+}
+
+# --- fleet lead listen: the one address every published port listens on ------
+
+listen_setup() {
+    # A lead on a host with a public uplink, a LAN-less server: its tailnet
+    # address 100.64.0.7 next to its public one.
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://100.64.0.7:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_V4=203.0.113.7 STUB_ADDRS="203.0.113.7 100.64.0.7"
+    mkdir -p "$BATS_TEST_TMPDIR/bin7"
+    # Tailscale: `ip -4` prints STUB_TS_IP, or fails as a logged-out one does.
+    cat > "$BATS_TEST_TMPDIR/bin7/tailscale" <<'STUB'
+#!/bin/sh
+echo "tailscale $*" >> "$DOCKER_LOG"
+if [ "$1 $2" = "ip -4" ]; then
+    [ -n "${STUB_TS_IP:-}" ] || { echo "no current Tailscale IPs; state: NeedsLogin" >&2; exit 1; }
+    echo "$STUB_TS_IP"
+fi
+STUB
+    # Names this host resolves: STUB_HOSTS, "name=address" space-separated.
+    cat > "$BATS_TEST_TMPDIR/bin7/getent" <<'STUB'
+#!/bin/sh
+for pair in ${STUB_HOSTS:-}; do
+    [ "${pair%%=*}" = "$2" ] && { echo "${pair#*=}      STREAM $2"; exit 0; }
+done
+exit 2
+STUB
+    chmod +x "$BATS_TEST_TMPDIR/bin7/"*
+    export PATH="$BATS_TEST_TMPDIR/bin7:$PATH" STUB_TS_IP=100.64.0.7
+}
+
+@test "fleet lead listen: alone, says where the ports listen and that the public address is open" {
+    listen_setup
+    run "$CLI" fleet lead listen
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Published ports: Grafana 3000, InfluxDB 8086, the web admin 8080, the fleet lead 8443."* ]]
+    [[ "$output" == *"every address of this host"* ]]
+    [[ "$output" == *"public address 203.0.113.7: they are open to the Internet"* ]]
+    [[ "$output" == *"fleet lead listen tailscale"* ]]
+    # Bound to the tailnet address: said so, and the public one is closed.
+    echo SMOKING_PI_LISTEN_ADDRESS=100.64.0.7 >> "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet lead listen
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"listen on 100.64.0.7, this host's tailnet address only."* ]]
+    [[ "$output" == *"Nothing is published on the uplink's public address 203.0.113.7."* ]]
+    [[ "$output" != *"does not lead to"* ]]
+    # Nothing was started or written by looking.
+    if compose_calls | grep -q ' up '; then false; fi
+}
+
+@test "fleet lead listen tailscale: resolves the tailnet address, writes it, recreates what publishes" {
+    listen_setup
+    run "$CLI" fleet lead listen tailscale
+    [ "$status" -eq 0 ]
+    grep -qx 'SMOKING_PI_LISTEN_ADDRESS=100.64.0.7' "$SMOKING_PI_ENV_FILE"
+    grep -q '^tailscale ip -4$' "$DOCKER_LOG"
+    [[ "$output" == *"SMOKING_PI_LISTEN_ADDRESS=100.64.0.7:"*"listen on 100.64.0.7, this host's tailnet address only."* ]]
+    # The enabled services that read it are recreated (the stub enables grafana).
+    compose_calls | grep -q 'up -d grafana'
+    # No unit enabled here (the stub's systemctl fails): said, with the fix.
+    [[ "$output" == *"no smoking-pi unit is enabled here"* ]]
+    [[ "$output" != *"open to the Internet"* ]]
+    # Again: nothing to change, nothing recreated.
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead listen tailscale
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"already listen on 100.64.0.7"*"nothing to change"* ]]
+    if compose_calls | grep -q ' up '; then false; fi
+    # all: back to every address, and the public uplink is said to be open.
+    run "$CLI" fleet lead listen all
+    [ "$status" -eq 0 ]
+    grep -qx 'SMOKING_PI_LISTEN_ADDRESS=' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"listen on every address of this host"* ]]
+    [[ "$output" == *"public address 203.0.113.7: those ports are now open to the Internet"* ]]
+}
+
+@test "fleet lead listen tailscale: refused without Tailscale, logged out, or with an address no interface holds" {
+    listen_setup
+    before="$(cat "$SMOKING_PI_ENV_FILE")"
+    # Logged out.
+    export STUB_TS_IP=""
+    run "$CLI" fleet lead listen tailscale
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Tailscale has no tailnet address on this host: it is logged out or stopped"* ]]
+    [[ "$output" == *"sudo tailscale up"* ]]
+    # Userspace networking: Tailscale has an address, no interface holds it.
+    export STUB_TS_IP=100.64.0.99
+    run "$CLI" fleet lead listen tailscale
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Tailscale reports 100.64.0.99, but no interface of this host holds it"* ]]
+    # Not installed at all.
+    rm "$BATS_TEST_TMPDIR/bin7/tailscale"
+    mkdir -p "$BATS_TEST_TMPDIR/nots"
+    for f in "$BATS_TEST_TMPDIR"/bin7/* "$BATS_TEST_TMPDIR"/bin/*; do
+        [ -e "$BATS_TEST_TMPDIR/nots/${f##*/}" ] || ln -s "$f" "$BATS_TEST_TMPDIR/nots/${f##*/}"
+    done
+    for tool in bash sh sed head grep cat awk mkdir rm cp mv chmod ln date tr cut sort uniq tee wc env printf dirname basename readlink id hostname sleep touch stat mktemp find xargs python3 tail od flock seq; do
+        p="$(command -v "$tool" 2>/dev/null)" && [ -n "$p" ] && [ ! -e "$BATS_TEST_TMPDIR/nots/$tool" ] && ln -sf "$p" "$BATS_TEST_TMPDIR/nots/$tool"
+    done
+    PATH="$BATS_TEST_TMPDIR/nots" run "$CLI" fleet lead listen tailscale
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Tailscale is not installed on this host"* ]]
+    [[ "$output" == *"fleet lead listen ADDRESS"* ]]
+    # None of them changed anything or started anything.
+    [ "$(cat "$SMOKING_PI_ENV_FILE")" = "$before" ]
+    if compose_calls | grep -q ' up '; then false; fi
+}
+
+@test "fleet lead listen ADDRESS: only an IPv4 address this host holds" {
+    listen_setup
+    before="$(cat "$SMOKING_PI_ENV_FILE")"
+    for bad in 100.64.0.300 010.1.2.3 fe80::1 lead.example; do
+        run "$CLI" fleet lead listen "$bad"
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"is not tailscale, all or an IPv4 address"* ]]
+    done
+    run "$CLI" fleet lead listen 0.0.0.0
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"0.0.0.0 is every address: smoking-pi fleet lead listen all"* ]]
+    run "$CLI" fleet lead listen 192.0.2.50
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"192.0.2.50 is not an address of this host"* ]]
+    run "$CLI" fleet lead listen 100.64.0.7 extra
+    [ "$status" -eq 2 ]
+    [ "$(cat "$SMOKING_PI_ENV_FILE")" = "$before" ]
+    # One it holds: taken as it is (Tailscale is asked only to name it).
+    run "$CLI" fleet lead listen 100.64.0.7
+    [ "$status" -eq 0 ]
+    grep -qx 'SMOKING_PI_LISTEN_ADDRESS=100.64.0.7' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"listen on 100.64.0.7, this host's tailnet address only."* ]]
+    # The public address itself: allowed, and said to be open by choice.
+    printf 'FLEET_LEAD_URLS=https://203.0.113.7:8443\n' >> "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet lead listen 203.0.113.7
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"203.0.113.7 is a public address: those ports are open to the Internet, as you chose"* ]]
+}
+
+@test "fleet lead listen: refused when no lead URL leads to the address, pointing at fleet lead addresses" {
+    listen_setup
+    # The lead's URL is its LAN address, bound to the tailnet: no probe could reach it.
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.168.1.10:8443,https://[2001:db8::10]:8443\n' > "$SMOKING_PI_ENV_FILE"
+    before="$(cat "$SMOKING_PI_ENV_FILE")"
+    run "$CLI" fleet lead listen tailscale
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"https://192.168.1.10:8443: does not lead to 100.64.0.7"* ]]
+    [[ "$output" == *"https://[2001:db8::10]:8443: does not lead to 100.64.0.7"* ]]
+    [[ "$output" == *"None of this lead's URLs leads to 100.64.0.7"* ]]
+    [[ "$output" == *"smoking-pi fleet lead addresses https://100.64.0.7:8443"* ]]
+    [ "$(cat "$SMOKING_PI_ENV_FILE")" = "$before" ]
+    if compose_calls | grep -q ' up '; then false; fi
+    # --force: a port forward in front leads there; written.
+    run "$CLI" fleet lead listen tailscale --force
+    [ "$status" -eq 0 ]
+    grep -qx 'SMOKING_PI_LISTEN_ADDRESS=100.64.0.7' "$SMOKING_PI_ENV_FILE"
+    # One URL leads there, one does not: applied, the other one named.
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://100.64.0.7:8443,https://192.168.1.10:8443\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet lead listen tailscale
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"https://192.168.1.10:8443: does not lead to 100.64.0.7"* ]]
+    grep -qx 'SMOKING_PI_LISTEN_ADDRESS=100.64.0.7' "$SMOKING_PI_ENV_FILE"
+    # A name: what this host resolves it to decides; unresolvable is not refused.
+    for case in "lead.tail9.ts.net=100.64.0.7:0:" "lead.example=192.0.2.5:2:does not lead to" ":0:cannot resolve its name"; do
+        export STUB_HOSTS="${case%%:*}"; rest="${case#*:}"; want="${rest%%:*}"; says="${rest#*:}"
+        printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://%s:8443\n' "${STUB_HOSTS%%=*}" > "$SMOKING_PI_ENV_FILE"
+        [ -n "$STUB_HOSTS" ] || printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://lead.internal:8443\n' > "$SMOKING_PI_ENV_FILE"
+        run "$CLI" fleet lead listen tailscale
+        [ "$status" -eq "$want" ]
+        [ -z "$says" ] || [[ "$output" == *"$says"* ]]
+    done
+    # Not a lead (no fleet-lead profile): a probe's FLEET_LEAD_URLS are another host's; not checked.
+    printf 'COMPOSE_PROFILES=influxdb,fleet\nFLEET_LEAD_URLS=https://192.168.1.10:8443\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet lead listen tailscale
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Published"* || "$output" == *"listen on 100.64.0.7"* ]]
+    [[ "$output" != *"the fleet lead 8443"* ]]
+}
+
+@test "fleet lead listen: Pro only; config set points at it" {
+    listen_setup
+    SMOKING_PI_EDITION=basic run "$CLI" fleet lead listen tailscale
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"Fleet is part of the Pro edition"* ]]
+    cp "$REPO/editions/pro/.env.template" "$STUB_HOME/editions/pro/"
+    run "$CLI" config set SMOKING_PI_LISTEN_ADDRESS 100.64.0.7
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"smoking-pi fleet lead listen tailscale | ADDRESS | all"* ]]
+    run "$CLI" config unset SMOKING_PI_LISTEN_ADDRESS
+    [ "$status" -eq 2 ]
+    if grep -q '^SMOKING_PI_LISTEN_ADDRESS=' "$SMOKING_PI_ENV_FILE"; then false; fi
+    # Its type is in the schema: describe says what it takes.
+    run "$CLI" config describe SMOKING_PI_LISTEN_ADDRESS
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"ipv4"* ]]
+    run "$CLI" fleet --help
+    [[ "$output" == *"fleet lead listen [tailscale | ADDRESS | all] [--force]"* ]]
+}
+
+@test "up waits off a terminal for the listen address to appear, then starts (the boot-order trap)" {
+    listen_setup
+    echo SMOKING_PI_LISTEN_ADDRESS=100.64.0.7 >> "$SMOKING_PI_ENV_FILE"
+    # At boot: Docker is up, Tailscale's address is not yet (third listing).
+    export STUB_ADDRS="203.0.113.7" STUB_ADDR_LATE=100.64.0.7 STUB_ADDR_AFTER=3
+    printf '#!/bin/sh\necho "sleep $*" >> "$DOCKER_LOG"\n' > "$BATS_TEST_TMPDIR/bin7/sleep"; chmod +x "$BATS_TEST_TMPDIR/bin7/sleep"
+    run bash -c "'$CLI' up < /dev/null"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Waiting up to 300s for 100.64.0.7"* ]]
+    [[ "$output" == *"100.64.0.7 is up (after 4s); starting."* ]]
+    [ "$(grep -c '^sleep 2$' "$DOCKER_LOG")" -eq 2 ]
+    # The wait comes before Compose starts anything.
+    first_sleep=$(grep -n '^sleep' "$DOCKER_LOG" | head -1 | cut -d: -f1)
+    up=$(grep -n 'compose.* up -d' "$DOCKER_LOG" | head -1 | cut -d: -f1)
+    [ "$first_sleep" -lt "$up" ]
+    # It never comes: after SMOKING_PI_LISTEN_WAIT, said, and `up` goes on
+    # (what does not publish ports still starts).
+    rm -f "$DOCKER_LOG.addr"; : > "$DOCKER_LOG"
+    export STUB_ADDR_LATE=""
+    SMOKING_PI_LISTEN_WAIT=6 run bash -c "'$CLI' up < /dev/null"
+    [ "$status" -eq 0 ]
+    [ "$(grep -c '^sleep 2$' "$DOCKER_LOG")" -eq 3 ]
+    [[ "$output" == *"Warning: 100.64.0.7 is not an address of this host after 6s"* ]]
+    [[ "$output" == *"tailscale ip -4"* ]]
+    compose_calls | grep -q ' up -d'
+    # Already there: no wait, no word.
+    : > "$DOCKER_LOG"; export STUB_ADDRS="203.0.113.7 100.64.0.7"
+    run bash -c "'$CLI' up < /dev/null"
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"Waiting"* ]]
+    if grep -q '^sleep' "$DOCKER_LOG"; then false; fi
+    # Unset (every install before this): `ip` is not even asked.
+    rm -f "$DOCKER_LOG.addr"
+    printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
+    run bash -c "'$CLI' up < /dev/null"
+    [ "$status" -eq 0 ]
+    [ ! -e "$DOCKER_LOG.addr" ]
+}
+
+@test "url and the fleet hints name the listen address, the only one that answers" {
+    listen_setup
+    echo SMOKING_PI_LISTEN_ADDRESS=100.64.0.7 >> "$SMOKING_PI_ENV_FILE"
+    SSH_CONNECTION="198.51.100.9 50000 203.0.113.7 22" run "$CLI" url
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"http://100.64.0.7:8080"* ]]
+    [[ "$output" != *"203.0.113.7"* ]]
+}
+
+@test "the unit orders after tailscaled where it exists, and starts the stack with up" {
+    unit="$REPO/packaging/systemd/smoking-pi.service"
+    grep -qx 'After=docker.service network-online.target tailscaled.service' "$unit"
+    # Ordering only: Tailscale is never required or pulled in.
+    if grep -E '^(Requires|Wants|BindsTo)=.*tailscale' "$unit"; then false; fi
+    grep -qx 'ExecStart=/usr/bin/smoking-pi up' "$unit"
+    grep -qx 'TimeoutStartSec=infinity' "$unit"
+}
+
+@test "fleet init on a public host says what is exposed and names fleet lead listen" {
+    listen_setup
+    printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_ADMIN_OUT='{"fleet_id": "f1", "name": "fleet", "root_sha256": "ab"}\n'
+    run bash -c "'$CLI' fleet init --url https://100.64.0.7:8443 --yes < /dev/null"
+    [[ "$output" == *"Created fleet"* ]]
+    [[ "$output" == *"public address 203.0.113.7, and its ports listen on every address"*"the fleet lead 8443 are open to the Internet"* ]]
+    [[ "$output" == *"smoking-pi fleet lead listen tailscale"* ]]
+    # Bound already: no exposure note; a URL that does not lead there is warned.
+    printf 'COMPOSE_PROFILES=influxdb\nSMOKING_PI_LISTEN_ADDRESS=100.64.0.7\n' > "$SMOKING_PI_ENV_FILE"
+    run bash -c "'$CLI' fleet init --url https://192.168.1.10:8443 --yes < /dev/null"
+    [[ "$output" != *"open to the Internet"* ]]
+    [[ "$output" == *"listen on 100.64.0.7 only"*"probes could not reach this lead"* ]]
+    # Behind NAT, unbound: nothing said.
+    export STUB_V4=192.168.1.10 STUB_ADDRS=192.168.1.10
+    printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
+    run bash -c "'$CLI' fleet init --url https://192.168.1.10:8443 --yes < /dev/null"
+    [[ "$output" == *"Created fleet"* ]]
+    [[ "$output" != *"open to the Internet"* ]] && [[ "$output" != *"fleet lead listen"* ]]
+}
+
+@test "fleet lead addresses: refused when none leads to the address this lead listens on" {
+    listen_setup
+    export STUB_FLEET_LEAD_ID=abc123 STUB_LEAD_VOLUME=1
+    echo SMOKING_PI_LISTEN_ADDRESS=100.64.0.7 >> "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet lead addresses https://192.168.1.10:8443 --yes
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"listens on 100.64.0.7 only"*"fleet lead listen all | ADDRESS"* ]]
+    if compose_calls | grep -q 'lead-addresses'; then false; fi
+    grep -qx 'FLEET_LEAD_URLS=https://100.64.0.7:8443' "$SMOKING_PI_ENV_FILE"
+    # Another lead's addresses (LEAD named) are that lead's business: not checked here.
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Staging", "described": "Staging", "unchanged": true}\n'
+    run "$CLI" fleet lead addresses Staging https://192.168.1.20:8443
+    [ "$status" -eq 0 ]
 }
 
 @test "fleet doc-images: refused outside a clone, in one sentence, before anything runs" {

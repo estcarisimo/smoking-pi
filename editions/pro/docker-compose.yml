@@ -130,8 +130,16 @@ services:
     pull_policy: missing
     restart: unless-stopped
     logging: *default-logging
+    # Every port this file publishes (InfluxDB, Grafana, the web admin, the
+    # fleet lead, ClickHouse) is bound to SMOKING_PI_LISTEN_ADDRESS when it is
+    # set -- a host with a public address publishes them on its tailnet or
+    # LAN address only (`smoking-pi fleet lead listen`; docs/fleet.md, "A lead
+    # outside your home"). Unset, each renders exactly as before the setting
+    # existed: no host address here (Docker's every address), 0.0.0.0 where
+    # the line already said so. The loopback ones (config API, PostgreSQL)
+    # stay on loopback either way.
     ports:
-      - "8086:8086"
+      - "${SMOKING_PI_LISTEN_ADDRESS:+${SMOKING_PI_LISTEN_ADDRESS}:}8086:8086"
     volumes:
       - influxdb-data:/var/lib/influxdb2
       - /etc/localtime:/etc/localtime:ro
@@ -166,7 +174,7 @@ services:
     restart: unless-stopped
     logging: *default-logging
     ports:
-      - "3000:3000"
+      - "${SMOKING_PI_LISTEN_ADDRESS:+${SMOKING_PI_LISTEN_ADDRESS}:}3000:3000"
     volumes:
       - grafana-data:/var/lib/grafana
       - ../../shared/modules/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
@@ -235,7 +243,9 @@ services:
     restart: unless-stopped
     logging: *default-logging
     ports:
-      - "0.0.0.0:8080:8080"  # Explicitly bind to all interfaces
+      # Every IPv4 address, or only SMOKING_PI_LISTEN_ADDRESS when it is set
+      # (`smoking-pi fleet lead listen`; docs/fleet.md, "A lead outside your home").
+      - "${SMOKING_PI_LISTEN_ADDRESS:-0.0.0.0}:8080:8080"
     volumes:
       - ${SMOKING_PI_CONFIG_DIR:-./config-manager/config}:/app/config
       # Development overlay over the code in the image; dropped by
@@ -865,7 +875,7 @@ services:
       - FLEET_STORE_SEED_DAYS=${FLEET_STORE_SEED_DAYS:-30}
       - TZ=${TZ:-UTC}
     ports:
-      - "0.0.0.0:${FLEET_LEAD_PORT:-8443}:8443"
+      - "${SMOKING_PI_LISTEN_ADDRESS:-0.0.0.0}:${FLEET_LEAD_PORT:-8443}:8443"
     volumes:
       # The CA (the root key until it is taken offline), the registry and
       # the server certificate (docs/fleet.md, "Where the secrets live").
@@ -978,8 +988,8 @@ services:
       - clickhouse-logs:/var/log/clickhouse-server
       - ../../shared/modules/clickhouse/init:/docker-entrypoint-initdb.d:ro
     ports:
-      - "${CLICKHOUSE_HTTP_PORT:-8123}:8123"
-      - "${CLICKHOUSE_TCP_PORT:-9000}:9000"
+      - "${SMOKING_PI_LISTEN_ADDRESS:+${SMOKING_PI_LISTEN_ADDRESS}:}${CLICKHOUSE_HTTP_PORT:-8123}:8123"
+      - "${SMOKING_PI_LISTEN_ADDRESS:+${SMOKING_PI_LISTEN_ADDRESS}:}${CLICKHOUSE_TCP_PORT:-9000}:9000"
     healthcheck:
       test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
       interval: 30s

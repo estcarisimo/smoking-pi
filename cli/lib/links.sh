@@ -34,8 +34,11 @@ ipv6_base() {
         *) echo "$v is not an IPv6 address." >&2; return 1 ;;
     esac
     # Grafana publishes "3000:3000", which Docker binds on IPv4 and IPv6;
-    # the web admin publishes 0.0.0.0:8080, IPv4 only.
-    if grep -q '"0\.0\.0\.0:8080:8080"' "$EDITION_DIR/docker-compose.yml"; then
+    # the web admin publishes 0.0.0.0:8080, IPv4 only -- and with a listen
+    # address (`fleet lead listen`), every port is on that IPv4 address.
+    if [ -n "$(listen_address)" ]; then
+        echo "Note: every port listens on $(listen_address) only (IPv4; $(cli_name) fleet lead listen), so links in alerts will not open over IPv6." >&2
+    elif grep -q '"\(0\.0\.0\.0\|${SMOKING_PI_LISTEN_ADDRESS:-0\.0\.0\.0}\):8080:8080"' "$EDITION_DIR/docker-compose.yml"; then
         echo "Note: the web admin listens on IPv4 only, so its links in alerts will not open over IPv6; Grafana's will." >&2
     fi
     echo "[$addr]${port:+:$port}"

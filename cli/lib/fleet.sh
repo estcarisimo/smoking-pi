@@ -1547,6 +1547,7 @@ PY
         return 3
     fi
     fleet_lead_own_join || true
+    fleet_listen_notice "$urls"
     echo "Next:"
     fleet_lead_next
     echo "The fleet's root key is on this lead. Once it is set up, take it offline:"
@@ -1724,6 +1725,227 @@ PY
 # Shows the probes and the epoch it would publish, asks, stops the lead's
 # service (so it never writes fleet.json at the same time), sets the epoch,
 # starts it again. Probes queue their data meanwhile.
+# --- where the published ports listen (docs/fleet.md, "A lead outside your home")
+#
+# A lead on a host with a public address -- a rented server -- publishes its
+# HTTPS port, Grafana, InfluxDB and the web admin to the Internet, since
+# Docker binds them on every address. SMOKING_PI_LISTEN_ADDRESS binds every
+# one of them to one address instead: the host's tailnet address (the
+# recommended case: a machine outside the tailnet cannot even find them),
+# or any address the host holds. `fleet lead listen` is the one way to set
+# it: it checks the address is this host's and that the lead URLs probes
+# use still reach it, then recreates what publishes ports.
+
+# The ports this host publishes, in words (Pro).
+fleet_published_ports() {
+    local out="Grafana 3000, InfluxDB 8086"
+    [ "$(host_role)" = lead ] || out="$out, the web admin 8080"
+    if profile_on fleet-lead; then out="$out, the fleet lead $(fleet_lead_port)"; fi
+    case ",$(profiles)," in *,clickhouse,*) out="$out, ClickHouse 8123 and 9000" ;; esac
+    printf '%s\n' "$out"
+}
+
+# The host of a lead URL: lowercase, brackets and trailing dot dropped.
+fleet_url_host() {
+    local host="${1#*://}"
+    host="${host%%/*}"; host="${host##*@}"
+    if [[ "$host" == \[* ]]; then host="${host#[}"; host="${host%%]*}"; else host="${host%%:*}"; fi
+    host="$(printf '%s' "$host" | tr 'A-Z' 'a-z')"
+    printf '%s\n' "${host%.}"
+}
+
+# fleet_url_reach URL ADDRESS: whether URL reaches this host when every
+# port listens on ADDRESS only. yes: its host is ADDRESS, or a name this
+# host resolves to it; no: another address (an IPv6 one included), or a
+# name this host resolves to other addresses only; unknown: a name this
+# host cannot resolve (a probe's DNS may still answer it).
+fleet_url_reach() {
+    local host resolved
+    host="$(fleet_url_host "$1")"
+    if ipv4_valid "$host"; then
+        [ "$host" = "$2" ] && echo yes || echo no
+        return 0
+    fi
+    case "$host" in *:*) echo no; return 0 ;; esac
+    resolved="$(getent ahostsv4 "$host" 2>/dev/null | awk '{print $1}' | sort -u)" || resolved=""
+    if [ -z "$resolved" ]; then echo unknown
+    elif grep -qxF "$2" <<< "$resolved"; then echo yes
+    else echo no
+    fi
+}
+
+# fleet_listen_check_urls ADDRESS URLS: says which lead URLs do not reach
+# this host on ADDRESS; fails when none does (every one is an address or a
+# name that does not lead here).
+fleet_listen_check_urls() {
+    local addr="$1" u r reach=0 us=()
+    IFS=, read -ra us <<< "$2"
+    for u in "${us[@]}"; do
+        [ -n "$u" ] || continue
+        r="$(fleet_url_reach "$u" "$addr")"
+        case "$r" in
+            yes) reach=1 ;;
+            unknown) reach=1
+                     echo "  $(fleet_url_shown "$u"): this host cannot resolve its name, so whether it leads to $addr is not known here." >&2 ;;
+            no) echo "  $(fleet_url_shown "$u"): does not lead to $addr, so probes using it would find nothing listening." >&2 ;;
+        esac
+    done
+    [ "$reach" = 1 ]
+}
+
+# The host's tailnet IPv4 address, or why not (status 1).
+fleet_tailscale_v4() {
+    local a
+    if ! command -v tailscale >/dev/null 2>&1; then
+        echo "Tailscale is not installed on this host. Install it (https://tailscale.com/download) and sign in (sudo tailscale up), then run this again; or name an address: $(cli_name) fleet lead listen ADDRESS." >&2
+        return 1
+    fi
+    a="$(tailscale ip -4 2>/dev/null | head -1)" || a=""
+    if ! ipv4_valid "$a"; then
+        echo "Tailscale has no tailnet address on this host: it is logged out or stopped ('tailscale status' says which). Sign in with sudo tailscale up, then run this again. Nothing was changed." >&2
+        return 1
+    fi
+    if ! host_has_v4 "$a"; then
+        echo "Tailscale reports $a, but no interface of this host holds it (tailscaled in userspace networking mode?): Docker can only publish on an address the host holds. Nothing was changed." >&2
+        return 1
+    fi
+    printf '%s\n' "$a"
+}
+
+# What a listen address is, in words: this host's tailnet address, or not.
+fleet_listen_described() {
+    local a="$1" ts=""
+    if command -v tailscale >/dev/null 2>&1; then ts="$(tailscale ip -4 2>/dev/null | head -1)" || ts=""; fi
+    if [ "$a" = "$ts" ]; then echo "$a, this host's tailnet address"
+    elif v4_is_public "$a"; then echo "$a, a public address"
+    else echo "$a"
+    fi
+}
+
+fleet_listen_show() {
+    local cur pub urls u
+    cur="$(listen_address)"
+    pub="$(public_uplink_v4)"
+    echo "Published ports: $(fleet_published_ports)."
+    if [ -z "$cur" ]; then
+        echo "They listen on every address of this host (SMOKING_PI_LISTEN_ADDRESS unset)."
+        if [ -n "$pub" ]; then
+            echo "This host's uplink holds the public address $pub: they are open to the Internet."
+            echo "To publish them on the tailnet only: $(cli_name) fleet lead listen tailscale"
+        fi
+    else
+        echo "They listen on $(fleet_listen_described "$cur") only."
+        host_has_v4 "$cur" || echo "Warning: this host does not hold $cur now: nothing publishing on it can start until it does." >&2
+        if v4_is_public "$cur"; then
+            echo "That address is public: they are open to the Internet, by your choice."
+        elif [ -n "$pub" ]; then
+            echo "Nothing is published on the uplink's public address $pub."
+        fi
+    fi
+    if profile_on fleet-lead; then
+        urls="$(env_get FLEET_LEAD_URLS)"
+        if [ -n "$urls" ]; then
+            echo "Lead URLs (FLEET_LEAD_URLS): $(printf '%s' "$urls" | sed 's/,/, /g')"
+            [ -z "$cur" ] || fleet_listen_check_urls "$cur" "$urls" 2>&1 || true
+        fi
+    fi
+    echo "Change it: $(cli_name) fleet lead listen tailscale | ADDRESS | all"
+}
+
+# fleet_listen_notice URLS: what `fleet init` says about exposure. On a
+# host whose uplink holds a public address with every port on every
+# address, that the lead's port, Grafana, InfluxDB and the web admin are
+# open to the Internet, and the command that closes them; with a listen
+# address, any URL that does not lead to it. Advisory, never fails.
+fleet_listen_notice() {
+    local cur pub
+    cur="$(listen_address)"
+    pub="$(public_uplink_v4)"
+    if [ -z "$cur" ] && [ -n "$pub" ]; then
+        echo "Note: this host's uplink holds the public address $pub, and its ports listen on every address: $(fleet_published_ports) are open to the Internet. To publish them on this host's tailnet address only (recommended; docs/fleet.md, \"A lead outside your home\"):"
+        echo "  $(cli_name) fleet lead listen tailscale"
+    elif [ -n "$cur" ] && ! fleet_listen_check_urls "$cur" "$1" 2>/dev/null; then
+        echo "Warning: this host's ports listen on $cur only (SMOKING_PI_LISTEN_ADDRESS), and none of these URLs leads there: probes could not reach this lead. Give it an address on $cur (--url https://$cur:$(fleet_lead_port)), or: $(cli_name) fleet lead listen all" >&2
+    fi
+    return 0
+}
+
+fleet_lead_listen() {
+    local want="" force=0 new cur urls pub
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --force) force=1; shift ;;
+            -h|--help) command_help fleet; return 0 ;;
+            -*) echo "unknown option $1" >&2; return 2 ;;
+            *) [ -z "$want" ] || { echo "Usage: $(cli_name) fleet lead listen [tailscale | ADDRESS | all] [--force]" >&2; return 2; }
+               want="$1"; shift ;;
+        esac
+    done
+    # (Pro only: cmd_fleet refuses the other editions before this.)
+    if [ -z "$want" ]; then fleet_listen_show; return 0; fi
+    case "$want" in
+        all) new="" ;;
+        tailscale) new="$(fleet_tailscale_v4)" || return 1 ;;
+        *)
+            if ! ipv4_valid "$want"; then
+                echo "'$want' is not tailscale, all or an IPv4 address of this host (like 100.64.0.7). Nothing was changed." >&2
+                return 2
+            fi
+            if [ "$want" = 0.0.0.0 ]; then
+                echo "0.0.0.0 is every address: $(cli_name) fleet lead listen all. Nothing was changed." >&2
+                return 2
+            fi
+            if ! host_has_v4 "$want"; then
+                echo "$want is not an address of this host ('ip -4 addr' lists them): Docker could publish nothing on it. Nothing was changed." >&2
+                return 2
+            fi
+            new="$want" ;;
+    esac
+    cur="$(listen_address)"
+    if [ "$new" = "$cur" ]; then
+        echo "The published ports already listen on $([ -z "$new" ] && echo "every address of this host" || fleet_listen_described "$new"); nothing to change."
+        return 0
+    fi
+    # The lead URLs probes use must still lead here: a lead bound to its
+    # tailnet address while its URLs name its LAN address is a lead no
+    # probe can reach. Its addresses change first (probes take the new
+    # list at their next heartbeat, while the lead still answers on both).
+    urls="$(env_get FLEET_LEAD_URLS)"
+    if [ -n "$new" ] && profile_on fleet-lead && [ -n "$urls" ]; then
+        echo "Checking the lead URLs against $new:"
+        if ! fleet_listen_check_urls "$new" "$urls"; then
+            if [ "$force" = 1 ]; then
+                echo "--force: going on although no lead URL leads to $new (something in front of this host, a port forward, must)." >&2
+            else
+                echo "None of this lead's URLs leads to $new: once it listens there only, no probe could reach it. Give it an address there first, which every probe takes at its next heartbeat:" >&2
+                echo "  $(cli_name) fleet lead addresses https://$new:$(fleet_lead_port)   (add the others, comma-separated, to keep them while probes move)" >&2
+                echo "then run this again. (--force: something in front of this host forwards to $new.) Nothing was changed." >&2
+                return 2
+            fi
+        fi
+    fi
+    env_set SMOKING_PI_LISTEN_ADDRESS "$new" || { echo "SMOKING_PI_LISTEN_ADDRESS could not be written. Nothing was changed." >&2; return 1; }
+    if [ -z "$new" ]; then
+        echo "SMOKING_PI_LISTEN_ADDRESS unset: $(fleet_published_ports) listen on every address of this host."
+    else
+        echo "SMOKING_PI_LISTEN_ADDRESS=$new: $(fleet_published_ports) listen on $(fleet_listen_described "$new") only."
+    fi
+    if ! config_apply SMOKING_PI_LISTEN_ADDRESS; then
+        echo "Written, but not applied (see above): $(cli_name) up" >&2
+        return 1
+    fi
+    pub="$(public_uplink_v4)"
+    if [ -z "$new" ] && [ -n "$pub" ]; then
+        echo "Warning: this host's uplink holds the public address $pub: those ports are now open to the Internet. To undo: $(cli_name) fleet lead listen tailscale" >&2
+    elif [ -n "$new" ] && v4_is_public "$new"; then
+        echo "Note: $new is a public address: those ports are open to the Internet, as you chose. Allow only your own addresses in the provider's firewall or the host's DOCKER-USER chain (docs/doctor.md, \"public-address\")."
+    fi
+    if [ -n "$new" ] && ! systemctl is-enabled --quiet smoking-pi 2>/dev/null; then
+        echo "Note: no smoking-pi unit is enabled here, so nothing waits for $new at boot: if Docker starts first, the services publishing on it stay down until '$(cli_name) up'. A package install has the unit: sudo systemctl enable smoking-pi"
+    fi
+    return 0
+}
+
 fleet_lead() {
     local action="${1:-}"; shift || true
     case "$action" in
@@ -1740,8 +1962,9 @@ fleet_lead() {
         catch-up) fleet_lead_catch_up "$@" ;;
         dismiss-differences) fleet_lead_dismiss_differences "$@" ;;
         credential) fleet_lead_credential "$@" ;;
+        listen) fleet_lead_listen "$@" ;;
         ""|-h|--help) command_help fleet ;;
-        *) echo "unknown fleet lead command: $action (one of: token, join, approve, remove, standby, name, addresses, list, leave, promote, catch-up, dismiss-differences, credential)" >&2; return 2 ;;
+        *) echo "unknown fleet lead command: $action (one of: token, join, approve, remove, standby, name, addresses, list, leave, promote, catch-up, dismiss-differences, credential, listen)" >&2; return 2 ;;
     esac
 }
 
@@ -2507,6 +2730,13 @@ fleet_lead_addresses() {
         return 1
     fi
     urls="$(fleet_urls_checked "$urls" URL)" || return 2
+    # This lead's ports listen on one address only (`fleet lead listen`):
+    # addresses that do not lead there would leave it unreachable.
+    local listen; listen="$(listen_address)"
+    if [ "${#ref[@]}" = 0 ] && [ -n "$listen" ] && ! fleet_listen_check_urls "$listen" "$urls"; then
+        echo "This lead listens on $listen only (SMOKING_PI_LISTEN_ADDRESS), and none of these addresses leads there: no probe could reach it. Name one there (https://$listen:$(fleet_lead_port)), or make it listen where they lead first: $(cli_name) fleet lead listen all | ADDRESS. Nothing was changed." >&2
+        return 2
+    fi
     # Every refusal (a standby, an unknown lead, an address another lead
     # has) comes from the preview, before the lead's service stops.
     about="$(fleet_admin lead-addresses ${ref[@]+"${ref[@]}"} "$urls" < /dev/null)" || return 1

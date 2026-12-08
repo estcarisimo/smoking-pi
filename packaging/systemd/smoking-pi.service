@@ -6,7 +6,15 @@
 [Unit]
 Description=Smoking Pi network monitoring stack
 Requires=docker.service
-After=docker.service network-online.target
+# tailscaled: ordering only, and only where it is installed (After= on a unit
+# that does not exist is a no-op; Tailscale stays optional). A lead whose
+# ports listen on its tailnet address (SMOKING_PI_LISTEN_ADDRESS, `smoking-pi
+# fleet lead listen`) cannot publish them before that address exists, and
+# Docker restores its containers at its own start, before Tailscale has it:
+# those fail and Docker never retries them. Ordered after tailscaled, `up`
+# then waits for the address itself (tailscaled is up before it has one)
+# and starts what failed. docs/fleet.md, "A lead outside your home".
+After=docker.service network-online.target tailscaled.service
 Wants=network-online.target
 
 [Service]

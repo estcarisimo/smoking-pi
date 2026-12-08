@@ -148,8 +148,109 @@ host_ready() {
     fi
 }
 
+# --- where the published ports listen (SMOKING_PI_LISTEN_ADDRESS) -----------
+#
+# Pro publishes InfluxDB, Grafana, the web admin and the fleet lead on every
+# address of the host unless SMOKING_PI_LISTEN_ADDRESS names one
+# (`fleet lead listen`, cli/lib/fleet.sh; docs/fleet.md, "A lead outside your
+# home"). A port bound to an address the host does not hold cannot be
+# published: Docker refuses to start that container ("cannot assign
+# requested address"). At boot that is the usual case for a tailnet
+# address: Docker starts before Tailscale has its address, so the
+# containers it restores fail, and its restart policy never tries again.
+# `up` -- what the smoking-pi unit runs at every boot -- waits for the
+# address first (listen_ready), then starts them.
+
+ipv4_valid() {
+    # A dotted IPv4 address, four numbers 0-255, no leading zeros (Docker
+    # and Compose read "010" as something else, or refuse it).
+    local IFS=. n parts
+    [[ "$1" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || return 1
+    read -ra parts <<< "$1"
+    for n in "${parts[@]}"; do
+        [ "$n" -le 255 ] || return 1
+        [ "$n" = 0 ] || [ "${n:0:1}" != 0 ] || return 1
+    done
+}
+
+uplink_v4() {
+    # The source address of the IPv4 default route: what this host's
+    # uplink holds. `ip route get` is a lookup in the routing table; it
+    # sends nothing. Empty when there is no route or no `ip`.
+    ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1 || true
+}
+
+v4_is_public() {
+    # Not public: private, CGNAT (Tailscale's 100.64.0.0/10 among them),
+    # link-local, loopback, "this network", IETF protocol assignments,
+    # benchmarking, multicast and reserved (doctor/live_checks.py
+    # NOT_PUBLIC_V4, the same list).
+    case "$1" in
+        ""|0.*|10.*|127.*|169.254.*|192.168.*|192.0.0.*|198.1[89].*) return 1 ;;
+        172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 1 ;;
+        100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 1 ;;
+        22[4-9].*|2[3-4][0-9].*|25[0-5].*) return 1 ;;
+    esac
+    return 0
+}
+
+public_uplink_v4() {
+    # The uplink's address when it is public, else nothing.
+    local a
+    a="$(uplink_v4)"
+    if v4_is_public "$a"; then echo "$a"; fi
+    return 0
+}
+
+listen_address() {
+    # The address every published port listens on, or nothing (every
+    # address). Pro only: the other editions do not read it.
+    [ "$SMOKING_PI_EDITION" = pro ] || return 0
+    env_value SMOKING_PI_LISTEN_ADDRESS
+}
+
+host_has_v4() {
+    # Whether this host holds IPv4 address $1 on an interface now
+    # (`ip -4 -o addr show`: "2: eth0    inet 192.168.1.10/24 ...").
+    # No `ip`, or no answer: no.
+    local listed
+    listed="$(ip -4 -o addr show 2>/dev/null)" || return 1
+    grep -qF " inet $1/" <<< "$listed"
+}
+
+listen_ready() {
+    # Before `compose up`: the listen address is on this host, or this
+    # command waited for it. Off a terminal (the unit at boot, a script)
+    # it waits up to SMOKING_PI_LISTEN_WAIT seconds (300 by default; a
+    # tailnet address comes a few seconds after tailscaled starts); on a
+    # terminal it does not wait, since a person is told at once. Either
+    # way it then goes on: what does not publish ports (measurement,
+    # mDNS) still starts, and Compose says which containers could not.
+    # Never fails `up` by itself.
+    local addr waited=0 wait
+    addr="$(listen_address)"
+    [ -n "$addr" ] || return 0
+    host_has_v4 "$addr" && return 0
+    wait="${SMOKING_PI_LISTEN_WAIT:-300}"
+    [[ "$wait" =~ ^[0-9]+$ ]] || wait=300
+    [ -t 0 ] && wait=0
+    if [ "$wait" -gt 0 ]; then
+        echo "Waiting up to ${wait}s for $addr, the address the published ports listen on (SMOKING_PI_LISTEN_ADDRESS), to appear on this host." >&2
+        while [ "$waited" -lt "$wait" ]; do
+            sleep 2; waited=$((waited + 2))
+            if host_has_v4 "$addr"; then
+                echo "$addr is up (after ${waited}s); starting." >&2
+                return 0
+            fi
+        done
+    fi
+    echo "Warning: $addr is not an address of this host$([ "$waited" -gt 0 ] && echo " after ${waited}s"): the services that publish ports on it (Grafana, InfluxDB, the web admin, the fleet lead) cannot start until it is. If it is the tailnet address, is Tailscale up ('tailscale ip -4')? To listen on another address: $(cli_name) fleet lead listen tailscale | ADDRESS | all" >&2
+    return 0
+}
+
 compose_up() {
     host_ready || return 1
+    listen_ready
     # Naming a service on `up` starts it even when its profile is off, and
     # a dedicated lead's overlay removes measuring services by profile: so
     # a lead refuses to name one, whichever command asks (cli/lib/role.sh).
@@ -394,6 +495,10 @@ host_address() {
     # running Docker and Tailscale it can be a bridge or the tailnet.
     # `ip route get` is a lookup in the routing table; it sends nothing.
     local a="" client
+    # The published ports listen on one address only (`fleet lead
+    # listen`): it is the only one a URL can name.
+    a="$(listen_address)"
+    if [ -n "$a" ]; then echo "$a"; return 0; fi
     if [ -n "${SSH_CONNECTION:-}" ]; then
         a="$(echo "$SSH_CONNECTION" | awk '{print $3}')"
     else
