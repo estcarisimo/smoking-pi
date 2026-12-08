@@ -179,7 +179,7 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      every token it held and any login made with it (probes
                      get new tokens at their next heartbeat).
                      enable fleet-lead and upgrade do this.
-  fleet lead listen [tailscale | ADDRESS | all] [--force]
+  fleet lead listen [tailscale | ADDRESS | all] [--force] [--no-apply]
                      Pro: the one address every published port (Grafana,
                      InfluxDB, the web admin, the fleet lead) listens on --
                      tailscale: this host's tailnet address (a lead outside
@@ -188,8 +188,9 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      what they listen on and whether that is public. Refuses
                      an address none of the lead URLs leads to ('fleet lead
                      addresses' first; --force: a port forward does).
-                     Recreates what publishes ports; at boot, 'up' waits for
-                     the address (SMOKING_PI_LISTEN_WAIT, 300 s).
+                     Recreates what publishes ports (--no-apply: written
+                     only, for a host not started yet); at boot, 'up' waits
+                     for the address (SMOKING_PI_LISTEN_WAIT, 300 s).
   fleet lead dismiss-differences [LEAD] [--yes]
                      On the active lead: drop what a lead that stepped down to
                      it had and it lacks ('fleet status', DIFFERS), once

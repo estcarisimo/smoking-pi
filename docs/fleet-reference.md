@@ -1906,6 +1906,9 @@ with it set no published port is on any other address but loopback.
 - Then it writes the key and recreates the enabled services that read it
   (the same path as `config set`), and says when the result is public:
   `all` on an uplink with a public address, or a public address named.
+- `--no-apply` writes it after the same checks and recreates nothing: for
+  a host whose stack has not started yet, so that its first `up` (or `role
+  lead`) already publishes on the address.
 
 `fleet lead addresses` (for this lead, no LEAD given) refuses new
 addresses none of which leads to a set listen address, by the same

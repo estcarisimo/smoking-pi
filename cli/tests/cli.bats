@@ -7993,7 +7993,14 @@ STUB
     [ "$status" -eq 0 ]
     [[ "$output" == *"ipv4"* ]]
     run "$CLI" fleet --help
-    [[ "$output" == *"fleet lead listen [tailscale | ADDRESS | all] [--force]"* ]]
+    [[ "$output" == *"fleet lead listen [tailscale | ADDRESS | all] [--force] [--no-apply]"* ]]
+    # --no-apply: checked and written, nothing recreated (a host not started yet).
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead listen tailscale --no-apply
+    [ "$status" -eq 0 ]
+    grep -qx 'SMOKING_PI_LISTEN_ADDRESS=100.64.0.7' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"Not applied (--no-apply)"* ]]
+    if compose_calls | grep -q ' up '; then false; fi
 }
 
 @test "up waits off a terminal for the listen address to appear, then starts (the boot-order trap)" {

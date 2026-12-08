@@ -1871,13 +1871,14 @@ fleet_listen_notice() {
 }
 
 fleet_lead_listen() {
-    local want="" force=0 new cur urls pub
+    local want="" force=0 apply=1 new cur urls pub
     while [ $# -gt 0 ]; do
         case "$1" in
             --force) force=1; shift ;;
+            --no-apply) apply=0; shift ;;
             -h|--help) command_help fleet; return 0 ;;
             -*) echo "unknown option $1" >&2; return 2 ;;
-            *) [ -z "$want" ] || { echo "Usage: $(cli_name) fleet lead listen [tailscale | ADDRESS | all] [--force]" >&2; return 2; }
+            *) [ -z "$want" ] || { echo "Usage: $(cli_name) fleet lead listen [tailscale | ADDRESS | all] [--force] [--no-apply]" >&2; return 2; }
                want="$1"; shift ;;
         esac
     done
@@ -1930,7 +1931,11 @@ fleet_lead_listen() {
     else
         echo "SMOKING_PI_LISTEN_ADDRESS=$new: $(fleet_published_ports) listen on $(fleet_listen_described "$new") only."
     fi
-    if ! config_apply SMOKING_PI_LISTEN_ADDRESS; then
+    # --no-apply: before a host's first start (nothing to recreate), so
+    # that what starts first already listens there.
+    if [ "$apply" = 0 ]; then
+        echo "Not applied (--no-apply): the next '$(cli_name) up' (or 'role', 'enable') publishes there."
+    elif ! config_apply SMOKING_PI_LISTEN_ADDRESS; then
         echo "Written, but not applied (see above): $(cli_name) up" >&2
         return 1
     fi
