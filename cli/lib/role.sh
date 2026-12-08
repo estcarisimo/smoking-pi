@@ -22,11 +22,6 @@ ROLE_LEAD_EXCLUDED_PROFILES="mcp alerts inference pathmeter fleet dns"
 # its profile. Kept equal to the overlay by a test.
 ROLE_LEAD_EXCLUDED_SERVICES="smokeping netmeter pathmeter inference dns-observer config-manager postgres web-admin mcp-server alerter fleet-agent"
 
-# The Grafana folders of the local dashboards (one per directory of
-# shared/modules/grafana/provisioning/dashboards: foldersFromFilesStructure).
-# On a lead Grafana drops their dashboards, and the folders, once empty, go.
-ROLE_LOCAL_FOLDERS="Advanced|Connection|DNS|Network|Targets"
-
 role_describe() {
     case "$1" in
         all) echo "all: this host measures, stores and shows (SmokePing, the web admin, Grafana)" ;;
@@ -156,13 +151,13 @@ role_to_lead() {
         echo "The role is written, but the stack did not apply it (see above): $cli up" >&2
         return 3
     fi
-    role_local_folders_cleanup || true
     echo
     echo "This host is a dedicated lead: it stores, leads and shows a fleet, and measures nothing."
     if [ "$rc" = 0 ]; then
         echo "What it measured before is kept (InfluxDB, and the SmokePing and PostgreSQL volumes); '$cli role all' measures again."
     fi
-    echo "Grafana: http://$(host_address):3000/   (it opens on Fleet – Nodes)"
+    echo "Grafana: http://$(host_address):3000/   (it opens on Fleet – Nodes; it removes the local dashboards' folders"
+    echo "         itself once they are empty, and names any that holds a dashboard of yours: $(cli_name) logs grafana)"
     if [ -z "$(env_get FLEET_LEAD_URLS)" ]; then
         echo "Next, create the fleet: $cli fleet init --url https://$(host_address):$(fleet_lead_port)"
     else
@@ -186,47 +181,6 @@ role_to_all() {
         echo "FLEET_LEAD_MODE stays dedicated: this host's measurements stay out of the Fleet views. To put them in:"
         echo "  $cli config set FLEET_LEAD_MODE node, then $cli fleet join --self"
     fi
-}
-
-# After `role lead`: Grafana, recreated without the local dashboards'
-# provider, drops their dashboards and keeps their folders. Each is removed
-# once empty (retire_folders deletes only an empty one); Grafana unprovisions
-# on its first scan, which can land after its API answers, so this looks a
-# few times, for up to a minute, and says what is left.
-role_local_folders_cleanup() {
-    has_service grafana || return 0
-    command -v python3 >/dev/null || return 0
-    local GRAFANA_USER GRAFANA_PASSWORD left first="" try=0
-    GRAFANA_PASSWORD="$(env_get GF_SECURITY_ADMIN_PASSWORD)"; [ -n "$GRAFANA_PASSWORD" ] || return 0
-    GRAFANA_USER="$(env_get GF_SECURITY_ADMIN_USER)"; GRAFANA_USER="${GRAFANA_USER:-admin}"
-    while :; do
-        # (retire_folders waits for Grafana to answer, up to half a minute.)
-        RETIRED_FOLDERS="$ROLE_LOCAL_FOLDERS" retire_folders >/dev/null
-        left="$(role_local_folders_left)" || return 0
-        [ -n "$first" ] || first="${left:--}"
-        if [ -z "$left" ]; then
-            [ "$first" = - ] || echo "Removed Grafana's emptied folders of the local dashboards ($first)."
-            return 0
-        fi
-        try=$((try + 1))
-        if [ "$try" -ge "${ROLE_FOLDER_TRIES:-12}" ]; then
-            echo "Grafana still lists the folder(s) $left: dashboards of yours are in them, or Grafana has not dropped the local ones yet. Empty ones can be deleted in Grafana (Dashboards)." >&2
-            return 0
-        fi
-        sleep "${ROLE_FOLDER_WAIT:-5}"
-    done
-}
-
-# The local dashboards' folders Grafana still lists, comma-separated (empty:
-# none); fails when Grafana does not answer.
-role_local_folders_left() {
-    local listing
-    listing="$(grafana_api GET /api/folders)"
-    [ "${listing##*$'\n'}" = 200 ] || return 1
-    printf '%s' "${listing%$'\n'*}" | LOCAL="$ROLE_LOCAL_FOLDERS" python3 -c '
-import json, os, sys
-local = set(os.environ["LOCAL"].split("|"))
-print(", ".join(sorted(f.get("title") for f in json.load(sys.stdin) if f.get("title") in local)))'
 }
 
 cmd_role() {

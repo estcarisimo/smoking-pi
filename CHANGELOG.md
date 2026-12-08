@@ -27,7 +27,8 @@ version gets a matching GitHub release and git tag.
   and the fleet agent): what runs is InfluxDB, Grafana, the fleet lead and
   mDNS, on any Linux with Docker, arm64 or amd64. Its Grafana shows the
   Fleet folder only, opens on Fleet – Nodes, and has no PostgreSQL
-  datasource; `FLEET_LEAD_MODE` is `dedicated`. Because this is a
+  datasource (on a converted host Grafana deletes the one it had, and the
+  local dashboards' folders once empty); `FLEET_LEAD_MODE` is `dedicated`. Because this is a
   measurement system, `role lead` refuses a host that has measured until
   `--stop-measuring` says so, refuses while the DNS observer runs (the
   house's DNS may go through it) and on ClickHouse (no fleet store), and

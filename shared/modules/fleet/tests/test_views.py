@@ -420,9 +420,128 @@ def test_a_dedicated_lead_shows_the_fleet_folder_only_and_no_postgresql(tmp_path
     whole = (PROVISIONING / "datasources/influxdb.yaml").read_text()
     assert re.findall(r"(?m)^    type: (\w+)$", whole) == ["influxdb", "postgres"]
     # Everything before the PostgreSQL item, byte for byte: the InfluxDB
-    # datasource exactly as a lead that measures has it, and nothing after.
-    assert kept == whole[:whole.index("  - name: PostgreSQL")]
+    # datasource exactly as a lead that measures has it. Then its deletion
+    # by name: a host provisioned before it became a lead keeps a datasource
+    # only dropped from the file (staging, PR #545); on a fresh Grafana the
+    # deletion is a no-op.
+    assert kept == whole[:whole.index("  - name: PostgreSQL")] + (
+        "\n# A dedicated lead has no PostgreSQL: delete what an earlier role provisioned.\n"
+        "deleteDatasources:\n  - name: PostgreSQL\n    orgId: 1\n")
     assert re.findall(r"(?m)^    type: (\w+)$", kept) == ["influxdb"]
+    # Without the admin password (as here) no cleanup is started.
+    assert "in the background" not in output
+
+
+# A Grafana API for the folder cleanup: folders in $STUB/folders.json, a
+# folder's contents in $STUB/in-<uid>.json ("[]" when absent), the first
+# $STUB/down calls unanswered; every request logged in $STUB/log.
+_STUB_CURL = """#!/usr/bin/env python3
+import json, os, pathlib, re, sys
+stub = pathlib.Path(os.environ["STUB"])
+cfg = sys.stdin.read()
+url = re.search(r'^url = "(.*)"$', cfg, re.M).group(1)
+req = re.search(r'^request = "(.*)"$', cfg, re.M).group(1)
+assert re.search(r'^user = "admin:s3cret"$', cfg, re.M), cfg
+path = url.split("3000", 1)[1]
+with open(stub / "log", "a") as log:
+    log.write(f"{req} {path}\\n")
+down = stub / "down"
+if down.exists() and int(down.read_text()) > 0:
+    down.write_text(str(int(down.read_text()) - 1))
+    sys.exit(7)
+folders = json.loads((stub / "folders.json").read_text())
+if req == "GET" and path == "/api/folders":
+    body, code = json.dumps(folders, separators=(",", ":")), 200
+elif req == "GET" and path.startswith("/api/search?folderUIDs="):
+    uid = path.split("=", 1)[1].split("&")[0]
+    f = stub / f"in-{uid}.json"
+    body, code = (f.read_text() if f.exists() else "[]"), 200
+elif req == "DELETE" and path.startswith("/api/folders/"):
+    uid = path.split("/")[3].split("?")[0]
+    (stub / "folders.json").write_text(json.dumps([x for x in folders if x["uid"] != uid]))
+    body, code = "{}", 200
+else:
+    body, code = "", 404
+sys.stdout.write(f"{body}\\n{code}")
+"""
+
+
+def _cleanup_env(tmp_path, folders, contents=None, down=0):
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    (stub / "folders.json").write_text(json.dumps(folders))
+    for uid, items in (contents or {}).items():
+        (stub / f"in-{uid}.json").write_text(json.dumps(items))
+    (stub / "down").write_text(str(down))
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    curl = bindir / "curl"
+    curl.write_text(_STUB_CURL)
+    curl.chmod(0o755)
+    (bindir / "sleep").write_text("#!/bin/sh\nexit 0\n")
+    (bindir / "sleep").chmod(0o755)
+    env = {"PATH": f"{bindir}:{os.environ.get('PATH', '/usr/bin:/bin')}", "STUB": str(stub),
+           "GF_SECURITY_ADMIN_PASSWORD": "s3cret", "LEAD_CLEANUP_WAIT": "0"}
+    return stub, env
+
+
+def _cleanup(tmp_path, folders, contents=None, down=0, tries=5):
+    """lead_folders_cleanup from the entrypoint, against the stub API."""
+    stub, env = _cleanup_env(tmp_path, folders, contents, down)
+    text = ENTRYPOINT.read_text()
+    start = text.index("GRAFANA_LOCAL_URL=")
+    funcs = text[start:text.index("\nif [ \"$LEAD_ONLY\" = 1 ] && [ \"${FLEET_VIEWS", start)]
+    script = tmp_path / "cleanup.sh"
+    script.write_text(funcs + "\nlead_folders_cleanup \"$(printf 'Advanced\\nNetwork\\nTargets')\"\n")
+    proc = subprocess.run(["bash", str(script)], env={**env, "LEAD_CLEANUP_TRIES": str(tries)},
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    remaining = [f["title"] for f in json.loads((stub / "folders.json").read_text())]
+    return proc.stdout + proc.stderr, remaining, (stub / "log").read_text()
+
+
+def test_a_converted_lead_loses_its_emptied_local_folders_and_keeps_the_rest(tmp_path):
+    # Staging, PR #545: a host provisioned as `all`, then a lead, kept the
+    # five local folders, empty. Grafana's API is not up at first.
+    folders = [{"id": 1, "uid": "net", "title": "Network"},
+               {"id": 2, "uid": "tgt", "title": "Targets", "parentUid": ""},
+               {"id": 3, "uid": "flt", "title": "Fleet"},
+               {"id": 4, "uid": "own", "title": "My things"}]
+    output, remaining, log = _cleanup(tmp_path, folders, {"tgt": [{"uid": "mine"}]}, down=2)
+    assert remaining == ["Targets", "Fleet", "My things"]
+    assert "removed the empty local folder Network" in output
+    # Targets holds a dashboard of someone's: kept, and said.
+    assert "local folder(s) kept, not empty: Targets" in output
+    # Only a local folder is ever looked into, and only an empty one deleted.
+    assert "DELETE /api/folders/net?forceDeleteRules=false" in log
+    assert "flt" not in log and "own" not in log
+    assert "DELETE /api/folders/tgt" not in log
+
+
+def test_the_cleanup_stops_once_every_local_folder_is_gone(tmp_path):
+    output, remaining, log = _cleanup(
+        tmp_path, [{"uid": "adv", "title": "Advanced"}, {"uid": "flt", "title": "Fleet"}])
+    assert remaining == ["Fleet"]
+    assert log.count("GET /api/folders\n") == 1
+    assert "kept" not in output
+
+
+def test_a_grafana_that_never_answers_is_said(tmp_path):
+    output, remaining, _ = _cleanup(tmp_path, [{"uid": "net", "title": "Network"}],
+                                    down=99, tries=3)
+    assert remaining == ["Network"]
+    assert "API did not answer" in output
+
+
+def test_a_lead_with_the_admin_password_starts_the_cleanup(tmp_path):
+    stub, env = _cleanup_env(tmp_path, [])
+    output, started, _ = _run_entrypoint(tmp_path, {
+        **env, "FLEET_VIEWS": "on", "SMOKING_PI_ROLE": "lead", "LEAD_CLEANUP_TRIES": "1"})
+    assert "removing the local dashboards' folders in the background" in output
+    # Not on a lead that measures.
+    output, started, _ = _run_entrypoint(tmp_path / "all", {
+        **env, "FLEET_VIEWS": "on", "LEAD_CLEANUP_TRIES": "1"})
+    assert "in the background" not in output
 
 
 def test_the_lead_role_without_the_fleet_views_changes_nothing_but_says_so(tmp_path):

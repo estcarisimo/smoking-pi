@@ -83,9 +83,22 @@ entrypoint, building its provisioning tree for the Fleet views as on any
 lead ([The lead's views, inside](#the-leads-views-inside)), then leaves out
 the local dashboards' provider and keeps only the InfluxDB datasource: it
 copies `influxdb.yaml` without its `type: postgres` item, since there is no
-PostgreSQL on the host. Grafana drops the dashboards of a provider that
-is gone; `role lead` deletes their folders once empty, and names any that
-still holds a dashboard of yours.
+PostgreSQL on the host, and adds a `deleteDatasources` entry for it by
+name. A host that was provisioned before it became a lead needs that:
+Grafana keeps a datasource that is only dropped from the file. On a fresh
+Grafana the deletion is a no-op.
+
+Grafana drops the dashboards of a provider that is gone, and keeps their
+folders. On every start of a lead (when the admin password is set), the
+entrypoint starts a background job that waits for Grafana's API and
+deletes each local dashboards' folder (one per directory of
+`provisioning/dashboards`) once it is empty: no dashboard, no subfolder,
+and Grafana itself refuses a folder with alert rules or library panels.
+It looks again every 10 seconds, 30 times, and logs a folder it keeps
+(`smoking-pi logs grafana`). It lives in Grafana rather than in `role
+lead`, so a converted host heals whatever the order of the command and
+the image, and at every restart. `role all` provisions the datasource,
+the dashboards and their folders again.
 
 `role lead` refuses a host on ClickHouse (no fleet store), a host whose
 DNS observer is on (the house's DNS may go through it), and a host that

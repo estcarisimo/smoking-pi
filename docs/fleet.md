@@ -317,7 +317,10 @@ that is intended. `role lead` then:
   file, and turns the `fleet-lead` profile on;
 - turns off the optional services a lead does not run (it names them);
 - stops and removes every container that measures, and recreates Grafana
-  with the Fleet folder only;
+  with the Fleet folder only: on a host that had the local dashboards,
+  Grafana deletes their PostgreSQL datasource and, once they are empty,
+  their folders by itself (a folder holding a dashboard of yours stays,
+  and `smoking-pi logs grafana` names it);
 - ends on Grafana's address, and the `fleet init` line when there is no
   fleet yet.
 

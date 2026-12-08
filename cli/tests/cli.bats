@@ -8140,42 +8140,6 @@ doc_images_clone() {
     [[ "$output" == *"Open:     http://192.0.2.10:3000/   (Grafana, on Fleet – Nodes)"* ]]
 }
 
-@test "role lead: Grafana's emptied local folders go; a folder with your dashboards stays and is named" {
-    printf 'COMPOSE_PROFILES=influxdb\nGF_SECURITY_ADMIN_PASSWORD=pw\n' > "$SMOKING_PI_ENV_FILE"
-    # Network empties once Grafana drops its dashboards; Targets holds one of yours.
-    cat > "$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
-#!/bin/sh
-cfg=$(cat)
-url=$(printf '%s\n' "$cfg" | sed -n 's/^url = "\(.*\)"$/\1/p')
-req=$(printf '%s\n' "$cfg" | sed -n 's/^request = "\(.*\)"$/\1/p')
-echo "GRAFANA $req ${url#http://127.0.0.1:3000}" >> "$DOCKER_LOG"
-case "$req ${url#http://127.0.0.1:3000}" in
-    "GET /api/folders")
-        if [ -f "$DOCKER_LOG.net-gone" ]; then
-            printf '[{"uid":"tgt","title":"Targets"},{"uid":"flt","title":"Fleet"}]\n200'
-        else
-            printf '[{"uid":"net","title":"Network"},{"uid":"tgt","title":"Targets"},{"uid":"flt","title":"Fleet"}]\n200'
-        fi ;;
-    "GET /api/search?folderUIDs=net&limit=1") printf '[]\n200' ;;
-    "GET /api/search?folderUIDs=tgt&limit=1") printf '[{"uid":"mine"}]\n200' ;;
-    "DELETE /api/folders/net") touch "$DOCKER_LOG.net-gone"; printf '{}\n200' ;;
-    *) printf '\n404' ;;
-esac
-STUB
-    chmod +x "$BATS_TEST_TMPDIR/bin/curl"
-    ROLE_FOLDER_TRIES=2 ROLE_FOLDER_WAIT=0 run "$CLI" role lead
-    [ "$status" -eq 0 ]
-    grep -q 'GRAFANA DELETE /api/folders/net' "$DOCKER_LOG"
-    if grep -q 'DELETE /api/folders/tgt\|DELETE /api/folders/flt' "$DOCKER_LOG"; then false; fi
-    [[ "$output" == *"Grafana still lists the folder(s) Targets"* ]]
-}
-
-@test "role: the local folders a lead cleans up are the local dashboards' folders" {
-    want="$(cd "$REPO/shared/modules/grafana/provisioning/dashboards" && find . -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort | paste -sd'|' -)"
-    got="$(bash -c ". '$REPO/cli/lib/role.sh'; echo \"\$ROLE_LOCAL_FOLDERS\"" | tr '|' '\n' | sort | paste -sd'|' -)"
-    [ "$want" = "$got" ]
-}
-
 @test "role --help is its entry in the reference" {
     run "$CLI" role --help
     [ "$status" -eq 0 ]
