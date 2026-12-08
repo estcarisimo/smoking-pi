@@ -44,7 +44,13 @@ version gets a matching GitHub release and git tag.
   sessions included; `disable fleet-lead` deletes it too. That user is
   found by the id the command records (`FLEET_LEAD_INFLUX_USER`), so
   renaming it does not hide it, and no other user is ever deleted. A lead
-  that cannot delete a token another user owns now keeps serving instead of reporting InfluxDB unreachable.
+  whose probe's token was deleted under it (by this move, a rotation, or by
+  hand) now issues a new one at that probe's next heartbeat, not up to 15
+  minutes later: a throwaway run of the move held a released probe's data
+  for 14 minutes, queued but not at the lead, because the lead waited out
+  its re-issue limit counted from when it had issued the deleted token. A
+  lead that cannot delete a token another user owns now keeps serving
+  instead of reporting InfluxDB unreachable.
 
 ### Changed
 

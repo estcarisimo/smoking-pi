@@ -1833,7 +1833,7 @@ The **DATA** column:
 | `local bucket` | this lead itself: its data is its own bucket (`INFLUX_BUCKET`), not a copy |
 | `local (unconfirmed)` | this lead itself, but its InfluxDB did not answer, or has no bucket by that name |
 | `replicating` | the node's last heartbeat says it replicates to this lead |
-| `token sent` | the node has its bucket and token, and does not replicate yet (an older node, or one still setting up). A node that says it can replicate but does not report this store gets a fresh token, at most every 15 minutes; at once when it holds none that writes here (its row closed, or no token). |
+| `token sent` | the node has its bucket and token, and does not replicate yet (an older node, or one still setting up). A node that says it can replicate but does not report this store gets a fresh token, at most every 15 minutes; at once when it holds none that writes here (its row closed, no token, or its token no longer in this lead's InfluxDB: deleted by `smoking-pi` moving the lead to its own credential or rotating it, or by hand). |
 | `pending` | the bucket exists, no token yet (the lead's InfluxDB was away when the node joined; the next heartbeat brings it) |
 | `closed (kept)` | revoked or left (or, on a retired lead, every probe): no token, writes refused, data kept |
 | `no_store` (`NO STORE here yet`) | on the active lead, an active node that can replicate, with no token that writes here (its row closed by an earlier move, none, or no token), while this lead's store is ready: its next heartbeat gives it one (reopening a closed row and asking for the gap). Still so 30 minutes after it joined or this lead took the role, it is listed under `no_new_data` like any silent probe (`fleet status`, the doctor). |
@@ -2219,9 +2219,14 @@ minted belong to the operator's user, and the lead's own user may not
 delete them. After the lead runs on its credential, the command deletes
 them as the operator (`settle`): each probe's next write is held (InfluxDB
 answers 401, the forwarder holds the batch, nothing is dropped), its
-heartbeat reports no store, and the lead mints it a new token at once (or,
-for a token issued in the last 15 minutes, once those pass: the lead's
-re-issue limit). Until the move succeeds, the
+heartbeat reports no store, and the lead, which asks InfluxDB whether that
+probe's token still exists, mints it a new token **in that heartbeat's
+answer**: within about two minutes of the move, with a released (v2.66.1)
+probe on the other side, and its queue drains in order
+(`tests/test_credential_loop.py` runs it end to end). A rotation deletes the
+lead user's probe tokens and is healed the same way. The 15-minute re-issue
+limit applies only to a probe whose token is still live (it may be applying
+it). Until the move succeeds, the
 compose file falls back to `INFLUX_TOKEN` (an empty
 `FLEET_LEAD_INFLUX_TOKEN`), so the store never stops; the lead then logs a
 warning and `fleet status` says `credential: this lead holds InfluxDB's

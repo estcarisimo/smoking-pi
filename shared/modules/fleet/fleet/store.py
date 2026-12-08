@@ -422,7 +422,8 @@ class Store:
         now = int(self.clock())
         with self._lock:
             row = self.registry.node_store(node_id)
-            if row is not None and not self._needs_repoint(row, reported, now, moved):
+            if row is not None and not self._needs_repoint(row, reported, now, moved) \
+                    and not self._token_gone(row):
                 return []
             directive = new_id()
             issued = self._issue_locked(node_id, "repoint", directive)
@@ -456,6 +457,25 @@ class Store:
         wait = MOVED_REISSUE_SECONDS if moved else REISSUE_SECONDS
         return (row["token_issued_at"] is None
                 or now - int(row["token_issued_at"]) >= wait)
+
+    def _token_gone(self, row: dict) -> bool:
+        """Whether the node's current token is no longer one this lead's
+        credential sees in InfluxDB: deleted under it (``smoking-pi``
+        replacing the operator-minted tokens of an older release, a rotation
+        deleting the lead's user with its tokens, or by hand), so the node
+        cannot be applying it and waiting out REISSUE_SECONDS would hold its
+        writes for up to that long for nothing. Asked only of a node that
+        does not report this store; False when InfluxDB cannot say (the
+        wait then applies, as before)."""
+        try:
+            listed = {auth_id for auth_id, _ in self.influx.list_tokens(row["org_id"])}
+        except InfluxError:
+            return False
+        if row["auth_id"] in listed:
+            return False
+        log.info("node %s: its write token is gone from InfluxDB; issuing a new one now",
+                 row["node_id"])
+        return True
 
     def for_enroll(self, node_id: str) -> protocol.StoreDescriptor | None:
         """``EnrollResponse.store``: None for the lead itself, without a
