@@ -22,7 +22,7 @@ setup() {
     # scripts it calls, and CITATION.cff for `version`.
     mkdir -p "$STUB_HOME/editions/pro" "$STUB_HOME/editions/basic" "$STUB_HOME/shared/modules/doctor"
     cp "$REPO/editions/pro/docker-compose.yml" "$REPO/editions/pro/docker-compose.clickhouse.yml" \
-       "$REPO/editions/pro/docker-compose.fleet-lead.yml" \
+       "$REPO/editions/pro/docker-compose.fleet-lead.yml" "$REPO/editions/pro/docker-compose.role-lead.yml" \
        "$REPO/editions/pro/docker-compose.packaged.yml" "$STUB_HOME/editions/pro/"
     printf '#!/bin/sh\necho SETUP "$@" >> "%s"\necho SETUP_INSTALL=$SMOKING_PI_INSTALL >> "%s"\nenv >> "%s.env"\nprintf "COMPOSE_PROFILES=%%s\\n" "${2:-influxdb}" > "$SMOKING_PI_ENV_FILE"\n' "$DOCKER_LOG" "$DOCKER_LOG" "$DOCKER_LOG" > "$STUB_HOME/editions/pro/setup.sh"
     mkdir -p "$STUB_HOME/shared/scripts"
@@ -166,6 +166,9 @@ case "$*" in
         case "$*" in *" --confirm "*) exit "${STUB_FLEET_ADMIN_CONFIRM_RC:-${STUB_FLEET_ADMIN_RC:-0}}" ;; esac
         exit "${STUB_FLEET_ADMIN_RC:-0}" ;;
     *"exec -T postgres pg_dumpall"*) echo "-- dump" ;;
+    # The SmokePing data volume: there (this host has measured) when
+    # STUB_MEASURED is set, its creation time; else no such volume.
+    *"volume inspect -f {{.CreatedAt}} pro_smokeping-data"*) [ -n "${STUB_MEASURED:-}" ] || exit 1; echo "$STUB_MEASURED" ;;
     # Quick tunnels: labeled ones as "page name" (STUB_TUNNELS), every
     # container name (STUB_NAMES), and a log with two hostnames, the
     # current one last.
@@ -7947,3 +7950,245 @@ doc_images_clone() {
     [[ "$output" == *"sudo systemctl enable smoking-pi"* ]]
 }
 
+
+# -- The role (docs/fleet.md, "A dedicated lead") ------------------------------------------
+
+@test "role: the lead role adds its overlay before the Fleet views and packaged mode; all adds nothing" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" up
+    [ "$status" -eq 0 ]
+    run compose_calls
+    [[ "$output" != *"role-lead.yml"* ]]
+    : > "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=all\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" up
+    run compose_calls
+    [[ "$output" != *"role-lead.yml"* ]]
+    : > "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\n' > "$SMOKING_PI_ENV_FILE"
+    SMOKING_PI_PACKAGED=1 run "$CLI" up
+    [ "$status" -eq 0 ]
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.yml -f docker-compose.role-lead.yml -f docker-compose.fleet-lead.yml -f docker-compose.packaged.yml up -d"* ]]
+    # Another edition has no roles: the key is ignored there.
+    : > "$DOCKER_LOG"
+    SMOKING_PI_EDITION=basic run "$CLI" up
+    run compose_calls
+    [[ "$output" != *"role-lead.yml"* ]]
+}
+
+@test "role: shows the role, all by default; a hand-edited value is named, not guessed" {
+    run "$CLI" role
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Role: all: this host measures, stores and shows"* ]]
+    [[ "$output" == *"role lead"* ]]
+    printf 'SMOKING_PI_ROLE=lead\n' >> "$SMOKING_PI_ENV_FILE"
+    run "$CLI" role
+    [[ "$output" == *"Role: lead: this host stores a fleet's data"*"measures nothing"* ]]
+    [[ "$output" == *"Grafana: http://192.0.2.10:3000/"* ]]
+    printf 'SMOKING_PI_ROLE=probe\n' >> "$SMOKING_PI_ENV_FILE"
+    run "$CLI" role
+    [[ "$output" == *"probe: not a role this release knows"* ]]
+    run "$CLI" role banana
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"unknown role: banana"* ]]
+    run "$CLI" role --stop-measuring
+    [ "$status" -eq 2 ]
+}
+
+@test "role lead on a host that has measured: refused, nothing written, until --stop-measuring" {
+    printf 'COMPOSE_PROFILES=influxdb,mcp,alerts,pathmeter\n' > "$SMOKING_PI_ENV_FILE"
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    export STUB_MEASURED=2026-11-02T10:00:00Z
+    run "$CLI" role lead
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"This host has measured: its SmokePing data volume exists (created 2026-11-02T10:00:00Z)"* ]]
+    [[ "$output" == *"What it measured is kept"* ]]
+    [[ "$output" == *"role lead --stop-measuring"* ]]
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    run compose_calls
+    [[ "$output" != *" up "* ]]
+    : > "$DOCKER_LOG"
+    run "$CLI" role lead --stop-measuring
+    [ "$status" -eq 0 ]
+    grep -qx 'SMOKING_PI_ROLE=lead' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_MODE=dedicated' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet-lead' "$SMOKING_PI_ENV_FILE"
+    grep -q '^FLEET_NODE_ID=' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"Turned off (a lead does not run them): mcp alerts pathmeter"* ]]
+    [[ "$output" == *"What it measured before is kept"* ]]
+    [[ "$output" == *"Next, create the fleet: smoking-pi fleet init --url https://192.0.2.10:8443"* ]]
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.yml -f docker-compose.role-lead.yml -f docker-compose.fleet-lead.yml up -d --remove-orphans"* ]]
+    # Nothing is deleted: no volume removed.
+    if grep -q 'volume rm' "$DOCKER_LOG"; then false; fi
+    run "$CLI" role lead
+    [[ "$output" == *"already lead: nothing changed"* ]]
+}
+
+@test "role lead on a host that never measured needs no flag; one Docker cannot answer for is refused" {
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_LEAD_URLS=https://192.0.2.10:8443\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" role lead
+    [ "$status" -eq 0 ]
+    grep -qx 'SMOKING_PI_ROLE=lead' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" != *"measured before"* ]]
+    [[ "$output" == *"'smoking-pi fleet status' shows the fleet it leads"* ]]
+    printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
+    fail_docker_on "volume ls -q"
+    run "$CLI" role lead
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"could not be checked"* ]]
+    if grep -q SMOKING_PI_ROLE "$SMOKING_PI_ENV_FILE"; then false; fi
+}
+
+@test "role lead refuses ClickHouse (no fleet store) and a running DNS observer (the house's DNS)" {
+    printf 'COMPOSE_PROFILES=clickhouse\nTSDB_TYPE=clickhouse\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" role lead --stop-measuring
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"runs ClickHouse, which has no fleet store"* ]]
+    printf 'COMPOSE_PROFILES=influxdb,dns\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" role lead --stop-measuring
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"smoking-pi dns disable"* ]]
+    if grep -q SMOKING_PI_ROLE "$SMOKING_PI_ENV_FILE"; then false; fi
+    SMOKING_PI_EDITION=basic run "$CLI" role lead
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"Roles are part of the Pro edition"* ]]
+}
+
+@test "role all: measurement comes back over the kept data; a dedicated lead mode is said, not changed" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\nFLEET_LEAD_MODE=dedicated\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" role all
+    [ "$status" -eq 0 ]
+    grep -qx 'SMOKING_PI_ROLE=all' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_MODE=dedicated' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"This host measures again"* ]]
+    [[ "$output" == *"config set FLEET_LEAD_MODE node, then smoking-pi fleet join --self"* ]]
+    run compose_calls
+    [[ "$output" == *"up -d --remove-orphans"* ]]
+    [[ "$output" != *"role-lead.yml"* ]]
+}
+
+@test "role: only the role command writes the role; a lead keeps its dedicated lead mode" {
+    config_setup
+    run "$CLI" config set SMOKING_PI_ROLE lead
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"smoking-pi role all | lead"* ]]
+    if grep -q SMOKING_PI_ROLE "$SMOKING_PI_ENV_FILE"; then false; fi
+    printf 'SMOKING_PI_ROLE=lead\nFLEET_LEAD_MODE=dedicated\n' >> "$SMOKING_PI_ENV_FILE"
+    run "$CLI" config set FLEET_LEAD_MODE node
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"its lead mode is dedicated"* ]]
+    run "$CLI" config unset FLEET_LEAD_MODE
+    [ "$status" -eq 2 ]
+    grep -qx 'FLEET_LEAD_MODE=dedicated' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "role: a lead refuses its measuring services, turning the lead off, and joining as a probe" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\nFLEET_LEAD_MODE=dedicated\n' > "$SMOKING_PI_ENV_FILE"
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    for name in mcp alerts inference pathmeter; do
+        run "$CLI" enable "$name"
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"$name does not run on a dedicated lead"* ]]
+        [[ "$output" == *"smoking-pi role all, then smoking-pi enable $name"* ]]
+    done
+    run "$CLI" enable fleet
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"A dedicated lead is no probe of any fleet"* ]]
+    run "$CLI" enable dns
+    [ "$status" -eq 2 ]
+    run "$CLI" dns enable --yes
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"dns does not run on a dedicated lead"* ]]
+    run "$CLI" disable fleet-lead
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"fleet-lead is what a dedicated lead runs"* ]]
+    run "$CLI" fleet join --yes </dev/null
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"This host is a dedicated lead"* ]]
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    run compose_calls
+    [[ "$output" != *" up "* ]]
+    run "$CLI" enable
+    [[ "$output" == *"pathmeter  off  "*"not on a dedicated lead"* ]]
+    [[ "$output" == *"fleet-lead on   "* ]]
+}
+
+@test "role: status, fleet status and url say a lead is a lead; with the role all they are as before" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" status
+    [[ "$output" != *"Role:"* ]]
+    run "$CLI" fleet status
+    [[ "$output" != *"host role:"* ]]
+    run "$CLI" fleet status --json
+    [[ "$output" == *'"host_role": "all"'* ]]
+    run "$CLI" url
+    [[ "$output" == *"Web admin  http://192.0.2.10:8080/"* ]]
+    printf 'SMOKING_PI_ROLE=lead\nFLEET_LEAD_MODE=dedicated\nGF_SECURITY_ADMIN_USER=grafadmin\n' >> "$SMOKING_PI_ENV_FILE"
+    run "$CLI" status
+    [[ "${lines[0]}" == "Role: lead -- a dedicated lead: stores, leads and shows a fleet, measures nothing (smoking-pi role)" ]]
+    run "$CLI" fleet status
+    [[ "$output" == *"host role:  lead: a dedicated lead, it stores, leads and shows, and measures nothing (smoking-pi role)"* ]]
+    run "$CLI" fleet status --json
+    [[ "$output" == *'"host_role": "lead"'* ]]
+    run "$CLI" url
+    [[ "$output" == *"Grafana    http://192.0.2.10:3000/   (user grafadmin)"* ]]
+    [[ "$output" != *"Web admin"* ]]
+    [[ "$output" != *":8080"* ]]
+    run "$CLI"
+    [[ "$output" == *"Open:     http://192.0.2.10:3000/   (Grafana, on Fleet – Nodes)"* ]]
+}
+
+@test "role --help is its entry in the reference" {
+    run "$CLI" role --help
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"role [all | lead [--stop-measuring]]"* ]]
+    [[ "$output" == *"measures nothing"* ]]
+}
+
+@test "role: on a lead the alerts and openclaw commands, and up naming a measuring service, start nothing" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\nFLEET_LEAD_MODE=dedicated\n' > "$SMOKING_PI_ENV_FILE"
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    run "$CLI" alerts --telegram --yes </dev/null
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"alerts does not run on a dedicated lead"* ]]
+    run "$CLI" openclaw </dev/null
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"mcp does not run on a dedicated lead"* ]]
+    run "$CLI" up alerter
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"alerter does not run on a dedicated lead"* ]]
+    run "$CLI" up -d --no-deps mcp-server
+    [ "$status" -eq 2 ]
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    run compose_calls
+    [[ "$output" != *" up "* ]]
+    # What a lead runs is still started by name.
+    run "$CLI" up grafana
+    [ "$status" -eq 0 ]
+    run compose_calls
+    [[ "$output" == *"up -d grafana"* || "$output" == *"up grafana"* ]]
+}
+
+@test "role: on a lead COMPOSE_PROFILES keeps influxdb and fleet-lead; role all takes no --stop-measuring" {
+    config_setup
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\nFLEET_LEAD_MODE=dedicated\n' > "$SMOKING_PI_ENV_FILE"
+    for v in influxdb fleet-lead clickhouse,fleet-lead,influxdb; do
+        run "$CLI" config set COMPOSE_PROFILES "$v"
+        [ "$status" -eq 2 ]
+    done
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet-lead' "$SMOKING_PI_ENV_FILE"
+    run "$CLI" config set COMPOSE_PROFILES fleet-lead,influxdb --no-apply
+    [ "$status" -eq 0 ]
+    run "$CLI" role all --stop-measuring
+    [ "$status" -eq 2 ]
+    grep -qx 'SMOKING_PI_ROLE=lead' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "role: the services up refuses on a lead are exactly those the overlay leaves out" {
+    want="$(awk '/^  [a-z-]+:$/ { s = $1; sub(":", "", s) } /profiles: !override \[role-lead-excluded\]/ { print s }' "$REPO/editions/pro/docker-compose.role-lead.yml" | sort | paste -sd' ' -)"
+    got="$(bash -c ". '$REPO/cli/lib/role.sh'; echo \"\$ROLE_LEAD_EXCLUDED_SERVICES\"" | tr ' ' '\n' | sort | paste -sd' ' -)"
+    [ -n "$want" ]
+    [ "$want" = "$got" ]
+}

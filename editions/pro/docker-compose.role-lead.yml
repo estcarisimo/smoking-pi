@@ -1,0 +1,61 @@
+# The dedicated lead role (docs/fleet.md, "A dedicated lead"): a host that
+# stores, leads a fleet and shows Grafana's Fleet views, and measures
+# nothing.
+#
+# The smoking-pi command adds this file when SMOKING_PI_ROLE=lead is in the
+# env file (cli/lib/core.sh), and only then: with the role `all` (the
+# default, every install before roles existed) the stack renders exactly
+# from docker-compose.yml, as before. `smoking-pi role lead` is the one way
+# to set it; it says what stops and what is kept.
+#
+# Each service below is given a profile nothing ever enables, so Compose
+# leaves it out of this host altogether: no container, whatever
+# COMPOSE_PROFILES says. `!override` replaces the service's own profiles
+# (Compose would otherwise merge the lists, and a `pathmeter` in
+# COMPOSE_PROFILES would still start the path meter). Their volumes are
+# not touched: a host that measured before keeps its history, and
+# `smoking-pi role all` brings every service back over it.
+#
+# Kept: influxdb (the fleet store), grafana (the Fleet views), fleet-lead,
+# and mdns (the host's name on the LAN). Removed:
+#   smokeping, netmeter, pathmeter, inference, dns-observer -- measurement;
+#   config-manager, postgres, web-admin -- what is measured and its admin;
+#   mcp-server, alerter -- they read this host's own measurements (and the
+#   MCP server needs config-manager);
+#   fleet-agent -- a dedicated lead is no probe of any fleet.
+#
+# By hand: docker compose -f docker-compose.yml -f docker-compose.role-lead.yml \
+#            -f docker-compose.fleet-lead.yml up -d
+services:
+  smokeping:
+    profiles: !override [role-lead-excluded]
+  netmeter:
+    profiles: !override [role-lead-excluded]
+  pathmeter:
+    profiles: !override [role-lead-excluded]
+  inference:
+    profiles: !override [role-lead-excluded]
+  dns-observer:
+    profiles: !override [role-lead-excluded]
+  config-manager:
+    profiles: !override [role-lead-excluded]
+  postgres:
+    profiles: !override [role-lead-excluded]
+  web-admin:
+    profiles: !override [role-lead-excluded]
+  mcp-server:
+    profiles: !override [role-lead-excluded]
+  alerter:
+    profiles: !override [role-lead-excluded]
+  fleet-agent:
+    profiles: !override [role-lead-excluded]
+
+  # Grafana shows the Fleet folder only, and opens on Fleet – Nodes: the
+  # entrypoint leaves out the local dashboards (nothing here writes what
+  # they read) and the PostgreSQL datasource (no database here), when
+  # SMOKING_PI_ROLE is lead and the Fleet views are on
+  # (shared/modules/grafana/docker-entrypoint.sh).
+  grafana:
+    environment:
+      SMOKING_PI_ROLE: lead
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/provisioning/dashboards-fleet/Fleet/fleet_nodes.json

@@ -948,20 +948,55 @@ def _is_ipv6(host: str) -> bool:
         return False
 
 
-def run_all(repo, docker: Docker | None = None) -> list[CheckResult]:
+#: On a dedicated lead (SMOKING_PI_ROLE=lead, docs/fleet.md "A dedicated
+#: lead"), the checks of what it does not run by design, and why: skipped
+#: with that reason, never failed. Every Fleet check still runs.
+LEAD_ABSENT = {
+    "config-manager-database": "no config-manager or PostgreSQL here",
+    "targets-measured": "no SmokePing here: this host measures nothing",
+    "targets-labeled": "no config-manager here: no targets of its own",
+    "silent-series": "this host measures nothing, so it has no series of its own",
+    "targets-in-tsdb": "no SmokePing here: no measurements of its own to store",
+    "monitor-radio": "this host measures nothing, so no uplink radio is sampled",
+    "uplink-counters": "no traffic meter here",
+}
+
+
+def host_role(repo=None, environ=os.environ) -> str:
+    """This host's role (cli/lib/role.sh): what `smoking-pi doctor` passes,
+    else the env file's, else ``all``."""
+    if environ.get(dashboard_queries.ROLE_ENV, "").strip():
+        return dashboard_queries.host_role(environ=environ)
+    try:
+        env = dashboard_queries.read_env_file(dashboard_queries._env_path(repo, environ))
+    except (OSError, ValueError):
+        return "all"
+    return dashboard_queries.host_role(env, environ={})
+
+
+def lead_excused(name: str) -> CheckResult:
+    return skipped(name, f"absent by design on a dedicated lead ({LEAD_ABSENT[name]})")
+
+
+def run_all(repo, docker: Docker | None = None, environ=os.environ) -> list[CheckResult]:
     docker = docker or Docker()
+    lead = host_role(repo, environ) == "lead"
+
+    def unless_lead(name, check, *args):
+        return lead_excused(name) if lead else check(*args)
+
     return [
         check_deployed_code_current(repo, docker),
         check_container_dns_fresh(repo, docker),
-        check_config_manager_database(docker),
-        check_targets_measured(docker, repo),
-        check_targets_labeled(docker),
-        check_silent_series(docker),
-        check_targets_in_tsdb(docker, repo),
-        check_monitor_radio(docker, repo),
+        unless_lead("config-manager-database", check_config_manager_database, docker),
+        unless_lead("targets-measured", check_targets_measured, docker, repo),
+        unless_lead("targets-labeled", check_targets_labeled, docker),
+        unless_lead("silent-series", check_silent_series, docker),
+        unless_lead("targets-in-tsdb", check_targets_in_tsdb, docker, repo),
+        unless_lead("monitor-radio", check_monitor_radio, docker, repo),
         check_uplink_interface(),
         check_public_address(),
-        check_uplink_counters(docker),
+        unless_lead("uplink-counters", check_uplink_counters, docker),
         check_avahi_host_name(),
         check_disk_free(docker),
         check_fleet_lead_role(docker),

@@ -28,6 +28,15 @@ profiles() {
     [ -f "$ENV_FILE" ] && sed -n 's/^COMPOSE_PROFILES=//p' "$ENV_FILE" | tail -1 || true
 }
 
+host_role() {
+    # What this installation is for (cli/lib/role.sh): all (the default,
+    # and every edition but Pro) or lead. Any other value is printed as it
+    # is, for `role` to say it is unknown; only `lead` changes the stack.
+    [ "$SMOKING_PI_EDITION" = pro ] || { echo all; return 0; }
+    local r; r="$(env_value SMOKING_PI_ROLE)"
+    echo "${r:-all}"
+}
+
 STACK_LOCKED=0
 
 stack_lock() {
@@ -67,6 +76,14 @@ compose_exec() {
     local extra=(--env-file "$ENV_FILE" -f docker-compose.yml)
     if [ "$SMOKING_PI_EDITION" = pro ] && [[ "$p" == *clickhouse* ]]; then
         extra+=(-f docker-compose.clickhouse.yml)
+    fi
+    # A dedicated lead (SMOKING_PI_ROLE=lead, `smoking-pi role`) measures
+    # nothing: the overlay leaves every measuring service out of this host.
+    # With the role `all` (the default) the file is not read, so the stack
+    # renders exactly as before roles existed. Before the Fleet views'
+    # overlay, which a lead always has on InfluxDB.
+    if [ "$(host_role)" = lead ] && [ -f "$EDITION_DIR/docker-compose.role-lead.yml" ]; then
+        extra+=(-f docker-compose.role-lead.yml)
     fi
     # A fleet lead's Grafana shows the Fleet folder (docs/fleet.md, "Seeing
     # the fleet"); without the fleet-lead profile the file is not read, so a
@@ -133,6 +150,19 @@ host_ready() {
 
 compose_up() {
     host_ready || return 1
+    # Naming a service on `up` starts it even when its profile is off, and
+    # a dedicated lead's overlay removes measuring services by profile: so
+    # a lead refuses to name one, whichever command asks (cli/lib/role.sh).
+    if [ "$(host_role)" = lead ]; then
+        local arg
+        for arg in "$@"; do
+            case " $ROLE_LEAD_EXCLUDED_SERVICES " in
+                *" $arg "*)
+                    echo "$arg does not run on a dedicated lead: this host measures nothing ($(cli_name) role). Nothing was started." >&2
+                    return 2 ;;
+            esac
+        done
+    fi
     # `compose up`, then put right what an interrupted or raced recreate
     # left behind (repair_temp_names). The lock keeps two smoking-pi
     # commands apart; a `docker compose` typed by hand is not under it. When
@@ -315,13 +345,15 @@ run_doctor() {
         # package's /opt tree, which dpkg does not own and never removes.
         # SMOKING_PI_CLI_DIR: a package install has no cli/ under the home;
         # the doctor reads the watchdog's writes from the command's lib/.
+        # SMOKING_PI_ROLE: on a dedicated lead the live checks excuse what
+        # is absent by design (no SmokePing, no config API, no PostgreSQL).
         # SMOKING_PI_COMPOSE_PROJECT: the live checks find this stack's
         # containers by service AND project, never another project's
         # service of the same name. Empty when Compose cannot say: then by
         # service alone.
         local proj=""
         [[ " $* " != *" --live "* ]] || proj="$(project 2>/dev/null)" || proj=""
-        ( cd "$SMOKING_PI_HOME" && PYTHONDONTWRITEBYTECODE=1 SMOKING_PI_CLI_DIR="$CLI_DIR" SMOKING_PI_COMPOSE_PROJECT="$proj" PYTHONPATH="$SMOKING_PI_HOME/shared/modules/doctor${PYTHONPATH:+:$PYTHONPATH}" "$py" -m doctor --repo-root . "$@" )
+        ( cd "$SMOKING_PI_HOME" && PYTHONDONTWRITEBYTECODE=1 SMOKING_PI_ROLE="$(host_role)" SMOKING_PI_CLI_DIR="$CLI_DIR" SMOKING_PI_COMPOSE_PROJECT="$proj" PYTHONPATH="$SMOKING_PI_HOME/shared/modules/doctor${PYTHONPATH:+:$PYTHONPATH}" "$py" -m doctor --repo-root . "$@" )
     else
         echo "(doctor skipped: PyYAML not installed -- apt install python3-yaml)"
     fi
@@ -399,6 +431,8 @@ http_answers() {
 # Basic has no web admin, so it is SmokePing's own page.
 ui_port() {
     local port=""
+    # A dedicated lead has no web admin: Grafana is its first page.
+    if [ "$(host_role)" = lead ]; then echo 3000; return 0; fi
     case "$SMOKING_PI_EDITION" in
         basic) port="$(env_value SMOKEPING_PORT)" ;;
         standard) port="$(env_value WEB_ADMIN_PORT)" ;;

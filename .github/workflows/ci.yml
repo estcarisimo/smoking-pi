@@ -162,6 +162,11 @@ jobs:
             # ...and only the overlay names the Fleet tree: a non-lead's Grafana is unchanged.
             ! COMPOSE_PROFILES=influxdb,fleet docker compose config | grep -q 'dashboards-fleet\|FLEET_VIEWS' \
               || { echo "the Fleet views leak into a non-lead's Grafana"; exit 1; }
+            # A dedicated lead (docs/fleet.md, "A dedicated lead"): its overlay comes
+            # before the Fleet views' and packaged mode's, and packaged mode still
+            # drops every code mount of what is left -- with every profile on.
+            COMPOSE_PROFILES=influxdb,mcp,alerts,dns,inference,pathmeter,fleet,fleet-lead python3 ../../packaging/check-packaged-override.py . \
+              --overlay docker-compose.role-lead.yml --overlay docker-compose.fleet-lead.yml
           fi
       - name: Images agree across compose, Dockerfiles and the release matrix (pro only)
         if: matrix.edition == 'pro'
@@ -194,6 +199,18 @@ jobs:
         if: matrix.edition == 'pro'
         working-directory: editions/pro
         run: COMPOSE_PROFILES=influxdb,fleet,fleet-lead docker compose config -q
+      - name: Validate the dedicated lead role (pro only)
+        if: matrix.edition == 'pro'
+        working-directory: editions/pro
+        run: |
+          # Whatever COMPOSE_PROFILES says, a lead runs exactly these four:
+          # every measuring service is left out (docker-compose.role-lead.yml).
+          got=$(COMPOSE_PROFILES=influxdb,mcp,alerts,dns,inference,pathmeter,fleet,fleet-lead docker compose \
+                -f docker-compose.yml -f docker-compose.role-lead.yml -f docker-compose.fleet-lead.yml \
+                config --services | sort | paste -sd' ' -)
+          [ "$got" = "fleet-lead grafana influxdb mdns" ] || { echo "a lead runs: $got"; exit 1; }
+          # The role `all` (the default) renders without the file: nothing changes.
+          [ "$(docker compose config --services | sort | paste -sd' ' -)" != "$got" ]
 
   grafana-provisioning:
     name: Grafana dashboards & provisioning

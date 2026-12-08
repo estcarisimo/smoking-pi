@@ -609,6 +609,38 @@ def test_a_fleet_lead_also_compares_the_fleet_tree(tmp_path):
     assert res.status is Status.OK, res.findings
 
 
+def test_a_dedicated_lead_compares_the_fleet_tree_only(tmp_path, monkeypatch):
+    # docs/fleet.md, "A dedicated lead": its Grafana provisions the Fleet
+    # folder and nothing else (the entrypoint leaves the local provider out),
+    # so a local dashboard it does not have is no failure there.
+    repo = _repo_with(tmp_path, "dashboards", ["a"])
+    _repo_with(tmp_path, "dashboards-fleet", ["fleet-nodes-v1"])
+    env = tmp_path / "env"
+    env.write_text("COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\n")
+    fleet = FakeGrafana({"fleet-nodes-v1": _dash("fleet-nodes-v1", [_panel("P", "q")])})
+    res = _run(fleet, repo=repo, env_file=env)
+    assert res.status is Status.OK, res.findings
+    # ...whether the role comes from the env file or from `smoking-pi doctor`.
+    env.write_text("COMPOSE_PROFILES=influxdb,fleet-lead\n")
+    monkeypatch.setenv("SMOKING_PI_ROLE", "lead")
+    res = _run(FakeGrafana({"fleet-nodes-v1": _dash("fleet-nodes-v1", [_panel("P", "q")])}),
+               repo=repo, env_file=env)
+    assert res.status is Status.OK, res.findings
+    # The same Grafana on a lead that measures (role all) misses the local tree.
+    monkeypatch.setenv("SMOKING_PI_ROLE", "all")
+    res = _run(FakeGrafana({"fleet-nodes-v1": _dash("fleet-nodes-v1", [_panel("P", "q")])}),
+               repo=repo, env_file=env)
+    assert res.status is Status.FAIL
+    assert "dashboards/Folder/a.json (uid a) is not provisioned" in res.findings[0].message
+
+
+def test_host_role_defaults_to_all():
+    assert dq.host_role({}, environ={}) == "all"
+    assert dq.host_role({"SMOKING_PI_ROLE": "lead"}, environ={}) == "lead"
+    # What `smoking-pi doctor` passes wins over the file.
+    assert dq.host_role({"SMOKING_PI_ROLE": "lead"}, environ={"SMOKING_PI_ROLE": "all"}) == "all"
+
+
 def test_named_groups_pick_the_value_as_grafana_does():
     # The Fleet views' node picker: "<bucket>|<name> · <site>" shows the
     # name and sends the bucket.
