@@ -1260,7 +1260,9 @@ def check_fleet_lead_credential(docker: Docker | None = None) -> CheckResult:
         return result(name, [Finding("could not read the fleet lead's status; see "
                                      "smoking-pi logs fleet-lead")], "", status=Status.WARN)
     store = (report.get("lead") or {}).get("store")
-    if not isinstance(store, dict) or store.get("state") == "off":
+    if not isinstance(store, dict):
+        return skipped(name, "the fleet lead does not report a store")
+    if store.get("state") == "off":
         return skipped(name, "this lead has no InfluxDB store (ClickHouse)")
     credential = store.get("credential")
     if credential == "operator":

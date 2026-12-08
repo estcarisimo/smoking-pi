@@ -50,9 +50,13 @@ version gets a matching GitHub release and git tag.
   for 14 minutes, queued but not at the lead, because the lead waited out
   its re-issue limit counted from when it had issued the deleted token. A
   lead that cannot delete a token another user owns now keeps serving
-  instead of reporting InfluxDB unreachable. `smoking-pi role lead` gives a dedicated lead
-  its credential too, and `doctor --live` warns (`fleet-lead-credential`,
-  on every role) when a lead still runs on the operator token.
+  instead of reporting InfluxDB unreachable.
+- **A lead still on InfluxDB's operator token is now said by the doctor,
+  and a dedicated lead gets its own credential too.** `smoking-pi role
+  lead` gives the lead service its own credential as `enable fleet-lead`
+  does, and `doctor --live` warns (`fleet-lead-credential`, on every role,
+  a dedicated lead included) when a lead still runs on the operator token,
+  which the command falls back to when making the credential failed.
 
 ### Added
 

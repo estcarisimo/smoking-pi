@@ -1980,7 +1980,7 @@ def test_whole_counters_or_another_interface_pass_and_no_state_skips():
     ({"state": "ready", "credential": "own"}, Status.OK, "its own InfluxDB credential"),
     ({"state": "unreachable", "credential": None}, Status.SKIP, "has not said"),
     ({"state": "off"}, Status.SKIP, "ClickHouse"),
-    (None, Status.SKIP, "ClickHouse"),
+    (None, Status.SKIP, "does not report a store"),
 ])
 def test_a_lead_on_the_operator_token_is_a_warning(store, status, said):
     res = live_checks.check_fleet_lead_credential(_lead({"role": "active", "store": store}))

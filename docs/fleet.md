@@ -389,12 +389,6 @@ Whatever `COMPOSE_PROFILES` says, the services on the right never start on
 a lead: the role adds a compose file (`docker-compose.role-lead.yml`) that
 leaves them out. So:
 
-- **Its InfluxDB credential reaches no measurements of its own.** The
-  lead service runs on a credential that can read and delete every bucket
-  of the org; on a lead that measures that includes its own history, on a
-  dedicated lead only the probes' data and, on a host converted with
-  `--stop-measuring`, the history it kept from before
-  ([Who holds which credential](fleet-reference.md#who-holds-which-credential)).
 - **There is no web admin.** Grafana, on port 3000, is the lead's page;
   `smoking-pi url` and `smoking-pi` alone say so. Settings change with
   `smoking-pi config set`, as everywhere.
@@ -422,6 +416,14 @@ leaves them out. So:
   dedicated lead has no agent of its own, so the note about reaching the
   lead from its own containers ([Reaching the lead](#reaching-the-lead))
   does not apply.
+
+The lead service's own InfluxDB credential (`role lead` gives it one, as
+`enable fleet-lead` does) can read and delete every bucket of the org. On
+a lead that measures that includes its own history; on a dedicated lead it
+reaches no measurements of its own, only the probes' data and, on a host
+converted with `--stop-measuring`, the history it kept from before, which
+Grafana no longer shows but the credential can still reach
+([Who holds which credential](fleet-reference.md#who-holds-which-credential)).
 
 ### A standby that measures
 
