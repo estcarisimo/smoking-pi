@@ -6851,6 +6851,9 @@ FLEET_JOINED='{"joined": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001
 
 @test "install, Fleet screen: the default answer changes nothing (the same env file and commands as --yes)" {
     rm -f "$SMOKING_PI_ENV_FILE"
+    # Behind NAT: on a public uplink the install's exposure warning names
+    # `fleet lead listen`, which is not the Fleet screen speaking.
+    export STUB_V4=192.168.1.10
     stub_whiptail
     # Enter on the screen (the default), and an Esc: both "no".
     STUB_PICKS='"alerts"' STUB_FLEET=standalone run "$CLI" install
