@@ -95,7 +95,10 @@ deletes each local dashboards' folder (one per directory of
 `provisioning/dashboards`) once it is empty: no dashboard, no subfolder,
 and Grafana itself refuses a folder with alert rules or library panels.
 It looks again every 10 seconds, 30 times, and logs a folder it keeps
-(`smoking-pi logs grafana`). It lives in Grafana rather than in `role
+(`smoking-pi logs grafana`). It matches folders by title, so an empty folder of
+your own that has the same title as a local one (`Network`, `Targets`…) is
+removed too; a folder with anything in it never is. Without the admin
+password or `curl` the job does not start, and the log says so. It lives in Grafana rather than in `role
 lead`, so a converted host heals whatever the order of the command and
 the image, and at every restart. `role all` provisions the datasource,
 the dashboards and their folders again.

@@ -185,11 +185,11 @@ grafana_call() {
 # left and named. Runs in the background, so Grafana's start never waits.
 lead_folders_cleanup() {
     local titles="$1" tries="${LEAD_CLEANUP_TRIES:-30}" pause="${LEAD_CLEANUP_WAIT:-10}"
-    local i=0 listing out code uid title kept answered=0
+    local i=0 listing out code uid title kept answered=0 last=000 why
     while [ "$i" -lt "$tries" ]; do
         i=$((i + 1))
         listing="$(grafana_call GET /api/folders)"; code="${listing##*$'\n'}"
-        if [ "$code" != 200 ]; then sleep "$pause"; continue; fi
+        if [ "$code" != 200 ]; then last="$code"; sleep "$pause"; continue; fi
         answered=1
         kept=""
         # One folder per line ({...} objects, no nesting), uid<TAB>title.
@@ -213,8 +213,14 @@ lead_folders_cleanup() {
         [ -n "$kept" ] || return 0
         sleep "$pause"
     done
-    if [ "$answered" = 0 ]; then
+    if [ "$answered" = 0 ] && [ "$last" = 000 ]; then
         echo "grafana-entrypoint: dedicated lead — Grafana's API did not answer; emptied local folders, if any, were not removed" >&2
+    elif [ "$answered" = 0 ]; then
+        case "$last" in
+            401|403) why=" (is GF_SECURITY_ADMIN_PASSWORD Grafana's admin password?)" ;;
+            *) why="" ;;
+        esac
+        echo "grafana-entrypoint: dedicated lead — Grafana's API answered HTTP $last to the folder listing$why; emptied local folders, if any, were not removed" >&2
     else
         echo "grafana-entrypoint: dedicated lead — local folder(s) kept, not empty: $kept (dashboards of yours, or not dropped yet)" >&2
     fi
@@ -299,12 +305,16 @@ if [ -n "${GF_SECURITY_ADMIN_PASSWORD:-}" ] && [ -f "${GF_PATHS_DATA:-/var/lib/g
     fi
 fi
 
+# Best effort: nothing here may stop Grafana from starting (set -e), so an
+# empty or missing local tree is an empty list, not a failed loop.
 if [ "$LEAD_ONLY" = 1 ] && [ -n "${GF_SECURITY_ADMIN_PASSWORD:-}" ] && command -v curl >/dev/null 2>&1; then
-    lead_titles="$(for d in /etc/grafana/provisioning/dashboards/*/; do [ -d "$d" ] && basename "$d"; done)"
+    lead_titles="$(for d in /etc/grafana/provisioning/dashboards/*/; do if [ -d "$d" ]; then basename "$d"; fi; done)"
     if [ -n "$lead_titles" ]; then
         echo "grafana-entrypoint: dedicated lead — removing the local dashboards' folders in the background, once empty"
         lead_folders_cleanup "$lead_titles" &
     fi
+elif [ "$LEAD_ONLY" = 1 ]; then
+    echo "grafana-entrypoint: dedicated lead — no admin password or no curl: emptied local folders, if any, are left to remove by hand" >&2
 fi
 
 echo "grafana-entrypoint: handing off to /run.sh"

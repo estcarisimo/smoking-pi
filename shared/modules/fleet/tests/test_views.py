@@ -334,12 +334,15 @@ def test_the_standalone_tree_and_compose_file_carry_nothing_of_fleet():
     assert "  grafana:\n    volumes: !override" in packaged
 
 
-def _run_entrypoint(tmp_path: Path, env: dict) -> tuple[str, dict, Path]:
+def _run_entrypoint(tmp_path: Path, env: dict, prepare=None) -> tuple[str, dict, Path]:
     """The entrypoint with /etc/grafana and /run.sh moved under tmp_path:
-    (its output, the environment Grafana would start with, its data dir)."""
+    (its output, the environment Grafana would start with, its data dir).
+    `prepare(etc)` may change the copied tree first."""
     etc = tmp_path / "etc/grafana"
     shutil.copytree(PROVISIONING, etc / "provisioning")
     shutil.copytree(PROVISIONING / "datasources", etc / "datasources-available")
+    if prepare:
+        prepare(etc)
     data = tmp_path / "data"
     data.mkdir()
     run_sh = tmp_path / "run.sh"
@@ -428,8 +431,10 @@ def test_a_dedicated_lead_shows_the_fleet_folder_only_and_no_postgresql(tmp_path
         "\n# A dedicated lead has no PostgreSQL: delete what an earlier role provisioned.\n"
         "deleteDatasources:\n  - name: PostgreSQL\n    orgId: 1\n")
     assert re.findall(r"(?m)^    type: (\w+)$", kept) == ["influxdb"]
-    # Without the admin password (as here) no cleanup is started.
+    # Without the admin password (as here) no cleanup is started, and that
+    # is said: `smoking-pi role lead` promises the folders go.
     assert "in the background" not in output
+    assert "no admin password or no curl" in output
 
 
 # A Grafana API for the folder cleanup: folders in $STUB/folders.json, a
@@ -449,6 +454,10 @@ down = stub / "down"
 if down.exists() and int(down.read_text()) > 0:
     down.write_text(str(int(down.read_text()) - 1))
     sys.exit(7)
+status = stub / "status"
+if status.exists():
+    sys.stdout.write(f'{{"message":"Unauthorized"}}\\n{status.read_text()}')
+    sys.exit(0)
 folders = json.loads((stub / "folders.json").read_text())
 if req == "GET" and path == "/api/folders":
     body, code = json.dumps(folders, separators=(",", ":")), 200
@@ -466,9 +475,11 @@ sys.stdout.write(f"{body}\\n{code}")
 """
 
 
-def _cleanup_env(tmp_path, folders, contents=None, down=0):
+def _cleanup_env(tmp_path, folders, contents=None, down=0, status=None):
     stub = tmp_path / "stub"
     stub.mkdir()
+    if status:
+        (stub / "status").write_text(status)
     (stub / "folders.json").write_text(json.dumps(folders))
     for uid, items in (contents or {}).items():
         (stub / f"in-{uid}.json").write_text(json.dumps(items))
@@ -485,9 +496,9 @@ def _cleanup_env(tmp_path, folders, contents=None, down=0):
     return stub, env
 
 
-def _cleanup(tmp_path, folders, contents=None, down=0, tries=5):
+def _cleanup(tmp_path, folders, contents=None, down=0, tries=5, status=None):
     """lead_folders_cleanup from the entrypoint, against the stub API."""
-    stub, env = _cleanup_env(tmp_path, folders, contents, down)
+    stub, env = _cleanup_env(tmp_path, folders, contents, down, status)
     text = ENTRYPOINT.read_text()
     start = text.index("GRAFANA_LOCAL_URL=")
     funcs = text[start:text.index("\nif [ \"$LEAD_ONLY\" = 1 ] && [ \"${FLEET_VIEWS", start)]
@@ -531,6 +542,33 @@ def test_a_grafana_that_never_answers_is_said(tmp_path):
                                     down=99, tries=3)
     assert remaining == ["Network"]
     assert "API did not answer" in output
+
+
+def test_a_grafana_that_refuses_the_password_is_named_not_called_silent(tmp_path):
+    # Review of PR #545: every call answered 401 (a wrong admin password)
+    # was reported as "did not answer".
+    output, remaining, _ = _cleanup(tmp_path, [{"uid": "net", "title": "Network"}],
+                                    tries=3, status="401")
+    assert remaining == ["Network"]
+    assert "did not answer" not in output
+    assert "answered HTTP 401 to the folder listing" in output
+    assert "GF_SECURITY_ADMIN_PASSWORD" in output
+
+
+def test_a_lead_without_local_dashboard_folders_still_starts_grafana(tmp_path):
+    # Review of PR #545: an unmatched glob ended the title loop with status
+    # 1, and set -e stopped the entrypoint before /run.sh.
+    def no_local_folders(etc):
+        for sub in (etc / "provisioning/dashboards").iterdir():
+            if sub.is_dir():
+                shutil.rmtree(sub)
+    stub, env = _cleanup_env(tmp_path, [])
+    output, started, _ = _run_entrypoint(tmp_path, {
+        **env, "FLEET_VIEWS": "on", "SMOKING_PI_ROLE": "lead", "LEAD_CLEANUP_TRIES": "1"},
+        prepare=no_local_folders)
+    assert started["GF_PATHS_PROVISIONING"]
+    assert "in the background" not in output
+    assert "handing off to /run.sh" in output
 
 
 def test_a_lead_with_the_admin_password_starts_the_cleanup(tmp_path):

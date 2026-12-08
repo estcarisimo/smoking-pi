@@ -359,6 +359,10 @@ Nothing is deleted, ever: its measurements stay in InfluxDB, its targets
 in PostgreSQL, its RRD files in SmokePing's volume. They are only not shown
 while the host is a dedicated lead.
 
+A dashboard or alert rule of your own built on the PostgreSQL datasource
+stops working on a dedicated lead: that datasource is deleted from Grafana,
+and `smoking-pi role all` brings it back.
+
 Two things are refused until you deal with them first:
 
 - **The DNS observer.** If the house's router sends its DNS to this host,
