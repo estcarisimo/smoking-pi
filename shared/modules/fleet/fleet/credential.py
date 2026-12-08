@@ -30,32 +30,36 @@ and the current lead credential come on stdin as JSON (``operator``,
 ``current``), never in an argument or the environment. Actions:
 
 ``ensure [--rotate]``
-    Keep the current credential when it is this user's, unique and holds
-    exactly :func:`wanted`; otherwise mint one. Prints ``{"action":
-    "kept"|"minted", "auth_id": ..., "token": ...}`` (the token only when
-    minted: stdout is the CLI's pipe to the env file).
-    With ``--rotate``, the user itself is replaced: the old one is renamed
-    (``RETIRED_PREFIX``), a new one created, and the answer names the old
-    one in ``retire``. The credential can give its own user a password,
-    and InfluxDB builds a session's permissions from the user's tokens on
-    every request, so a login made with a stolen credential would follow
-    the user to its next credential; deleting the user ends it (InfluxDB
-    looks the user up on every request).
-``settle --keep AUTH_ID [--evict] [--retire USER_ID]``
-    Once the lead runs with AUTH_ID: delete the user's other lead
-    credentials, any token of the user that is not a probe's (one minted
+    Keep the current credential when it is the lead user's, unique and
+    holds exactly :func:`wanted`; otherwise mint one. Prints ``{"action":
+    "kept"|"minted", "auth_id", "user_id", "users_deleted", "token"}`` (the
+    token only when minted: stdout is the CLI's pipe to the env file, which
+    also records ``user_id`` as FLEET_LEAD_INFLUX_USER).
+    With ``--rotate`` -- and when the recorded user was renamed -- the user
+    itself is replaced: the old one is deleted with every token it holds,
+    then a new one is created. The credential can give its own user a
+    password, and InfluxDB rebuilds a session's permissions from the user's
+    tokens on every request, so a login made with a stolen credential would
+    follow the user to its next credential; deleting the user ends it
+    (InfluxDB looks the user up on every request). The lead's store pauses
+    until the lead runs on the new credential.
+``settle --keep AUTH_ID``
+    Once the lead runs with AUTH_ID: delete its user's other lead
+    credentials and any of its tokens that is not a probe's (one minted
     with a taken-over credential), the probe tokens an earlier release
     minted as the operator (the lead's own user cannot delete those), and
-    every former lead user (USER_ID, and any a rotation renamed) with all
-    its tokens. ``--evict`` (``fleet lead credential --rotate``) deletes
-    every token of the user but AUTH_ID, probe tokens included. A probe whose token
-    is deleted is held, not dropped (its writes stay queued), and gets a
-    new one from the lead at its next heartbeat.
+    the tokens of users that no longer exist. A probe whose token is
+    deleted is held, not dropped (its writes stay queued), and gets a new
+    one from the lead at its next heartbeat.
 ``remove``
     Delete every lead user and all its tokens (``disable fleet-lead``,
     ``fleet lead leave``): its credential, the probes' tokens (re-issued
     when the lead is enabled again), anything minted with it, and any login
     made with it.
+
+The lead user is told apart by the id the CLI recorded (``user_id`` on
+stdin, from FLEET_LEAD_INFLUX_USER) and by its name; nothing else is ever
+deleted, the operator's user never.
 
 Errors are literal sentences on stderr, exit 1; nothing printed or logged
 is built from an exception or holds a token but the minted one on stdout.
@@ -71,16 +75,13 @@ import time
 from typing import Callable
 
 from .influx import Influx, InfluxError, InfluxRefused, InfluxUnreachable, http_sender, \
-    permission_key, split_url
+    permission_key, split_url, valid_id
 from .protocol import Secret
 from .store import DEFAULT_INFLUX_URL, LEAD_USER, TOKEN_DESCRIPTION
 
 #: The InfluxDB user that owns the lead's credential and the probe tokens
 #: it mints. No password, no organization membership.
 USER_NAME = LEAD_USER
-
-#: A former lead user, renamed by a rotation until ``settle`` deletes it.
-RETIRED_PREFIX = USER_NAME + "-retired-"
 
 #: The lead credential's description: how ``settle`` and ``remove`` find it.
 DESCRIPTION = "smoking-pi fleet-lead: the lead's own credential"
@@ -115,21 +116,6 @@ def wanted_keys(org_id: str, user_id: str) -> frozenset:
     return frozenset(permission_key(p) for p in wanted(org_id, user_id))
 
 
-def lead_user(op: Influx) -> str:
-    """The lead's user id, created when missing."""
-    user_id = op.find_user(USER_NAME)
-    if user_id is not None:
-        return user_id
-    try:
-        return op.create_user(USER_NAME)
-    except InfluxRefused:
-        # Created by a concurrent run: look again.
-        user_id = op.find_user(USER_NAME)
-        if user_id is None:
-            raise
-        return user_id
-
-
 def credentials(auths: list[dict], user_id: str) -> list[dict]:
     """The lead credentials among ``auths``: this user's, this description."""
     return [a for a in auths if a["description"] == DESCRIPTION and a["user_id"] == user_id]
@@ -146,46 +132,26 @@ def _holder(scoped: Callable[[Secret], Influx], current: Secret | None) -> str |
         return None
 
 
-def ensure(op: Influx, scoped: Callable[[Secret], Influx], org: str,
-           current: Secret | None, rotate: bool = False) -> dict:
-    """``ensure``'s answer (module docstring). ``retire``, when present, is
-    the user the lead ran as until now, for ``settle --retire`` once the
-    lead runs on the new credential."""
-    org_id = op.org_id(org)
-    operator_id = op.me()[0]
-    holder = _holder(scoped, current)
-    old = None
-    if rotate:
-        # A new user, not only a new token: whoever held the credential may
-        # have given its user a password, and a login as it carries every
-        # permission the user's tokens hold (InfluxDB builds a session's
-        # permissions from them on each request), including the next
-        # credential's. Deleting the user (settle --retire) ends those
-        # sessions; until then it keeps its id under another name.
-        old = holder or op.find_user(USER_NAME)
-        if old is not None and old != operator_id:
-            op.rename_user(old, RETIRED_PREFIX + old)
-    user_id = lead_user(op)
-    mine = credentials(op.authorizations(org_id), user_id)
-    if holder == user_id and not rotate and len(mine) == 1 \
-            and mine[0]["status"] == "active" \
-            and mine[0]["permissions"] == wanted_keys(org_id, user_id):
-        return {"action": "kept", "auth_id": mine[0]["id"]}
-    auth_id, token = op.create_authorization(org_id, user_id, DESCRIPTION,
-                                             wanted(org_id, user_id))
-    out = {"action": "minted", "auth_id": auth_id, "token": token.reveal()}
-    # The lead ran as another user (renamed by someone, or by this rotation):
-    # retire it once the lead runs on the new one. Never the operator's (an
-    # env file where someone pasted INFLUX_TOKEN).
-    retire = holder or old
-    if retire is not None and retire not in (user_id, operator_id):
-        out["retire"] = retire
-    return out
+def lead_users(op: Influx, recorded: str | None, operator_id: str) -> list[str]:
+    """The users that are provably the lead's: the id the command recorded
+    (FLEET_LEAD_INFLUX_USER, outside anything the credential can change,
+    whatever that user is called now) and the user named :data:`USER_NAME`
+    (only this command creates it; the credential can rename only its own
+    user). Never the operator's, never anyone else's: a token of another
+    user pasted into the env file is replaced, its user left alone."""
+    found = []
+    if valid_id(recorded) and op.user_exists(recorded):
+        found.append(recorded)
+    named = op.find_user(USER_NAME)
+    if named is not None and named not in found:
+        found.append(named)
+    return [u for u in found if u != operator_id]
 
 
-def _retire_user(op: Influx, auths: list[dict], user_id: str) -> int:
-    """Delete every token of ``user_id``, then the user: its sessions stop
-    working at once. The number of tokens deleted."""
+def _delete_user(op: Influx, auths: list[dict], user_id: str) -> int:
+    """Every token of ``user_id``, then the user. InfluxDB looks a request's
+    user up on every request, so its sessions and any token missed here are
+    refused from now on (403). The number of tokens deleted."""
     deleted = 0
     for a in auths:
         if a["user_id"] == user_id:
@@ -194,71 +160,95 @@ def _retire_user(op: Influx, auths: list[dict], user_id: str) -> int:
     return deleted
 
 
-def settle(op: Influx, org: str, keep: str, evict: bool = False,
-           retire: str | None = None) -> dict:
-    """``settle``'s answer: how many old credentials (``retired``),
-    operator-owned probe tokens (``adopted``), other tokens of the lead
-    users (``evicted``) and former lead users (``users_deleted``) were
-    deleted.
-
-    The credential may mint tokens as wide as itself and give its own user
-    a password, so whoever took the lead over could have left a token or a
-    login behind. Every run deletes the lead user's tokens that are neither
-    a lead credential nor a probe token, and every former lead user
-    (``retire``, and any user a rotation renamed): its tokens, then the user,
-    which ends its sessions. With ``evict`` (``--rotate``) every token of
-    the lead user but ``keep`` goes, probe tokens included: each probe gets
-    a new one at its next heartbeat, its writes held meanwhile."""
+def ensure(op: Influx, scoped: Callable[[Secret], Influx], org: str,
+           current: Secret | None, recorded: str | None = None,
+           rotate: bool = False) -> dict:
+    """``ensure``'s answer (module docstring)."""
     org_id = op.org_id(org)
     operator_id = op.me()[0]
-    user_id = op.find_user(USER_NAME)
-    if user_id is None:
-        raise CredentialError("InfluxDB has no smoking-pi-fleet-lead user: run ensure first")
+    holder = _holder(scoped, current)
+    ours = lead_users(op, recorded, operator_id)
     auths = op.authorizations(org_id)
-    if not any(a["id"] == keep for a in credentials(auths, user_id)):
+    users_deleted = 0
+    # The recorded user under another name: renamed with the credential, to
+    # hide it from a rotation. Replaced like one.
+    tampered = any(u == recorded and u != op.find_user(USER_NAME) for u in ours)
+    if rotate or tampered or len(ours) > 1:
+        # A new user, not only a new token: whoever held the credential may
+        # have given its user a password, and a login as it carries every
+        # permission the user's tokens hold (InfluxDB rebuilds a session's
+        # permissions from them on each request). The old user goes first,
+        # so its holder is refused at once and cannot take the name back;
+        # the lead's store pauses until the lead runs on the new one.
+        for user_id in ours:
+            _delete_user(op, auths, user_id)
+            users_deleted += 1
+        ours = []
+        auths = op.authorizations(org_id)
+    if ours:
+        user_id = ours[0]
+    else:
+        try:
+            user_id = op.create_user(USER_NAME)
+        except InfluxRefused:
+            raise CredentialError("InfluxDB refused to create the user smoking-pi-fleet-lead "
+                                  "(is the name taken?): nothing was minted") from None
+    mine = credentials(auths, user_id)
+    if holder == user_id and not users_deleted and len(mine) == 1 \
+            and mine[0]["status"] == "active" \
+            and mine[0]["permissions"] == wanted_keys(org_id, user_id):
+        return {"action": "kept", "auth_id": mine[0]["id"], "user_id": user_id,
+                "users_deleted": 0}
+    auth_id, token = op.create_authorization(org_id, user_id, DESCRIPTION,
+                                             wanted(org_id, user_id))
+    return {"action": "minted", "auth_id": auth_id, "token": token.reveal(),
+            "user_id": user_id, "users_deleted": users_deleted}
+
+
+def settle(op: Influx, org: str, keep: str) -> dict:
+    """``settle``'s answer: how many old credentials (``retired``),
+    operator-minted probe tokens (``adopted``), stray tokens of the lead
+    user (``evicted``) and tokens of users that no longer exist
+    (``orphans``) were deleted. The lead user is the owner of ``keep``,
+    which must be a lead credential."""
+    org_id = op.org_id(org)
+    auths = op.authorizations(org_id)
+    kept = next((a for a in auths if a["id"] == keep), None)
+    if kept is None or kept["description"] != DESCRIPTION or not kept["user_id"]:
         raise CredentialError("the credential to keep is not the lead's: nothing deleted")
-    former = {uid for uid, name in op.users() if name.startswith(RETIRED_PREFIX)}
-    if retire:
-        former.add(retire)
-    former -= {user_id, operator_id}
-    retired = adopted = evicted = 0
+    user_id = kept["user_id"]
+    exists = {u: op.user_exists(u) for u in {a["user_id"] for a in auths if a["user_id"]}}
+    retired = adopted = evicted = orphans = 0
     for a in auths:
-        if a["id"] == keep or a["user_id"] in former:
+        if a["id"] == keep:
             continue
         probe = a["description"].startswith(STORE_TOKEN_PREFIX)
-        if a["user_id"] != user_id:
-            if probe:
-                adopted += op.delete_token(a["id"])
-        elif a["description"] == DESCRIPTION:
-            retired += op.delete_token(a["id"])
-        elif evict or not probe:
-            evicted += op.delete_token(a["id"])
-    for uid in sorted(former):
-        evicted += _retire_user(op, auths, uid)
-    return {"retired": retired, "adopted": adopted, "evicted": evicted,
-            "users_deleted": len(former)}
+        if a["user_id"] and not exists[a["user_id"]]:
+            # Refused on every request already; deleted for good.
+            orphans += op.delete_token(a["id"])
+        elif a["user_id"] == user_id:
+            if a["description"] == DESCRIPTION:
+                retired += op.delete_token(a["id"])
+            elif not probe:
+                evicted += op.delete_token(a["id"])
+        elif probe:
+            adopted += op.delete_token(a["id"])
+    return {"retired": retired, "adopted": adopted, "evicted": evicted, "orphans": orphans}
 
 
-def remove(op: Influx, scoped: Callable[[Secret], Influx], org: str,
-           current: Secret | None) -> dict:
-    """Every lead user, with all its tokens (its credential, anything minted
-    with it, and the probes' tokens, which only the lead writes with;
-    enabling it again re-issues each): deleting the user ends any session a
-    password set with the credential could have opened."""
+def remove(op: Influx, org: str, recorded: str | None = None) -> dict:
+    """Every lead user (:func:`lead_users`) with all its tokens: its
+    credential, anything minted with it, the probes' tokens (only the lead
+    writes with them; enabling it again re-issues each) and any login."""
     org_id = op.org_id(org)
     operator_id = op.me()[0]
-    users = {uid for uid, name in op.users()
-             if name == USER_NAME or name.startswith(RETIRED_PREFIX)}
-    holder = _holder(scoped, current)
-    if holder is not None:
-        users.add(holder)
-    users.discard(operator_id)
     auths = op.authorizations(org_id)
-    removed = sum(_retire_user(op, auths, uid) for uid in sorted(users))
-    return {"removed": removed, "users_deleted": len(users)}
+    ours = lead_users(op, recorded, operator_id)
+    removed = sum(_delete_user(op, auths, u) for u in ours)
+    return {"removed": removed, "users_deleted": len(ours)}
 
 
-def _read_stdin(stream) -> tuple[Secret, Secret | None]:
+def _read_stdin(stream) -> tuple[Secret, Secret | None, str | None]:
     data = stream.read(STDIN_MAX + 1)
     if len(data) > STDIN_MAX:
         raise CredentialError("stdin: over the size limit")
@@ -272,7 +262,9 @@ def _read_stdin(stream) -> tuple[Secret, Secret | None]:
     if not isinstance(operator, str) or not operator.strip():
         raise CredentialError("stdin: no operator token (INFLUX_TOKEN is empty)")
     current = current.strip() if isinstance(current, str) else ""
-    return Secret(operator.strip()), (Secret(current) if current else None)
+    recorded = given.get("user_id")
+    return (Secret(operator.strip()), (Secret(current) if current else None),
+            recorded if valid_id(recorded) else None)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -282,8 +274,6 @@ def _parser() -> argparse.ArgumentParser:
     e.add_argument("--rotate", action="store_true")
     s = sub.add_parser("settle")
     s.add_argument("--keep", required=True)
-    s.add_argument("--evict", action="store_true")
-    s.add_argument("--retire")
     sub.add_parser("remove")
     return p
 
@@ -320,15 +310,16 @@ def main(argv: list[str] | None = None, stdin=None, env=None,
     sender = sender or http_sender
     try:
         split_url(url)
-        operator, current = _read_stdin(stdin or sys.stdin)
+        operator, current, recorded = _read_stdin(stdin or sys.stdin)
         op = Influx(sender(url, operator))
         _answering(op, org, sleep, wait)
         if args.action == "ensure":
-            out = ensure(op, lambda t: Influx(sender(url, t)), org, current, args.rotate)
+            out = ensure(op, lambda t: Influx(sender(url, t)), org, current, recorded,
+                         args.rotate)
         elif args.action == "settle":
-            out = settle(op, org, args.keep, args.evict, args.retire)
+            out = settle(op, org, args.keep)
         else:
-            out = remove(op, lambda t: Influx(sender(url, t)), org, current)
+            out = remove(op, org, recorded)
     except CredentialError as err:
         print(err.args[0], file=sys.stderr)
         return 1

@@ -26,9 +26,26 @@ def scoped_of(fake):
     return lambda token: Influx(fake.sender(token.reveal()))
 
 
-def mint(fake, current=None, rotate=False):
+def mint(fake, current=None, rotate=False, recorded=None):
+    """ensure, as the CLI runs it: ``recorded`` is FLEET_LEAD_INFLUX_USER."""
     return credential.ensure(op_of(fake), scoped_of(fake), ORG,
-                             Secret(current) if current else None, rotate)
+                             Secret(current) if current else None, recorded, rotate)
+
+
+def settle(fake, keep):
+    return credential.settle(op_of(fake), ORG, keep)
+
+
+def remove(fake, recorded=None):
+    return credential.remove(op_of(fake), ORG, recorded)
+
+
+def get(fake, token, path):
+    return fake.sender(token)("GET", path, None).status
+
+
+BUCKETS = f"/api/v2/buckets?orgID={ORG_ID}"
+NOTHING = {"retired": 0, "adopted": 0, "evicted": 0, "orphans": 0}
 
 
 def run(fake, argv, given, wait=0.0, sleep=None):
@@ -52,7 +69,8 @@ def test_a_fresh_influxdb_gets_the_lead_user_and_one_narrow_token():
     assert out["action"] == "minted" and out["token"]
     user_id = next(uid for uid, n in fake.users.items() if n == credential.USER_NAME)
     made = fake.auths[out["auth_id"]]
-    assert made["user_id"] == user_id != ADMIN_USER
+    assert made["user_id"] == user_id == out["user_id"] != ADMIN_USER
+    assert out["users_deleted"] == 0
     assert made["description"] == credential.DESCRIPTION
     assert set(made["perms"]) == {
         perm("read", "orgs", ORG_ID), perm("read", "buckets", None, ORG_ID),
@@ -63,24 +81,25 @@ def test_a_fresh_influxdb_gets_the_lead_user_and_one_narrow_token():
     assert fake.passwords == {}
 
 
-def test_a_valid_credential_is_kept_and_rotate_replaces_it():
+def test_a_valid_credential_is_kept_and_rotate_replaces_its_user():
     fake = AuthInflux()
     first = mint(fake)
-    again = mint(fake, first["token"])
-    assert again == {"action": "kept", "auth_id": first["auth_id"]}
-    old_user = fake.holder(first["token"])["user_id"]
-    rotated = mint(fake, first["token"], rotate=True)
-    assert rotated["action"] == "minted" and rotated["auth_id"] != first["auth_id"]
-    # A new user: the old one renamed, named for settle to retire.
-    assert rotated["retire"] == old_user
-    assert fake.users[old_user] == credential.RETIRED_PREFIX + old_user
-    assert fake.holder(rotated["token"])["user_id"] != old_user
-    # Both work until settle, run once the lead uses the new one.
-    assert Influx(fake.sender(first["token"])).org_id(ORG) == ORG_ID
-    out = credential.settle(op_of(fake), ORG, rotated["auth_id"], retire=rotated["retire"])
-    assert out == {"retired": 0, "adopted": 0, "evicted": 1, "users_deleted": 1}
-    assert first["auth_id"] not in fake.auths and rotated["auth_id"] in fake.auths
-    assert old_user not in fake.users
+    old_user = first["user_id"]
+    again = mint(fake, first["token"], recorded=old_user)
+    assert again == {"action": "kept", "auth_id": first["auth_id"], "user_id": old_user,
+                     "users_deleted": 0}
+    # An env file from before the id was recorded: found by name, kept.
+    assert mint(fake, first["token"]) == again
+    rotated = mint(fake, first["token"], rotate=True, recorded=old_user)
+    assert rotated["action"] == "minted" and rotated["users_deleted"] == 1
+    # A new user, the old one deleted first with every token it held: the
+    # old credential is refused at once (the lead's store pauses until it
+    # runs on the new one).
+    assert rotated["user_id"] != old_user and old_user not in fake.users
+    assert first["auth_id"] not in fake.auths
+    assert get(fake, first["token"], "/api/v2/me") in (401, 403)
+    assert fake.holder(rotated["token"])["user_id"] == rotated["user_id"]
+    assert settle(fake, rotated["auth_id"]) == NOTHING
 
 
 @pytest.mark.parametrize("current", ["operator", "deleted", "wider", "two"])
@@ -96,8 +115,21 @@ def test_anything_but_the_one_narrow_credential_is_replaced(current):
         # A later release wants other permissions: the stored set differs.
         fake.auths[first["auth_id"]]["perms"].append(perm("read", "tasks", None, ORG_ID))
     else:
-        mint(fake, rotate=True)  # a rotation whose settle never ran
-    assert mint(fake, token)["action"] == "minted"
+        # A second lead credential of the same user (an older release's
+        # rotation whose settle never ran).
+        op_of(fake).create_authorization(ORG_ID, first["user_id"], credential.DESCRIPTION,
+                                         credential.wanted(ORG_ID, first["user_id"]))
+    again = mint(fake, token, recorded=first["user_id"])
+    assert again["action"] == "minted"
+    if current != "operator":
+        # The same user: only a rotation (or a tampered record) replaces it.
+        assert again["user_id"] == first["user_id"] and again["users_deleted"] == 0
+    settle(fake, again["auth_id"])
+    assert credential.credentials(op_of(fake).authorizations(ORG_ID),
+                                  again["user_id"]) != []
+    assert [a for a in op_of(fake).authorizations(ORG_ID)
+            if a["description"] == credential.DESCRIPTION] == [
+        a for a in op_of(fake).authorizations(ORG_ID) if a["id"] == again["auth_id"]]
 
 
 def test_settle_replaces_probe_tokens_the_operator_minted_and_nothing_else():
@@ -114,8 +146,7 @@ def test_settle_replaces_probe_tokens_the_operator_minted_and_nothing_else():
     with pytest.raises(InfluxRefused) as refused:
         scoped.delete_token(legacy)
     assert refused.value.status == 401
-    out = credential.settle(op_of(fake), ORG, made["auth_id"])
-    assert out == {"retired": 0, "adopted": 1, "evicted": 0, "users_deleted": 0}
+    assert settle(fake, made["auth_id"]) == dict(NOTHING, adopted=1)
     assert legacy not in fake.auths
     assert {grafana, made["auth_id"], "00000000000b0001"} <= set(fake.auths)
 
@@ -145,35 +176,80 @@ def lead_with_tokens(fake):
 def test_every_settle_deletes_a_stray_token_the_credential_minted():
     fake = AuthInflux()
     made, probe, stray, grafana = lead_with_tokens(fake)
-    out = credential.settle(op_of(fake), ORG, made["auth_id"])
-    assert out == {"retired": 0, "adopted": 0, "evicted": 1, "users_deleted": 0}
+    assert settle(fake, made["auth_id"]) == dict(NOTHING, evicted=1)
     assert stray not in fake.auths
     assert {made["auth_id"], probe, grafana} <= set(fake.auths)
 
 
-def test_a_rotation_evicts_every_token_of_the_lead_user_but_the_new_one():
+def test_a_rotation_deletes_every_token_of_the_old_user():
     fake = AuthInflux()
     made, probe, stray, grafana = lead_with_tokens(fake)
-    new = mint(fake, made["token"], rotate=True)
-    out = credential.settle(op_of(fake), ORG, new["auth_id"], evict=True,
-                            retire=new["retire"])
+    new = mint(fake, made["token"], rotate=True, recorded=made["user_id"])
     # The old user's three tokens (credential, probe, stray) went with it.
-    assert out == {"retired": 0, "adopted": 0, "evicted": 3, "users_deleted": 1}
-    lead_user = fake.holder(new["token"])["user_id"]
-    assert [aid for aid, a in fake.auths.items() if a["user_id"] == lead_user] == [new["auth_id"]]
+    assert not {made["auth_id"], probe, stray} & set(fake.auths)
+    assert [aid for aid, a in fake.auths.items()
+            if a["user_id"] == new["user_id"]] == [new["auth_id"]]
+    assert settle(fake, new["auth_id"]) == NOTHING
     assert grafana in fake.auths and ADMIN_TOKEN in fake.tokens()
 
 
-def test_remove_deletes_every_token_of_the_lead_user_and_nothing_else():
+def test_remove_deletes_the_lead_user_with_its_tokens_and_nothing_else():
     fake = AuthInflux()
     made, probe, stray, grafana = lead_with_tokens(fake)
-    remove = lambda current=None: credential.remove(  # noqa: E731
-        op_of(fake), scoped_of(fake), ORG, Secret(current) if current else None)
-    assert remove(made["token"]) == {"removed": 3, "users_deleted": 1}
+    assert remove(fake, made["user_id"]) == {"removed": 3, "users_deleted": 1}
     assert not {made["auth_id"], probe, stray} & set(fake.auths)
     assert grafana in fake.auths and ADMIN_TOKEN in fake.tokens()
-    assert credential.USER_NAME not in fake.users.values()
-    assert remove() == {"removed": 0, "users_deleted": 0}
+    assert made["user_id"] not in fake.users
+    assert remove(fake) == {"removed": 0, "users_deleted": 0}
+
+
+def test_another_users_token_in_the_env_file_is_replaced_its_user_left_alone():
+    # Review 2, blocker: a token of a legitimate second user pasted into
+    # FLEET_LEAD_INFLUX_TOKEN must not get that user deleted.
+    fake = AuthInflux()
+    alice = op_of(fake).create_user("alice")
+    alices, alice_token = op_of(fake).create_authorization(
+        ORG_ID, alice, "alice's", credential.wanted(ORG_ID, alice))
+    for rotate in (False, True):
+        out = mint(fake, alice_token.reveal(), rotate=rotate)
+        assert out["action"] == "minted" and out["user_id"] != alice
+        settle(fake, out["auth_id"])
+    remove(fake, out["user_id"])
+    assert alice in fake.users and alices in fake.auths
+
+
+def test_a_recorded_user_renamed_and_without_a_credential_is_still_deleted():
+    # Review 2: a holder renames the user and deletes the credential, so
+    # neither the name nor the token leads to it. The recorded id does.
+    for then in ("upgrade", "rotate", "remove"):
+        fake = AuthInflux()
+        made = mint(fake)
+        session = login_with(fake, made["token"])
+        hidden = made["user_id"]
+        send = fake.sender(made["token"])
+        assert send("PATCH", f"/api/v2/users/{hidden}", {"name": "innocent"}).status == 200
+        assert send("DELETE", f"/api/v2/authorizations/{made['auth_id']}", None).status == 204
+        if then == "remove":
+            assert remove(fake, hidden)["users_deleted"] == 1
+        else:
+            out = mint(fake, made["token"], rotate=then == "rotate", recorded=hidden)
+            assert out["action"] == "minted" and out["users_deleted"] == 1
+            assert out["user_id"] != hidden
+            assert fake.users[out["user_id"]] == credential.USER_NAME
+        assert hidden not in fake.users
+        assert get(fake, session, BUCKETS) == 403
+
+
+def test_settle_sweeps_the_tokens_of_deleted_users():
+    fake = AuthInflux()
+    gone = op_of(fake).create_user("gone")
+    orphan, _ = op_of(fake).create_authorization(
+        ORG_ID, gone, "x", [{"action": "read", "resource": {"type": "buckets",
+                                                            "orgID": ORG_ID}}])
+    del fake.users[gone]
+    made = mint(fake)
+    assert settle(fake, made["auth_id"]) == dict(NOTHING, orphans=1)
+    assert orphan not in fake.auths and ADMIN_TOKEN in fake.tokens()
 
 
 # -- what the credential can and cannot do ----------------------------------------------
@@ -320,6 +396,28 @@ def test_a_lead_on_the_operator_token_says_so(tmp_path, caplog):
     assert ADMIN_TOKEN not in logging.Formatter().format(said[0])
 
 
+@pytest.mark.parametrize("recorded,named,says", [
+    ("lead", None, "own"),             # the recorded user, whatever its name
+    ("lead", "innocent", "own"),
+    ("other", None, "operator"),       # a token of a user other than the recorded one
+    ("", None, "own"),                 # nothing recorded (an older env): by name
+    ("", "smoking-pi-fleet-lead-x", "operator"),  # ... exactly, not a prefix
+])
+def test_the_store_tells_its_own_credential_by_the_recorded_user(tmp_path, recorded,
+                                                                 named, says):
+    clock = Clock()
+    paths, service = make_lead(tmp_path / "lead", clock=clock)
+    fake = AuthInflux()
+    made = mint(fake)
+    if named:
+        fake.users[made["user_id"]] = named
+    user = {"lead": made["user_id"], "other": "00000000000a0999", "": ""}[recorded]
+    store = attach_store(service, fake, env={"FLEET_LEAD_INFLUX_USER": user}, clock=clock)
+    store.influx = Influx(fake.sender(made["token"]))
+    assert store.check(force=True) == "ready"
+    assert store.credential == says
+
+
 # -- the command ------------------------------------------------------------------------
 
 
@@ -329,14 +427,20 @@ def test_main_ensure_prints_the_token_on_stdout_only():
     assert code == 0 and err == ""
     made = json.loads(out)
     assert made["action"] == "minted" and fake.holder(made["token"])
-    code, out, err = run(fake, ["ensure"], {"operator": ADMIN_TOKEN, "current": made["token"]})
-    assert json.loads(out) == {"action": "kept", "auth_id": made["auth_id"]}
-    code, out, _ = run(fake, ["settle", "--keep", made["auth_id"]],
-                       {"operator": ADMIN_TOKEN, "current": made["token"]})
-    assert code == 0 and json.loads(out) == {"retired": 0, "adopted": 0, "evicted": 0,
-                                             "users_deleted": 0}
-    code, out, _ = run(fake, ["remove"], {"operator": ADMIN_TOKEN})
+    given = {"operator": ADMIN_TOKEN, "current": made["token"], "user_id": made["user_id"]}
+    code, out, err = run(fake, ["ensure"], given)
+    assert json.loads(out) == {"action": "kept", "auth_id": made["auth_id"],
+                               "user_id": made["user_id"], "users_deleted": 0}
+    code, out, _ = run(fake, ["settle", "--keep", made["auth_id"]], given)
+    assert code == 0 and json.loads(out) == NOTHING
+    # The recorded user is found by its id even renamed.
+    fake.users[made["user_id"]] = "innocent"
+    code, out, _ = run(fake, ["remove"], dict(given, user_id=made["user_id"]))
     assert code == 0 and json.loads(out) == {"removed": 1, "users_deleted": 1}
+    assert made["user_id"] not in fake.users
+    # A user_id that is not an InfluxDB id is ignored, not sent anywhere.
+    code, out, _ = run(fake, ["remove"], {"operator": ADMIN_TOKEN, "user_id": "../orgs"})
+    assert code == 0 and json.loads(out) == {"removed": 0, "users_deleted": 0}
 
 
 @pytest.mark.parametrize("given,said", [
@@ -446,8 +550,8 @@ def test_a_rotation_ends_a_login_made_with_the_old_credential():
     fake = AuthInflux()
     made = mint(fake)
     session = login_with(fake, made["token"])
-    new = mint(fake, made["token"], rotate=True)
-    credential.settle(op_of(fake), ORG, new["auth_id"], evict=True, retire=new["retire"])
+    new = mint(fake, made["token"], rotate=True, recorded=made["user_id"])
+    settle(fake, new["auth_id"])
     # The old session and the old token: refused on every request.
     assert fake.sender(session)("GET", f"/api/v2/buckets?orgID={ORG_ID}", None).status == 403
     assert fake.sender(made["token"])("GET", "/api/v2/me", None).status in (401, 403)
@@ -462,31 +566,17 @@ def test_disable_ends_a_login_made_with_the_credential():
     fake = AuthInflux()
     made = mint(fake)
     session = login_with(fake, made["token"])
-    credential.remove(op_of(fake), scoped_of(fake), ORG, Secret(made["token"]))
+    remove(fake, made["user_id"])
     assert fake.sender(session)("GET", f"/api/v2/buckets?orgID={ORG_ID}", None).status == 403
 
 
-def test_a_lead_user_renamed_by_its_holder_is_replaced_and_retired():
-    # A holder renames the user so no rotation finds it by name.
+def test_the_operator_is_never_deleted():
     fake = AuthInflux()
-    made = mint(fake)
-    session = login_with(fake, made["token"])
-    old_user = fake.holder(made["token"])["user_id"]
-    assert fake.sender(made["token"])("PATCH", f"/api/v2/users/{old_user}",
-                                      {"name": "innocent"}).status == 200
-    # The next upgrade: the credential's user is not the lead user any more.
-    out = mint(fake, made["token"])
-    assert out["action"] == "minted" and out["retire"] == old_user
-    credential.settle(op_of(fake), ORG, out["auth_id"], retire=out["retire"])
-    assert old_user not in fake.users
-    assert fake.sender(session)("GET", f"/api/v2/buckets?orgID={ORG_ID}", None).status == 403
-
-
-def test_the_operator_is_never_retired():
-    fake = AuthInflux()
-    out = mint(fake, ADMIN_TOKEN)  # an env file where someone pasted INFLUX_TOKEN
-    assert "retire" not in out
-    out = mint(fake, ADMIN_TOKEN, rotate=True)
-    assert "retire" not in out and fake.users[ADMIN_USER] == "admin"
-    credential.settle(op_of(fake), ORG, out["auth_id"], evict=True, retire=ADMIN_USER)
-    assert ADMIN_USER in fake.users and ADMIN_TOKEN in fake.tokens()
+    # An env file where someone pasted INFLUX_TOKEN, and recorded the
+    # operator's own id.
+    for rotate in (False, True):
+        out = mint(fake, ADMIN_TOKEN, rotate=rotate, recorded=ADMIN_USER)
+        assert out["user_id"] != ADMIN_USER and out["users_deleted"] == (1 if rotate else 0)
+        settle(fake, out["auth_id"])
+    assert remove(fake, ADMIN_USER)["users_deleted"] == 1  # the lead user only
+    assert fake.users[ADMIN_USER] == "admin" and ADMIN_TOKEN in fake.tokens()

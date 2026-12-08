@@ -139,7 +139,7 @@ case "$*" in
         case "$*" in
             *"credential ensure"*) printf '%s\n' "${STUB_CRED_ENSURE:-}"; exit "${STUB_CRED_ENSURE_RC:-0}" ;;
             *"credential settle"*)
-                settled='{"retired": 0, "adopted": 0, "evicted": 0}'
+                settled='{"retired": 0, "adopted": 0, "evicted": 0, "orphans": 0}'
                 printf '%s\n' "${STUB_CRED_SETTLE:-$settled}"; exit "${STUB_CRED_SETTLE_RC:-0}" ;;
             *"credential remove"*) printf '{"removed": 1}\n'; exit "${STUB_CRED_REMOVE_RC:-0}" ;;
         esac ;;
@@ -7972,11 +7972,13 @@ lead_env() {
 @test "upgrade moves a lead off the operator token: minted, written, recreated, then the old tokens go" {
     lead_env
     export STUB_INFLUX_ID=i1 STUB_FLEET_LEAD_ID=l1
-    export STUB_CRED_ENSURE='{"action": "minted", "auth_id": "0aaa000000000001", "token": "LEAD-CRED-SENTINEL"}'
+    export STUB_CRED_ENSURE='{"action": "minted", "auth_id": "0aaa000000000001", "token": "LEAD-CRED-SENTINEL", "user_id": "0ccc000000000001", "users_deleted": 0}'
     export STUB_CRED_SETTLE='{"retired": 0, "adopted": 3}'
     run "$CLI" upgrade --skip-doctor </dev/null
     [ "$status" -eq 0 ]
     grep -qx 'FLEET_LEAD_INFLUX_TOKEN=LEAD-CRED-SENTINEL' "$SMOKING_PI_ENV_FILE"
+    # Its user's id, recorded where the credential cannot change it.
+    grep -qx 'FLEET_LEAD_INFLUX_USER=0ccc000000000001' "$SMOKING_PI_ENV_FILE"
     [[ "$output" == *"now runs on its own InfluxDB credential"* ]]
     [[ "$output" == *"3 probe write token(s) made with the operator token were replaced"* ]]
     # In this order: mint, the lead recreated on it, then settle keeps it.
@@ -7997,13 +7999,16 @@ lead_env() {
     if grep -v '^STUB_' "$DOCKER_LOG.env" | grep -q 'SENTINEL' || grep -q 'SENTINEL' "$DOCKER_LOG"; then false; fi
 }
 
-@test "upgrade keeps a lead credential InfluxDB still accepts, and settles nothing new" {
-    lead_env 'FLEET_LEAD_INFLUX_TOKEN=KEPT-SENTINEL\n'
+@test "upgrade keeps a lead credential InfluxDB still accepts, records its user, and settles nothing new" {
+    lead_env 'FLEET_LEAD_INFLUX_TOKEN=KEPT-SENTINEL\nFLEET_LEAD_INFLUX_USER=0ccc000000000001\n'
     export STUB_INFLUX_ID=i1 STUB_FLEET_LEAD_ID=l1
-    export STUB_CRED_ENSURE='{"action": "kept", "auth_id": "0aaa000000000001"}'
+    export STUB_CRED_ENSURE='{"action": "kept", "auth_id": "0aaa000000000001", "user_id": "0ccc000000000001", "users_deleted": 0}'
     run "$CLI" upgrade --skip-doctor </dev/null
     [ "$status" -eq 0 ]
     grep -qx 'FLEET_LEAD_INFLUX_TOKEN=KEPT-SENTINEL' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_INFLUX_USER=0ccc000000000001' "$SMOKING_PI_ENV_FILE"
+    # The recorded user went on stdin with the current credential.
+    grep -q '"user_id": "0ccc000000000001"' "$DOCKER_LOG.cred-stdin"
     [[ "$output" != *"now runs on its own"* ]]
     grep -q 'fleet.credential settle --keep 0aaa000000000001$' "$DOCKER_LOG"
     # The current one went on stdin, for InfluxDB to check.
@@ -8031,10 +8036,16 @@ lead_env() {
     run "$CLI" upgrade --skip-doctor </dev/null
     if grep -q 'fleet.credential' "$DOCKER_LOG"; then false; fi
     lead_env
-    export STUB_CRED_ENSURE='{"action": "minted", "auth_id": "0aaa000000000001"}'
+    export STUB_CRED_ENSURE='{"action": "minted", "auth_id": "0aaa000000000001", "user_id": "0ccc000000000001"}'
     run "$CLI" fleet lead credential </dev/null
     [ "$status" -eq 1 ]
     [[ "$output" == *"came back empty: nothing changed"* ]]
+    # A user id that is not an InfluxDB id: not understood, nothing written.
+    export STUB_CRED_ENSURE='{"action": "minted", "auth_id": "0aaa000000000001", "token": "T-SENTINEL", "user_id": "x\nINFLUX_TOKEN=y"}'
+    run "$CLI" fleet lead credential </dev/null
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"does not understand; nothing changed"* ]]
+    if grep -q '^FLEET_LEAD_INFLUX' "$SMOKING_PI_ENV_FILE"; then false; fi
     if grep -q 'fleet.credential settle' "$DOCKER_LOG"; then false; fi
 }
 
@@ -8044,20 +8055,18 @@ lead_env() {
     [ "$status" -eq 1 ]
     [[ "$output" == *"InfluxDB is not running"* ]]
     export STUB_INFLUX_ID=i1
-    export STUB_CRED_ENSURE='{"action": "minted", "auth_id": "0aaa000000000002", "token": "NEW-SENTINEL", "retire": "0bbb000000000009"}'
-    export STUB_CRED_SETTLE='{"retired": 1, "adopted": 0, "evicted": 2, "users_deleted": 1}'
+    export STUB_CRED_ENSURE='{"action": "minted", "auth_id": "0aaa000000000002", "token": "NEW-SENTINEL", "user_id": "0ccc000000000002", "users_deleted": 1}'
+    export STUB_CRED_SETTLE='{"retired": 0, "adopted": 0, "evicted": 0, "orphans": 0}'
     run "$CLI" fleet lead credential --rotate </dev/null
     [ "$status" -eq 0 ]
     grep -q 'fleet.credential ensure --rotate' "$DOCKER_LOG"
-    # A rotation evicts every token made with the old credential.
-    # ...and retires the user it ran as: its tokens, and any login made with it.
-    grep -q 'fleet.credential settle --keep 0aaa000000000002 --evict --retire 0bbb000000000009' "$DOCKER_LOG"
-    [[ "$output" == *"former InfluxDB user was deleted, with its tokens and any login made with it"* ]]
-    [[ "$output" == *"2 other token(s) of the lead's InfluxDB user were deleted, probe tokens included"* ]]
+    # The old user was deleted by ensure, with every token and any login.
+    [[ "$output" == *"former InfluxDB user was deleted, with every token it held"*"any login made with it"* ]]
     grep -qx 'FLEET_LEAD_INFLUX_TOKEN=NEW-SENTINEL' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_INFLUX_USER=0ccc000000000002' "$SMOKING_PI_ENV_FILE"
     # The lead service is not running: not started by this command.
     if grep -q 'up -d --no-deps fleet-lead' "$DOCKER_LOG"; then false; fi
-    grep -q 'fleet.credential settle --keep 0aaa000000000002' "$DOCKER_LOG"
+    grep -q 'fleet.credential settle --keep 0aaa000000000002$' "$DOCKER_LOG"
     [[ "$output" == *"credential is in place"* ]]
     printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
     run "$CLI" fleet lead credential </dev/null
@@ -8069,14 +8078,18 @@ lead_env() {
     stub_grafana
     printf 'COMPOSE_PROFILES=influxdb\nTSDB_TYPE=influxdb\nINFLUX_TOKEN=OPERATOR-SENTINEL-TOKEN\nGF_SECURITY_ADMIN_PASSWORD=pw\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
     export STUB_INFLUX_ID=i1 STUB_FLEET_LEAD_ID=l1
-    export STUB_CRED_ENSURE='{"action": "minted", "auth_id": "0aaa000000000001", "token": "LEAD-CRED-SENTINEL"}'
+    export STUB_CRED_ENSURE='{"action": "minted", "auth_id": "0aaa000000000001", "token": "LEAD-CRED-SENTINEL", "user_id": "0ccc000000000001", "users_deleted": 0}'
     run "$CLI" enable fleet-lead </dev/null
     [ "$status" -eq 0 ]
     grep -qx 'FLEET_LEAD_INFLUX_TOKEN=LEAD-CRED-SENTINEL' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_INFLUX_USER=0ccc000000000001' "$SMOKING_PI_ENV_FILE"
     run "$CLI" disable fleet-lead </dev/null
     [ "$status" -eq 0 ]
     grep -q 'fleet.credential remove' "$DOCKER_LOG"
+    # The recorded user went to remove, which deletes it.
+    grep -q '"user_id": "0ccc000000000001"' "$DOCKER_LOG.cred-stdin"
     grep -qx 'FLEET_LEAD_INFLUX_TOKEN=' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_INFLUX_USER=' "$SMOKING_PI_ENV_FILE"
     # (The stub's own STUB_ variables hold it; nothing else may.)
     if grep -v '^STUB_' "$DOCKER_LOG.env" | grep -q 'SENTINEL' || grep -q 'SENTINEL' "$DOCKER_LOG"; then false; fi
 }
@@ -8104,7 +8117,7 @@ lead_env() {
 @test "an upgrade that finds a stray token of the lead user deletes it and says to rotate" {
     lead_env 'FLEET_LEAD_INFLUX_TOKEN=KEPT-SENTINEL\n'
     export STUB_INFLUX_ID=i1 STUB_FLEET_LEAD_ID=l1
-    export STUB_CRED_ENSURE='{"action": "kept", "auth_id": "0aaa000000000001"}'
+    export STUB_CRED_ENSURE='{"action": "kept", "auth_id": "0aaa000000000001", "user_id": "0ccc000000000001", "users_deleted": 0}'
     export STUB_CRED_SETTLE='{"retired": 0, "adopted": 0, "evicted": 1}'
     run "$CLI" upgrade --skip-doctor </dev/null
     [ "$status" -eq 0 ]

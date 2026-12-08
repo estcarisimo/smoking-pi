@@ -852,6 +852,9 @@ services:
       - TSDB_TYPE=${TSDB_TYPE:-influxdb}
       - INFLUX_URL=http://influxdb:8086
       - INFLUX_TOKEN=${FLEET_LEAD_INFLUX_TOKEN:-${INFLUX_TOKEN:-}}
+      # The InfluxDB user that credential was minted for (an id, not a
+      # secret): how `fleet status` tells it from the operator's.
+      - FLEET_LEAD_INFLUX_USER=${FLEET_LEAD_INFLUX_USER:-}
       - INFLUX_ORG=${INFLUX_ORG:-smokeping}
       - INFLUX_BUCKET=${INFLUX_BUCKET:-smokeping}
       - FLEET_STORE_RETENTION_DAYS=${FLEET_STORE_RETENTION_DAYS:-0}

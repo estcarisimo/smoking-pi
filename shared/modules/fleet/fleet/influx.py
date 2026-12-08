@@ -354,15 +354,13 @@ class Influx:
             raise InfluxRefused(201)
         return data["id"]
 
-    def users(self) -> list[tuple[str, str]]:
-        """(id, name) of every user this token may read."""
-        data = _json(self._call("GET", "/api/v2/users", None, (200,)))
-        return [(u["id"], u.get("name") if isinstance(u.get("name"), str) else "")
-                for u in data.get("users") or []
-                if isinstance(u, dict) and valid_id(u.get("id"))]
-
-    def rename_user(self, user_id: str, name: str) -> None:
-        self._call("PATCH", f"/api/v2/users/{user_id}", {"name": name}, (200,))
+    def user_exists(self, user_id: str) -> bool:
+        answer = self.send("GET", f"/api/v2/users/{user_id}", None)
+        if answer.status == 404:
+            return False
+        if answer.status != 200:
+            raise InfluxRefused(answer.status)
+        return True
 
     def delete_user(self, user_id: str) -> bool:
         """True when deleted now, False when it was already gone. InfluxDB

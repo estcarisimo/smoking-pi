@@ -178,17 +178,20 @@ class AuthInflux(FakeInflux):
             if "name" not in q:
                 return Answer(200, json.dumps({"users": _go(items)}).encode())
             return Answer(200 if items else 404, json.dumps({"users": _go(items)}).encode())
-        if method in ("PATCH", "DELETE") and p.startswith("/api/v2/users/") \
+        if method in ("GET", "PATCH", "DELETE") and p.startswith("/api/v2/users/") \
                 and p.count("/") == 4:
             self.calls.append((method, path))
             uid = p.rsplit("/", 1)[1]
-            need = [perm("write", "users", uid)]
+            need = [perm("read", "users", uid)] if method == "GET" \
+                else [perm("write", "users", uid)]
             if method == "PATCH":
                 need.append(perm("read", "users", uid))
             if not all(ok(w) for w in need):
                 return DENIED
             if uid not in self.users:
                 return Answer(404, b"{}")
+            if method == "GET":
+                return Answer(200, json.dumps({"id": uid, "name": self.users[uid]}).encode())
             if method == "DELETE":
                 # The user, its password and mappings; NOT its tokens or
                 # sessions (tenant/storage_user.go): those are refused from
@@ -196,7 +199,7 @@ class AuthInflux(FakeInflux):
                 del self.users[uid]
                 self.passwords.pop(uid, None)
                 return Answer(204, b"")
-            if body.get("name") in self.users.values():
+            if any(n == body.get("name") for u, n in self.users.items() if u != uid):
                 return Answer(422, b'{"code":"conflict"}')
             self.users[uid] = body["name"]
             return Answer(200, json.dumps({"id": uid, "name": body["name"]}).encode())

@@ -48,7 +48,7 @@ from typing import Any, Callable
 from . import protocol
 from .registry import RegistryRetired
 from .influx import (Influx, InfluxError, InfluxRefused, InfluxUnreachable, connector,
-                     http_sender, split_url)
+                     http_sender, split_url, valid_id)
 from .protocol import Secret
 from .registry import Registry
 
@@ -145,6 +145,9 @@ class StoreConfig:
     queue_bytes: int
     seed_days: int
     problems: tuple[str, ...] = field(default=())
+    #: FLEET_LEAD_INFLUX_USER: the InfluxDB user the command minted the
+    #: lead's credential for (fleet/credential.py); "" when not recorded.
+    lead_user_id: str = ""
 
     @property
     def retention_seconds(self) -> int:
@@ -174,8 +177,10 @@ def load_config(env: dict[str, str] | None = None) -> StoreConfig:
                             problems)
     seed_days = _int_setting(env, "FLEET_STORE_SEED_DAYS", DEFAULT_SEED_DAYS, 0, 36500,
                              problems)
+    lead_user_id = (env.get("FLEET_LEAD_INFLUX_USER") or "").strip()
     return StoreConfig(backend, url, token, org, local_bucket, retention, queue_mb << 20,
-                       seed_days, tuple(problems))
+                       seed_days, tuple(problems),
+                       lead_user_id if valid_id(lead_user_id) else "")
 
 
 def store_url(lead_url: str) -> str:
@@ -283,12 +288,15 @@ class Store:
         """Which user this lead's token is (``credential``): asked once each
         time InfluxDB is found again. Never a reason not to serve."""
         try:
-            _user_id, name = self.influx.me()
+            user_id, name = self.influx.me()
         except InfluxError:
             self.credential = None
             return
-        # (A rotation renames the old user until the lead switches.)
-        credential = "own" if name.startswith(LEAD_USER) else "operator"
+        # The id the command recorded when it minted the credential; by name
+        # only for an env file from before it recorded one.
+        own = (user_id == self.cfg.lead_user_id if self.cfg.lead_user_id
+               else name == LEAD_USER)
+        credential = "own" if own else "operator"
         if credential == "operator" and self.credential != "operator":
             log.warning("this lead runs with an InfluxDB token of another user than %s "
                         "(the operator's): whoever takes this container over administers "
