@@ -5527,6 +5527,28 @@ assert d["fleet_id"] == "0b1e2f3a-0000-4000-8000-000000000001", d
     [[ "$output" != *"did not get through"* ]]
 }
 
+@test "fleet status: how far the lead's copy is verified, and what waits for repair" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://a.example\n' > "$SMOKING_PI_ENV_FILE"
+    base='"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok"'
+    store='"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false'
+    # A lead that never asked (an older release): said, nothing invented.
+    export STUB_FLEET_AGENT="{$base, \"data\": {$store, \"reconcile\": null}}"
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"verified:   not yet: no lead has asked to verify its copy (a lead of an older release never does)"* ]]
+    # Holes: how many, the oldest, what was repaired, the lead holding more.
+    export STUB_FLEET_AGENT="{$base, \"data\": {$store, \"reconcile\": {\"store_id\": \"a5e1e000-0000-4000-8000-0000000000b1\", \"since\": \"2026-11-05T11:00:00Z\", \"verified_through\": \"2026-12-07T03:00:00Z\", \"counted_through\": \"2026-12-08T09:00:00Z\", \"waiting\": 2, \"missing\": 3, \"unrepairable\": 1, \"oldest_hole\": \"2026-12-07T03:00:00Z\", \"hole_found_at\": \"2026-12-08T07:10:00Z\", \"repaired\": 4, \"lead_more\": 5, \"repair_bytes\": 2097152, \"error\": null, \"as_of\": \"2026-12-08T10:00:00Z\"}}}"
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"verified:   the lead's copy is complete up to 2026-12-07T03:00:00Z (from 2026-11-05T11:00:00Z; as of 2026-12-08T10:00:00Z); 2 h counted, waiting for the lead's answer; 3 h missing on the lead, being sent again (oldest 2026-12-07T03:00:00Z, found 2026-12-08T07:10:00Z); 1 h the lead still lacks after 3 tries"* ]]
+    [[ "$output" == *"4 h repaired so far (2.0 MiB); 5 h where the lead holds more than this node (kept)"* ]]
+    # All verified: one plain line.
+    export STUB_FLEET_AGENT="{$base, \"data\": {$store, \"reconcile\": {\"store_id\": \"a5e1e000-0000-4000-8000-0000000000b1\", \"since\": \"2026-11-05T11:00:00Z\", \"verified_through\": \"2026-12-08T09:00:00Z\", \"counted_through\": \"2026-12-08T09:00:00Z\", \"waiting\": 0, \"missing\": 0, \"unrepairable\": 0, \"repaired\": 0, \"lead_more\": 0, \"repair_bytes\": 0, \"as_of\": \"2026-12-08T10:00:00Z\"}}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"verified:   the lead's copy is complete up to 2026-12-08T09:00:00Z (from 2026-11-05T11:00:00Z; as of 2026-12-08T10:00:00Z)"* ]]
+    [[ "$output" != *"missing on the lead"* ]]
+}
+
 @test "fleet status: what leaves the node, the queue and the seed" {
     printf 'COMPOSE_PROFILES=influxdb,fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://a.example\n' > "$SMOKING_PI_ENV_FILE"
     export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "applied": true, "applied_at": "2026-11-27T12:00:00Z", "local": false, "replication": {"remaining_bytes": 3145728, "max_queue_bytes": 268435456, "latest_response_code": 0, "latest_error": "Post: EOF", "queue_full": false, "as_of": "2026-11-27T12:09:00Z"}, "token_refused": 401, "forwarder": {"last_refused": "bad_request", "last_refused_at": "2026-11-27T12:05:00Z", "rejected": 2, "rejected_last_at": "2026-11-27T12:06:00Z", "local_refused": 5, "last_local_status": 411, "last_local_at": "2026-11-27T12:07:00Z", "cut_by_influxdb": 3, "last_cut_at": "2026-11-27T12:08:00Z", "unreachable": 4, "last_unreachable_at": "2026-11-27T12:08:30Z"}, "seed": {"state": "running", "since": "2026-10-01T00:00:00Z", "until": "2026-11-27T12:00:00Z", "cursor": "2026-10-15T00:00:00Z", "bytes_sent": 1048576, "rate": 32768, "as_of": "2026-11-27T12:09:00Z"}}}'

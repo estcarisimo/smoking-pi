@@ -404,6 +404,7 @@ def test_run_all_returns_every_check(repo, host_resolv):
         "fleet-lead-role",
         "fleet-lead-credential",
         "fleet-probe-sending",
+        "fleet-probe-verified",
         "fleet-probe-renewal",
         "fleet-node-certificates",
         "dashboard-queries-run",
@@ -1750,6 +1751,63 @@ def test_the_lead_warns_about_probes_that_report_in_and_send_nothing():
     assert res.status == Status.WARN
     assert "Staging (newest point 180 min old)" in res.findings[0].message
     assert "cannot tell why" in res.findings[0].message
+
+
+# -- the lead's copy of a probe, verified (fleet/reconcile.py) ----------------------
+
+
+def _agent_data(data, state="enrolled"):
+    report = {"role": "node", "state": state, "data": data}
+    return FakeDocker({PS_AGENT: (0, "pro-fleet-agent-1\n"),
+                       EXEC_AGENT: (0, json.dumps(report))})
+
+
+def test_a_hole_missing_on_the_lead_for_a_day_warns_on_the_probe():
+    at = live_checks._epoch("2026-12-08T12:00:00Z")
+    rec = {"verified_through": "2026-12-06T03:00:00Z", "missing": 2, "unrepairable": 0,
+           "oldest_hole": "2026-12-06T03:00:00Z", "hole_found_at": "2026-12-07T10:00:00Z"}
+    res = live_checks.check_fleet_probe_verified(_agent_data({"reconcile": rec}),
+                                                 now=lambda: at)
+    assert res.status == Status.WARN
+    msg = res.findings[0].message
+    assert "2 hour(s)" in msg and "since 2026-12-07T10:00:00Z" in msg
+    # Found an hour ago: being repaired, not a warning.
+    res = live_checks.check_fleet_probe_verified(
+        _agent_data({"reconcile": dict(rec, hole_found_at="2026-12-08T11:00:00Z")}),
+        now=lambda: at)
+    assert res.status == Status.OK and "2 hour(s) being repaired" in res.summary
+    # Unrepairable: at once.
+    res = live_checks.check_fleet_probe_verified(
+        _agent_data({"reconcile": dict(rec, missing=0, unrepairable=1)}), now=lambda: at)
+    assert res.status == Status.WARN and "after three repairs" in res.findings[0].message
+
+
+def test_a_probe_whose_copy_is_verified_or_not_verifiable_never_warns():
+    ok = live_checks.check_fleet_probe_verified(_agent_data({"reconcile": {
+        "verified_through": "2026-12-08T10:00:00Z", "missing": 0, "unrepairable": 0}}))
+    assert ok.status == Status.OK and "2026-12-08T10:00:00Z" in ok.summary
+    # An older agent (no field), or a lead that never asked (null): skipped.
+    assert live_checks.check_fleet_probe_verified(_agent_data({})).status == Status.SKIP
+    assert live_checks.check_fleet_probe_verified(
+        _agent_data({"reconcile": None})).status == Status.SKIP
+    assert live_checks.check_fleet_probe_verified(
+        _agent_data({}, state="not_enrolled")).status == Status.SKIP
+
+
+def test_the_lead_warns_about_probes_with_old_or_unrepairable_holes():
+    at = live_checks._epoch("2026-12-08T12:00:00Z")
+    lead = {"role": "active", "epoch": 3, "superseded": None, "nodes_ahead": 0,
+            "store": {"directory": {"no_new_data": [], "holes": [
+                {"node_id": "971408b3", "node_name": "Cocina", "holes": 4, "unrepairable": 0,
+                 "oldest_hole": "2026-12-06T03:00:00Z",
+                 "hole_found_at": "2026-12-07T10:00:00Z"},
+                {"node_id": "1a2b3c4d", "node_name": "Recent", "holes": 1, "unrepairable": 0,
+                 "oldest_hole": "2026-12-08T09:00:00Z",
+                 "hole_found_at": "2026-12-08T11:30:00Z"}]}}}
+    res = live_checks.check_fleet_lead_role(_lead(lead), now=lambda: at)
+    assert res.status == Status.WARN
+    msg = res.findings[0].message
+    assert "Cocina (4 h, the oldest from 2026-12-06T03:00:00Z)" in msg and "Recent" not in msg
 
 
 class _Ip:

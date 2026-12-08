@@ -612,6 +612,25 @@ for probes of any release: a probe that reports in while nothing new has
 arrived from it for 30 minutes (the lead cannot tell why: its data does
 not move, or it measures nothing).
 
+### `fleet-probe-verified`
+
+On a [fleet](fleet.md) probe only: whether the lead's copy of its data is
+complete. The probe counts each hour of its data, the lead counts the same
+hours in its copy, and an hour the lead lacks is sent again
+([Verifying the lead's copy](fleet.md#verifying-the-leads-copy)). The check
+**warns** when an hour has been missing on the lead for more than a day,
+or when three repairs did not fill it:
+
+```text
+[warn] fleet-probe-verified           1 problem
+          - 2 hour(s) of this probe's data have been missing on the lead since 2026-12-07T10:00:00Z (the oldest from 2026-12-06T03:00:00Z) and are not repaired yet: repairs wait for the replication queue to drain and for the lead to answer. smoking-pi fleet status says where it stands; …
+```
+
+It passes with `the lead's copy is verified complete up to …`, and skips
+for an agent that does not verify (an older release) or a lead that never
+asked (a lead of an older release). On the lead, `fleet-lead-role` warns
+from the other side about the probes that report such hours.
+
 ### `fleet-probe-renewal`
 
 On a [fleet](fleet.md) probe only (it skips where no `fleet-agent` runs,
@@ -669,6 +688,7 @@ to for over two weeks. `fleet-probe-renewal` on that probe says why.
 | `fleet-lead-credential` | skips (no Fleet) | skips (no Fleet) | on a fleet lead | skips (no store) |
 | `fleet-lead-role` | skips (no Fleet) | skips (no Fleet) | on a fleet lead | on a fleet lead |
 | `fleet-probe-sending` | skips (no Fleet) | skips (no Fleet) | on a fleet probe | skips (no data sent) |
+| `fleet-probe-verified` | skips (no Fleet) | skips (no Fleet) | on a fleet probe | skips (no data sent) |
 | `fleet-probe-renewal` | skips (no Fleet) | skips (no Fleet) | on a fleet probe | on a fleet probe |
 | `fleet-node-certificates` | skips (no Fleet) | skips (no Fleet) | on the active fleet lead | on the active fleet lead |
 | `dashboard-queries-run` | skips (no Grafana) | skips (no Grafana) | yes | yes, the ClickHouse tree |

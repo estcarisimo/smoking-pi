@@ -37,6 +37,7 @@ from . import differences, pki, protocol, roster, settings, statefile
 from . import store as store_mod
 from .agent import software_version
 from .directory import DATA_TEXT as _DATA_TEXT
+from .directory import holes_text
 from .influx import InfluxError
 from .layout import LeadPaths, lead_paths
 from .lead import make_store, open_state, read_fleet
@@ -301,6 +302,10 @@ def node_view(node: dict, now: float, row: dict | None = None,
         "replication": (dict(replication, reported_at=_rfc(node.get("replication_at")))
                         if replication else None),
         "seed": (dict(seed, reported_at=_rfc(node.get("seed_report_at"))) if seed else None),
+        # Verifying this lead's copy: the probe's last report (fleet/reconcile.py);
+        # null for a probe that does not verify (an older release, or not asked yet).
+        "reconcile": (last or {}).get("reconcile") if isinstance(
+            (last or {}).get("reconcile"), dict) else None,
         "seed_requested": ({"since": _rfc(row["seed_since"]), "until": _rfc(row["seed_until"]),
                             "sent_at": _rfc(row["seed_sent_at"]),
                             "result": row.get("seed_result")}
@@ -329,7 +334,7 @@ def lead_view(view: dict | None, cfg: settings.Settings, store: store_mod.Store)
             "last_seen": None, "version": None, "edition": "pro", "lead_epoch": None,
             "cert_not_after": None,
             "instance_id": None, "last_heartbeat": None, "replication": None, "seed": None,
-            "seed_requested": None}
+            "seed_requested": None, "reconcile": None}
     local = store.cfg.backend == "influxdb"
     bucket_id = store.local_bucket_id() if local else None
     running = software_version()
@@ -528,7 +533,7 @@ def nodes_text(views: list[dict], now: float) -> str:
     if not views:
         return "No nodes yet: smoking-pi fleet token prints a join string for one."
     rows = [("NODE", "NAME", "SITE", "STATE", "LAST SEEN", "VERSION", "DATA",
-             "CERTIFICATE UNTIL")]
+             "VERIFIED TO", "CERTIFICATE UNTIL")]
     labeled = False
     for v in views:
         state = ((v["state"] or "not joined") + (" (silent)" if v["stale"] else "")
@@ -541,9 +546,12 @@ def nodes_text(views: list[dict], now: float) -> str:
         name = v["node_name"] + (" *" if v.get("name_set_by") == "operator" else "")
         site = v["site_name"] + (" *" if v.get("site_set_by") == "operator" else "")
         labeled = labeled or name.endswith(" *") or site.endswith(" *")
-        data = _DATA_TEXT.get((v.get("data") or {}).get("state") or "none", "-")
+        data = (_DATA_TEXT.get((v.get("data") or {}).get("state") or "none", "-")
+                + holes_text(v))
+        verified = (v.get("reconcile") or {}).get("verified_through")
+        verified = verified[:16].replace("T", " ") if isinstance(verified, str) else "-"
         rows.append((v["node_id"][:8], name, site, state, seen, v["version"] or "?", data,
-                     (v["cert_not_after"] or "-")[:10]))
+                     verified, (v["cert_not_after"] or "-")[:10]))
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     text = "\n".join("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows)
     if labeled:

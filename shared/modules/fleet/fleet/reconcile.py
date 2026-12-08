@@ -1,0 +1,616 @@
+"""Verifying the lead's copy of a probe, and repairing its holes
+(docs/fleet-reference.md, "Verifying the lead's copy").
+
+InfluxDB's replication can leave a hole in the lead's copy while the probe
+still holds the points: a full queue drops the newest writes, a batch the
+lead answers 400 is dropped (``dropNonRetryableData``), and nothing written
+while the replication did not exist is ever sent. This finds those holes
+and fills them.
+
+* **Counted, not shipped twice.** Each hour of the probe's bucket is
+  counted per measurement (:data:`COUNT_FLUX`, one query per span of at most
+  :data:`COUNT_SPAN_HOURS`); the counts go to the lead in the heartbeat
+  (``ReconcileReport.digests``); the lead counts the same hours in the
+  node's bucket (fleet/audit.py) and answers per hour, ``complete`` (it
+  holds at least as much of every measurement) or ``missing``.
+* **Settled hours only.** An hour is counted once its end is
+  :data:`SETTLE_SECONDS` before a moment the replication queue was seen
+  drained (:data:`DRAINED_BYTES` or less): whatever was written for it has
+  gone through the queue by then (delivered, or dropped). Replication lag
+  and late exporter writes are never called a hole. The last
+  :data:`RECHECK_HOURS` are counted again every :data:`RECHECK_SECONDS`, so
+  points written into an hour already verified reopen it.
+* **The watermark.** ``verified_through``: every hour from ``since`` to it
+  is confirmed complete by the lead. Only hours past it are counted again,
+  so the cost is per new hour, never per month of history.
+* **Repair** is the seed's path (fleet/seed.py ``Seeder._window``), on the
+  seed's thread after the seed itself, one hour at a time, paced, and only
+  while the replication queue is drained: it never competes with live
+  replication. A repaired hour is counted again and judged again; after
+  :data:`MAX_REPAIRS` tries it is ``unrepairable`` (shown; tried again once
+  a day).
+* **The probe is the authority on what is missing, never on what the lead
+  may keep.** "Complete" means the lead holds at least what the probe holds:
+  a probe that lost its disk sees its hours complete, and the lead keeps its
+  history. Nothing here deletes or expires anything, anywhere.
+
+The ledger (``reconcile.json`` in the agent's volume, no secret) makes all
+of it resumable.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import threading
+import time
+from typing import Callable
+
+from . import protocol, statefile
+from .layout import NodePaths
+
+log = logging.getLogger("fleet")
+
+WINDOW_SECONDS = 3600
+#: One count query covers at most this many hours.
+COUNT_SPAN_HOURS = 24
+#: An hour is settled this long after its end, if the queue drained since.
+#: The exporters write a cycle's points up to about 15 minutes late.
+SETTLE_SECONDS = 1800
+#: The replication queue counts as drained at or below this (InfluxDB keeps
+#: a few bytes of an empty queue).
+DRAINED_BYTES = 64 << 10
+#: Repairs wait for a queue seen drained this recently.
+REPAIR_DRAINED_SECONDS = 600
+#: Hours counted and not yet answered, at most (counting waits beyond).
+MAX_OUTSTANDING = 96
+#: Hours in one heartbeat, at most (protocol: ReconcileReport.digests).
+MAX_DIGESTS = 48
+#: An hour sent without a verdict is sent again after this long.
+RESEND_SECONDS = 900
+#: The last this-many hours are counted again every RECHECK_SECONDS.
+RECHECK_HOURS = 48
+RECHECK_SECONDS = 6 * 3600
+#: Tries per hour before it is ``unrepairable``, and how often one is
+#: tried again after that.
+MAX_REPAIRS = 3
+UNREPAIRABLE_RETRY_SECONDS = 86400
+#: Waits of the reconciler's step.
+IDLE_SECONDS = 300.0
+RETRY_SECONDS = 60.0
+BETWEEN_QUERIES_SECONDS = 5.0
+#: Measurements per hour sent by name; the rest are summed as ``_other``.
+MAX_NAMED = 63
+#: A count answer larger than this is a failure, never a shorter answer.
+COUNT_MAX_BYTES = 4 << 20
+
+_NAME = re.compile(protocol.MEASUREMENT_PATTERN, re.ASCII)
+
+
+# ---------------------------------------------------------------------------
+# Counting (the same on the probe and on the lead)
+# ---------------------------------------------------------------------------
+
+
+def count_flux(bucket: str, start: int, stop: int) -> str:
+    """Field values per measurement and hour in [start, stop) (both hour
+    starts). ``count`` is pushed down to the storage engine and answers an
+    integer whatever the field's type, so the tables merge after ``group``.
+    Each row's ``_time`` is its hour's END (aggregateWindow's default)."""
+    return (f"from(bucket: {json.dumps(bucket)})"
+            f" |> range(start: {_iso(start)}, stop: {_iso(stop)})"
+            " |> aggregateWindow(every: 1h, fn: count, createEmpty: false)"
+            ' |> group(columns: ["_measurement", "_time"])'
+            " |> sum()"
+            " |> group()"
+            ' |> keep(columns: ["_measurement", "_time", "_value"])')
+
+
+def parse_counts(rows: list[dict[str, str]]) -> dict[int, dict[str, int]]:
+    """Rows of :func:`count_flux` -> {hour start: {measurement: count}},
+    names folded (:func:`fold`). Rows that do not parse are skipped."""
+    out: dict[int, dict[str, int]] = {}
+    for row in rows:
+        try:
+            end = _epoch(row["_time"])
+            n = int(row["_value"])
+        except (KeyError, ValueError):
+            continue
+        name = row.get("_measurement") or ""
+        if n <= 0 or end % WINDOW_SECONDS:
+            continue
+        hour = out.setdefault(end - WINDOW_SECONDS, {})
+        hour[name] = hour.get(name, 0) + n
+    return {start: fold(c) for start, c in out.items()}
+
+
+def fold(counts: dict[str, int]) -> dict[str, int]:
+    """At most MAX_NAMED names the protocol carries, the largest; the rest
+    (and any name it cannot carry) summed under ``_other``."""
+    named = sorted(((m, n) for m, n in counts.items() if _NAME.fullmatch(m) and n > 0),
+                   key=lambda mn: (-mn[1], mn[0]))
+    out = dict(named[:MAX_NAMED])
+    other = sum(n for m, n in counts.items() if n > 0 and m not in out)
+    if other:
+        out[protocol.OTHER_MEASUREMENTS] = other
+    return out
+
+
+def complete(probe: dict[str, int], lead: dict[str, int]) -> bool:
+    """Whether the lead's counts cover the probe's: every named measurement
+    at least as many, and ``_other`` covered by the lead's measurements the
+    probe did not name."""
+    other = probe.get(protocol.OTHER_MEASUREMENTS, 0)
+    named = set(probe) - {protocol.OTHER_MEASUREMENTS}
+    if any(lead.get(m, 0) < probe[m] for m in named):
+        return False
+    return sum(n for m, n in lead.items() if m not in named) >= other
+
+
+def _iso(ts: int | float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(ts)))
+
+
+def _epoch(text: str) -> int:
+    """An RFC 3339 UTC time (any fraction) as whole seconds."""
+    return int(protocol.parse_time(text[:19] + "Z").timestamp())
+
+
+def hour_floor(ts: float) -> int:
+    return int(ts) // WINDOW_SECONDS * WINDOW_SECONDS
+
+
+def hour_ceil(ts: float) -> int:
+    return -(-int(ts) // WINDOW_SECONDS) * WINDOW_SECONDS
+
+
+# ---------------------------------------------------------------------------
+# The ledger
+# ---------------------------------------------------------------------------
+
+#: A window's states: counted (sent or to send; awaiting a verdict),
+#: verified, missing (to repair), unrepairable.
+STATES = ("counted", "verified", "missing", "unrepairable")
+
+
+class Ledger:
+    """What is verified, what waits, what to repair. Pure: no I/O, no
+    clock of its own; every method takes ``now``. Holds one entry per hour
+    in [verified_through, cursor) (verified ones without their counts) and
+    the counts of the verified hours of the last RECHECK_HOURS."""
+
+    def __init__(self, store_id: str, since: int, rate: int):
+        self.store_id = store_id
+        self.since = since
+        self.rate = rate
+        self.cursor = since
+        self.verified_through = since
+        self.windows: dict[int, dict] = {}
+        self.recent: dict[int, dict[str, int]] = {}
+        self.rechecked_at = 0.0
+        self.repaired = 0
+        self.lead_more = 0
+        self.repair_bytes = 0
+
+    # -- persistence --------------------------------------------------------
+
+    def as_dict(self) -> dict:
+        return {"store_id": self.store_id, "since": self.since, "rate": self.rate,
+                "cursor": self.cursor, "verified_through": self.verified_through,
+                "windows": {str(k): v for k, v in self.windows.items()},
+                "recent": {str(k): v for k, v in self.recent.items()},
+                "rechecked_at": self.rechecked_at, "repaired": self.repaired,
+                "lead_more": self.lead_more, "repair_bytes": self.repair_bytes}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Ledger | None":
+        try:
+            led = cls(str(d["store_id"]), int(d["since"]), int(d["rate"]))
+            led.cursor = int(d["cursor"])
+            led.verified_through = int(d["verified_through"])
+            led.windows = {int(k): dict(v) for k, v in dict(d.get("windows") or {}).items()}
+            led.recent = {int(k): {str(m): int(n) for m, n in dict(v).items()}
+                          for k, v in dict(d.get("recent") or {}).items()}
+            led.rechecked_at = float(d.get("rechecked_at") or 0)
+            led.repaired = int(d.get("repaired") or 0)
+            led.lead_more = int(d.get("lead_more") or 0)
+            led.repair_bytes = int(d.get("repair_bytes") or 0)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return None
+        if not (protocol.valid_uuid(led.store_id)
+                and led.since <= led.verified_through <= led.cursor
+                and all(w.get("s") in STATES for w in led.windows.values())):
+            return None
+        return led
+
+    # -- the work -----------------------------------------------------------
+
+    def outstanding(self) -> int:
+        return sum(1 for w in self.windows.values() if w["s"] == "counted")
+
+    def counted(self, start: int, stop: int, counts: dict[int, dict[str, int]],
+                now: float) -> None:
+        """Hours [start, stop) newly counted (the cursor's next span)."""
+        for h in range(start, stop, WINDOW_SECONDS):
+            c = counts.get(h) or {}
+            if c:
+                self.windows[h] = {"s": "counted", "c": c, "sent": None, "tries": 0}
+            else:
+                # Nothing here: the lead cannot lack any of it.
+                self.windows[h] = {"s": "verified"}
+        self.cursor = max(self.cursor, stop)
+        self._advance(now)
+
+    def recounted(self, start: int, stop: int, counts: dict[int, dict[str, int]],
+                  now: float) -> list[int]:
+        """Hours [start, stop) counted again (a recheck, or after a repair).
+        A verified hour whose count changed is reopened (and the watermark
+        moves back to it); a waiting one takes the new count. The hours
+        reopened."""
+        reopened = []
+        for h in range(start, min(stop, self.cursor), WINDOW_SECONDS):
+            c = counts.get(h) or {}
+            w = self.windows.get(h)
+            if h < self.verified_through or (w is not None and w["s"] == "verified"):
+                before = self.recent.get(h)
+                if before is None or c == before or not c:
+                    continue  # unknown, the same, or nothing left here
+                if h < self.verified_through:
+                    for back in range(h, self.verified_through, WINDOW_SECONDS):
+                        self.windows[back] = {"s": "verified"}
+                    self.verified_through = h
+                self.windows[h] = {"s": "counted", "c": c, "sent": None, "tries": 0}
+                self.recent.pop(h, None)
+                reopened.append(h)
+            elif w is not None and w["s"] in ("counted", "missing"):
+                if not c:
+                    self.windows[h] = {"s": "verified"}
+                elif c != w.get("c"):
+                    w.update(c=c, sent=None)
+                    if w["s"] == "missing":
+                        w["s"] = "counted"
+        self._advance(now)
+        return reopened
+
+    def digests(self, now: float, limit: int = MAX_DIGESTS) -> list[tuple[int, dict]]:
+        """Counted hours to send (never sent, or not answered within
+        RESEND_SECONDS), oldest first; marked sent."""
+        out = []
+        for h in sorted(self.windows):
+            w = self.windows[h]
+            if w["s"] != "counted":
+                continue
+            if w.get("sent") is not None and now - w["sent"] < RESEND_SECONDS:
+                continue
+            w["sent"] = now
+            out.append((h, dict(w["c"])))
+            if len(out) >= limit:
+                break
+        return out
+
+    def unsend(self, hours: list[int]) -> None:
+        """A heartbeat that carried these hours failed: send them again."""
+        for h in hours:
+            w = self.windows.get(h)
+            if w is not None and w["s"] == "counted":
+                w["sent"] = None
+
+    def verdict(self, start: int, status: str, probe_total: int,
+                lead_total: int | None, now: float) -> str | None:
+        """Apply the lead's verdict; what it changed the hour to, or None
+        (an hour not waiting, a verdict on an older count, an unknown
+        status: the hour is sent again later)."""
+        w = self.windows.get(start)
+        if w is None or w["s"] != "counted" or sum(w["c"].values()) != probe_total:
+            return None
+        if status == "complete":
+            if w.get("tries"):
+                self.repaired += 1
+            if lead_total is not None and lead_total > probe_total:
+                self.lead_more += 1
+            self.recent[start] = w["c"]
+            self.windows[start] = {"s": "verified"}
+            self._advance(now)
+            return "verified"
+        if status == "missing":
+            w["found"] = w.get("found") or now
+            if w.get("tries", 0) >= MAX_REPAIRS:
+                w["s"], w["retry"] = "unrepairable", now + UNREPAIRABLE_RETRY_SECONDS
+                return "unrepairable"
+            w["s"] = "missing"
+            return "missing"
+        return None
+
+    def next_repair(self, now: float) -> int | None:
+        """The oldest hour to send again now, if any."""
+        for h in sorted(self.windows):
+            w = self.windows[h]
+            if w["s"] == "missing":
+                return h
+            if w["s"] == "unrepairable" and now >= w.get("retry", 0):
+                w["s"], w["tries"] = "missing", MAX_REPAIRS - 1
+                return h
+        return None
+
+    def repair_tried(self, start: int, sent_bytes: int) -> None:
+        w = self.windows.get(start)
+        if w is not None:
+            w["tries"] = w.get("tries", 0) + 1
+        self.repair_bytes += sent_bytes
+
+    def repair_failed(self, start: int, now: float) -> None:
+        """The store refused the hour for good (the seed's ``failed``)."""
+        w = self.windows.get(start)
+        if w is None:
+            return
+        w["tries"] = w.get("tries", 0) + 1
+        if w["tries"] >= MAX_REPAIRS:
+            w["s"], w["retry"] = "unrepairable", now + UNREPAIRABLE_RETRY_SECONDS
+
+    def prune(self, now: float) -> None:
+        horizon = hour_floor(now) - (RECHECK_HOURS + 1) * WINDOW_SECONDS
+        for h in [h for h in self.recent if h < horizon]:
+            del self.recent[h]
+
+    def _advance(self, now: float) -> None:
+        while self.verified_through < self.cursor:
+            w = self.windows.get(self.verified_through)
+            if w is None or w["s"] != "verified":
+                break
+            del self.windows[self.verified_through]
+            self.verified_through += WINDOW_SECONDS
+        self.prune(now)
+
+    # -- what it says ---------------------------------------------------------
+
+    def holes(self) -> list[tuple[int, dict]]:
+        return sorted((h, w) for h, w in self.windows.items()
+                      if w["s"] in ("missing", "unrepairable"))
+
+    def facts(self) -> dict:
+        holes = self.holes()
+        found = [w.get("found") for _h, w in holes if w.get("found")]
+        return {"store_id": self.store_id, "since": _iso(self.since),
+                "verified_through": _iso(self.verified_through),
+                "counted_through": _iso(self.cursor),
+                "waiting": self.outstanding(),
+                "missing": sum(1 for _h, w in holes if w["s"] == "missing"),
+                "unrepairable": sum(1 for _h, w in holes if w["s"] == "unrepairable"),
+                "oldest_hole": _iso(holes[0][0]) if holes else None,
+                "hole_found_at": _iso(min(found)) if found else None,
+                "repaired": self.repaired, "lead_more": self.lead_more,
+                "repair_bytes": self.repair_bytes}
+
+
+# ---------------------------------------------------------------------------
+# The reconciler: the ledger, its file, and the work
+# ---------------------------------------------------------------------------
+
+
+class Later(Exception):
+    """Try again later (the store or InfluxDB is away)."""
+
+
+class Refused(Exception):
+    """The store refused this hour for good."""
+
+
+class Reconciler:
+    """Its :meth:`step` runs on the seed's thread (after the seed);
+    :meth:`configure`, :meth:`report`, :meth:`sent`, :meth:`note_queue` and
+    :meth:`facts` on the agent's loop. They share one lock and never wait
+    on InfluxDB or the lead.
+
+    ``count(start, stop)`` counts the probe's hours [start, stop);
+    ``send(start, stop, rate)`` sends the probe's points of that hour to
+    the store and answers the bytes sent (raising :class:`Later` or
+    :class:`Refused`). Both run only on the seed's thread."""
+
+    def __init__(self, paths: NodePaths, count: Callable[[int, int], dict[int, dict[str, int]]],
+                 send: Callable[[int, int, int], int], max_rate: int,
+                 clock: Callable[[], float] = time.time,
+                 wake: Callable[[], None] = lambda: None):
+        self.paths = paths
+        self.count = count
+        self.send = send
+        self.max_rate = max_rate
+        self.clock = clock
+        self.wake = wake
+        self._lock = threading.Lock()
+        self.drained_at: float | None = None
+        self.error: str | None = None
+        self.ledger: Ledger | None = self._load()
+
+    # -- the file -----------------------------------------------------------
+
+    def _load(self) -> Ledger | None:
+        data = statefile.read_object(self.paths.reconcile)
+        return Ledger.from_dict(data) if isinstance(data, dict) else None
+
+    def _save(self) -> None:
+        if self.ledger is None:
+            return
+        try:
+            statefile.write_object(self.paths.reconcile, self.ledger.as_dict())
+        except OSError as err:
+            log.warning("cannot record the copy's verification (%s); it would count some "
+                        "hours again", type(err).__name__)
+
+    def forget(self) -> None:
+        with self._lock:
+            self.ledger = None
+        statefile.remove(self.paths.reconcile)
+
+    # -- the agent's loop -----------------------------------------------------
+
+    def configure(self, d: protocol.Reconcile, applied_store_id: str | None) -> bool:
+        """A ``reconcile`` directive: the scope (a new store or ``since``
+        starts a new ledger) and the verdicts. False when it is not about
+        the store this node replicates to (nothing applied)."""
+        if d.store_id != applied_store_id:
+            return False
+        since = hour_ceil(protocol.parse_time(d.since).timestamp())
+        rate = max(1024, min(d.max_bytes_per_second, self.max_rate))
+        now = self.clock()
+        changed: list[tuple[str, str]] = []
+        with self._lock:
+            led = self.ledger
+            if led is None or (led.store_id, led.since) != (d.store_id, since):
+                if led is not None:
+                    log.info("verifying the copy on store %s from %s (a new scope: the hours "
+                             "verified before are counted again)", d.store_id, _iso(since))
+                else:
+                    log.info("verifying the copy on store %s from %s", d.store_id,
+                             _iso(since))
+                led = self.ledger = Ledger(d.store_id, since, rate)
+            led.rate = rate
+            for v in d.verdicts:
+                start = int(protocol.parse_time(v.start).timestamp())
+                outcome = led.verdict(start, v.status, v.probe_total, v.lead_total, now)
+                if outcome in ("missing", "unrepairable"):
+                    changed.append((v.start, outcome))
+            self._save()
+        for hour, outcome in changed[:5]:
+            if outcome == "missing":
+                log.warning("the lead lacks points of hour %s: it is sent again", hour)
+            else:
+                log.warning("hour %s: the lead still lacks points after %d tries; it is "
+                            "tried again once a day", hour, MAX_REPAIRS)
+        if changed:
+            self.wake()
+        return True
+
+    def note_queue(self, now: float, remaining: int | None) -> None:
+        """The replication's queue as the agent just saw it."""
+        if remaining is not None and remaining <= DRAINED_BYTES:
+            with self._lock:
+                self.drained_at = now
+
+    def report(self, applied_store_id: str | None) -> protocol.ReconcileReport | None:
+        """The heartbeat's ``reconcile`` (hours to send marked sent), or
+        None before the lead asked, or for another store."""
+        now = self.clock()
+        with self._lock:
+            led = self.ledger
+            if led is None or led.store_id != applied_store_id:
+                return None
+            digests = led.digests(now)
+            facts = led.facts()
+            if digests:
+                self._save()
+        return protocol.ReconcileReport(
+            store_id=led.store_id, since=facts["since"],
+            verified_through=facts["verified_through"],
+            counted_through=facts["counted_through"],
+            holes=facts["missing"] + facts["unrepairable"],
+            unrepairable=facts["unrepairable"], oldest_hole=facts["oldest_hole"],
+            hole_found_at=facts["hole_found_at"],
+            digests=tuple(protocol.WindowDigest(
+                start=_iso(h), counts=tuple(protocol.MeasurementCount(m=m, n=n)
+                                            for m, n in sorted(c.items())))
+                for h, c in digests))
+
+    def unsent(self, report: protocol.ReconcileReport | None) -> None:
+        """The heartbeat carrying ``report`` was not answered."""
+        if report is None or not report.digests:
+            return
+        with self._lock:
+            if self.ledger is not None:
+                self.ledger.unsend([int(protocol.parse_time(d.start).timestamp())
+                                    for d in report.digests])
+
+    def facts(self) -> dict | None:
+        with self._lock:
+            if self.ledger is None:
+                return None
+            out = self.ledger.facts()
+        out["error"] = self.error
+        out["as_of"] = _iso(self.clock())
+        return out
+
+    # -- the seed's thread ------------------------------------------------------
+
+    def settled_until(self, now: float) -> int:
+        """Hours ending at or before this are settled (module docstring)."""
+        with self._lock:
+            drained = self.drained_at
+        if drained is None:
+            return 0
+        return hour_floor(min(now, drained) - SETTLE_SECONDS)
+
+    def step(self) -> float:
+        """One piece of work; seconds until the next."""
+        with self._lock:
+            led = self.ledger
+        if led is None:
+            return 3600.0
+        now = self.clock()
+        try:
+            # A repair first: the hour, then its new count, for a verdict.
+            with self._lock:
+                drained = self.drained_at
+                start = (led.next_repair(now) if drained is not None
+                         and now - drained <= REPAIR_DRAINED_SECONDS else None)
+            if start is not None:
+                return self._repair(led, start, now)
+            settled = self.settled_until(now)
+            with self._lock:
+                todo = led.cursor < settled and led.outstanding() < MAX_OUTSTANDING
+                lo, hi = led.cursor, min(settled, led.cursor
+                                         + COUNT_SPAN_HOURS * WINDOW_SECONDS)
+            if todo:
+                counts = self.count(lo, hi)
+                with self._lock:
+                    if self.ledger is led:
+                        led.counted(lo, hi, counts, self.clock())
+                        self._save()
+                self.error = None
+                return BETWEEN_QUERIES_SECONDS
+            if now - led.rechecked_at >= RECHECK_SECONDS and led.cursor > led.since:
+                lo = max(led.since, hour_floor(now) - RECHECK_HOURS * WINDOW_SECONDS)
+                hi = min(led.cursor, max(settled, lo))
+                counts = self.count(lo, hi) if lo < hi else {}
+                with self._lock:
+                    if self.ledger is led:
+                        reopened = led.recounted(lo, hi, counts, self.clock())
+                        led.rechecked_at = now
+                        self._save()
+                if reopened:
+                    log.info("%d verified hour(s) changed here since (late points): sent "
+                             "to the lead again", len(reopened))
+                self.error = None
+                return BETWEEN_QUERIES_SECONDS
+        except Later as later:
+            self.error = str(later)
+            return RETRY_SECONDS
+        return IDLE_SECONDS
+
+    def _repair(self, led: Ledger, start: int, now: float) -> float:
+        stop = start + WINDOW_SECONDS
+        try:
+            sent = self.send(start, stop, led.rate)
+        except Refused as refused:
+            error_id = protocol.new_error_id()
+            log.error("repairing hour %s: the store refused it (%s, error id %s)",
+                      _iso(start), refused, error_id)
+            with self._lock:
+                led.repair_failed(start, now)
+                self._save()
+            return BETWEEN_QUERIES_SECONDS
+        counts = self.count(start, stop)
+        with self._lock:
+            if self.ledger is led:
+                led.repair_tried(start, sent)
+                w = led.windows.get(start)
+                if w is not None and w["s"] == "missing":
+                    c = counts.get(start) or {}
+                    if c:
+                        w.update(s="counted", c=c, sent=None)
+                    else:
+                        led.windows[start] = {"s": "verified"}
+                        led._advance(now)
+                self._save()
+        log.info("hour %s sent to the lead again (%d bytes); its count goes to the lead "
+                 "for a verdict", _iso(start), sent)
+        return BETWEEN_QUERIES_SECONDS

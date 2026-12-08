@@ -80,6 +80,13 @@ SEED_BYTES_PER_SECOND = 64 * 1024
 #: overlap overwrite, never duplicate).
 SEED_OVERLAP_SECONDS = 3600
 
+#: Verdicts on a probe's hours in one heartbeat answer, at most (the
+#: protocol's Reconcile.verdicts).
+RECONCILE_VERDICTS = 64
+#: A probe that does not report the verification's scope (it just
+#: started, or another lead's) is sent it again at most this often.
+RECONCILE_ASK_SECONDS = 300
+
 #: How often a store that is not ready asks InfluxDB again.
 RETRY_SECONDS = 60
 
@@ -219,6 +226,8 @@ class Store:
         self._reconciled_at: float | None = None
         #: The node directory's facts, set by its thread (Directory._publish).
         self.directory_facts: dict | None = None
+        #: node id -> when it was last sent the verification's scope.
+        self._reconcile_asked: dict[str, int] = {}
         if cfg.backend != "influxdb":
             self.state, self.detail = "off", (
                 "this lead's time-series backend is ClickHouse; Fleet's data plane is "
@@ -534,7 +543,8 @@ class Store:
             log.warning("store for node %s not ready: InfluxDB failed (%s); retried at its "
                         "next heartbeat", node_id, type(err).__name__)
             return []
-        return self._seed(node_id, row, now, new_id)
+        return self._seed(node_id, row, now, new_id) + self._reconcile(node_id, row, req,
+                                                                      now, new_id)
 
     def _results(self, node_id: str, row: dict, results) -> None:
         for r in results or ():
@@ -560,6 +570,48 @@ class Store:
                  seed.until)
         return [seed]
 
+    # -- verifying the copy (fleet/reconcile.py, fleet/audit.py) ---------------
+
+    @staticmethod
+    def reconcile_since(row: dict) -> int:
+        """Where this lead's copy of the node is meant to start: the history
+        seed's start (every bucket row has one), else the bucket's creation;
+        rounded up to an hour."""
+        since = int(row.get("seed_since") or row["created_at"])
+        return -(-since // 3600) * 3600
+
+    def _reconcile(self, node_id: str, row: dict, req: protocol.HeartbeatRequest,
+                   now: int, new_id) -> list:
+        """Record the hours the node counted (fleet/audit.py judges them on
+        its own thread) and send back the verdicts ready, with the scope.
+        Only to a node that says it can (capability ``reconcile``): an older
+        agent is never asked."""
+        if "reconcile" not in req.inventory.capabilities:
+            return []
+        store_id = self.store_id()
+        since = _rfc(self.reconcile_since(row))
+        report = req.reconcile
+        scoped = (report is not None and report.store_id == store_id
+                  and report.since == since)
+        if scoped and report.digests:
+            self.registry.reconcile_report(node_id, [
+                (int(protocol.parse_time(d.start).timestamp()),
+                 {c.m: c.n for c in d.counts}) for d in report.digests])
+        verdicts = self.registry.reconcile_take(node_id, RECONCILE_VERDICTS)
+        if not verdicts:
+            if scoped:
+                return []
+            if now - self._reconcile_asked.get(node_id, 0) < RECONCILE_ASK_SECONDS:
+                return []
+        self._reconcile_asked[node_id] = now
+        return [protocol.Reconcile(
+            id=new_id(), store_id=store_id, since=since,
+            max_bytes_per_second=SEED_BYTES_PER_SECOND,
+            verdicts=tuple(protocol.WindowVerdict(
+                start=_rfc(v["start"]), status=v["verdict"], probe_total=int(v["total"]),
+                lead_total=int(v["lead_total"]) if v["lead_total"] is not None else None)
+                for v in verdicts))]
+
     # -- closing -------------------------------------------------------------
 
     def close(self, node_id: str) -> None:
@@ -569,6 +621,7 @@ class Store:
         route refuses a revoked or left node's certificate."""
         if self.registry.close_store(node_id):
             log.info("closed node %s's write token (its data stays)", node_id)
+        self.registry.reconcile_forget(node_id)
         self.flush_deletions()
 
     def _delete_token(self, auth_id: str) -> bool:

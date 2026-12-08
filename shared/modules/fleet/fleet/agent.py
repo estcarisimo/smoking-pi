@@ -43,8 +43,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from . import (chain, dataplane, forwarder, nodekeys, nodestate, protocol, runner, settings,
-               statefile, status)
+from . import (chain, dataplane, forwarder, nodekeys, nodestate, protocol, reconcile, runner,
+               settings, statefile, status)
 from .forwarder import Nowhere, Route
 from .nodeinflux import Influx, InfluxError
 from .layout import NodePaths, node_paths
@@ -323,6 +323,7 @@ class Agent:
         self.forwarder = forwarder.Forwarder(lambda: self._route, upstream, clock,
                                              self._writes_refused, self._token_refused)
         self.seeder = None
+        self.reconciler: reconcile.Reconciler | None = None
         if self.data.capable:
             influx = Influx(self.data.influx_url, self.data.token, self.data.org,
                             self.data.bucket, influx_http)
@@ -330,6 +331,12 @@ class Agent:
             from .seed import Seeder
             self.seeder = Seeder(self.paths, influx, self.forwarder,
                                  self.data.seed_bytes_per_second, clock, seed_sleep)
+            # Verifying the lead's copy, on the seed's thread (fleet/reconcile.py).
+            self.reconciler = reconcile.Reconciler(
+                self.paths, lambda start, stop: _count_local(influx, start, stop),
+                self.seeder.repair_window, self.data.seed_bytes_per_second, clock,
+                wake=self.seeder.wake)
+            self.seeder.reconciler = self.reconciler
         self.data_retry_at = 0.0
         self.data_error: str | None = None
         # Whether the node's InfluxDB answered anything since this start
@@ -618,6 +625,8 @@ class Agent:
                             "was answered; writes resume", refused)
                 self.data_step(self.clock())
             return
+        if self.reconciler is not None:
+            self.reconciler.unsent(message.reconcile)
         self._failed(out, "heartbeat")
 
     def _failed(self, out: Outcome, what: str) -> None:
@@ -671,7 +680,7 @@ class Agent:
     def inventory(self) -> protocol.Inventory:
         caps = tuple(c for c in ("influxdb", "clickhouse") if c in self.profiles)
         if self.data.capable:
-            caps += ("replication", "seed")
+            caps += ("replication", "seed", "reconcile")
         return protocol.Inventory(node_name=self.cfg.node_name, site_name=self.cfg.site_name,
                                   version=self.version, edition=EDITION,
                                   profiles=self.profiles, capabilities=caps)
@@ -764,6 +773,12 @@ class Agent:
                 return
             self.seeder.request(d)
             self._result(d.id, "done")
+        elif isinstance(d, protocol.Reconcile):
+            if self.reconciler is None:
+                self._result(d.id, "ignored")
+                return
+            applied = self._replicating_to()
+            self._result(d.id, "done" if self.reconciler.configure(d, applied) else "ignored")
         else:  # a type DIRECTIVES knows but this agent does not handle
             self._result(d.id, "ignored")
 
@@ -893,6 +908,10 @@ class Agent:
             self.replication = self.plane.look()
             self.replication_at = self.clock()
             self.influx_answered = True
+            if self.reconciler is not None:
+                rep = self.replication
+                self.reconciler.note_queue(self.replication_at, rep.remaining_bytes
+                                           if rep is not None and rep.remaining_known else None)
         except InfluxError as err:
             self._data_failed("reading the replication", err, now)
             return
@@ -974,7 +993,21 @@ class Agent:
             seed = self.seeder.progress()
             if seed is not None:
                 out["seed"] = seed
+        if self.reconciler is not None:
+            report = self.reconciler.report(self._replicating_to())
+            if report is not None:
+                out["reconcile"] = report
         return out
+
+    def _replicating_to(self) -> str | None:
+        """The store id this node's replication is applied to (not its own
+        InfluxDB), else None."""
+        local = self.local
+        store = local.enrollment.get("store") if local is not None else None
+        if (self.plane is not None and isinstance(store, dict) and store.get("applied")
+                and not store.get("local") and protocol.valid_uuid(str(store.get("store_id")))):
+            return str(store["store_id"])
+        return None
 
     def data_report(self) -> dict:
         """What `fleet status` shows of the data plane (no secret)."""
@@ -1010,6 +1043,9 @@ class Agent:
         out["seed"] = self.seeder.facts() if self.seeder is not None else None
         if out["seed"] is not None:
             out["seed"]["as_of"] = iso(self.clock())
+        # Verifying the lead's copy: None until a lead asked for it (a lead
+        # of an older release never does).
+        out["reconcile"] = self.reconciler.facts() if self.reconciler is not None else None
         return out
 
     # -- renewal -----------------------------------------------------------------
@@ -1077,6 +1113,16 @@ class Agent:
         self.renew_error = None
         log.info("certificate renewed; it expires %s", iso(issued[0].not_valid_after_utc))
         return True, None
+
+
+def _count_local(influx: Influx, start: int, stop: int) -> dict[int, dict[str, int]]:
+    """The node's hours [start, stop), counted (fleet/reconcile.py)."""
+    try:
+        rows = influx.query_rows(reconcile.count_flux(influx.bucket, start, stop),
+                                 reconcile.COUNT_MAX_BYTES)
+    except InfluxError as err:
+        raise reconcile.Later(err.reason) from None
+    return reconcile.parse_counts(rows)
 
 
 def main(argv: list[str] | None = None, *, stop: threading.Event | None = None,
