@@ -23,7 +23,8 @@ setup() {
     mkdir -p "$STUB_HOME/editions/pro" "$STUB_HOME/editions/basic" "$STUB_HOME/shared/modules/doctor"
     cp "$REPO/editions/pro/docker-compose.yml" "$REPO/editions/pro/docker-compose.clickhouse.yml" \
        "$REPO/editions/pro/docker-compose.fleet-lead.yml" "$REPO/editions/pro/docker-compose.role-lead.yml" \
-       "$REPO/editions/pro/docker-compose.packaged.yml" "$STUB_HOME/editions/pro/"
+       "$REPO/editions/pro/docker-compose.packaged.yml" \
+       "$REPO/editions/pro/docker-compose.listen.yml" "$STUB_HOME/editions/pro/"
     printf '#!/bin/sh\necho SETUP "$@" >> "%s"\necho SETUP_INSTALL=$SMOKING_PI_INSTALL >> "%s"\nenv >> "%s.env"\nprintf "COMPOSE_PROFILES=%%s\\n" "${2:-influxdb}" > "$SMOKING_PI_ENV_FILE"\n' "$DOCKER_LOG" "$DOCKER_LOG" "$DOCKER_LOG" > "$STUB_HOME/editions/pro/setup.sh"
     mkdir -p "$STUB_HOME/shared/scripts"
     printf '#!/bin/sh\necho PASSWORDS "$@" >> "%s"\necho PASSWORDS_CWD "$(pwd)" >> "%s"\n' "$DOCKER_LOG" "$DOCKER_LOG" > "$STUB_HOME/shared/scripts/show-passwords.sh"
@@ -8037,12 +8038,18 @@ STUB
     [ "$status" -eq 0 ]
     [[ "$output" != *"Waiting"* ]]
     if grep -q '^sleep' "$DOCKER_LOG"; then false; fi
-    # Unset (every install before this): `ip` is not even asked.
-    rm -f "$DOCKER_LOG.addr"
+    # Bound: the loopback overlay comes with it, before packaged mode's.
+    compose_calls | grep ' up -d' | grep -q -- '-f docker-compose.listen.yml'
+    : > "$DOCKER_LOG"
+    SMOKING_PI_PACKAGED=1 run bash -c "'$CLI' up < /dev/null"
+    compose_calls | grep ' up -d' | grep -q -- '-f docker-compose.listen.yml -f docker-compose.packaged.yml'
+    # Unset (every install before this): `ip` is not even asked, no overlay.
+    rm -f "$DOCKER_LOG.addr"; : > "$DOCKER_LOG"
     printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
     run bash -c "'$CLI' up < /dev/null"
     [ "$status" -eq 0 ]
     [ ! -e "$DOCKER_LOG.addr" ]
+    if grep -q 'docker-compose.listen.yml' "$DOCKER_LOG"; then false; fi
 }
 
 @test "url and the fleet hints name the listen address, the only one that answers" {

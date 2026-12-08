@@ -255,13 +255,20 @@ jobs:
             # shellcheck disable=SC2086
             b=$(COMPOSE_PROFILES=$ALL SMOKING_PI_LISTEN_ADDRESS= docker compose $stack config)
             [ "$a" = "$b" ] || { echo "empty and unset differ for: $stack"; exit 1; }
-            # Set: every published port is on that address, loopback stays loopback.
+            # Set (the command then adds docker-compose.listen.yml, before
+            # packaged mode's): every published port is on that address or
+            # loopback, and every bound one is on loopback too, where the
+            # host-network services, the command and the doctor reach it.
             # shellcheck disable=SC2086
-            bound=$(SMOKING_PI_LISTEN_ADDRESS=100.64.0.7 ports $stack)
+            bound=$(SMOKING_PI_LISTEN_ADDRESS=100.64.0.7 ports ${stack/ -f docker-compose.packaged.yml/} -f docker-compose.listen.yml $([[ $stack == *packaged* ]] && echo -f docker-compose.packaged.yml))
             [ -n "$bound" ] || { echo "no ports rendered for: $stack"; exit 1; }
             if echo "$bound" | grep -v ' 100\.64\.0\.7:\| 127\.0\.0\.1:'; then
               echo "published past the listen address with: $stack"; exit 1
             fi
+            for svc_port in $(echo "$bound" | sed -n 's/^\([a-z-]*\) 100\.64\.0\.7:\([0-9]*\)$/\1:\2/p'); do
+              echo "$bound" | grep -qx "${svc_port%%:*} 127.0.0.1:${svc_port#*:}" \
+                || { echo "${svc_port} is bound away from loopback with: $stack"; exit 1; }
+            done
           done
           # The bound lead serves on its own port there too.
           SMOKING_PI_LISTEN_ADDRESS=100.64.0.7 FLEET_LEAD_PORT=9443 ports -f docker-compose.yml | grep -qx 'fleet-lead 100.64.0.7:9443'

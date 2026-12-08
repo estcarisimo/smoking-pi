@@ -94,6 +94,13 @@ compose_exec() {
             && [ -f "$EDITION_DIR/docker-compose.fleet-lead.yml" ]; then
         extra+=(-f docker-compose.fleet-lead.yml)
     fi
+    # Every port bound to one address (SMOKING_PI_LISTEN_ADDRESS, `fleet
+    # lead listen`): each is published on loopback too, where the
+    # host-network services, this command and the doctor reach InfluxDB,
+    # Grafana and ClickHouse. Unset, the file is not read.
+    if [ -n "$(listen_address)" ] && [ -f "$EDITION_DIR/docker-compose.listen.yml" ]; then
+        extra+=(-f docker-compose.listen.yml)
+    fi
     # Packaged mode: no source bind-mounts (docs/packaging.md, "Packaged
     # mode"). Last, so its !override wins over the ClickHouse overlay.
     if [ "${SMOKING_PI_PACKAGED:-0}" = 1 ] && [ -f "$EDITION_DIR/docker-compose.packaged.yml" ]; then
@@ -231,6 +238,11 @@ listen_ready() {
     addr="$(listen_address)"
     [ -n "$addr" ] || return 0
     host_has_v4 "$addr" && return 0
+    # No `ip` to ask: waiting would only delay; Compose says what it can bind.
+    if ! command -v ip >/dev/null 2>&1; then
+        echo "Warning: no ip command here to tell whether this host holds $addr (SMOKING_PI_LISTEN_ADDRESS); starting without waiting." >&2
+        return 0
+    fi
     wait="${SMOKING_PI_LISTEN_WAIT:-300}"
     [[ "$wait" =~ ^[0-9]+$ ]] || wait=300
     [ -t 0 ] && wait=0

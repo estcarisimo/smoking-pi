@@ -481,8 +481,11 @@ sudo smoking-pi fleet lead listen all            # every address, the default
 ```
 
 It writes `SMOKING_PI_LISTEN_ADDRESS` and recreates what publishes ports.
-Nothing else in Smoking Pi changes, and with the setting unset (every
-install before it, and every Pi at home) the stack is exactly what it was.
+Each port is also published on `127.0.0.1`, because the services on the
+host network (the alerter, the MCP server, the meters) and the
+`smoking-pi` command itself reach InfluxDB, Grafana and ClickHouse there.
+With the setting unset (every install before it, and every Pi at home)
+the stack is exactly what it was.
 
 ### Two ways to reach it
 

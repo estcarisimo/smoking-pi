@@ -23,7 +23,10 @@ version gets a matching GitHub release and git tag.
   all` now binds every published port to one address
   (`SMOKING_PI_LISTEN_ADDRESS`): the host's tailnet address, recommended,
   so that a machine outside the tailnet cannot even find the lead; any
-  address the host holds; or every address, the default. It refuses an
+  address the host holds; or every address, the default. The ports stay
+  on `127.0.0.1` as well (`docker-compose.listen.yml`, added by the
+  command only when the address is set), because the alerter, the MCP
+  server and the command reach the databases there. It refuses an
   address none of the lead URLs leads to, so a lead cannot be bound away
   from its probes (`fleet lead addresses` refuses the converse). At boot,
   Docker starts before Tailscale has its address, and a container bound to

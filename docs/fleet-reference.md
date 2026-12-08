@@ -1869,9 +1869,15 @@ lead (mutual TLS needs it anyway).
 is the one host address every port Pro publishes is bound to: InfluxDB
 8086, Grafana 3000, the web admin 8080, the lead's `FLEET_LEAD_PORT` and,
 with ClickHouse, 8123 and 9000. The config API (5000) and PostgreSQL
-(5432) stay on `127.0.0.1` either way; the host-network services (the MCP
+(5432) stay on `127.0.0.1` either way. The host-network services (the MCP
 server on loopback, the alerter, mDNS, the DNS observer with its own
-`DNS_BIND`, the meters) publish nothing and are not affected. Basic and
+`DNS_BIND`, the meters) publish nothing themselves, but several of them,
+and the `smoking-pi` command, reach InfluxDB, Grafana and ClickHouse on
+`localhost`; so with the setting on, `smoking-pi` adds
+`docker-compose.listen.yml`, which publishes each of those ports on
+`127.0.0.1` too. Someone running `docker compose` by hand on such a host
+adds `-f docker-compose.listen.yml` as well, or those services lose their
+database (prefer `smoking-pi up`, which does it). Basic and
 Standard do not read it: they lead no fleet. The guide is
 [A lead outside your home](fleet.md#a-lead-outside-your-home).
 
@@ -1882,7 +1888,8 @@ included), `"${SMOKING_PI_LISTEN_ADDRESS:-0.0.0.0}:8080:8080"` for the two
 that named `0.0.0.0`. Unset or empty, `docker compose config` is byte for
 byte what it was before the setting existed, for every overlay
 (ClickHouse, packaged, the dedicated lead role); CI checks that, and that
-with it set no published port is on any other address but loopback.
+with it set, and the loopback overlay added, every published port is on
+that address and on `127.0.0.1`, and on nothing else.
 
 **Setting it.** `smoking-pi fleet lead listen tailscale | ADDRESS | all`;
 `config set` refuses the key and names the command.
