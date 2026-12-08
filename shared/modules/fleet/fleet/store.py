@@ -466,7 +466,17 @@ class Store:
         cannot be applying it and waiting out REISSUE_SECONDS would hold its
         writes for up to that long for nothing. Asked only of a node that
         does not report this store; False when InfluxDB cannot say (the
-        wait then applies, as before)."""
+        wait then applies, as before; issuing would fail on the same outage
+        and mark the store then).
+
+        A token this credential cannot read counts as gone: InfluxDB lists
+        only the tokens whose owner the caller may read. That is the
+        operator-minted token of an older release, between the lead's
+        restart on its own credential and ``settle`` (seconds), and only for
+        a node that does not report the store then (one writing with it
+        does). It then gets one token of the lead's own user a little
+        sooner than the limit, once: deliberate, and the deletion of the
+        old one waits for ``settle``."""
         try:
             listed = {auth_id for auth_id, _ in self.influx.list_tokens(row["org_id"])}
         except InfluxError:

@@ -8,7 +8,10 @@ probe), joined with a real join string, talking to the real lead service
 in process (tests/test_agent_lead.py's transport). Its InfluxDB's
 replication is modeled as InfluxDB 2.9 runs it: a queue sent in order
 through the forwarder's real listener, held on 429 until Retry-After,
-dropped only on 400 (``dropNonRetryableData``). The lead's InfluxDB checks
+dropped only on 400 (``dropNonRetryableData``). The time bounds below hold
+under that model: InfluxDB honors Retry-After on a 429 (``writer.go``; the
+forwarder's docstring) and the forwarder sends 60 s, so staging should see
+the same order; recipe part B records it. The lead's InfluxDB checks
 every call's permissions (tests/fakeinfluxauth.py). Nothing is set by hand
 in a registry or a store: the move is ``python -m fleet.credential``'s
 ``ensure`` and ``settle`` as the CLI runs them, and the lead service
@@ -75,6 +78,10 @@ class Replication:
                 return
 
 
+class NotDone(Exception):
+    """run_until's time ran out."""
+
+
 class World:
     def __init__(self, tmp_path):
         self.clock = Clock()
@@ -125,7 +132,7 @@ class World:
             if done():
                 return self.clock() - start
             self.clock.advance(1.0)
-        raise AssertionError(f"not done within {seconds:.0f} s")
+        raise NotDone(f"not done within {seconds:.0f} s")
 
     def landed(self) -> list[int]:
         """The markers in the node's bucket on the lead, in arrival order."""
@@ -235,6 +242,19 @@ def test_a_probe_not_reporting_the_store_with_a_live_token_still_waits(world):
     world.agent.token_refused = 401  # its heartbeats now say no store
     issued = world.service.registry.node_store(NODE)["token_issued_at"]
     world.clock.advance(1)
-    with pytest.raises(AssertionError):
+    with pytest.raises(NotDone):
         world.run_until(lambda: probe_tokens(world) != [token], 300)
     assert world.service.registry.node_store(NODE)["token_issued_at"] == issued
+
+
+def test_an_influxdb_that_cannot_list_tokens_keeps_the_wait(world, monkeypatch):
+    from fleet.influx import InfluxUnreachable
+
+    world.write_and_wait(1, 120)
+    row = world.service.registry.node_store(NODE)
+
+    def down(org_id):
+        raise InfluxUnreachable("down")
+
+    monkeypatch.setattr(world.service.store.influx, "list_tokens", down)
+    assert world.service.store._token_gone(row) is False
