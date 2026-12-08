@@ -8182,3 +8182,49 @@ STUB
     [[ "$output" == *"role [all | lead [--stop-measuring]]"* ]]
     [[ "$output" == *"measures nothing"* ]]
 }
+
+@test "role: on a lead the alerts and openclaw commands, and up naming a measuring service, start nothing" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\nFLEET_LEAD_MODE=dedicated\n' > "$SMOKING_PI_ENV_FILE"
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    run "$CLI" alerts --telegram --yes </dev/null
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"alerts does not run on a dedicated lead"* ]]
+    run "$CLI" openclaw </dev/null
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"mcp does not run on a dedicated lead"* ]]
+    run "$CLI" up alerter
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"alerter does not run on a dedicated lead"* ]]
+    run "$CLI" up -d --no-deps mcp-server
+    [ "$status" -eq 2 ]
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    run compose_calls
+    [[ "$output" != *" up "* ]]
+    # What a lead runs is still started by name.
+    run "$CLI" up grafana
+    [ "$status" -eq 0 ]
+    run compose_calls
+    [[ "$output" == *"up -d grafana"* || "$output" == *"up grafana"* ]]
+}
+
+@test "role: on a lead COMPOSE_PROFILES keeps influxdb and fleet-lead; role all takes no --stop-measuring" {
+    config_setup
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\nFLEET_LEAD_MODE=dedicated\n' > "$SMOKING_PI_ENV_FILE"
+    for v in influxdb fleet-lead clickhouse,fleet-lead,influxdb; do
+        run "$CLI" config set COMPOSE_PROFILES "$v"
+        [ "$status" -eq 2 ]
+    done
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet-lead' "$SMOKING_PI_ENV_FILE"
+    run "$CLI" config set COMPOSE_PROFILES fleet-lead,influxdb --no-apply
+    [ "$status" -eq 0 ]
+    run "$CLI" role all --stop-measuring
+    [ "$status" -eq 2 ]
+    grep -qx 'SMOKING_PI_ROLE=lead' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "role: the services up refuses on a lead are exactly those the overlay leaves out" {
+    want="$(awk '/^  [a-z-]+:$/ { s = $1; sub(":", "", s) } /profiles: !override \[role-lead-excluded\]/ { print s }' "$REPO/editions/pro/docker-compose.role-lead.yml" | sort | paste -sd' ' -)"
+    got="$(bash -c ". '$REPO/cli/lib/role.sh'; echo \"\$ROLE_LEAD_EXCLUDED_SERVICES\"" | tr ' ' '\n' | sort | paste -sd' ' -)"
+    [ -n "$want" ]
+    [ "$want" = "$got" ]
+}

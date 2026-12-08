@@ -17,6 +17,10 @@
 # overlay leaves them out whatever COMPOSE_PROFILES says; `role lead` takes
 # them off the list so that `enable` shows what runs).
 ROLE_LEAD_EXCLUDED_PROFILES="mcp alerts inference pathmeter fleet dns"
+# The services docker-compose.role-lead.yml leaves out: `compose up` refuses
+# to name one on a lead (core.sh), since naming a service starts it whatever
+# its profile. Kept equal to the overlay by a test.
+ROLE_LEAD_EXCLUDED_SERVICES="smokeping netmeter pathmeter inference dns-observer config-manager postgres web-admin mcp-server alerter fleet-agent"
 
 # The Grafana folders of the local dashboards (one per directory of
 # shared/modules/grafana/provisioning/dashboards: foldersFromFilesStructure).
@@ -253,6 +257,10 @@ cmd_role() {
         all|lead) ;;
         *) echo "unknown role: $want (all or lead)" >&2; return 2 ;;
     esac
+    if [ "$want" = all ] && [ "$stop" = 1 ]; then
+        echo "--stop-measuring goes with 'role lead'; 'role all' starts measuring." >&2
+        return 2
+    fi
     if [ "$want" = "$now" ]; then
         echo "This host's role is already $now: nothing changed."
         return 0

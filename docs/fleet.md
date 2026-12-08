@@ -337,7 +337,8 @@ Open `http://192.168.1.10:3000/`: Grafana opens on **Fleet – Nodes**.
 
 ### Turning a measuring lead into a dedicated one
 
-On a host that has measured, `role lead` refuses and changes nothing until
+On a host that has measured (its SmokePing data volume exists, which is
+what the command checks), `role lead` refuses and changes nothing until
 you say so:
 
 ```text
@@ -386,10 +387,12 @@ leaves them out. So:
   `smoking-pi config set`, as everywhere.
 - **The commands that would measure are refused**, each with what to do
   instead: `enable mcp`, `alerts`, `inference`, `pathmeter`, `fleet` and
-  `dns`, `dns enable`, `fleet join`, and `disable fleet-lead` (a lead
-  without its lead would be an empty Grafana). `config set` refuses
-  `SMOKING_PI_ROLE` (only `role` changes it) and any lead mode but
-  `dedicated`.
+  `dns`; `dns enable`; the `alerts` and `openclaw` commands; `fleet join`;
+  and `disable fleet-lead` (a lead without its lead would be an empty Grafana).
+  `config set` refuses `SMOKING_PI_ROLE` (only `role` changes it), any lead
+  mode but `dedicated`, and a `COMPOSE_PROFILES` without `influxdb` and
+  `fleet-lead`. Behind those, `up` refuses to name a service a lead does
+  not run.
 - **The doctor excuses what is absent by design.** `doctor --live` skips
   the checks of SmokePing, the config API, PostgreSQL, the radio and the
   traffic meter, saying "absent by design on a dedicated lead", and runs
@@ -398,7 +401,8 @@ leaves them out. So:
 - **`backup` covers what the lead runs**: InfluxDB (every probe's copy),
   Grafana and the lead's state, its CA included. The volumes a converted
   host kept from when it measured are not in it; `role all`, then
-  `backup`, if you want them saved too.
+  `backup`, if you want them saved too. `purge` does not reach them
+  either, for the same reason.
 - **The watchdog** has no SmokePing to restart; its network check works as
   on any host.
 - **The lead's own address only has to answer from the probes.** A

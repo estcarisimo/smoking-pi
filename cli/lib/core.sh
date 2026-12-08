@@ -150,6 +150,19 @@ host_ready() {
 
 compose_up() {
     host_ready || return 1
+    # Naming a service on `up` starts it even when its profile is off, and
+    # a dedicated lead's overlay removes measuring services by profile: so
+    # a lead refuses to name one, whichever command asks (cli/lib/role.sh).
+    if [ "$(host_role)" = lead ]; then
+        local arg
+        for arg in "$@"; do
+            case " $ROLE_LEAD_EXCLUDED_SERVICES " in
+                *" $arg "*)
+                    echo "$arg does not run on a dedicated lead: this host measures nothing ($(cli_name) role). Nothing was started." >&2
+                    return 2 ;;
+            esac
+        done
+    fi
     # `compose up`, then put right what an interrupted or raced recreate
     # left behind (repair_temp_names). The lock keeps two smoking-pi
     # commands apart; a `docker compose` typed by hand is not under it. When

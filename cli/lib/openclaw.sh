@@ -976,6 +976,9 @@ cmd_openclaw_automations() {
 
 cmd_openclaw() {
     local check=0 push=""
+    # Everything here goes through the MCP server, which a dedicated lead
+    # does not run (cli/lib/role.sh); --help still answers.
+    case "${1:-}" in -h|--help) ;; *) if role_refuses_profile mcp; then return 2; fi ;; esac
     case "${1:-}" in
         automations) shift; need_edition
             if [ "$SMOKING_PI_EDITION" != pro ]; then
