@@ -9,7 +9,8 @@ cmd_restart() {
     # accepts (sync-influx-token.sh: a no-op when it is, and it only ever
     # writes a token InfluxDB has proven it takes). Their divergence shows
     # as empty InfluxDB panels while the data keeps arriving. Before this
-    # command, only shared/scripts/manage-containers.sh did it.
+    # command, only shared/scripts/manage-containers.sh did it. A corrected
+    # token is applied here, never by the script (see below).
     compose restart "$@"
     if [ $# -eq 0 ] && [ -x "$EDITION_DIR/sync-influx-token.sh" ] && profile_on influxdb; then
         # `restart` returns once the containers run, not once influxd
@@ -22,7 +23,20 @@ cmd_restart() {
         if ! compose exec -T influxdb influx ping >/dev/null 2>&1; then
             echo "warning: InfluxDB did not answer within 90 s; its token was not checked ($(cli_name) logs influxdb)" >&2
         else
-            "$EDITION_DIR/sync-influx-token.sh" || echo "warning: the InfluxDB token check failed; Grafana's InfluxDB panels may be empty (see above)" >&2
+            local rc=0
+            "$EDITION_DIR/sync-influx-token.sh" --no-restart || rc=$?
+            case "$rc" in
+                0) ;;
+                3)
+                    # The env file now holds the token InfluxDB accepts. A
+                    # container reads it when it is created, so `up`
+                    # recreates every service that reads it -- through this
+                    # host's compose files, a role's overlays included: a
+                    # light probe (no Grafana) gets none back from here.
+                    echo "Applying the token: recreating the services that read it."
+                    compose up -d || echo "warning: the corrected token is in the env file, but the stack did not apply it: $(cli_name) up" >&2 ;;
+                *) echo "warning: the InfluxDB token check failed; Grafana's InfluxDB panels may be empty (see above)" >&2 ;;
+            esac
         fi
     fi
 }

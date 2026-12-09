@@ -1,8 +1,18 @@
 #!/bin/bash
 # Script to synchronize InfluxDB token with .env file
 # This ensures Grafana can always access InfluxDB regardless of volume state
+#
+# --no-restart: what `smoking-pi restart` passes. When the env file's token
+# is replaced, exit 3 and start nothing: the command applies it through its
+# own compose files (a role's overlays included, cli/lib/lifecycle.sh), so a
+# host whose role removes Grafana never gets one back from here. Without
+# it (setup.sh, at install), the token's readers are recreated here only
+# when this project already has a Grafana container.
 
 set -e
+
+NO_RESTART=0
+[ "${1:-}" = --no-restart ] && NO_RESTART=1
 
 # The env file follows SMOKING_PI_ENV_FILE (docs/packaging.md, "Relocatable
 # state"); containers are found through Compose, never by a guessed name
@@ -82,8 +92,22 @@ if [ "$ACTIVE_TOKEN" != "$INFLUX_TOKEN" ]; then
     echo "📝 Updating .env file with active token..."
     sed -i "s|^INFLUX_TOKEN=.*|INFLUX_TOKEN=${ACTIVE_TOKEN}|" "$ENV_FILE"
     
-    echo "🔄 Restarting Grafana to apply new token..."
-    compose restart grafana
+    if [ "$NO_RESTART" = 1 ]; then
+        # The caller recreates what reads the token: a container reads its
+        # environment when it is created, never at a restart.
+        echo "✅ Token synchronized; the services that read it must be recreated"
+        exit 3
+    fi
+    # Only a Grafana this project already has: these are the base compose
+    # file's services, without a role's overlays, so `up` here could create
+    # one on a host whose role leaves Grafana out.
+    GRAFANA=$(compose ps -a -q grafana 2>/dev/null | head -n1)
+    if [ -n "$GRAFANA" ]; then
+        echo "🔄 Restarting Grafana to apply new token..."
+        docker restart "$GRAFANA" >/dev/null
+    else
+        echo "   (no Grafana on this host: nothing to restart)"
+    fi
     
     echo "✅ Token synchronized successfully!"
 else

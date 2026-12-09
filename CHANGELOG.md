@@ -116,6 +116,22 @@ version gets a matching GitHub release and git tag.
   out; Homebrew installs the release tree whole, so it is there too, and
   refused like on any package.
 
+### Fixed
+
+- **A corrected InfluxDB token is applied through the host's own compose
+  files, and actually applied.** On a whole-stack `smoking-pi restart`,
+  `sync-influx-token.sh` replaced a token InfluxDB refused and then ran a
+  bare `docker compose restart grafana`, on `docker-compose.yml` alone:
+  on a host whose role leaves Grafana out it fails, and on any host it
+  changed nothing, because a container reads its environment when it is
+  created, not when it restarts, so Grafana (and every exporter) kept the
+  refused token until the next `up`. The script now only says the env
+  file changed (`--no-restart`, exit 3), and the command recreates what
+  reads the token with `up`, through the role's overlays: a dedicated
+  lead's Grafana is recreated as before, and a role without Grafana never
+  gets one back from here. Run by `setup.sh` at install, the script
+  restarts Grafana only when the project already has its container.
+
 ## [2.66.1] — 2026-12-07
 
 One fix for fleets with a second lead: v2.66.0's `fleet join --self`

@@ -3611,6 +3611,72 @@ stub_clone() {
     if grep -q '^SYNC' "$DOCKER_LOG"; then false; fi
 }
 
+@test "restart: a corrected InfluxDB token is applied through this host's compose files, a role's overlays included" {
+    # The script only says the env file changed (exit 3); the command
+    # recreates what reads the token, with `up`, never `restart grafana`
+    # on the bare compose file.
+    printf '#!/bin/sh\necho SYNC "$@" >> "%s"\nexit 3\n' "$DOCKER_LOG" > "$STUB_HOME/editions/pro/sync-influx-token.sh"
+    chmod +x "$STUB_HOME/editions/pro/sync-influx-token.sh"
+    run "$CLI" restart
+    [ "$status" -eq 0 ]
+    grep -qx 'SYNC --no-restart' "$DOCKER_LOG"
+    [[ "$output" == *"recreating the services that read it"* ]]
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.yml up -d"* ]]
+    [[ "$output" != *"restart grafana"* ]]
+    # A dedicated lead: the same, with its overlay (Grafana is one of its services).
+    : > "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" restart
+    [ "$status" -eq 0 ]
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.yml -f docker-compose.role-lead.yml -f docker-compose.fleet-lead.yml up -d"* ]]
+    [[ "$output" != *"restart grafana"* ]]
+}
+
+@test "sync-influx-token.sh: a replaced token restarts only a Grafana the project has; --no-restart starts nothing" {
+    # The real script, against a docker of its own: InfluxDB refuses the
+    # env file's token and accepts the one `auth list` shows.
+    cp "$REPO/editions/pro/sync-influx-token.sh" "$STUB_HOME/editions/pro/"
+    mkdir -p "$BATS_TEST_TMPDIR/tokbin"
+    cat > "$BATS_TEST_TMPDIR/tokbin/docker" <<'STUB'
+#!/bin/sh
+echo "docker $*" >> "$DOCKER_LOG"
+case "$*" in
+    *"ps -q --status running influxdb"*) echo influx1 ;;
+    *"ps -a -q grafana"*) printf '%b' "${STUB_GRAFANA_ID:-}" ;;
+    *"org list --token GOODTOKEN"*) exit 0 ;;
+    *"org list"*) exit 1 ;;
+    *"auth list"*) echo "0a1b admin's Token GOODTOKEN admin" ;;
+esac
+exit 0
+STUB
+    chmod +x "$BATS_TEST_TMPDIR/tokbin/docker"
+    printf 'INFLUX_TOKEN=OLDTOKEN\nCOMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
+    PATH="$BATS_TEST_TMPDIR/tokbin:$PATH" run "$STUB_HOME/editions/pro/sync-influx-token.sh" --no-restart
+    [ "$status" -eq 3 ]
+    grep -qx 'INFLUX_TOKEN=GOODTOKEN' "$SMOKING_PI_ENV_FILE"
+    if grep -q 'restart\|up -d' "$DOCKER_LOG"; then false; fi
+    # setup.sh's call: no Grafana container in this project, nothing restarted.
+    : > "$DOCKER_LOG"
+    printf 'INFLUX_TOKEN=OLDTOKEN\nCOMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
+    PATH="$BATS_TEST_TMPDIR/tokbin:$PATH" run "$STUB_HOME/editions/pro/sync-influx-token.sh"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"no Grafana on this host"* ]]
+    if grep -q 'restart\|up -d' "$DOCKER_LOG"; then false; fi
+    # ...and with one, that container by its id.
+    : > "$DOCKER_LOG"
+    printf 'INFLUX_TOKEN=OLDTOKEN\n' > "$SMOKING_PI_ENV_FILE"
+    STUB_GRAFANA_ID=graf1 PATH="$BATS_TEST_TMPDIR/tokbin:$PATH" run "$STUB_HOME/editions/pro/sync-influx-token.sh"
+    [ "$status" -eq 0 ]
+    grep -qx 'docker restart graf1' "$DOCKER_LOG"
+    if grep -q 'compose.* restart\|up -d' "$DOCKER_LOG"; then false; fi
+    # A token InfluxDB accepts: nothing to do, whichever way it is called.
+    printf 'INFLUX_TOKEN=GOODTOKEN\n' > "$SMOKING_PI_ENV_FILE"
+    PATH="$BATS_TEST_TMPDIR/tokbin:$PATH" run "$STUB_HOME/editions/pro/sync-influx-token.sh" --no-restart
+    [ "$status" -eq 0 ]
+}
+
 @test "restart: a failing token check or an InfluxDB that never answers warns, and the restart still succeeds" {
     printf '#!/bin/sh\necho SYNC >> "%s"\nexit 1\n' "$DOCKER_LOG" > "$STUB_HOME/editions/pro/sync-influx-token.sh"
     chmod +x "$STUB_HOME/editions/pro/sync-influx-token.sh"
