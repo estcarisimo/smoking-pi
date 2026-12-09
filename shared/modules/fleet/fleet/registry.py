@@ -171,6 +171,27 @@ CREATE TABLE IF NOT EXISTS adopted (
     adopted_at INTEGER NOT NULL
 )
 """
+#: Hours a probe counted, waiting for this lead's verdict, then for the
+#: heartbeat that carries it (fleet/audit.py, fleet/reconcile.py). Rows only
+#: live that long: a verdict sent is deleted, and the probe sends an hour
+#: again when no verdict came. Added like seed_hints; never copied to a
+#: standby (a new lead starts a new verification).
+_RECONCILE = """
+CREATE TABLE IF NOT EXISTS reconcile_windows (
+    node_id TEXT NOT NULL,
+    start INTEGER NOT NULL,
+    counts TEXT NOT NULL,
+    total INTEGER NOT NULL,
+    reported_at INTEGER NOT NULL,
+    verdict TEXT,
+    lead_total INTEGER,
+    judged_at INTEGER,
+    PRIMARY KEY (node_id, start)
+)
+"""
+#: A reconcile row not delivered within this long is dropped (the probe
+#: sends its hour again).
+RECONCILE_KEEP_SECONDS = 86400
 #: How long an approved request waits for its standby to fetch the
 #: intermediate (the join polls; a person may also run it again).
 LEAD_PICKUP_SECONDS = 24 * 3600
@@ -317,6 +338,7 @@ class Registry:
             conn.execute(_LEAD_REQUESTS)
             conn.execute(_SEED_HINTS)
             conn.execute(_ADOPTED)
+            conn.execute(_RECONCILE)
             if row["value"] == str(SCHEMA_VERSION):
                 return False
             for statement in _SCHEMA_2.split(";"):
@@ -741,6 +763,78 @@ class Registry:
                 conn.execute("INSERT INTO node_stores (node_id, " + ", ".join(names)
                              + ") VALUES (?" + ", ?" * len(names) + ")",
                              [node_id] + [values[n] for n in names])
+
+    # -- verifying a probe's copy (fleet/audit.py) ---------------------------
+
+    def reconcile_report(self, node_id: str, digests: list[tuple[int, dict[str, int]]]) -> int:
+        """Record the hours a probe counted. An hour already recorded with
+        the same counts keeps its verdict; new counts wait for one. How many
+        rows now wait for a verdict."""
+        now = self.now()
+        with self._db(write=True) as conn:
+            for start, counts in digests:
+                text = json.dumps(counts, sort_keys=True)
+                row = conn.execute("SELECT counts FROM reconcile_windows WHERE node_id = ?"
+                                   " AND start = ?", (node_id, start)).fetchone()
+                if row is not None and row["counts"] == text:
+                    conn.execute("UPDATE reconcile_windows SET reported_at = ? WHERE"
+                                 " node_id = ? AND start = ?", (now, node_id, start))
+                    continue
+                conn.execute("INSERT OR REPLACE INTO reconcile_windows (node_id, start, counts,"
+                             " total, reported_at) VALUES (?, ?, ?, ?, ?)",
+                             (node_id, start, text, sum(counts.values()), now))
+            conn.execute("DELETE FROM reconcile_windows WHERE reported_at < ?",
+                         (now - RECONCILE_KEEP_SECONDS,))
+            row = conn.execute("SELECT COUNT(*) AS n FROM reconcile_windows WHERE"
+                               " node_id = ? AND verdict IS NULL", (node_id,)).fetchone()
+        return int(row["n"])
+
+    def reconcile_unjudged(self, limit: int = 1000) -> dict[str, list[tuple[int, dict]]]:
+        """Hours waiting for a verdict, by node, oldest first."""
+        with self._db() as conn:
+            rows = conn.execute("SELECT node_id, start, counts FROM reconcile_windows WHERE"
+                                " verdict IS NULL ORDER BY node_id, start LIMIT ?",
+                                (limit,)).fetchall()
+        out: dict[str, list[tuple[int, dict]]] = {}
+        for r in rows:
+            try:
+                counts = {str(k): int(v) for k, v in json.loads(r["counts"]).items()}
+            except (ValueError, TypeError, AttributeError):
+                counts = {}
+            out.setdefault(r["node_id"], []).append((int(r["start"]), counts))
+        return out
+
+    def reconcile_judge(self, node_id: str, start: int, counts: dict[str, int],
+                        verdict: str, lead_total: int) -> None:
+        """A verdict on an hour, kept only if the probe's counts are still
+        the ones judged."""
+        with self._db(write=True) as conn:
+            conn.execute("UPDATE reconcile_windows SET verdict = ?, lead_total = ?,"
+                         " judged_at = ? WHERE node_id = ? AND start = ? AND counts = ?",
+                         (verdict, lead_total, self.now(), node_id, start,
+                          json.dumps(counts, sort_keys=True)))
+
+    def reconcile_take(self, node_id: str, limit: int) -> list[dict]:
+        """The judged hours of a node, oldest first, removed: the heartbeat
+        answer carries them (a lost answer costs the probe one resend).
+        A read first: most heartbeats have nothing judged, and a write
+        transaction on each would contend with the registry's writers."""
+        with self._db() as conn:
+            if conn.execute("SELECT 1 FROM reconcile_windows WHERE node_id = ?"
+                            " AND verdict IS NOT NULL LIMIT 1", (node_id,)).fetchone() is None:
+                return []
+        with self._db(write=True) as conn:
+            rows = conn.execute("SELECT start, total, verdict, lead_total FROM"
+                                " reconcile_windows WHERE node_id = ? AND verdict IS NOT NULL"
+                                " ORDER BY start LIMIT ?", (node_id, limit)).fetchall()
+            for r in rows:
+                conn.execute("DELETE FROM reconcile_windows WHERE node_id = ? AND start = ?",
+                             (node_id, r["start"]))
+        return [dict(r) for r in rows]
+
+    def reconcile_forget(self, node_id: str) -> None:
+        with self._db(write=True) as conn:
+            conn.execute("DELETE FROM reconcile_windows WHERE node_id = ?", (node_id,))
 
     def set_token(self, node_id: str, auth_id: str, via: str,
                   directive: str | None = None) -> bool:

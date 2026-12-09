@@ -84,6 +84,7 @@ def drop_store(cfg: settings.Settings, paths: NodePaths, force: bool, say,
                                        if k not in STORE_KEYS})
     statefile.remove(paths.store_token)
     statefile.remove(paths.seed)
+    statefile.remove(paths.reconcile)
     if plane is not None and not drained:
         say(f"The replication is removed; {human(remaining)} that had not reached the store "
             "were dropped from its queue (they stay in this node's own data).")

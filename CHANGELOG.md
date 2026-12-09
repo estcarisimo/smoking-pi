@@ -60,6 +60,30 @@ version gets a matching GitHub release and git tag.
 
 ### Added
 
+- **A fleet lead's copy of a probe is now verified, and its holes repaired.**
+  Three things left a hole in the lead's copy that nobody saw: a replication
+  queue that filled up (InfluxDB drops the newest points), a batch the
+  lead's InfluxDB refused (dropped by the replication), and anything written
+  while the replication was being set up again. The probe kept every point;
+  the lead's graphs, comparisons and alerts silently lacked them, for good.
+  The probe and the lead now compare per-hour counts of each measurement
+  (a few hundred bytes an hour over the heartbeat; the lead counts on its
+  own thread). Counting is one hour per query, at most 5% of the time, never
+  while the host has less than 256 MiB available, and stops for 6 hours
+  after one hour slower than 5 s (one hour counts in 0.6 s on a loaded Pi 4), on both sides: a first design's day-long count query
+  hung a loaded staging Pi 4 until its watchdog reset it.
+  The probe sends any hour the lead lacks again through
+  the history copy's path, paced and only once its queue is empty. An hour
+  is checked only once it has settled, so data on its way is never a hole.
+  `fleet status` on the probe says how far the lead's copy is verified
+  complete, `fleet nodes` gains a `VERIFIED TO` column and `N h to repair`,
+  and the doctor's new `fleet-probe-verified` (and `fleet-lead-role` on the
+  lead) warn on a hole that lasts a day. The lead never deletes anything
+  because a probe holds less, and nothing expires: this only records "the
+  lead holds everything up to T". A probe or lead of an older release does
+  not take part and works as before. Not covered: points the lead loses
+  after an hour was verified (only the probe's counts reopen an hour).
+
 - **A dedicated lead: a host that stores, leads and shows a fleet, and
   measures nothing (`smoking-pi role lead`).** Until now every lead was a
   full Pro installation that measured: `FLEET_LEAD_MODE=dedicated` only

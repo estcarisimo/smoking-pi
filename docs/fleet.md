@@ -1834,6 +1834,66 @@ measured **before** it joined, the lead asks it once for a **history copy**
 
 After a probe rejoins, the lead asks for a copy of the gap since it left.
 
+## Verifying the lead's copy
+
+Replication can leave a hole in the lead's copy that only the probe still
+holds: when the probe's queue fills (the lead away for weeks), when the
+lead's InfluxDB refuses a batch of points, or when the replication was
+removed and set up again. The probe and the lead now **check each other's
+counts, hour by hour, and the probe sends again any hour the lead lacks**.
+There is nothing to set up: a lead and a probe of this release do it by
+themselves.
+
+- **How.** Once an hour has settled (half an hour after it ended, and once
+  the probe's queue has emptied since, so data still on its way is never
+  taken for a hole), the probe counts that hour's measurements and sends
+  the counts with its next report (a few hundred bytes). The lead counts
+  the same hour in its copy and answers `complete` (it holds at least as
+  many values of every measurement) or `missing`.
+- **Repair.** A missing hour goes again through the same path as the
+  history copy, at the same pace (at most 64 KiB/s), only while the
+  replication has nothing waiting and after any history copy: it never
+  slows down new data. A point sent twice is still one point. An hour the
+  lead still lacks after three tries is marked **unrepairable** and tried
+  again once a day.
+- **The probe's data is the reference for what is missing, never for what
+  the lead may keep.** "Complete" means the lead holds *at least* what the
+  probe holds. A probe that lost its data (a new SD card, the same node id)
+  never makes the lead delete anything; `fleet status` counts those hours
+  as "the lead holds more".
+- **Up to when.** The result is one time: the lead's copy is **verified
+  complete up to** it. Nothing is deleted because of it, on the probe or on
+  the lead.
+- **What a count cannot see.** The check compares how many values each
+  measurement holds in an hour, not which: a lead that lacks one target's
+  points but holds as many extra of another's in the same measurement and
+  hour would pass. Replication loses whole batches, not a target's points
+  swapped for another's, so this does not happen in the holes above.
+- **What it does not see.** Only the probe's counts reopen an hour. Points
+  the lead loses after an hour was verified (deleted by hand, or a lead
+  disk restored from an older backup) go unnoticed. A new lead or a store
+  set up again starts the check over from the beginning.
+
+Where to see it:
+
+| Where | What it says |
+| --- | --- |
+| `smoking-pi fleet status` on the probe | `verified:   the lead's copy is complete up to 2026-12-08T09:00:00Z (from 2026-11-08T11:00:00Z; …)`, then hours waiting for the lead's answer, hours missing and being sent again (the oldest, when found), unrepairable ones, how many were repaired |
+| `smoking-pi fleet nodes` on the lead | the `VERIFIED TO` column, and `3 h to repair` after the DATA phrase |
+| **Fleet – Nodes** | the same phrase in the DATA column |
+| `smoking-pi doctor --live` | on the probe, `fleet-probe-verified` warns when an hour stays missing for a day, or is unrepairable; on the lead, `fleet-lead-role` lists such probes |
+
+The first check after joining (or after a new lead takes over) covers the
+whole range the lead holds, by default the history copy's 30 days. It
+counts one hour per query, spends at most 5% of the time counting, waits
+while the Pi has less than 256 MiB of memory available, and stops for 6
+hours if one hour takes 5 seconds to count, so on a Raspberry Pi the
+first check takes a few hours, in the background;
+after that, each new hour once, and the last 24 hours again every 12
+hours, which catches points written late. A probe or a lead of an
+older release does not take part: the probe's `fleet status` says `not
+yet: no lead has asked to verify its copy`, and nothing else changes.
+
 ## Retention: what the lead keeps
 
 **Nothing in a fleet deletes measurements by default.** Each probe keeps
@@ -1892,10 +1952,10 @@ every 30 seconds up to every 30 minutes, for as long as it takes.
 lasts), the probe keeps the oldest queued points and drops the newest ones
 **for the lead**. Its own copy is untouched: the gap is only in the lead's
 copy. `fleet status` shows `QUEUE FULL`, and **Fleet – Nodes** shows `queue
-full`. There is no way yet to copy that gap to the lead afterwards: the
-lead asks for a history copy only when a probe first sends, and after a
-rejoin only from the time it left. The data stays complete in the probe's
-own Grafana.
+full`. Once the lead is back and the queue has emptied, the probe finds the
+hours the lead lacks and sends them again
+([Verifying the lead's copy](#verifying-the-leads-copy)); **Fleet – Nodes**
+shows `N h to repair` until they are all there.
 
 **A probe is away.** The lead shows it `silent` after 5 minutes, its line
 stops, and the doctor on the lead warns after 15 minutes. When it comes
@@ -2216,6 +2276,15 @@ The doctor also checks that the lead is the fleet's current one
 | warning: `the active lead said this lead was removed from the fleet` | `fleet lead remove` took this standby (or retired lead) out; it learned so when it next reached the active lead, and refuses every promotion | `sudo smoking-pi fleet lead leave` here turns it off and deletes its lead state |
 | warning (on a standby): `the active lead has not answered this standby for over 60 minutes` | an hour without the active lead, and six copies in a row failed | if the active lead is gone for good: [When the lead is lost](#when-the-lead-is-lost). If it is only down, bring it back |
 | failure: `this lead is missing from its own fleet's lead roster` | its `fleet.json` was edited or restored from another lead | restore this lead's own backup |
+
+Two checks watch the lead's copy of each probe
+([Verifying the lead's copy](#verifying-the-leads-copy)):
+
+| Result | Means | What to do |
+| --- | --- | --- |
+| warning (on a probe, `fleet-probe-verified`): `2 hour(s) of this probe's data have been missing on the lead since …` | hours found missing a day ago are still not repaired: repairs wait for the replication queue to empty and for the lead to answer | `smoking-pi fleet status` on the probe: a queue that does not move or a lead that does not answer comes first ([A probe sends nothing](#a-probe-sends-nothing)). It clears by itself once they are sent |
+| warning (on a probe, `fleet-probe-verified`): `… still missing on the lead after three repairs` | the lead's InfluxDB refuses those points, or each copy fails on the way. The probe keeps them, and tries again daily | `smoking-pi logs fleet-agent` names each hour; on the lead, `smoking-pi logs fleet-lead` (lines with `missing`) and InfluxDB's own log say why |
+| warning (on the lead, `fleet-lead-role`): `2 probe(s) report hours of their data missing on this lead for over a day` | the same, seen from the lead | the probe's own check says more |
 
 Two checks watch the probes' certificates, which last 90 days and renew by
 themselves from 30 days before they expire

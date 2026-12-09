@@ -266,9 +266,25 @@ def seed_progress(seed: dict | None) -> float | None:
     return max(0.0, min(1.0, (cursor - since) / (until - since)))
 
 
+def holes_text(view: dict) -> str:
+    """", 3 h to repair" when the probe reports hours this lead lacks
+    (fleet/reconcile.py), with how many could not be repaired; else ""."""
+    rec = view.get("reconcile") or {}
+    holes, bad = rec.get("holes"), rec.get("unrepairable")
+    if not isinstance(holes, int) or isinstance(holes, bool) or holes <= 0:
+        return ""
+    return f", {holes} h to repair" + (f" ({bad} unrepairable)"
+                                       if isinstance(bad, int) and bad > 0 else "")
+
+
 def data_text(view: dict) -> str:
     """The DATA column in one phrase: a full queue and a history copy in
-    progress say so before the data state does."""
+    progress say so before the data state does; hours this lead lacks are
+    added to it."""
+    return _data_phrase(view) + holes_text(view)
+
+
+def _data_phrase(view: dict) -> str:
     data = view.get("data") or {}
     state = data.get("state") or "none"
     replication = view.get("replication") or {}
@@ -325,6 +341,7 @@ def sends_nothing(view: dict, newest: int | None, now: float) -> bool:
 
 
 def node_point(view: dict, freshness: int | None) -> Point:
+    rec = view.get("reconcile") or {}
     replication = view.get("replication") or {}
     seed = view.get("seed") or {}
     data = view.get("data") or {}
@@ -349,7 +366,10 @@ def node_point(view: dict, freshness: int | None) -> Point:
             .field("last_code", _int(replication.get("latest_response_code")))
             .field("seed_state", seed.get("state") or None)
             .field("seed_progress", seed_progress(seed))
-            .field("newest_point", freshness))
+            .field("newest_point", freshness)
+            # Verifying the copy (fleet/reconcile.py): what the probe last reported.
+            .field("verified_through", _rfc_epoch(rec.get("verified_through")))
+            .field("holes", _int(rec.get("holes"))))
 
 
 def _int(value: Any) -> int | None:
@@ -459,6 +479,8 @@ class Directory:
     #: node id -> its name and newest point, for the nodes that report in
     #: and send nothing new (DATA_SILENT_SECONDS).
     _silent: dict = field(default_factory=dict)
+    #: node id -> what it reports of the hours this lead lacks.
+    _holes: dict = field(default_factory=dict)
 
     def __post_init__(self):
         if self.influx is None and self.store.configured:
@@ -491,6 +513,8 @@ class Directory:
         failing = sorted({r for r, _n in self._failing})
         return {"state": "failing" if failing else ("ok" if self._written_at else "starting"),
                 "no_new_data": [dict(v, node_id=k) for k, v in sorted(self._silent.items())],
+                # Probes that report hours this lead lacks (fleet/reconcile.py).
+                "holes": [dict(v, node_id=k) for k, v in sorted(self._holes.items())],
                 "failing": failing,
                 "nodes_failing": len({n for _r, n in self._failing if n != "-"}),
                 "error_ids": sorted(set(self._failing.values())),
@@ -561,6 +585,13 @@ class Directory:
                         "node_name": view.get("node_name"),
                         "newest_point": int(fresh) if fresh else None}
             self._silent = silent
+            self._holes = {
+                str(view["node_id"]): {
+                    "node_name": view.get("node_name"),
+                    **{k: (view.get("reconcile") or {}).get(k) for k in (
+                        "holes", "unrepairable", "oldest_hole", "hole_found_at",
+                        "verified_through")}}
+                for view in views if holes_text(view)}
             self.influx.write_lines(org_id, BUCKET, lines)
             for schedule, node_id, due in done:
                 schedule[node_id] = due

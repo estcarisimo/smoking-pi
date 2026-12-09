@@ -729,7 +729,8 @@ class Inventory:
     profiles: tuple = spec("list", "Compose profiles enabled.", of=Spec("token", ""), max=64)
     capabilities: tuple = spec("list", "What the node can do (open vocabulary).",
                                of=Spec("token", ""), max=64,
-                               values=("influxdb", "clickhouse", "replication", "seed"))
+                               values=("influxdb", "clickhouse", "replication", "seed",
+                                       "reconcile"))
     doctor: DoctorSummary | None = spec("object", "Last doctor run.", of=DoctorSummary,
                                         required=False)
     measuring: Freshness | None = spec("object", "Measurement freshness.", of=Freshness,
@@ -773,6 +774,71 @@ class SeedProgress:
     bytes_sent: int = spec("int", "Bytes sent so far.", min=0, max=2**53)
     error_id: str | None = spec("str", "Set when state is failed: the node's log id.",
                                 required=False, pattern=_HEX16)
+
+
+#: A measurement name in a reconciliation count. A name InfluxDB accepts
+#: but this does not (and any beyond the 63 largest of an hour) is counted
+#: under :data:`OTHER_MEASUREMENTS`, which no real one can be named (a
+#: leading underscore is InfluxDB's own).
+MEASUREMENT_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}"
+OTHER_MEASUREMENTS = "_other"
+_MEASUREMENT_OR_OTHER = MEASUREMENT_PATTERN + "|" + OTHER_MEASUREMENTS
+
+
+@dataclass(frozen=True, kw_only=True)
+class MeasurementCount:
+    """How many field values one measurement holds in an hour."""
+
+    m: str = spec("str", "Measurement name, or `_other` for the rest.",
+                  pattern=_MEASUREMENT_OR_OTHER)
+    n: int = spec("int", "Field values in the hour.", min=0, max=2**53)
+
+
+@dataclass(frozen=True, kw_only=True)
+class WindowDigest:
+    """One hour of the node's bucket, counted (docs/fleet-reference.md,
+    "Verifying the lead's copy")."""
+
+    start: str = spec("time", "The hour's start (the hour is [start, start + 1 h)).")
+    counts: tuple = spec("list", "Per measurement; measurements with nothing are absent.",
+                         of=Spec("object", "", of=MeasurementCount), min=1, max=64)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ReconcileReport:
+    """Where verifying the lead's copy of this node stands, and the hours
+    newly counted, for the lead to compare with its own copy. Sent once the
+    lead asked for it (directive ``reconcile``)."""
+
+    store_id: str = spec("uuid", "The store the copy is verified against.")
+    since: str = spec("time", "Where the lead's copy is meant to start (the lead's `since`).")
+    verified_through: str = spec(
+        "time", "Every hour from `since` to this one is confirmed complete on the lead.")
+    counted_through: str = spec("time", "Every hour before this one was counted here.")
+    holes: int = spec("int", "Hours the lead lacks (being repaired, or unrepairable).",
+                      min=0, max=2**31)
+    unrepairable: int = spec("int", "Of those, hours that three repairs did not fill.",
+                             min=0, max=2**31)
+    oldest_hole: str | None = spec("time", "The oldest such hour's start.", required=False)
+    hole_found_at: str | None = spec("time", "When the oldest hole still open was found.",
+                                     required=False)
+    digests: tuple = spec("list", "Hours counted since the last report, oldest first.",
+                          of=Spec("object", "", of=WindowDigest), required=False, max=48)
+
+
+@dataclass(frozen=True, kw_only=True)
+class WindowVerdict:
+    """The lead's answer about one hour a node counted."""
+
+    start: str = spec("time", "The hour's start.")
+    status: str = spec("token", "`complete`: the lead holds at least what the node counted, "
+                       "for every measurement; `missing`: it holds less (the node sends the "
+                       "hour again). Any other value: ask again later.",
+                       values=("complete", "missing"))
+    probe_total: int = spec("int", "The node's total for the hour, as counted (a verdict on "
+                            "an older count is ignored).", min=0, max=2**53)
+    lead_total: int | None = spec("int", "The lead's total for the hour.", required=False,
+                                  min=0, max=2**53)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -848,9 +914,28 @@ class StartSeed:
         return [] if self.since < self.until else ["since: not before until"]
 
 
+@dataclass(frozen=True, kw_only=True)
+class Reconcile:
+    """Verify this node's copy on the store from ``since`` on, hour by
+    hour (the node sends its counts in ``HeartbeatRequest.reconcile``), and
+    the lead's verdicts on hours counted before. Sent only to a node whose
+    capabilities hold ``reconcile``. Hours the lead lacks are sent again
+    through the store route, at most ``max_bytes_per_second``."""
+
+    id: str = spec("str", "Directive id.", pattern=_ID)
+    store_id: str = spec("uuid", "The store this is about (the node applies it only to "
+                                 "the store it replicates to).")
+    since: str = spec("time", "Where the lead's copy is meant to start (an hour's start).")
+    max_bytes_per_second: int = spec("int", "Rate limit for repairs.", min=1024, max=1 << 30)
+    verdicts: tuple = spec("list", "Verdicts on hours the node counted.",
+                           of=Spec("object", "", of=WindowVerdict), required=False, max=64)
+
+    TYPE: typing.ClassVar[str] = "reconcile"
+
+
 #: Directive type -> class. A type not in here is unknown to this version.
 DIRECTIVES: dict[str, type] = {c.TYPE: c for c in (Revoked, RepointStore, SetLeadEndpoints,
-                                                    RenewNow, StartSeed)}
+                                                    RenewNow, StartSeed, Reconcile)}
 
 
 @dataclass(frozen=True)
@@ -1002,6 +1087,9 @@ class HeartbeatRequest:
         required=False)
     seed: SeedProgress | None = spec("object", "History seed; null when none.",
                                      of=SeedProgress, required=False)
+    reconcile: ReconcileReport | None = spec(
+        "object", "Verifying the lead's copy; null until the lead asked for it.",
+        of=ReconcileReport, required=False)
     directive_results: tuple = spec("list", "Outcomes of the previous response's directives.",
                                     of=Spec("object", "", of=DirectiveResult),
                                     required=False, max=64)
@@ -1456,8 +1544,9 @@ REFERENCE: tuple[type, ...] = (
     JoinString, RootResponse, EnrollRequest, Software, EnrollResponse,
     LeadEndpoints, StoreDescriptor,
     HeartbeatRequest, Inventory, DoctorSummary, Freshness, Uplink, ReplicationState,
-    SeedProgress, DirectiveResult, HeartbeatResponse,
-    Revoked, RepointStore, SetLeadEndpoints, RenewNow, StartSeed,
+    SeedProgress, ReconcileReport, WindowDigest, MeasurementCount, DirectiveResult,
+    HeartbeatResponse,
+    Revoked, RepointStore, SetLeadEndpoints, RenewNow, StartSeed, Reconcile, WindowVerdict,
     RenewRequest, RenewResponse, LeaveRequest, LeaveResponse,
     LeadJoinString, LeadEnrollRequest, LeadEnrollResponse, RosterEntry,
     LeadHandoverRequest, LeadStateRequest, RevokedNode, RegistryEntry, LeadStateResponse,
