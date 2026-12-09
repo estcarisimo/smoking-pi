@@ -27,7 +27,12 @@ from datetime import datetime, timezone
 from typing import Callable
 
 from common import breadth, cadence, definitions
-from common.tsdb import CLAMP_LOSS_RATIO, base_flux, flux_str
+from common.tsdb import (
+    CLAMP_LOSS_RATIO,
+    base_flux,
+    flux_str,
+    targets_per_step_flux,
+)
 
 log = logging.getLogger(__name__)
 
@@ -88,16 +93,14 @@ def answer(query: Query, hours: int, threshold: float | None = None,
     # How many targets reported in EACH probe step, so "most targets" has the
     # denominator of that cycle: the catalog would count targets that were
     # paused, and the whole window counts names that rotated through it.
-    # distinct() writes into _value; count(column: "target") would write
-    # the count into the target column instead, where nothing reads it --
-    # verified live: that shape returned 0 targets.
     # Per kind too: the named destinations, the resolvers queried by
     # address and the first hop, which is evidence and not a destination.
-    targets_flux = (
-        base + '|> group(columns: ["_time", "_measurement", "category"]) '
-        + '|> keep(columns: ["_time", "_measurement", "category", "target"]) '
-        + '|> distinct(column: "target") |> count()'
-    )
+    # Counted without the clamp: a count does not read the value, and a
+    # map() would keep it out of the storage engine (tsdb).
+    targets_flux = targets_per_step_flux(
+        base_flux(["latency", "dns_latency"], f"-{int(hours)}h")
+        + '|> filter(fn: (r) => r._field == "loss") ',
+        step_s, ["_measurement", "category"])
     # The first hop's own points, without the event bar: whether it answered
     # must not depend on the threshold a caller chose (review of #337).
     hop_flux = (
@@ -149,9 +152,9 @@ def answer(query: Query, hours: int, threshold: float | None = None,
         rollup.values(), key=lambda e: (-e["event_count"], e["target"] or "")
     )
 
-    # Summed over the kinds' groups at one _time; max over the _time values
-    # of one step: if jitter ever splits a cycle over two, the larger count
-    # is the cycle's.
+    # Summed over a kind's groups (categories) in one step. Each row is one
+    # step already (tsdb.targets_per_step_flux); flooring to step_s maps the
+    # range's first, partial window onto the step it belongs to.
     at_time: dict[tuple, int] = {}
     for row in targets_rows:
         epoch = cadence.epoch(row.get("_time"))

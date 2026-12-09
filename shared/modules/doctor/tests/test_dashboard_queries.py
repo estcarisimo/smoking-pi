@@ -104,6 +104,20 @@ def test_a_healthy_grafana_passes_and_states_its_time():
     assert res.summary.split(" in ")[1].split(" ")[1] == "s"
 
 
+def test_a_query_limit_refusal_is_named_as_one():
+    """Refused by InfluxDB's query limits: a FAIL that says so and what to
+    do, not "query fails", and nothing like an empty panel."""
+    g = FakeGrafana({"y": _dash("y", [_panel("A year", "year query")])},
+                    {"year query": "memory allocation limit reached: limit 134217728 "
+                                   "bytes, allocated: 134000000, wanted: 400000"})
+    res = _run(g)
+    assert res.status is Status.FAIL
+    message = res.findings[0].message
+    assert "refused by InfluxDB's query limits" in message
+    assert "INFLUXD_QUERY_MEMORY_BYTES" in message and "query fails" not in message
+    assert "empty" not in res.summary
+
+
 def test_an_erroring_panel_fails_with_grafanas_message():
     g = FakeGrafana({"w": _dash("w", [_panel("Top services", "pivot cdn")])},
                     {"pivot cdn": "pivot: specified row key column does not exist: cdn"})

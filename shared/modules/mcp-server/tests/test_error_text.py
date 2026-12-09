@@ -190,3 +190,36 @@ def test_an_over_budget_refusal_reaches_the_assistant_by_name(monkeypatch):
     with pytest.raises(backends.ConfigAPIError) as info:
         api.request("POST", "/targets")
     assert str(info.value) == "POST /targets failed with HTTP 409: Over the measurement budget"
+
+
+class _LimitRefusal(Exception):
+    """Shaped like influxdb_client's ApiException for a query InfluxDB's
+    query limits refused: HTTP 400, the reason in the JSON body."""
+
+    status = 400
+    body = ('{"code":"invalid","message":"memory allocation limit reached: '
+            'limit 134217728 bytes, allocated: 134000000, wanted: 400000"}')
+
+    def __str__(self):
+        return ("(400) Reason: Bad Request HTTP response headers: "
+                "HTTPHeaderDict({'Authorization': 'Token hunter2'}) "
+                "HTTP response body: " + self.body)
+
+
+@pytest.mark.parametrize("tool,kwargs", [
+    (server.get_latency_stats, {"hours": 8760}),
+    (server.get_loss_events, {"hours": 8760}),
+    (server.get_microcut_stats, {"hours": 8760}),
+    (server.get_wifi_stats, {"hours": 8760}),
+])
+def test_a_query_limit_refusal_says_narrow_the_range(monkeypatch, tool, kwargs):
+    def refused(flux):
+        raise _LimitRefusal()
+
+    monkeypatch.setattr(server, "query_influx", refused)
+    monkeypatch.setattr(backends, "query_influx", refused)
+    result = tool(**kwargs)
+    assert result["reason"] == "query_limit"
+    assert result["error"].startswith("InfluxDB refused this query: the range is too large")
+    assert "hunter2" not in str(result) and "134217728" not in str(result)
+    assert len(result["error_id"]) == 8

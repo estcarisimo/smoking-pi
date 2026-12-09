@@ -132,11 +132,30 @@ ALERTER_COMPOSE = {
                 "OPENCLAW_CHANNEL=${OPENCLAW_CHANNEL:-telegram}",
                 "INFLUX_TOKEN=${INFLUX_TOKEN}",
             ]
-        }
+        },
+        # influxdb-query-limits: the limits as the real compose file sets them.
+        "influxdb": {
+            "environment": {
+                "INFLUXD_QUERY_MEMORY_BYTES": "${INFLUXD_QUERY_MEMORY_BYTES:-67108864}",
+                "INFLUXD_QUERY_MAX_MEMORY_BYTES": "${INFLUXD_QUERY_MAX_MEMORY_BYTES:-134217728}",
+                "INFLUXD_QUERY_INITIAL_MEMORY_BYTES": 4194304,
+                "INFLUXD_QUERY_CONCURRENCY": "${INFLUXD_QUERY_CONCURRENCY:-4}",
+                "INFLUXD_QUERY_QUEUE_SIZE": "${INFLUXD_QUERY_QUEUE_SIZE:-1024}",
+                "GOMEMLIMIT": "${INFLUXD_GOMEMLIMIT:-805306368}",
+            }
+        },
     }
 }
 
-ALERTER_ENV_TEMPLATE = "## Alerts\n#: int min=300\nDOWN_WINDOW=\nSTALE_WINDOW=\n"
+ALERTER_ENV_TEMPLATE = (
+    "## Alerts\n#: int min=300\nDOWN_WINDOW=\nSTALE_WINDOW=\n"
+    "## Time-series backend\n"
+    "#: int min=16777216 allow=0\nINFLUXD_QUERY_MEMORY_BYTES=67108864\n"
+    "#: int min=134217728 allow=0\nINFLUXD_QUERY_MAX_MEMORY_BYTES=134217728\n"
+    "#: int min=1 max=16\nINFLUXD_QUERY_CONCURRENCY=4\n"
+    "#: int min=1\nINFLUXD_QUERY_QUEUE_SIZE=1024\n"
+    "#: int min=268435456\nINFLUXD_GOMEMLIMIT=805306368\n"
+)
 
 ALERTING_DOC = """
 ## Environment reference
@@ -1653,3 +1672,100 @@ def test_a_seed_target_without_a_rule_fails(taxonomy_repo):
     check = run(taxonomy_repo)["service-taxonomy"]
     assert check.status is Status.FAIL
     assert any("seed target NYT" in f.message for f in check.findings)
+
+
+# ---------------------------------------------------------------------------
+# influxdb-query-limits
+# ---------------------------------------------------------------------------
+
+
+def _limits(repo):
+    return static_checks.check_influxdb_query_limits(repo)
+
+
+def _edit_compose(repo, edit):
+    data = yaml.safe_load(repo.compose.read_text())
+    edit(data["services"]["influxdb"]["environment"])
+    repo.compose.write_text(yaml.safe_dump(data))
+
+
+def test_query_limits_pass_on_the_real_repository():
+    result = static_checks.check_influxdb_query_limits(static_checks.Repo(REPO_ROOT))
+    assert result.status is Status.OK, result.findings
+
+
+def test_query_limits_missing_from_compose_fail(repo):
+    _edit_compose(repo, lambda env: env.pop("INFLUXD_QUERY_MEMORY_BYTES"))
+    result = _limits(repo)
+    assert result.status is Status.FAIL
+    assert "INFLUXD_QUERY_MEMORY_BYTES" in result.findings[0].message
+
+
+def test_query_limit_default_must_match_the_template(repo):
+    _edit_compose(repo, lambda env: env.update(
+        INFLUXD_QUERY_CONCURRENCY="${INFLUXD_QUERY_CONCURRENCY:-8}"))
+    result = _limits(repo)
+    assert result.status is Status.FAIL
+    assert "the template says '4', the compose file 8" in result.findings[0].message
+
+
+def test_query_limit_setting_must_be_declared(repo):
+    text = repo.env_template.read_text().replace(
+        "#: int min=1\nINFLUXD_QUERY_QUEUE_SIZE=1024\n", "")
+    repo.env_template.write_text(text)
+    result = _limits(repo)
+    assert result.status is Status.FAIL
+    assert "does not declare it" in result.findings[0].message
+
+
+def test_defaults_influxd_would_refuse_fail(repo):
+    # 4 at once x 128 MiB reserved each is above a 256 MiB total.
+    _edit_compose(repo, lambda env: env.update(INFLUXD_QUERY_INITIAL_MEMORY_BYTES=134217728))
+    messages = [f.message for f in _limits(repo).findings]
+    assert any("refuse to start with the defaults" in m for m in messages)
+
+
+def test_concurrency_ceiling_matches_the_live_check(repo):
+    # config set could write 128 at once: 128 x 4 MiB is above 256 MiB.
+    text = repo.env_template.read_text().replace("#: int min=1 max=16\n", "#: int min=1 max=128\n")
+    repo.env_template.write_text(text)
+    messages = [f.message for f in _limits(repo).findings]
+    assert any("max=128 differs" in m for m in messages)
+
+
+def test_schema_bounds_influxd_would_refuse_fail(repo, monkeypatch):
+    from doctor import influx_limits
+
+    monkeypatch.setattr(influx_limits, "MAX_CONCURRENCY", 128)
+    text = repo.env_template.read_text().replace("#: int min=1 max=16\n", "#: int min=1 max=128\n")
+    repo.env_template.write_text(text)
+    messages = [f.message for f in _limits(repo).findings]
+    assert any("concurrency up to 128" in m for m in messages)
+
+
+def test_unbounded_concurrency_fails(repo):
+    text = repo.env_template.read_text().replace("#: int min=1 max=16\n", "#: int min=1\n")
+    repo.env_template.write_text(text)
+    messages = [f.message for f in _limits(repo).findings]
+    assert any("needs a max=" in m for m in messages)
+
+
+def test_no_influxdb_service_skips(repo):
+    data = yaml.safe_load(repo.compose.read_text())
+    del data["services"]["influxdb"]
+    repo.compose.write_text(yaml.safe_dump(data))
+    assert _limits(repo).status is Status.SKIP
+
+
+@pytest.mark.parametrize("args, problem", [
+    ((134217728, 268435456, 4194304, 4, 1024), None),
+    ((0, 0, 0, 4, 1024), None),
+    ((134217728, 268435456, 0, 4, 1024), "under concurrency"),
+    ((134217728, 268435456, 4194304, 0, 1024), "unlimited queue"),
+    ((134217728, 0, 4194304, 4, 0), "queue of at least 1"),
+])
+def test_controller_problem_follows_influxd(args, problem):
+    from doctor import influx_limits
+
+    found = influx_limits.controller_problem(*args)
+    assert (found is None) if problem is None else (problem in found)

@@ -21,7 +21,9 @@ import pathlib
 import re
 import sys
 
-from . import sources
+import yaml
+
+from . import influx_limits, sources
 from .report import CheckResult, Finding, Status, result, skipped
 
 # The two dashboard trees, and the datasource each is provisioned alongside.
@@ -129,6 +131,7 @@ def run_all(repo: Repo) -> list[CheckResult]:
         check_alerter_env_declared(repo),
         check_mcp_tools_documented(repo),
         check_settings_schema(repo),
+        check_influxdb_query_limits(repo),
         check_service_taxonomy(repo),
     ]
 
@@ -1002,6 +1005,96 @@ def check_settings_schema(repo: Repo) -> CheckResult:
         findings,
         f"{total} settings in {len(repo.env_templates)} templates, all in a section and well-typed",
     )
+
+
+def _int(text: str | None) -> int | None:
+    return int(text) if text is not None and re.fullmatch(r"[0-9]+", text) else None
+
+
+def check_influxdb_query_limits(repo: Repo) -> CheckResult:
+    """Every edition that runs InfluxDB gives it the query limits.
+
+    Without them one heavy Flux query may take all the memory a 4 GB Pi
+    has left, and the watchdog resets the host (2026-12-08). Each limit is
+    a setting: the compose file reads it as ``${SETTING:-default}``, the
+    template declares it with the same default and an ``int`` type. And
+    influxd refuses to start on a query configuration it finds
+    inconsistent (concurrency x initial reservation above the total), so
+    the defaults, and the worst case the schema's bounds allow, must pass
+    influxd's own rule: a ``config set`` that leaves InfluxDB down is a
+    trap this check closes.
+    """
+    name = "influxdb-query-limits"
+    findings: list[Finding] = []
+    checked = 0
+    for compose in sorted(repo.root.glob("editions/*/docker-compose.yml")):
+        try:
+            data = yaml.safe_load(compose.read_text())
+        except (OSError, yaml.YAMLError):
+            continue
+        service = ((data or {}).get("services") or {}).get("influxdb")
+        if not isinstance(service, dict):
+            continue
+        checked += 1
+        rel = compose.relative_to(repo.root)
+        env = service.get("environment") or {}
+        if isinstance(env, list):
+            env = dict(e.split("=", 1) for e in env if isinstance(e, str) and "=" in e)
+        template = compose.parent / ".env.template"
+        settings = {s.key: s for s in sources.env_template_settings(template)[0]}
+        defaults: dict[str, int] = {}
+        for variable, setting in influx_limits.SETTINGS.items():
+            raw = str(env.get(variable, "")).strip()
+            match = re.fullmatch(r"\$\{([A-Za-z0-9_]+):-([^}]*)\}", raw)
+            if not match or match.group(1) != setting:
+                findings.append(Finding(
+                    f"influxdb sets no {variable} from ${{{setting}:-default}}",
+                    where=str(rel)))
+                continue
+            default = _int(match.group(2))
+            s = settings.get(setting)
+            if default is None:
+                findings.append(Finding(f"{variable}: its default {match.group(2)!r} is not bytes or a count", where=str(rel)))
+            elif s is None:
+                findings.append(Finding(f"{setting} is read by influxdb but {template.relative_to(repo.root)} does not declare it", where=str(rel)))
+            elif "int" not in s.meta:
+                findings.append(Finding(f"{setting}: its '#:' line must say int", where=f"{template.relative_to(repo.root)}:{s.line}"))
+            elif _int(s.value) != default:
+                findings.append(Finding(f"{setting}: the template says {s.value!r}, the compose file {default}", where=f"{template.relative_to(repo.root)}:{s.line}"))
+            if default is not None:
+                defaults[variable] = default
+        initial = _int(str(env.get(influx_limits.INITIAL, "")).strip())
+        if initial is None or initial == 0:
+            findings.append(Finding(f"influxdb must fix {influx_limits.INITIAL} to a small literal", where=str(rel)))
+            continue
+        if len(defaults) < len(influx_limits.SETTINGS):
+            continue
+        problem = influx_limits.controller_problem(
+            defaults["INFLUXD_QUERY_MEMORY_BYTES"], defaults["INFLUXD_QUERY_MAX_MEMORY_BYTES"],
+            initial, defaults["INFLUXD_QUERY_CONCURRENCY"], defaults["INFLUXD_QUERY_QUEUE_SIZE"])
+        if problem:
+            findings.append(Finding(f"influxd would refuse to start with the defaults: {problem}", where=str(rel)))
+        # The worst case the schema lets `config set` write.
+        bounds = {v: _bounds(settings[k].meta) for v, k in influx_limits.SETTINGS.items() if k in settings}
+        most = bounds.get("INFLUXD_QUERY_CONCURRENCY", {}).get("max")
+        least = bounds.get("INFLUXD_QUERY_MAX_MEMORY_BYTES", {}).get("min")
+        if most is None or least is None:
+            findings.append(Finding("the concurrency needs a max= and the total memory a min= in the template, "
+                                    "or `config set` can write values influxd refuses to start with", where=str(rel)))
+        elif most != influx_limits.MAX_CONCURRENCY:
+            findings.append(Finding(f"the concurrency's max={most:g} differs from the live check's "
+                                    f"ceiling (influx_limits.MAX_CONCURRENCY = "
+                                    f"{influx_limits.MAX_CONCURRENCY}): change both", where=str(rel)))
+        elif most * initial > least:
+            findings.append(Finding(f"concurrency up to {most:g} x initial {initial} exceeds the smallest total "
+                                    f"memory the template accepts ({least:g}): influxd would refuse to start", where=str(rel)))
+        per_query = bounds.get("INFLUXD_QUERY_MEMORY_BYTES", {}).get("min")
+        if per_query is None or per_query < initial:
+            findings.append(Finding("the per-query memory's min= must be at least the initial reservation", where=str(rel)))
+    if not checked:
+        return skipped(name, "no edition runs InfluxDB")
+    return result(name, findings,
+                  f"{checked} compose file(s) give InfluxDB its query limits, consistent with the template")
 
 
 # ---------------------------------------------------------------------------
