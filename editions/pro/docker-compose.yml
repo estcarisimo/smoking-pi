@@ -157,8 +157,8 @@ services:
       # value; it refuses nothing. The initial reservation is fixed and
       # small so that no values `smoking-pi config set` accepts can break
       # influxd's own check (concurrency x initial <= total).
-      INFLUXD_QUERY_MEMORY_BYTES: ${INFLUXD_QUERY_MEMORY_BYTES:-67108864}
-      INFLUXD_QUERY_MAX_MEMORY_BYTES: ${INFLUXD_QUERY_MAX_MEMORY_BYTES:-134217728}
+      INFLUXD_QUERY_MEMORY_BYTES: ${INFLUXD_QUERY_MEMORY_BYTES:-33554432}
+      INFLUXD_QUERY_MAX_MEMORY_BYTES: ${INFLUXD_QUERY_MAX_MEMORY_BYTES:-67108864}
       INFLUXD_QUERY_INITIAL_MEMORY_BYTES: 4194304
       INFLUXD_QUERY_CONCURRENCY: ${INFLUXD_QUERY_CONCURRENCY:-4}
       INFLUXD_QUERY_QUEUE_SIZE: ${INFLUXD_QUERY_QUEUE_SIZE:-1024}

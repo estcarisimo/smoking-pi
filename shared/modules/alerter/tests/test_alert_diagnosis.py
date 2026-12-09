@@ -16,6 +16,9 @@ import alert_diagnosis
 import main
 import templates
 
+# The targets-per-step count (common.tsdb.targets_per_step_flux).
+TARGETS_PER_STEP = 'fn: count, timeSrc: "_start"'
+
 NOW = 1_800_000_000.0
 STEP = 300
 
@@ -219,7 +222,7 @@ def test_diagnosis_query_runs_on_fake_rows_and_survives_a_failing_optional_query
                      "_time": NOW - 600},
                     {"target": "amazon", "category": "topsites", "_value": 1.0,
                      "_time": NOW - 600}]
-        if 'distinct(column: "target") |> count()' in flux:
+        if TARGETS_PER_STEP in flux:
             return [{"_time": NOW - 600, "_value": 10}]
         return []
     result = diagnosis_query.run(query, 3, {})

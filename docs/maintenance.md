@@ -135,11 +135,11 @@ range is refused, says so apart from a broken query
 on a host with memory to spare (8 GB or more), the total first:
 
 ```bash
-smoking-pi config set INFLUXD_QUERY_MAX_MEMORY_BYTES 536870912
+smoking-pi config set INFLUXD_QUERY_MAX_MEMORY_BYTES 268435456
 ```
 
 ```bash
-smoking-pi config set INFLUXD_QUERY_MEMORY_BYTES 268435456
+smoking-pi config set INFLUXD_QUERY_MEMORY_BYTES 134217728
 ```
 
 ## Emergency recovery

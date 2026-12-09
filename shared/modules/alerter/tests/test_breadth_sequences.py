@@ -17,6 +17,9 @@ import alert_diagnosis
 import evaluator
 from common import breadth, cadence, diagnosis_query
 
+# The targets-per-step count (common.tsdb.targets_per_step_flux).
+TARGETS_PER_STEP = 'fn: count, timeSrc: "_start"'
+
 STEP = 300
 T0 = datetime(2026, 10, 14, 9, 0, tzinfo=timezone.utc)
 NOW_STEP = 36  # three hours of points: the alert diagnosis's window
@@ -72,6 +75,14 @@ class Influx:
                     spans.setdefault(target, []).append(at)
                 pick = min if end == "first" else max
                 return [{"target": t, "_time": pick(v)} for t, v in spans.items()]
+        if TARGETS_PER_STEP in src:  # targets reporting per probe step
+            if 'r._measurement == "latency"' not in src:
+                return []  # the resolvers: none here
+            times = {}
+            for t, loss in self.named.items():
+                for at, _v in self._points(loss, seconds):
+                    times[at] = times.get(at, 0) + 1
+            return [{"_time": at, "_value": n} for at, n in times.items()]
         if "aggregateWindow(" in src:  # breadth.cycle_count_flux
             bar = float(re.search(r"r\._value >= ([0-9.]+)\) \|> filter", src).group(1))
             voting = set(re.findall(r'r\.target == "([^"]+)"', src))
@@ -103,13 +114,6 @@ class Influx:
             return [{"_value": 1}]
         named = [(t, at, v) for t, loss in self.named.items()
                  for at, v in self._points(loss, seconds)]
-        if "distinct(" in src:  # targets reporting per point time
-            if 'r._measurement == "latency"' not in src:
-                return []  # the resolvers: none here
-            times = {}
-            for _t, at, _v in named:
-                times[at] = times.get(at, 0) + 1
-            return [{"_time": at, "_value": n} for at, n in times.items()]
         if "count()" in src:
             return [{"_value": len(named)}]
         if "mean()" in src:

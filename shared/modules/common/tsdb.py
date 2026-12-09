@@ -180,3 +180,26 @@ def base_flux(measurements: list[str], range_start: str,
         + (f", stop: {range_stop}" if range_stop else "") + ") "
         f"|> filter(fn: (r) => {predicate}) "
     )
+
+
+# How many targets reported in each probe step, per group. This was
+# ``group(columns: ["_time", ...]) |> distinct(column: "target") |> count()``
+# over every loss point: one Flux table per timestamp, built in memory. On a
+# 4 GB Pi at 7 days (PR #550's staging run) that shape took 60 MiB of Flux
+# memory and grew influxd by 600 MiB, which it kept. Here the storage engine
+# counts each series per step first (the window-aggregate pushdown), then
+# two more windowed counts fold series into targets and targets into the
+# groups: no table per timestamp. The windows are aligned on the epoch and
+# stamped with their start, so a row's ``_time`` floored to ``step_s`` is
+# the step the old shape gave. ``base`` must reach the first aggregate with
+# no map() in between, or the count is not pushed down.
+def targets_per_step_flux(base: str, step_s: int, by: list[str]) -> str:
+    """Rows of ``by`` + ``_time`` (a step's start) + ``_value`` (distinct
+    targets with at least one point in that step)."""
+    window = (f'|> aggregateWindow(every: {int(step_s)}s, fn: count, '
+              f'timeSrc: "_start", createEmpty: false) ')
+    def columns(names: list[str]) -> str:
+        return ", ".join(flux_str(c) for c in names)
+    return (base + window
+            + f"|> group(columns: [{columns([*by, 'target'])}]) " + window
+            + f"|> group(columns: [{columns(by)}]) " + window)

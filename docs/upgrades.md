@@ -185,8 +185,8 @@ starts InfluxDB with limits (Standard and Basic run no InfluxDB):
 
 | Setting | Default | What it limits |
 | --- | --- | --- |
-| `INFLUXD_QUERY_MEMORY_BYTES` | 64 MiB | Memory one query's Flux engine may hold |
-| `INFLUXD_QUERY_MAX_MEMORY_BYTES` | 128 MiB | Memory all running queries may hold together |
+| `INFLUXD_QUERY_MEMORY_BYTES` | 32 MiB | Memory one query's Flux engine may hold |
+| `INFLUXD_QUERY_MAX_MEMORY_BYTES` | 64 MiB | Memory all running queries may hold together |
 | `INFLUXD_QUERY_CONCURRENCY` | 4 | Queries that run at once; the others wait |
 | `INFLUXD_QUERY_QUEUE_SIZE` | 1024 | Queries that may wait; one more is refused |
 | `INFLUXD_GOMEMLIMIT` | 768 MiB | influxd's soft Go memory limit (`GOMEMLIMIT`): it collects harder near it, refuses nothing |
@@ -197,7 +197,7 @@ starts InfluxDB with limits (Standard and Basic run no InfluxDB):
 
 **The error you may now see.** A query over a range too large for the
 limits is refused instead of running: a Grafana panel shows
-`memory allocation limit reached: limit 67108864 bytes, …`, an assistant
+`memory allocation limit reached: limit 33554432 bytes, …`, an assistant
 (MCP or the web admin's chat) answers *"InfluxDB refused this query: the
 range is too large for this machine's query limits. Narrow it"*. Narrow
 the time range, or ask about one target. `queue length exceeded` (*"InfluxDB
@@ -207,7 +207,9 @@ minute.
 **What they do not cover.** The limits count what Flux itself holds, not
 the storage engine's reads, its cache, compactions or the series index, and
 Flux undercounts: a local measurement on InfluxDB 2.9.1 saw the process
-grow 8 to 30 times what Flux counted for the same query. They make a
+grow 8 to 30 times what Flux counted for the same query, and a 4 GB Pi
+saw 10 times (60 MiB counted, 600 MiB grown, for a week of the query that
+counted targets per step before this release rewrote it). They make a
 runaway query far less likely to take the host down; they do not make it
 impossible. `GOMEMLIMIT` is the part aimed at the rest. A Docker memory
 limit on the container is deliberately not set: Raspberry Pi OS boots with
@@ -221,11 +223,11 @@ every node's bucket). Raise the total first: a per-query limit above the
 total is accepted but capped by it. For example, on 8 GB:
 
 ```bash
-smoking-pi config set INFLUXD_QUERY_MAX_MEMORY_BYTES 536870912
+smoking-pi config set INFLUXD_QUERY_MAX_MEMORY_BYTES 268435456
 ```
 
 ```bash
-smoking-pi config set INFLUXD_QUERY_MEMORY_BYTES 268435456
+smoking-pi config set INFLUXD_QUERY_MEMORY_BYTES 134217728
 ```
 
 ```bash

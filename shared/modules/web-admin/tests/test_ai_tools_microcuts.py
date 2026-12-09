@@ -14,6 +14,9 @@ import pytest
 from app.services import ai_tools
 from common import microcuts
 
+# The targets-per-step count (common.tsdb.targets_per_step_flux).
+TARGETS_PER_STEP = 'fn: count, timeSrc: "_start"'
+
 T0 = datetime(2026, 9, 19, 0, 42, 33, tzinfo=timezone.utc)
 CPE = {"target": "203.0.113.1", "protocol": "ipv4"}
 
@@ -154,7 +157,7 @@ def test_loss_events_answer_as_the_mcp_tool_does(monkeypatch):
             return []
         if 'r.category == "cpe"' in flux:
             return []
-        if "distinct(" in flux:
+        if TARGETS_PER_STEP in flux:
             return [{"_time": t0 + timedelta(seconds=300 * i), "_value": 4}
                     for i in range(4)]
         if "r._value > 0.0 and" in flux:

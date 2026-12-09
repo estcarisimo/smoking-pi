@@ -421,7 +421,7 @@ never leaves it), and `GOMEMLIMIT` from the container's environment (every
 other variable dropped unread):
 
 ```text
-[ok  ] influxdb-query-limits              per query 64 MiB, all queries 128 MiB, 4 at once, 1024 queued, GOMEMLIMIT 768 MiB
+[ok  ] influxdb-query-limits              per query 32 MiB, all queries 64 MiB, 4 at once, 1024 queued, GOMEMLIMIT 768 MiB
 ```
 
 Fails when influxd runs with no limits because its container was created

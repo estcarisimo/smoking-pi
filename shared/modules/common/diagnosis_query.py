@@ -16,7 +16,7 @@ import logging
 from typing import Callable
 
 from common import breadth, cadence, definitions, diagnosis, microcuts
-from common.tsdb import base_flux, flux_str
+from common.tsdb import base_flux, flux_str, targets_per_step_flux
 
 log = logging.getLogger("common.diagnosis_query")
 
@@ -92,11 +92,13 @@ def run(query: Query, hours: int, cadences: dict | None = None) -> dict:
                    + f"|> limit(n: {MAX_ROWS})")
     # Destinations only: the ISP first hop's ping target (category cpe) is
     # not one (diagnosis.FIRST_HOP_CATEGORY).
-    targets_flux = (base + f'|> filter(fn: (r) => not exists r.category or '
-                    f'r.category != {flux_str(diagnosis.FIRST_HOP_CATEGORY)}) '
-                    + '|> group(columns: ["_time"]) '
-                    + '|> keep(columns: ["_time", "target"]) '
-                    + '|> distinct(column: "target") |> count()')
+    # Counted per step in the storage engine, without the clamp (a count
+    # does not read the value): tsdb.targets_per_step_flux.
+    targets_flux = targets_per_step_flux(
+        _base(["latency", "dns_latency"], hours)
+        + '|> filter(fn: (r) => r._field == "loss" and (not exists r.category or '
+        f'r.category != {flux_str(diagnosis.FIRST_HOP_CATEGORY)})) ',
+        step_s, [])
     app_base = (_base(["http_latency", "tcp_latency"], hours)
                 + '|> filter(fn: (r) => r._field == "loss") ' + CLAMP_LOSS_RATIO)
     app_flux = (app_base + f"|> filter(fn: (r) => r._value >= "
@@ -133,11 +135,9 @@ def run(query: Query, hours: int, cadences: dict | None = None) -> dict:
     app_site_rows = _optional(app_sites_flux, "app-layer targets")
     # The resolvers queried by address that reported at all: with them
     # answering, total loss on named destinations is this host's own DNS.
-    resolver_rows = _optional(
-        _base(["dns_latency"], hours) + '|> filter(fn: (r) => r._field == "loss") '
-        + '|> group(columns: ["_time"]) |> keep(columns: ["_time", "target"]) '
-        + '|> distinct(column: "target") |> count()',
-        "resolvers")
+    resolver_rows = _optional(targets_per_step_flux(
+        _base(["dns_latency"], hours) + '|> filter(fn: (r) => r._field == "loss") ',
+        step_s, []), "resolvers")
     resolvers: dict[int, int] = {}
     for row in resolver_rows:
         ts = epoch(row.get("_time"))

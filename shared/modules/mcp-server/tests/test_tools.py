@@ -12,6 +12,9 @@ import pytest
 import backends
 import server
 
+# The targets-per-step count (common.tsdb.targets_per_step_flux).
+TARGETS_PER_STEP = 'fn: count, timeSrc: "_start"'
+
 
 # ---------------------------------------------------------------------------
 # Fakes
@@ -1012,7 +1015,7 @@ def _loss_fake(per_target, background=0, targets=None, steps=None):
     def fake(flux):
         if 'r.category == "cpe"' in flux:
             return []  # no first hop unless a test adds one (_with_first_hop)
-        if "distinct(" in flux:
+        if TARGETS_PER_STEP in flux:
             # One row per probe step: how many targets reported in it.
             return [{"_time": _T0 + timedelta(seconds=300 * i), "_value": total}
                     for i in range(steps)]
@@ -1034,8 +1037,12 @@ def test_loss_events_default_threshold_skips_single_lost_pings(monkeypatch, no_a
     # (distinct() does; count(column: "target") does not -- seen live), and
     # it must be PER STEP: over a day more names rotate through than report
     # in any one cycle, which put 80% out of reach -- also seen live.
-    assert 'group(columns: ["_time", "_measurement", "category"])' in captured[3]
-    assert 'distinct(column: "target") |> count()' in captured[3]
+    # No group by _time: one table per timestamp cost 600 MiB on a 4 GB Pi
+    # at 7 days (PR #550); the storage engine counts per step instead.
+    assert TARGETS_PER_STEP in captured[3]
+    assert '"_time"' not in captured[3]
+    assert 'group(columns: ["_measurement", "category", "target"])' in captured[3]
+    assert "map(" not in captured[3]
     assert "count(column" not in captured[3]
     # The excluded background is counted, not hidden.
     assert "r._value > 0.0 and r._value < 0.15" in captured[2]
@@ -1073,7 +1080,7 @@ def _with_first_hop(fake, hop_values, steps=4):
         if 'r.category == "cpe"' in flux:
             return hop_rows  # its own points, zeros included: no event bar
         rows = fake(flux)
-        if "distinct(" in flux:
+        if TARGETS_PER_STEP in flux:
             return rows + [{"_time": _T0 + timedelta(seconds=300 * i), "_value": 1,
                             "_measurement": "latency", "category": "cpe"}
                            for i in range(steps)]
@@ -1213,7 +1220,7 @@ def test_loss_events_reporting_takes_the_larger_count_when_a_cycle_splits(monkey
     events = _rows(per_target)
 
     def fake(flux):
-        if "distinct(" in flux:
+        if TARGETS_PER_STEP in flux:
             rows = []
             for i in range(4):
                 t = _T0 + timedelta(seconds=300 * i)

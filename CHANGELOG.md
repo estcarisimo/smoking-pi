@@ -125,8 +125,8 @@ version gets a matching GitHub release and git tag.
   and the hardware watchdog reset it: any wide Grafana range, assistant
   question or background read could do the same on a production Pi, and a
   reset costs the measurements of the minutes it takes. InfluxDB now starts
-  with query limits, each a setting typed in the schema: 64 MiB per query
-  and 128 MiB for all running queries (`INFLUXD_QUERY_MEMORY_BYTES`,
+  with query limits, each a setting typed in the schema: 32 MiB per query
+  and 64 MiB for all running queries (`INFLUXD_QUERY_MEMORY_BYTES`,
   `INFLUXD_QUERY_MAX_MEMORY_BYTES`), 4 at once with 1024 waiting
   (`INFLUXD_QUERY_CONCURRENCY`, `INFLUXD_QUERY_QUEUE_SIZE`), and a soft Go
   memory limit of 768 MiB (`INFLUXD_GOMEMLIMIT`). A query over them is
@@ -139,9 +139,23 @@ version gets a matching GitHub release and git tag.
   `config set` accepts can stop influxd from starting) and its live twin
   (the running influxd has them). The limits count what Flux holds, not
   the storage engine's reads, and Flux undercounts (8 to 30 times, measured
-  locally), so they reduce the risk without removing it. Raising them on an
-  8 GB Pi or a server that leads a fleet: docs/upgrades.md, "InfluxDB
-  query limits".
+  locally; 10 times on a 4 GB Pi), so they reduce the risk without removing
+  it. Raising them on an 8 GB Pi or a server that leads a fleet:
+  docs/upgrades.md, "InfluxDB query limits".
+- **Counting the targets that reported in each probe step no longer costs
+  hundreds of megabytes.** `get_loss_events` and every diagnosis (the
+  alerter's on each alert, `diagnose_loss`, the web admin's chat) counted
+  them by grouping every loss point by its timestamp, one Flux table per
+  step. On a 4 GB Pi a week of it took 60 MiB of Flux memory and grew
+  InfluxDB by 600 MiB, which it kept, with the host's swap full after: the
+  alerter's diagnosis reads a week by default, so every alert risked the
+  host it was reporting on, and no query limit low enough to protect the
+  Pi would have let it run. The count now happens per series and step in
+  the storage engine, then folds series into targets: the same counts step
+  for step (checked against the old query over three days with a paused
+  target, a probe-type change and a 60 s target), with 70 times less Flux
+  memory and 100 times faster at three days, which is what lets the
+  limits above be 32 and 64 MiB.
 
 ## [2.66.1] — 2026-12-07
 

@@ -13,6 +13,9 @@ import pytest
 
 import backends
 import server
+
+# The targets-per-step count (common.tsdb.targets_per_step_flux).
+TARGETS_PER_STEP = 'fn: count, timeSrc: "_start"'
 from common import diagnosis, diagnosis_query
 from test_tools import ExplodingConfigAPI
 
@@ -293,7 +296,7 @@ def test_diagnose_loss_end_to_end(monkeypatch, no_api):
     ts = lambda step: datetime.fromtimestamp(T0 + step * STEP, tz=timezone.utc)  # noqa: E731
 
     def fake(flux):
-        if "distinct(column: \"target\") |> count()" in flux:
+        if TARGETS_PER_STEP in flux:
             return [{"_time": ts(s), "_value": 10} for s in range(0, 10)]
         if 'r._measurement == "latency"' in flux and "r._value >=" in flux:
             return [{"_time": ts(4), "target": "site1", "category": "topsites",
@@ -441,7 +444,7 @@ def test_diagnose_loss_flux_reads_wifi_by_window_and_leaves_out_the_first_hop(
     monkeypatch.setattr(server, "_cadences", lambda: {})
     server.diagnose_loss(hours=24)
     assert any("aggregateWindow(every: 60s" in f and "wifi_link" in f for f in seen)
-    counting = next(f for f in seen if 'distinct(column: "target") |> count()' in f)
+    counting = next(f for f in seen if TARGETS_PER_STEP in f)
     assert 'r.category != "cpe"' in counting
     seen.clear()
     server.diagnose_loss(hours=72)
@@ -571,7 +574,7 @@ def test_diagnose_loss_counts_the_breadth_in_targets_reporting(monkeypatch, no_a
     ts = lambda step: datetime.fromtimestamp(T0 + step * STEP, tz=timezone.utc)  # noqa: E731
 
     def fake(flux):
-        if "distinct(column: \"target\") |> count()" in flux:
+        if TARGETS_PER_STEP in flux:
             return [{"_time": ts(s), "_value": 10} for s in range(0, 10)]
         return []
 
