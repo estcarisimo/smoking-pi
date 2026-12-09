@@ -163,8 +163,8 @@ out = {
     "node_name": e["FLEET_NAME"],
     "site_name": e["FLEET_SITE"],
     "role": role,
-    # What this host is for (`smoking-pi role`): all, or lead (a dedicated
-    # lead, which measures nothing).
+    # What this host is for (`smoking-pi role`): all, lead (a dedicated
+    # lead, which measures nothing) or probe (a light probe, no Grafana).
     "host_role": e["FLEET_HOST_ROLE"],
     "lead_mode": e["FLEET_MODE"] if "lead" in role else None,
     "lead_urls": urls,
@@ -327,6 +327,9 @@ print(f"  role:       {roles[role]}")
 if e["FLEET_HOST_ROLE"] == "lead":
     print(f"  host role:  lead: a dedicated lead, it stores, leads and shows, and measures nothing"
           f" ({cli} role)")
+elif e["FLEET_HOST_ROLE"] == "probe":
+    print(f"  host role:  probe: a light probe, it measures and sends, and shows nothing of its own:"
+          f" its dashboards are the lead's ({cli} role)")
 if not urls:
     print("  leads:      none set")
 elif role == "none":
@@ -1379,6 +1382,8 @@ fleet_leave() {
             *) echo "unknown option $1" >&2; return 2 ;;
         esac
     done
+    # A light probe's data is seen only on its lead (cli/lib/role.sh).
+    if role_refuses_probe_off "$(cli_name) fleet leave"; then return 1; fi
     if profile_on fleet; then
         was_on=1
         # Removing the replication drops its queue, and only the running
@@ -1519,6 +1524,8 @@ fleet_init() {
             *) echo "unknown option $1" >&2; return 2 ;;
         esac
     done
+    # A lead shows its fleet in Grafana, which a light probe does not run.
+    if role_refuses_lead_here; then return 1; fi
     local url_from=--url
     [ -n "$urls" ] || url_from="FLEET_LEAD_URLS (the env file):"
     urls="${urls:-$(env_get FLEET_LEAD_URLS)}"
@@ -2054,6 +2061,8 @@ fleet_lead_promote() {
             *) echo "unknown option $1" >&2; return 2 ;;
         esac
     done
+    # A lead shows its fleet in Grafana, which a light probe does not run.
+    if role_refuses_lead_here; then return 1; fi
     self="$(fleet_admin lead-self </dev/null 2>/dev/null)" || self=""
     state="$(fleet_json_get "$self" state)"
     role="$(fleet_json_get "$self" role)"
@@ -2311,6 +2320,8 @@ fleet_lead_join() {
             *) echo "unknown option $1" >&2; return 2 ;;
         esac
     done
+    # A lead shows its fleet in Grafana, which a light probe does not run.
+    if role_refuses_lead_here; then return 1; fi
     if [ "$(env_get TSDB_TYPE)" = clickhouse ]; then
         echo "This Pi runs ClickHouse; a lead keeps the fleet's data in InfluxDB, so it cannot be a standby lead (docs/fleet.md, \"Known limits\")." >&2
         return 2

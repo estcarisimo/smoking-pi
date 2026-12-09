@@ -28,7 +28,8 @@ LINK_VARS = (
 # TSDB_TYPE is scrubbed too: it now gates link emission, so leaving the host's
 # value in place would make these tests pass or fail depending on the machine
 # they run on.
-SCRUBBED = (*LINK_VARS, "TSDB_TYPE")
+SCRUBBED = (*LINK_VARS, "TSDB_TYPE", "SMOKING_PI_ROLE", "FLEET_NODE_ID",
+            "FLEET_LEAD_GRAFANA_URL")
 
 
 @pytest.fixture(autouse=True)
@@ -542,3 +543,112 @@ def test_backend_gate_is_independent_of_base_url(monkeypatch):
     assert links.links_configured() is False
     assert links.dashboards_match_backend() is False
 
+
+
+# ---------------------------------------------------------------------------
+# A light probe (docs/fleet.md, "A light probe"): no Grafana here
+# ---------------------------------------------------------------------------
+
+# The shared module itself: the MCP shim re-exports only what the server uses,
+# and the alerter's range/week links live here too.
+cl = common.links
+
+NODE_ID = "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b"
+
+
+@pytest.fixture()
+def probe(monkeypatch):
+    """A light probe whose own addresses are configured, as every install's
+    are: none of them may be used for a Grafana link."""
+    monkeypatch.setenv("SMOKING_PI_ROLE", "probe")
+    monkeypatch.setenv("FLEET_NODE_ID", NODE_ID)
+    monkeypatch.setenv("PUBLIC_BASE_HOST", "192.0.2.20")
+    monkeypatch.setenv("TUNNEL_BASE_HOST", "https://probe.example.net")
+
+
+def test_a_light_probe_without_the_leads_grafana_sends_no_grafana_link(probe):
+    # This host's Grafana is gone and the lead's address is not known: a
+    # link to either guess would be dead, so there is none.
+    assert cl.grafana_base() is None
+    assert cl.grafana_tunnel_base() is None
+    assert cl.range_link(1_700_000_000, 1_700_000_600) is None
+    assert cl.week_link(1_700_000_000, 1_700_604_800) is None
+    target = cl.target_links("Google_h2", "http_latency", "top_sites")
+    # The web admin is still here, at this host's addresses (its tunnel too).
+    assert target == {"edit": "http://192.0.2.20:8080/targets/?q=Google_h2",
+                      "edit_tunnel": "https://probe.example.net/targets/?q=Google_h2"}
+    entry = cl.entry_point_links()
+    assert entry == {"web_admin_targets": "http://192.0.2.20:8080/targets/",
+                     "web_admin_targets_tunnel": "https://probe.example.net/targets/"}
+
+
+def test_a_light_probe_links_to_its_node_on_the_leads_grafana(probe, monkeypatch):
+    monkeypatch.setenv("FLEET_LEAD_GRAFANA_URL", "http://lead.example.net:3000/")
+    node = f"node-{NODE_ID}"
+    rng = cl.range_link(1_700_000_000, 1_700_000_600)
+    assert rng.startswith("http://lead.example.net:3000/d/fleet-node-overview-v1?")
+    assert _query(rng) == {"var-node": [node], "from": ["1700000000000"],
+                           "to": ["1700000600000"]}
+    # Whatever the message is about: the node overview has the radio too.
+    assert urlparse(cl.range_link(1_700_000_000, 1_700_000_600, "radio")).path \
+        == "/d/fleet-node-overview-v1"
+    week = cl.week_link(1_700_000_000, 1_700_604_800)
+    assert urlparse(week).path == "/d/fleet-node-connectivity-quality-v1"
+    assert _query(week)["var-node"] == [node]
+    # A target: one per-node page with every layer, by the target's base name.
+    target = cl.target_links("Google_h2", "http_latency", "top_sites", hours=6)
+    assert set(target) == {"graph", "edit", "edit_tunnel"}
+    assert urlparse(target["graph"]).path == "/d/fleet-node-target-detail-v1"
+    assert _query(target["graph"]) == {"var-node": [node], "var-target": ["Google"],
+                                       "from": ["now-6h"], "to": ["now"]}
+    assert target["edit"].startswith("http://192.0.2.20:8080/")
+    # No Grafana tunnel twin: the lead's Grafana has one address here.
+    assert "graph_tunnel" not in target
+    # Entry points: the node overview, never the CPE or Wi-Fi dashboard
+    # under their own labels (they have no node twin).
+    entry = cl.entry_point_links()
+    assert urlparse(entry["grafana_overview"]).path == "/d/fleet-node-overview-v1"
+    assert "grafana_cpe_microcuts" not in entry and "grafana_wifi_link" not in entry
+    assert cl.wifi_links("wlan0") == {}
+    # The pattern message's dashboard keeps its own range.
+    url = cl.grafana_url("connectivity-quality-v1", extra={"from": "1", "to": "2"})
+    assert _query(url) == {"var-node": [node], "from": ["1"], "to": ["2"]}
+    # A uid with no node twin is no link at all.
+    assert cl.grafana_url("individual-pings-v1", "target", "Google") is None
+    assert cl.grafana_url("side-by-side-v1", "target", "Google",
+                             extra={"var-category": "topsites"}) is None
+
+
+def test_a_light_probe_without_a_node_id_sends_no_grafana_link(probe, monkeypatch):
+    monkeypatch.setenv("FLEET_LEAD_GRAFANA_URL", "http://lead.example.net:3000")
+    for bad in ("", "not-a-uuid", NODE_ID.upper().replace("4F60", "1F60")):
+        monkeypatch.setenv("FLEET_NODE_ID", bad)
+        assert cl.grafana_base() is None
+        assert cl.range_link(1_700_000_000, 1_700_000_600) is None
+
+
+def test_the_leads_grafana_is_ignored_on_every_other_role(monkeypatch):
+    # The role `all` (and a lead): links are this host's, as before.
+    monkeypatch.setenv("PUBLIC_BASE_HOST", "192.0.2.20")
+    monkeypatch.setenv("FLEET_NODE_ID", NODE_ID)
+    monkeypatch.setenv("FLEET_LEAD_GRAFANA_URL", "http://lead.example.net:3000")
+    for role in ("", "all", "lead"):
+        monkeypatch.setenv("SMOKING_PI_ROLE", role)
+        rng = cl.range_link(1_700_000_000, 1_700_000_600)
+        assert rng.startswith("http://192.0.2.20:3000/d/smoking-pi-overview-v1?")
+        assert "var-node" not in rng
+
+
+def test_every_fleet_node_twin_is_a_provisioned_fleet_dashboard():
+    import json
+    import pathlib
+    tree = (pathlib.Path(__file__).resolve().parents[2]
+            / "grafana/provisioning/dashboards-fleet/Fleet")
+    uids = {json.loads(p.read_text())["uid"]: json.loads(p.read_text())
+            for p in tree.glob("*.json")}
+    for twin in cl.FLEET_NODE_DASHBOARDS.values():
+        assert twin in uids, twin
+        names = [v["name"] for v in uids[twin]["templating"]["list"]]
+        assert "node" in names, twin
+    assert "target" in [v["name"] for v in
+                        uids["fleet-node-target-detail-v1"]["templating"]["list"]]

@@ -8,6 +8,7 @@ be shown to fire is decoration.
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import pathlib
@@ -364,6 +365,115 @@ def test_a_dedicated_lead_keeps_every_other_check(repo, monkeypatch):
     assert not any("dedicated lead" in r.summary for r in every)
 
 
+# -- a light probe (docs/fleet.md, "A light probe") ----------------------------------------
+
+PROBE_NODE = "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b"
+PS_GRAFANA = "ps --filter label=com.docker.compose.service=grafana --format {{.Names}}"
+PS_FLEET_AGENT = "ps --filter label=com.docker.compose.service=fleet-agent --format {{.Names}}"
+CAT_AGENT = "exec pro-fleet-agent-1 cat /var/lib/fleet/status.json"
+
+
+def _probe_repo(tmp_path, extra=""):
+    env = tmp_path / "editions/pro/.env"
+    env.parent.mkdir(parents=True, exist_ok=True)
+    env.write_text(f"SMOKING_PI_ROLE=probe\nFLEET_NODE_ID={PROBE_NODE}\n{extra}")
+    return type("R", (), {"root": tmp_path})()
+
+
+def _probe_agent(last_heartbeat):
+    return FakeDocker({PS_FLEET_AGENT: (0, "pro-fleet-agent-1\n"),
+                       CAT_AGENT: (0, json.dumps({"state": "enrolled",
+                                                  "last_heartbeat": last_heartbeat}))})
+
+
+PROBE_NOW = 1_765_000_000.0
+
+
+def _iso(epoch):
+    return datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_a_light_probe_excuses_the_dashboard_queries(repo, monkeypatch):
+    every = live_checks.run_all(repo, FakeDocker({}, present=False), environ={})
+
+    def must_not_run(*args, **kwargs):
+        raise AssertionError("dashboard-queries-run ran on a light probe")
+    monkeypatch.setattr(live_checks.dashboard_queries, "check_dashboard_queries_run",
+                        must_not_run)
+    results = {r.name: r for r in live_checks.run_all(
+        repo, FakeDocker({}, present=False), environ={"SMOKING_PI_ROLE": "probe"})}
+    res = results["dashboard-queries-run"]
+    assert res.status is Status.SKIP
+    assert res.summary.startswith("absent by design on a light probe (no Grafana here")
+    # Every other check runs as on any host: a probe measures.
+    assert [r.name for r in results.values()] == [r.name for r in every]
+    for name in live_checks.LEAD_ABSENT:
+        assert "absent by design" not in results[name].summary, name
+
+
+def test_light_probe_check_skips_on_every_other_role(tmp_path):
+    repo = _probe_repo(tmp_path)
+    for role in ("all", "lead"):
+        res = live_checks.check_light_probe(repo, _probe_agent(_iso(PROBE_NOW)),
+                                            environ={"SMOKING_PI_ROLE": role}, now=lambda: PROBE_NOW)
+        assert res.status is Status.SKIP
+        assert res.summary.startswith("not a light probe")
+
+
+def test_light_probe_says_where_its_dashboards_are(tmp_path):
+    repo = _probe_repo(tmp_path, "FLEET_LEAD_GRAFANA_URL=http://lead.example.net:3000/\n")
+    res = live_checks.check_light_probe(repo, _probe_agent(_iso(PROBE_NOW - 600)), environ={},
+                                        now=lambda: PROBE_NOW)
+    assert res.status is Status.OK
+    assert "no dashboards here by design (a light probe)" in res.summary
+    assert (f"on its lead: http://lead.example.net:3000/d/fleet-node-overview-v1"
+            f"?var-node=node-{PROBE_NODE}") in res.summary
+    # Without the lead's Grafana address: the lead still, and how to set it.
+    repo = _probe_repo(tmp_path)
+    res = live_checks.check_light_probe(repo, _probe_agent(_iso(PROBE_NOW - 600)), environ={},
+                                        now=lambda: PROBE_NOW)
+    assert res.status is Status.OK
+    assert "smoking-pi links --lead-grafana URL" in res.summary
+
+
+def test_light_probe_warns_when_it_has_not_reached_its_lead_for_hours(tmp_path):
+    repo = _probe_repo(tmp_path)
+    quiet = PROBE_NOW - live_checks.LIGHT_PROBE_SILENT - 3600
+    res = live_checks.check_light_probe(repo, _probe_agent(_iso(quiet)), environ={},
+                                        now=lambda: PROBE_NOW)
+    assert res.status is Status.WARN
+    text = " ".join(f.message for f in res.findings)
+    assert "has not reached its lead since" in text and "(7 h)" in text
+    assert "nothing is lost, but nothing shows them" in text
+    assert "no dashboards here by design" in text
+    # Within the limit: no warning (a short outage is ordinary).
+    res = live_checks.check_light_probe(
+        repo, _probe_agent(_iso(PROBE_NOW - live_checks.LIGHT_PROBE_SILENT + 60)), environ={},
+        now=lambda: PROBE_NOW)
+    assert res.status is Status.OK
+    # Never reached it since the agent started.
+    res = live_checks.check_light_probe(repo, _probe_agent(None), environ={}, now=lambda: PROBE_NOW)
+    assert res.status is Status.WARN
+    assert "since the agent started" in res.findings[0].message
+
+
+def test_light_probe_warns_without_its_agent_or_with_a_grafana(tmp_path):
+    repo = _probe_repo(tmp_path)
+    res = live_checks.check_light_probe(repo, FakeDocker({}), environ={}, now=lambda: PROBE_NOW)
+    assert res.status is Status.WARN
+    assert "the fleet agent is not running" in res.findings[0].message
+    docker = _probe_agent(_iso(PROBE_NOW))
+    docker.responses[PS_GRAFANA] = (0, "pro-grafana-1\n")
+    res = live_checks.check_light_probe(repo, docker, environ={}, now=lambda: PROBE_NOW)
+    assert res.status is Status.WARN
+    assert "a Grafana container runs on this light probe" in res.findings[0].message
+    # No docker at all: skipped, not passed.
+    res = live_checks.check_light_probe(repo, FakeDocker({}, present=False), environ={},
+                                        now=lambda: PROBE_NOW)
+    assert res.status is Status.SKIP
+
+
 def test_host_role_from_the_command_or_the_env_file(tmp_path):
     env = tmp_path / "editions/pro/.env"
     env.parent.mkdir(parents=True)
@@ -408,6 +518,7 @@ def test_run_all_returns_every_check(repo, host_resolv):
         "fleet-probe-verified",
         "fleet-probe-renewal",
         "fleet-node-certificates",
+        "light-probe",
         "dashboard-queries-run",
     ]
     # Without a daemon the two Docker checks skip rather than report a broken

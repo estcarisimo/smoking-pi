@@ -33,6 +33,19 @@ Configuration (see ``docs/mcp-server.md``):
   the same three, for the address that works from *outside* the home network
   (``smoking-pi tunnel`` prints these). Set only these and they
   become the primary links; set both and every link gets a ``_tunnel`` twin.
+
+**A light probe has no Grafana** (``SMOKING_PI_ROLE=probe``, docs/fleet.md
+"A light probe"): its dashboards are its lead's Fleet views, so every
+Grafana link goes there instead, to the per-node dashboard for this node
+(``var-node=node-<FLEET_NODE_ID>``, the bucket the Fleet views name a node
+by), at ``FLEET_LEAD_GRAFANA_URL`` (``smoking-pi links --lead-grafana``).
+That address cannot be derived: the lead list holds the fleet port's URLs,
+not Grafana's, and the lead's Grafana may sit behind another name, port or
+proxy. So without it a probe's messages carry **no Grafana link**, as
+anywhere else without a base; its web-admin links are unchanged. A link with
+no per-node twin (the CPE, Wi-Fi and side-by-side dashboards) is left out
+rather than sent to a page that says something else. The tunnel tier does
+not apply: the lead's Grafana has one address here.
 """
 
 from __future__ import annotations
@@ -194,8 +207,48 @@ def _tier(url_var: str, host_var: str, default_port: int) -> str | None:
     )
 
 
+# -- a light probe (docs/fleet.md, "A light probe") ---------------------------
+
+#: What this host is for (cli/lib/role.sh); only ``probe`` changes links.
+ROLE_ENV = "SMOKING_PI_ROLE"
+LEAD_GRAFANA_ENV = "FLEET_LEAD_GRAFANA_URL"
+
+#: The local dashboard a link would open, by uid -> the lead's per-node
+#: Fleet dashboard that shows the same for one node. A uid not here has no
+#: per-node twin, and a probe sends no link to it.
+FLEET_NODE_DASHBOARDS = {
+    "smoking-pi-overview-v1": "fleet-node-overview-v1",
+    "connectivity-quality-v1": "fleet-node-connectivity-quality-v1",
+    "target-detail-v1": "fleet-node-target-detail-v1",
+}
+
+_NODE_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+
+def light_probe() -> bool:
+    """True on a light probe: this host runs no Grafana."""
+    return (os.environ.get(ROLE_ENV) or "").strip() == "probe"
+
+
+def fleet_node_bucket() -> str | None:
+    """This node as the Fleet views' ``node`` variable takes it: its bucket on
+    the lead, ``node-<FLEET_NODE_ID>`` (fleet/store.py). None without a valid
+    id."""
+    node_id = (os.environ.get("FLEET_NODE_ID") or "").strip().lower()
+    return f"node-{node_id}" if _NODE_ID_RE.fullmatch(node_id) else None
+
+
+def lead_grafana_base() -> str | None:
+    """The lead's Grafana as given, when this probe can be named there."""
+    if fleet_node_bucket() is None:
+        return None
+    return _normalize_base(os.environ.get(LEAD_GRAFANA_ENV), DEFAULT_GRAFANA_PORT)
+
+
 def grafana_tunnel_base() -> str | None:
     """The from-anywhere Grafana base, or None when no tunnel is configured."""
+    if light_probe():
+        return None
     return _tier("GRAFANA_TUNNEL_URL", "TUNNEL_BASE_HOST", DEFAULT_GRAFANA_PORT)
 
 
@@ -209,7 +262,12 @@ def grafana_base() -> str | None:
     Falling back to the tunnel matters for the deployment that has *only* a
     tunnel: without it ``links_configured()`` would be false and a perfectly
     reachable Grafana would produce no links at all.
+
+    On a light probe, the lead's Grafana (none when it is not set): this
+    host's own addresses would open no Grafana.
     """
+    if light_probe():
+        return lead_grafana_base()
     return (
         _tier("GRAFANA_PUBLIC_URL", "PUBLIC_BASE_HOST", DEFAULT_GRAFANA_PORT)
         or grafana_tunnel_base()
@@ -314,6 +372,16 @@ def grafana_url(
     base = base or grafana_base()
     if not base:
         return None
+    if light_probe():
+        # The same page for this node on the lead, or no link at all.
+        uid = FLEET_NODE_DASHBOARDS.get(uid)
+        node = fleet_node_bucket()
+        if uid is None or node is None:
+            return None
+        if var_name != "target":
+            var_name = None
+        extra = {"var-node": node, **{k: v for k, v in (extra or {}).items()
+                                      if k in ("from", "to")}}
     params: dict[str, str] = {}
     # Dashboard variables first (a category before the target it selects).
     if extra:
@@ -366,6 +434,22 @@ def _target_links_for(
 ) -> dict[str, str]:
     """One tier's worth of target links, against explicitly given bases."""
     out: dict[str, str] = {}
+
+    if light_probe():
+        # One per-node page has every layer of a target (Fleet – Node target
+        # detail): it is the graph. No peers: the Fleet comparison is across
+        # nodes, not this node's category.
+        if measurement in TARGET_DETAIL_MEASUREMENTS and grafana:
+            uid, var = TARGET_DETAIL
+            url = grafana_url(uid, var, target_base_name(name), hours=hours, at=at,
+                              base=grafana)
+            if url:
+                out["graph"] = url
+        if web_admin:
+            edit = web_admin_target_url(name, base=web_admin)
+            if edit:
+                out["edit"] = edit
+        return out
 
     dashboard = DASHBOARD_BY_MEASUREMENT.get(measurement)
     if dashboard and grafana:
@@ -538,5 +622,9 @@ def range_link(start: float, stop: float, about: str = "network") -> str | None:
     if not links_configured() or stop <= start:
         return None
     uid = RANGE_DASHBOARDS.get(about, RANGE_DASHBOARDS["network"])
+    if light_probe():
+        # The node overview has the network and the radio (Wi-Fi signal,
+        # ISP gateway) on one page; the Wi-Fi dashboard has no node twin.
+        uid = RANGE_DASHBOARDS["network"]
     return grafana_url(uid, extra={
         "from": str(int(start * 1000)), "to": str(int(stop * 1000))})

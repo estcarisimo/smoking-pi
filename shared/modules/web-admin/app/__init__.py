@@ -186,6 +186,20 @@ def create_app(config_name='production'):
         """Format category names for display"""
         return category_names.get(category, category.replace('_', ' ').title())
 
+    @app.context_processor
+    def grafana_links():
+        """Where the pages' Grafana links go. With every role but a light
+        probe, this host's Grafana, its address taken from the browser's
+        (the templates build it). On a light probe (SMOKING_PI_ROLE=probe,
+        docs/fleet.md "A light probe") there is no Grafana here: the menu
+        links to this node on the lead's Fleet views when the lead's address
+        is set (common/links.py), and every other Grafana link is hidden."""
+        from common import links
+        if not links.light_probe():
+            return {'grafana_here': True, 'grafana_lead_home': None}
+        return {'grafana_here': False,
+                'grafana_lead_home': links.grafana_url('smoking-pi-overview-v1')}
+
     # Add login requirement to all routes except auth, health and static files
     @app.before_request
     def require_login():

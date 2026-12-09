@@ -115,6 +115,40 @@ version gets a matching GitHub release and git tag.
   with the reason, and runs every Fleet check. With the role `all` the
   stack renders exactly as before. Guide: docs/fleet.md, "A dedicated
   lead"; internals: docs/fleet-reference.md, "The lead role".
+- **A light probe: a probe that measures and sends, and leaves its
+  dashboards to the lead (`smoking-pi role probe`).** Every probe ran its
+  own Grafana, MCP server and, when on, inference, although once it sends
+  to a lead the lead's Fleet views already show it: on one Raspberry Pi 4
+  that is about 183 MiB for Grafana (plus a 1.5 GB image every upgrade
+  pulls), 57 MiB for the MCP server and 460 MiB for inference, memory a
+  small Pi needs for measuring. `role probe` adds one compose file
+  (`docker-compose.role-probe.yml`) that leaves those three services out
+  and nothing else; volumes are kept, and `role all` brings Grafana back
+  over its own. It refuses, changing nothing, unless the host is an
+  enrolled probe whose data reaches the lead, on InfluxDB, leading no
+  fleet (neither lead nor standby) and not pushing through the OpenClaw
+  agent, since a probe whose data goes nowhere would be measuring for
+  nobody. On a light probe `url`, the brief, `status`, `fleet status`, the
+  Avahi record, the quick tunnels and the web admin's menu say the
+  dashboards are on the lead instead of offering a Grafana that is not
+  there; `enable mcp`, `enable inference`, `connect`, `up grafana`,
+  `fleet leave` and `disable fleet` are refused with the way back; alert
+  links open this node's Fleet view on the lead when `smoking-pi links
+  --lead-grafana URL` says where that Grafana is, and are left out when
+  nothing does, rather than guessed. The doctor reports the dashboard
+  checks as absent by design and gains `light-probe`, which warns when the
+  probe has not reached its lead for six hours. Standalone hosts and the
+  role `all` render exactly as before (CI checks it, and that the probe
+  overlay removes exactly the three services). Guide: docs/fleet.md, "A
+  light probe"; internals: docs/fleet-reference.md, "The light probe role".
+- **`backup`, `restore` and `purge` include what a role leaves out.** On a
+  dedicated lead they skipped the SmokePing, PostgreSQL and other volumes
+  the host kept from when it measured, so a backup restored elsewhere and
+  then `role all` came back empty; a light probe's kept Grafana volume
+  would have been lost the same way. They now take those volumes when
+  Docker has them (`restore` puts back whatever the backup holds). On a
+  lead that kept its measuring volumes, `purge` now deletes them too,
+  after the same typed confirmation.
 
 ### Changed
 
@@ -142,6 +176,19 @@ version gets a matching GitHub release and git tag.
 
 ### Fixed
 
+- **A corrected InfluxDB token is applied through the host's own compose
+  files, and actually applied.** On a whole-stack `smoking-pi restart`,
+  `sync-influx-token.sh` replaced a token InfluxDB refused and then ran a
+  bare `docker compose restart grafana`, on `docker-compose.yml` alone:
+  on a host whose role leaves Grafana out it fails, and on any host it
+  changed nothing, because a container reads its environment when it is
+  created, not when it restarts, so Grafana (and every exporter) kept the
+  refused token until the next `up`. The script now only says the env
+  file changed (`--no-restart`, exit 3), and the command recreates what
+  reads the token with `up`, through the role's overlays: a dedicated
+  lead's Grafana is recreated as before, and a role without Grafana never
+  gets one back from here. Run by `setup.sh` at install, the script
+  restarts Grafana only when the project already has its container.
 - **One heavy query can no longer take a Raspberry Pi down unopposed.**
   InfluxDB ran every Flux query with no memory limit and up to 1024 at
   once. On 2026-12-08 a single read-only query on a 4 GB Pi (a day of every

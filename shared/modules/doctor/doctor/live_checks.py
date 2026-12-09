@@ -978,12 +978,111 @@ def lead_excused(name: str) -> CheckResult:
     return skipped(name, f"absent by design on a dedicated lead ({LEAD_ABSENT[name]})")
 
 
+#: On a light probe (SMOKING_PI_ROLE=probe, docs/fleet.md "A light probe"),
+#: the checks of what it does not run by design: no Grafana, so no
+#: dashboard to query here. `light-probe` says where they are instead.
+PROBE_ABSENT = {
+    "dashboard-queries-run": "no Grafana here: this node's dashboards are its lead's "
+                             "Fleet views",
+}
+
+
+def probe_excused(name: str) -> CheckResult:
+    return skipped(name, f"absent by design on a light probe ({PROBE_ABSENT[name]})")
+
+
+#: A light probe that has not reached its lead for this long warns: its data
+#: is safe here (InfluxDB, and the replication queue), but no dashboard shows
+#: any of it, since it has none of its own. Six hours: longer than an
+#: ordinary outage or a night's ISP maintenance, short enough to act the
+#: same day.
+LIGHT_PROBE_SILENT = 6 * 3600
+LIGHT_PROBE = "light-probe"
+_NODE_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+
+def _probe_env(repo, environ) -> dict[str, str]:
+    try:
+        return dashboard_queries.read_env_file(dashboard_queries._env_path(repo, environ))
+    except (OSError, ValueError):
+        return {}
+
+
+def lead_view_url(env: dict[str, str]) -> str | None:
+    """This node's Fleet – Node overview on the lead's Grafana, as the
+    command prints it (cli/lib/role.sh role_lead_view_url); None unless both
+    the lead's Grafana address and a valid node id are known."""
+    base = (env.get("FLEET_LEAD_GRAFANA_URL") or "").strip().rstrip("/")
+    node_id = (env.get("FLEET_NODE_ID") or "").strip().lower()
+    if not base or not _NODE_ID_RE.fullmatch(node_id):
+        return None
+    return f"{base}/d/fleet-node-overview-v1?var-node=node-{node_id}"
+
+
+def check_light_probe(repo, docker: Docker | None = None, environ=os.environ,
+                      now=time.time) -> CheckResult:
+    """A light probe has no dashboards of its own: say so, and where they
+    are; warn when it has not reached its lead for a long time.
+
+    Its measurements are kept here and queued for the lead whatever happens,
+    so nothing is lost; but with no Grafana here, a probe cut off from its
+    lead shows nothing to anybody, which nothing else would say.
+    """
+    if host_role(repo, environ) != "probe":
+        return skipped(LIGHT_PROBE, "not a light probe: this host's own Grafana shows it")
+    env = _probe_env(repo, environ)
+    view = lead_view_url(env)
+    where = (f"on its lead: {view}" if view else
+             "on its lead's Grafana, Fleet – Node overview, this node (its address is not "
+             "set here: smoking-pi links --lead-grafana URL; until then alerts carry no "
+             "Grafana link)")
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(LIGHT_PROBE, "docker is not available here")
+    findings: list[Finding] = []
+    if docker.container_for_service("grafana"):
+        findings.append(Finding("a Grafana container runs on this light probe (started by "
+                                "hand?): smoking-pi up removes it"))
+    container, report = _fleet_status(docker, "fleet-agent")
+    if not container:
+        findings.append(Finding(
+            "the fleet agent is not running: nothing reaches the lead, and this host has "
+            "no dashboard of its own (smoking-pi up; smoking-pi fleet status)"))
+    elif report is None:
+        findings.append(Finding("could not read the fleet agent's status; see "
+                                "smoking-pi logs fleet-agent"))
+    else:
+        last_text = report.get("last_heartbeat")
+        last = _epoch(last_text) if isinstance(last_text, str) else None
+        if last is None or now() - last > LIGHT_PROBE_SILENT:
+            since = (f"since {last_text} ({(now() - last) / 3600:.0f} h)" if last is not None
+                     else "since the agent started")
+            findings.append(Finding(
+                f"this light probe has not reached its lead {since}: its measurements are "
+                "kept here and queued for the lead, nothing is lost, but nothing shows "
+                "them -- this host has no dashboard, and the lead's are behind "
+                "(smoking-pi fleet status says why)"))
+    if findings:
+        problems = len(findings)
+        findings.append(Finding(f"no dashboards here by design; they are {where}"))
+        return CheckResult(LIGHT_PROBE, Status.WARN,
+                           f"{problems} problem{'s' if problems > 1 else ''}", findings)
+    return CheckResult(LIGHT_PROBE, Status.OK,
+                       f"no dashboards here by design (a light probe); they are {where}. "
+                       f"It last reached its lead at {report.get('last_heartbeat')}")
+
+
 def run_all(repo, docker: Docker | None = None, environ=os.environ) -> list[CheckResult]:
     docker = docker or Docker()
-    lead = host_role(repo, environ) == "lead"
+    role = host_role(repo, environ)
+    lead = role == "lead"
+    probe = role == "probe"
 
     def unless_lead(name, check, *args):
         return lead_excused(name) if lead else check(*args)
+
+    def unless_probe(name, check, *args):
+        return probe_excused(name) if probe else check(*args)
 
     return [
         check_deployed_code_current(repo, docker),
@@ -1006,7 +1105,9 @@ def run_all(repo, docker: Docker | None = None, environ=os.environ) -> list[Chec
         check_fleet_probe_verified(docker),
         check_fleet_probe_renewal(docker),
         check_fleet_node_certificates(docker),
-        dashboard_queries.check_dashboard_queries_run(repo, docker),
+        check_light_probe(repo, docker, environ),
+        unless_probe("dashboard-queries-run", dashboard_queries.check_dashboard_queries_run,
+                     repo, docker),
     ]
 
 

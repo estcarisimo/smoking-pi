@@ -167,6 +167,9 @@ jobs:
             # drops every code mount of what is left -- with every profile on.
             COMPOSE_PROFILES=influxdb,mcp,alerts,dns,inference,pathmeter,fleet,fleet-lead python3 ../../packaging/check-packaged-override.py . \
               --overlay docker-compose.role-lead.yml --overlay docker-compose.fleet-lead.yml
+            # A light probe (docs/fleet.md, "A light probe"): the same, over what it keeps.
+            COMPOSE_PROFILES=influxdb,mcp,alerts,dns,inference,pathmeter,fleet python3 ../../packaging/check-packaged-override.py . \
+              --overlay docker-compose.role-probe.yml
           fi
       - name: Images agree across compose, Dockerfiles and the release matrix (pro only)
         if: matrix.edition == 'pro'
@@ -211,6 +214,31 @@ jobs:
           [ "$got" = "fleet-lead grafana influxdb mdns" ] || { echo "a lead runs: $got"; exit 1; }
           # The role `all` (the default) renders without the file: nothing changes.
           [ "$(docker compose config --services | sort | paste -sd' ' -)" != "$got" ]
+      - name: Validate the light probe role (pro only)
+        if: matrix.edition == 'pro'
+        working-directory: editions/pro
+        run: |
+          # Whatever COMPOSE_PROFILES says, a light probe runs everything but
+          # these three: Grafana, the MCP server and inference
+          # (docker-compose.role-probe.yml).
+          all=influxdb,mcp,alerts,dns,inference,pathmeter,fleet
+          base=$(COMPOSE_PROFILES=$all docker compose config --services | sort)
+          probe=$(COMPOSE_PROFILES=$all docker compose -f docker-compose.yml -f docker-compose.role-probe.yml \
+                  config --services | sort)
+          gone=$(comm -23 <(echo "$base") <(echo "$probe") | paste -sd' ' -)
+          [ "$gone" = "grafana inference mcp-server" ] || { echo "a light probe removes: $gone"; exit 1; }
+          [ -z "$(comm -13 <(echo "$base") <(echo "$probe"))" ] || { echo "a light probe adds a service"; exit 1; }
+          # Every kept service renders as on the role `all`, but for the
+          # alerter's and the web admin's three link settings. (The role
+          # `all` never reads the file: cli/tests/cli.bats.)
+          drop='if .environment then .environment |= with_entries(select(.key | IN("SMOKING_PI_ROLE", "FLEET_NODE_ID", "FLEET_LEAD_GRAFANA_URL") | not)) else . end'
+          for svc in $probe; do
+            a=$(COMPOSE_PROFILES=$all docker compose config --format json | jq -S ".services[\"$svc\"]")
+            b=$(COMPOSE_PROFILES=$all docker compose -f docker-compose.yml -f docker-compose.role-probe.yml config --format json \
+                | jq -S ".services[\"$svc\"]")
+            case "$svc" in alerter|web-admin) b=$(echo "$b" | jq -S "$drop") ;; esac
+            [ "$a" = "$b" ] || { echo "the light probe changes $svc"; diff <(echo "$a") <(echo "$b"); exit 1; }
+          done
 
   grafana-provisioning:
     name: Grafana dashboards & provisioning
