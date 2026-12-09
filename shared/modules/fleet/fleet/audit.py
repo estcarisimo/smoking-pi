@@ -104,6 +104,8 @@ class Auditor:
                     return judged        # the next tick looks again
                 self._short_logged = False
                 h, counts = queue[node_id].pop(0)
+                # Served, even if InfluxDB is unreachable for it: the next
+                # round starts after it either way.
                 self._last = node_id
                 bucket = rows[node_id]["bucket_name"]
                 try:

@@ -229,7 +229,10 @@ class Guard:
                             self.t.suspend / 3600)
 
     def suspended(self) -> bool:
-        return self.timer() < self.suspended_until
+        if self.timer() < self.suspended_until:
+            return True
+        self.why = None
+        return False
 
 
 class Pace:
@@ -846,7 +849,8 @@ class Reconciler:
                 return self._pause()
         except Later as later:
             self.error = self.guard.why if self.guard.suspended() else str(later)
-            return max(RETRY_SECONDS, self.guard.wait())
+            return min(max(RETRY_SECONDS, self.guard.wait()), IDLE_SECONDS)
+        self.error = None   # nothing to do, nothing in the way
         return IDLE_SECONDS
 
     def _repair(self, led: Ledger, start: int, now: float) -> float:

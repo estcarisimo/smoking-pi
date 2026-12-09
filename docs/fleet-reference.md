@@ -1767,7 +1767,7 @@ Why one hour, and not a day at once: on a staging Raspberry Pi 4 under its
 usual load, the first design's query (an `aggregateWindow(every: 1h, fn:
 count)` over the whole span, then a `group` by measurement and hour) took
 1.2 s for one hour of a probe's bucket, 21.9 s for six hours, and more than
-never returned for a day: the Pi stopped answering during it and its
+did not return for a day: the Pi stopped answering during it and its
 hardware watchdog reset it. The cost grew faster than the span, and a Pi
 short of memory paid for it with its availability. One hour per query (a
 fixed span, not a setting) keeps each query's memory and time to that of
@@ -1788,11 +1788,15 @@ lead alike (`Guard` in `fleet/reconcile.py`):
 
 - **Memory.** No count and no repair while the host has less than 256 MiB
   available (`MemAvailable` in `/proc/meminfo`, which a container reads
-  from the host). `fleet status` says `waiting: the host has … MiB of
-  memory available`; it goes on once memory is back.
+  from the host). On the node, `fleet status` says `waiting: the host has
+  … MiB of memory available`; the lead logs it once. Counting goes on once
+  memory is back.
 - **A slow hour stops counting.** One hour that took 20 seconds or more
-  means the host is struggling: counting stops for 6 hours (logged; `fleet
-  status` says `suspended for 6 h`).
+  means the host is struggling: counting stops for 6 hours (logged; on the
+  node, `fleet status` says `suspended for 6 h`). A host that is always
+  that slow suspends again after each resume, and its copy then stays
+  unverified past the watermark: the doctor's warnings say so, the Pi
+  stays up.
 - **A query that answers nothing in 30 seconds is abandoned** (the
   client's read timeout on the node's and the lead's InfluxDB). Closing
   the connection is expected to cancel the query in InfluxDB too.
