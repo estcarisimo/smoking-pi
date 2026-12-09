@@ -193,11 +193,15 @@ def base_flux(measurements: list[str], range_start: str,
 # stamped with their start, so a row's ``_time`` floored to ``step_s`` is
 # the step the old shape gave. ``base`` must reach the first aggregate with
 # no map() in between, or the count is not pushed down.
+# The windowed count every stage uses; also how tests recognize this query.
+TARGETS_PER_STEP_COUNT = 'fn: count, timeSrc: "_start"'
+
+
 def targets_per_step_flux(base: str, step_s: int, by: list[str]) -> str:
     """Rows of ``by`` + ``_time`` (a step's start) + ``_value`` (distinct
     targets with at least one point in that step)."""
-    window = (f'|> aggregateWindow(every: {int(step_s)}s, fn: count, '
-              f'timeSrc: "_start", createEmpty: false) ')
+    window = (f"|> aggregateWindow(every: {int(step_s)}s, "
+              f"{TARGETS_PER_STEP_COUNT}, createEmpty: false) ")
     def columns(names: list[str]) -> str:
         return ", ".join(flux_str(c) for c in names)
     return (base + window

@@ -11,13 +11,11 @@ from __future__ import annotations
 import time
 
 import pytest
+from common.tsdb import TARGETS_PER_STEP_COUNT as TARGETS_PER_STEP
 
 import alert_diagnosis
 import main
 import templates
-
-# The targets-per-step count (common.tsdb.targets_per_step_flux).
-TARGETS_PER_STEP = 'fn: count, timeSrc: "_start"'
 
 NOW = 1_800_000_000.0
 STEP = 300

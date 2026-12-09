@@ -152,8 +152,10 @@ version gets a matching GitHub release and git tag.
   host it was reporting on, and no query limit low enough to protect the
   Pi would have let it run. The count now happens per series and step in
   the storage engine, then folds series into targets: the same counts step
-  for step (checked against the old query over three days with a paused
-  target, a probe-type change and a 60 s target), with 70 times less Flux
+  for step on a local test over three days with a paused target, a
+  probe-type change and a 60 s target (a target that stops part-way
+  through a step now counts in it, where the old count could miss it),
+  with 70 times less Flux
   memory and 100 times faster at three days, which is what lets the
   limits above be 32 and 64 MiB.
 

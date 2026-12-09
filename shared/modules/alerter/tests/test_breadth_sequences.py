@@ -13,12 +13,11 @@ Flux aggregates from the same per-target timeline.
 import re
 from datetime import datetime, timedelta, timezone
 
+from common import breadth, cadence, diagnosis_query
+from common.tsdb import TARGETS_PER_STEP_COUNT as TARGETS_PER_STEP
+
 import alert_diagnosis
 import evaluator
-from common import breadth, cadence, diagnosis_query
-
-# The targets-per-step count (common.tsdb.targets_per_step_flux).
-TARGETS_PER_STEP = 'fn: count, timeSrc: "_start"'
 
 STEP = 300
 T0 = datetime(2026, 10, 14, 9, 0, tzinfo=timezone.utc)

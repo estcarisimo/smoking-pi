@@ -8,13 +8,10 @@ Everything is mocked at the backends layer -- no network access:
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from common.tsdb import TARGETS_PER_STEP_COUNT as TARGETS_PER_STEP
 
 import backends
 import server
-
-# The targets-per-step count (common.tsdb.targets_per_step_flux).
-TARGETS_PER_STEP = 'fn: count, timeSrc: "_start"'
-
 
 # ---------------------------------------------------------------------------
 # Fakes
@@ -1216,6 +1213,9 @@ def test_loss_events_a_two_cycle_run_has_no_interior_to_excuse(monkeypatch, no_a
 
 
 def test_loss_events_reporting_takes_the_larger_count_when_a_cycle_splits(monkeypatch, no_api):
+    # The query now gives one row per step, except the range's first,
+    # partial window, stamped with the range start: two rows that floor to
+    # one step still count once, the larger.
     per_target = {t: [1.0, 1.0, 1.0, 1.0] for t in _TEN}
     events = _rows(per_target)
 
