@@ -118,6 +118,26 @@ ClickHouse retain what their retention policy says ([ClickHouse
 backend](clickhouse.md) for the latter). PostgreSQL is small (targets
 and config).
 
+## A query refused as too large
+
+A Grafana panel that says `memory allocation limit reached`, or an
+assistant that answers *"InfluxDB refused this query: the range is too large
+for this machine's query limits"*, is InfluxDB protecting the host: the
+query asked for more memory than one query may hold
+([Upgrades](upgrades.md#influxdb-query-limits)). Narrow the range (a week
+rather than a year), or ask about one target. `queue length exceeded`
+means too many queries were waiting at once; reload in a minute.
+
+`smoking-pi doctor --live` names the limits InfluxDB runs with
+(`influxdb-query-limits`) and, for a provisioned dashboard whose default
+range is refused, says so apart from a broken query
+(`dashboard-queries-run`). Raise a limit with `smoking-pi config set` only
+on a host with memory to spare (8 GB or more):
+
+```bash
+smoking-pi config set INFLUXD_QUERY_MEMORY_BYTES 268435456
+```
+
 ## Emergency recovery
 
 1. `smoking-pi backup` if the volumes are readable at all (it stops the

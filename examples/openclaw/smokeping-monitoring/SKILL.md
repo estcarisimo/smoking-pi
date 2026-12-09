@@ -239,6 +239,9 @@ not that it is broken. `list_targets` filters by `service_category`.
   network. Say so.
 - **Targets that exist to fail** (an alerting self-test, often a blackhole
   address at 100%) belong under *Ignored*, never in the verdict.
+- **A tool error with `reason: query_limit`** is the database protecting a
+  small machine, not a fault: ask again with a shorter range or one target,
+  and only say the range was too large if the narrower one is refused too.
 
 ## Answering well
 

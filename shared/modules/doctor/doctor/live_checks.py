@@ -60,7 +60,7 @@ import subprocess
 import sys
 import time
 
-from . import dashboard_queries, sources
+from . import dashboard_queries, influx_limits, sources
 from .report import CheckResult, Finding, Status, result, skipped
 
 # module directory in the repo -> its docker-compose SERVICE name. Only
@@ -999,6 +999,7 @@ def run_all(repo, docker: Docker | None = None, environ=os.environ) -> list[Chec
         unless_lead("uplink-counters", check_uplink_counters, docker),
         check_avahi_host_name(),
         check_disk_free(docker),
+        check_influxdb_query_limits(docker),
         check_fleet_lead_role(docker),
         check_fleet_lead_credential(docker),
         check_fleet_probe_sending(docker),
@@ -1948,6 +1949,93 @@ def check_disk_free(
         "",
         status=status,
     )
+
+
+# The running influxd's configuration, asked from inside its container: the
+# token stays there ($VAR expands in the container), never on this host's
+# command line or in the doctor's output.
+_INFLUX_CONFIG = ('curl -fsS --max-time 10 -H "Authorization: Token '
+                  '$DOCKER_INFLUXDB_INIT_ADMIN_TOKEN" http://127.0.0.1:8086/api/v2/config')
+
+
+def _container_env(docker: Docker, container: str, names) -> dict[str, str] | None:
+    """The named variables of a container's environment, and only those.
+
+    The environment also holds the InfluxDB token and password: every other
+    line is dropped here, unread.
+    """
+    code, out = docker.run(
+        ["inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", container])
+    if code != 0:
+        return None
+    wanted = set(names)
+    env = {}
+    for line in out.splitlines():
+        key, _, value = line.partition("=")
+        if key in wanted:
+            env[key] = value
+    return env
+
+
+def check_influxdb_query_limits(docker: Docker | None = None) -> CheckResult:
+    """The running influxd refuses a heavy query rather than taking the host down.
+
+    The settings are in the compose file (the static check says so), but a
+    container created before them runs without: influxd's defaults are no
+    memory limit per query or in total and 1024 queries at once. On
+    2026-12-08 one such query on a 4 GB Pi left the host unanswering until
+    the watchdog reset it. Asked from influxd's own configuration endpoint,
+    so the values are the ones it runs with, not the ones the files say.
+    """
+    name = "influxdb-query-limits"
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, "docker is not available here")
+    container = docker.container_for_service("influxdb")
+    if not container:
+        return skipped(name, "no InfluxDB here (ClickHouse, or not running)")
+    code, out = docker.run(["exec", container, "sh", "-c", _INFLUX_CONFIG])
+    try:
+        config = json.loads(out).get("config") if code == 0 else None
+    except (ValueError, AttributeError):
+        config = None
+    if not isinstance(config, dict):
+        return result(name, [Finding("could not read influxd's configuration "
+                                     "(GET /api/v2/config from its container)")], "",
+                      status=Status.WARN)
+    values = {}
+    for variable, key in influx_limits.CONFIG_KEYS.items():
+        try:
+            values[variable] = int(config.get(key))
+        except (TypeError, ValueError):
+            return result(name, [Finding(f"influxd's configuration has no {key}")], "",
+                          status=Status.WARN)
+    memory = values["INFLUXD_QUERY_MEMORY_BYTES"]
+    total = values["INFLUXD_QUERY_MAX_MEMORY_BYTES"]
+    concurrency = values["INFLUXD_QUERY_CONCURRENCY"]
+    queue = values["INFLUXD_QUERY_QUEUE_SIZE"]
+    env = _container_env(docker, container, influx_limits.SETTINGS) or {}
+    recreate = _recreate_hint(docker, container)
+    if "INFLUXD_QUERY_MEMORY_BYTES" not in env and memory == 0 and total == 0:
+        return result(name, [Finding(
+            f"influxd runs with no query limits (no memory limit, {concurrency} queries at "
+            "once): its container was created before them, and one heavy query can take "
+            f"all the host's memory. Recreate it: `smoking-pi up` (or {recreate})")], "")
+    state = (f"per query {influx_limits.mib(memory)}, all queries "
+             f"{influx_limits.mib(total)}, {concurrency} at once, {queue} queued")
+    findings = []
+    unlimited = [what for what, n in (("per query", memory), ("in total", total)) if n == 0]
+    if unlimited:
+        findings.append(Finding(
+            f"no query memory limit {' or '.join(unlimited)} (set to 0): a heavy query "
+            f"can take the host's memory ({state})"))
+    if "GOMEMLIMIT" not in env:
+        findings.append(Finding(
+            f"influxd has no GOMEMLIMIT: its container predates it; recreate it: "
+            f"`smoking-pi up` (or {recreate})"))
+    gomem = env.get("GOMEMLIMIT", "")
+    gomem_text = f", GOMEMLIMIT {influx_limits.mib(int(gomem))}" if gomem.isdigit() else ""
+    return result(name, findings, state + gomem_text, status=Status.WARN)
 
 
 # As silent-series runs Flux: the token, org and bucket stay in the

@@ -116,6 +116,33 @@ version gets a matching GitHub release and git tag.
   out; Homebrew installs the release tree whole, so it is there too, and
   refused like on any package.
 
+### Fixed
+
+- **One heavy query can no longer take a Raspberry Pi down unopposed.**
+  InfluxDB ran every Flux query with no memory limit and up to 1024 at
+  once. On 2026-12-08 a single read-only query on a 4 GB Pi (a day of every
+  series, counted per hour) left the host unanswering within two minutes
+  and the hardware watchdog reset it: any wide Grafana range, assistant
+  question or background read could do the same on a production Pi, and a
+  reset costs the measurements of the minutes it takes. InfluxDB now starts
+  with query limits, each a setting typed in the schema: 64 MiB per query
+  and 128 MiB for all running queries (`INFLUXD_QUERY_MEMORY_BYTES`,
+  `INFLUXD_QUERY_MAX_MEMORY_BYTES`), 4 at once with 1024 waiting
+  (`INFLUXD_QUERY_CONCURRENCY`, `INFLUXD_QUERY_QUEUE_SIZE`), and a soft Go
+  memory limit of 768 MiB (`INFLUXD_GOMEMLIMIT`). A query over them is
+  refused with an error instead: the MCP tools and the web admin's chat
+  answer "the range is too large for this machine's query limits: narrow
+  it" (with `reason: query_limit`, and the answering guide tells
+  assistants to retry narrower), and the doctor's `dashboard-queries-run`
+  names a refusal apart from a broken query. New doctor checks: the static
+  `influxdb-query-limits` (compose and template agree, and no value
+  `config set` accepts can stop influxd from starting) and its live twin
+  (the running influxd has them). The limits count what Flux holds, not
+  the storage engine's reads, and Flux undercounts (8 to 30 times, measured
+  locally), so they reduce the risk without removing it. Raising them on an
+  8 GB Pi or a server that leads a fleet: docs/upgrades.md, "InfluxDB
+  query limits".
+
 ## [2.66.1] — 2026-12-07
 
 One fix for fleets with a second lead: v2.66.0's `fleet join --self`

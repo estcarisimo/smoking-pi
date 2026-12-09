@@ -88,6 +88,40 @@ def query_influx(flux: str) -> list[dict]:
     return rows
 
 
+# What InfluxDB's query limits say when they refuse a query (docs/upgrades.md,
+# "InfluxDB query limits"). Both come back as HTTP 400 {"code": "invalid"},
+# like a Flux syntax error, so only the message tells them apart.
+QUERY_LIMIT_MEMORY = "memory allocation limit reached"
+QUERY_LIMIT_QUEUE = "queue length exceeded"
+
+#: The text a person (or a model) reads instead of a generic failure.
+QUERY_TOO_LARGE = (
+    "InfluxDB refused this query: the range is too large for this machine's "
+    "query limits. Narrow it (fewer hours or days, or one target) and ask again."
+)
+QUERY_BUSY = (
+    "InfluxDB is busy: too many queries are waiting on this machine. "
+    "Ask again in a minute."
+)
+
+
+def query_limit_message(exc: BaseException | None) -> str | None:
+    """A static explanation when ``exc`` is InfluxDB's query limits refusing.
+
+    None for any other error. The answer is one of the two literals above,
+    never the exception's text (which carries the query and the response
+    headers): only the choice between them depends on ``exc``.
+    """
+    if exc is None:
+        return None
+    text = f"{exc} {getattr(exc, 'body', '') or ''}".lower()
+    if QUERY_LIMIT_MEMORY in text:
+        return QUERY_TOO_LARGE
+    if QUERY_LIMIT_QUEUE in text:
+        return QUERY_BUSY
+    return None
+
+
 def flux_str(value: str) -> str:
     """Return ``value`` as a quoted Flux string literal, or raise.
 
