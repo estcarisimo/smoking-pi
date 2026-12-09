@@ -174,7 +174,8 @@ ROLE_ENV = "SMOKING_PI_ROLE"
 
 
 def host_role(env: dict[str, str] | None = None, environ=os.environ) -> str:
-    """``all`` (the default) or ``lead`` (a dedicated lead: measures nothing)."""
+    """``all`` (the default), ``lead`` (a dedicated lead: measures nothing) or
+    ``probe`` (a light probe: no Grafana)."""
     role = environ.get(ROLE_ENV, "").strip()
     if not role and env:
         role = env.get(ROLE_ENV, "").strip()

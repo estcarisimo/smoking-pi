@@ -42,9 +42,13 @@ ipv6_base() {
 }
 
 cmd_links() {
-    local lan="" tunnel="" off=0 changed_lan=0 changed_tunnel=0
+    local lan="" tunnel="" off=0 changed_lan=0 changed_tunnel=0 lead_grafana="" changed_lead=0
     while [ $# -gt 0 ]; do
         case "$1" in
+            # A light probe's Grafana links go to its lead (common/links.py):
+            # where that Grafana is cannot be derived, so it is said here.
+            --lead-grafana) case "${2:-}" in ""|-*) echo "--lead-grafana needs the lead's Grafana URL (http(s)://host:3000), or off" >&2; return 2 ;; esac
+                            lead_grafana="$2"; shift 2 ;;
             # A value that looks like an option is a forgotten value:
             # `--lan --off` would otherwise store "--off" as the address.
             --lan) case "${2:-}" in ""|-*) echo "--lan needs auto, mdns or an address" >&2; return 2 ;; esac
@@ -60,6 +64,14 @@ cmd_links() {
     if ! grep -q '^  mcp-server:' "$EDITION_DIR/docker-compose.yml"; then
         echo "Links are made by the alerter and the MCP server, Pro services; the $SMOKING_PI_EDITION edition has neither." >&2
         return 1
+    fi
+    if [ -n "$lead_grafana" ]; then
+        if [ "$lead_grafana" = off ]; then
+            lead_grafana=""
+        else
+            lead_grafana="$(lead_grafana_url_check "$lead_grafana")" || return 2
+        fi
+        env_set FLEET_LEAD_GRAFANA_URL "$lead_grafana"; changed_lead=1
     fi
     if [ "$off" = 1 ]; then
         env_set PUBLIC_BASE_HOST ""; env_set TUNNEL_BASE_HOST ""
@@ -133,8 +145,20 @@ cmd_links() {
     if [ -n "$(env_get GRAFANA_PUBLIC_URL)$(env_get WEB_ADMIN_PUBLIC_URL)$(env_get GRAFANA_TUNNEL_URL)$(env_get WEB_ADMIN_TUNNEL_URL)" ]; then
         echo "  (per-service URLs are set too, and win over these: smoking-pi config list)"
     fi
+    # A light probe has no Grafana: its Grafana links are the lead's.
+    if [ "$(host_role)" = probe ]; then
+        local view; view="$(role_lead_view_url)"
+        if [ -n "$view" ]; then
+            echo "  Grafana:       the lead's, this node's Fleet views: $view"
+        else
+            echo "  Grafana:       none (a light probe has none; the lead's: smoking-pi links --lead-grafana http://LEAD:3000)"
+        fi
+    elif [ "$changed_lead" = 1 ]; then
+        echo "  (FLEET_LEAD_GRAFANA_URL is read on a light probe only: smoking-pi role probe)"
+    fi
     # Each changed key applies its own readers (the same two services today,
     # which is the compose file's business, not this function's).
+    if [ "$changed_lead" = 1 ] && [ "$(host_role)" = probe ]; then config_apply FLEET_LEAD_GRAFANA_URL; fi
     if [ "$changed_lan" = 1 ]; then config_apply PUBLIC_BASE_HOST; fi
     if [ "$changed_tunnel" = 1 ] && [ "$changed_lan" = 0 ]; then config_apply TUNNEL_BASE_HOST; fi
 }

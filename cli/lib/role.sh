@@ -1,12 +1,17 @@
 # shellcheck shell=bash
 # smoking-pi role: what this installation is for (docs/fleet.md, "A
-# dedicated lead"). Sourced by cli/smoking-pi, never run on its own.
+# dedicated lead", "A light probe"). Sourced by cli/smoking-pi, never run on
+# its own.
 #
 #   all   The default: it measures, stores and shows. Every install before
 #         roles existed is this, and renders exactly as it did.
 #   lead  A dedicated lead: it stores a fleet's data, leads the fleet and
 #         shows the Fleet views in Grafana, and measures nothing
 #         (editions/pro/docker-compose.role-lead.yml, added by core.sh).
+#   probe A light probe: a probe of a fleet that measures, stores and sends,
+#         and shows nothing of its own -- no Grafana, MCP server or
+#         inference; its dashboards are its lead's Fleet views
+#         (editions/pro/docker-compose.role-probe.yml, added by core.sh).
 #
 # The role is SMOKING_PI_ROLE in the env file, and this is the only code
 # that writes it (`config set` refuses it): a change of role starts or
@@ -22,32 +27,124 @@ ROLE_LEAD_EXCLUDED_PROFILES="mcp alerts inference pathmeter fleet dns"
 # its profile. Kept equal to the overlay by a test.
 ROLE_LEAD_EXCLUDED_SERVICES="smokeping netmeter pathmeter inference dns-observer config-manager postgres web-admin mcp-server alerter fleet-agent"
 
+# A light probe's: the profiles and the services docker-compose.role-probe.yml
+# leaves out, the same way. Grafana has no profile (it always runs), so it is
+# only in the services. Kept equal to the overlay by a test.
+ROLE_PROBE_EXCLUDED_PROFILES="mcp inference"
+ROLE_PROBE_EXCLUDED_SERVICES="grafana mcp-server inference"
+
+# The services this host's role leaves out (none with the role `all`).
+role_excluded_services() {
+    case "$(host_role)" in
+        lead) echo "$ROLE_LEAD_EXCLUDED_SERVICES" ;;
+        probe) echo "$ROLE_PROBE_EXCLUDED_SERVICES" ;;
+    esac
+}
+
+# The optional profiles this host's role leaves out (none with `all`).
+role_excluded_profiles() {
+    case "$(host_role)" in
+        lead) echo "$ROLE_LEAD_EXCLUDED_PROFILES" ;;
+        probe) echo "$ROLE_PROBE_EXCLUDED_PROFILES" ;;
+    esac
+}
+
+# What the role is called where a person reads it.
+role_title() {
+    case "$1" in
+        lead) echo "a dedicated lead" ;;
+        probe) echo "a light probe" ;;
+        *) echo "this role" ;;
+    esac
+}
+
+# This node's view on its lead (Fleet – Node overview, the node's bucket as
+# the Fleet views name it: fleet/store.py), from the lead's Grafana address
+# the person gave (FLEET_LEAD_GRAFANA_URL, `smoking-pi links --lead-grafana`).
+# Empty when that address is not set or the node id is not known: nothing
+# here can derive it (the lead list holds the fleet port's URLs).
+role_lead_view_url() {
+    local base id
+    base="$(env_get FLEET_LEAD_GRAFANA_URL)"; base="${base%/}"
+    id="$(env_get FLEET_NODE_ID)"
+    [ -n "$base" ] && [ -n "$id" ] || return 0
+    echo "$base/d/fleet-node-overview-v1?var-node=node-$id"
+}
+
+# Where a light probe's dashboards are, in one line.
+role_probe_dashboards_line() {
+    local url; url="$(role_lead_view_url)"
+    if [ -n "$url" ]; then
+        echo "on its lead: $url"
+    else
+        echo "on its lead's Grafana, Fleet – Node overview, this node (its address is not set here: $(cli_name) links --lead-grafana URL)"
+    fi
+}
+
 role_describe() {
     case "$1" in
         all) echo "all: this host measures, stores and shows (SmokePing, the web admin, Grafana)" ;;
         lead) echo "lead: this host stores a fleet's data, leads the fleet and shows the Fleet views in Grafana; it measures nothing" ;;
-        *) echo "$1: not a role this release knows (all or lead): $ENV_FILE was edited by hand" ;;
+        probe) echo "probe: a light probe -- this host measures, stores and sends to its lead, and shows nothing of its own (no Grafana, MCP server or inference here)" ;;
+        *) echo "$1: not a role this release knows (all, lead or probe): $ENV_FILE was edited by hand" ;;
     esac
 }
 
-# `status` and the like: one line, on a lead only (with the role `all` the
-# output is what it always was).
+# `status` and the like: one line, on a lead or a light probe only (with
+# the role `all` the output is what it always was).
 role_status_line() {
-    [ "$(host_role)" = lead ] || return 0
-    echo "Role: lead -- a dedicated lead: stores, leads and shows a fleet, measures nothing ($(cli_name) role)"
+    case "$(host_role)" in
+        lead) echo "Role: lead -- a dedicated lead: stores, leads and shows a fleet, measures nothing ($(cli_name) role)" ;;
+        probe) echo "Role: probe -- a light probe: measures and sends to its lead, no Grafana here; dashboards $(role_probe_dashboards_line)" ;;
+    esac
 }
 
-# On a lead, whether the optional profile $1 is refused (said, return 0).
+# On a lead or a light probe, whether the optional profile $1 is refused
+# (said, return 0).
 role_refuses_profile() {
-    [ "$(host_role)" = lead ] || return 1
-    case " $ROLE_LEAD_EXCLUDED_PROFILES " in *" $1 "*) ;; *) return 1 ;; esac
+    local role; role="$(host_role)"
     local cli; cli="$(cli_name)"
-    echo "$1 does not run on a dedicated lead: this host stores and shows a fleet, and measures nothing ('$cli role')." >&2
-    if [ "$1" = fleet ]; then
-        echo "A dedicated lead is no probe of any fleet; measure on another host and join it to this fleet ('$cli fleet token' here)." >&2
-    else
-        echo "To run it here, this host measures again first: $cli role all, then $cli enable $1." >&2
-    fi
+    case "$role" in
+        lead)
+            case " $ROLE_LEAD_EXCLUDED_PROFILES " in *" $1 "*) ;; *) return 1 ;; esac
+            echo "$1 does not run on a dedicated lead: this host stores and shows a fleet, and measures nothing ('$cli role')." >&2
+            if [ "$1" = fleet ]; then
+                echo "A dedicated lead is no probe of any fleet; measure on another host and join it to this fleet ('$cli fleet token' here)." >&2
+            else
+                echo "To run it here, this host measures again first: $cli role all, then $cli enable $1." >&2
+            fi
+            return 0 ;;
+        probe)
+            case " $ROLE_PROBE_EXCLUDED_PROFILES fleet-lead " in *" $1 "*) ;; *) return 1 ;; esac
+            if [ "$1" = fleet-lead ]; then
+                echo "fleet-lead does not run on a light probe: a lead shows its fleet in Grafana, which a light probe does not run ('$cli role')." >&2
+                echo "To lead from this host, it shows again first: $cli role all." >&2
+            else
+                echo "$1 does not run on a light probe: this host has no Grafana, MCP server or inference of its own; its dashboards are its lead's ('$cli role')." >&2
+                echo "To run it here, this host shows again first: $cli role all, then $cli enable $1." >&2
+            fi
+            return 0 ;;
+    esac
+    return 1
+}
+
+# On a light probe, whether leaving its fleet, or turning its agent off, is
+# refused (said, return 0): its data would then reach no screen at all.
+role_refuses_probe_off() {
+    [ "$(host_role)" = probe ] || return 1
+    local cli; cli="$(cli_name)"
+    echo "A light probe shows nothing of its own: its lead is where its measurements are seen. Without the fleet agent nothing would show them." >&2
+    echo "Nothing was changed. To leave the fleet, this host shows again first: $cli role all, then $1." >&2
+    return 0
+}
+
+# On a light probe, whether becoming a lead (fleet init, fleet lead join,
+# fleet lead promote) is refused (said, return 0).
+role_refuses_lead_here() {
+    [ "$(host_role)" = probe ] || return 1
+    local cli; cli="$(cli_name)"
+    echo "This host is a light probe (no Grafana): a lead shows its fleet in Grafana's Fleet views. Nothing was changed." >&2
+    echo "To lead from this host, it shows again first: $cli role all." >&2
     return 0
 }
 
@@ -84,18 +181,30 @@ role_show() {
         all)
             if [ "$SMOKING_PI_EDITION" = pro ]; then
                 echo "Change: $cli role lead   (a dedicated lead that measures nothing: docs/fleet.md, \"A dedicated lead\")"
+                echo "        $cli role probe  (a light probe, no Grafana here: docs/fleet.md, \"A light probe\")"
             fi ;;
         lead)
             echo "Grafana: http://$(host_address):3000/   (it opens on Fleet – Nodes)"
             echo "Change: $cli role all   (this host measures again; what it measured before is still there)" ;;
+        probe)
+            echo "Dashboards: $(role_probe_dashboards_line)"
+            echo "Change: $cli role all   (Grafana, the MCP server and inference can run here again, over their kept volumes)" ;;
         *)
-            echo "Set one: $cli role all   or   $cli role lead" ;;
+            echo "Set one: $cli role all, $cli role lead or $cli role probe" ;;
     esac
 }
 
 role_to_lead() {
     local stop="$1" cli p next name off=() created rc=0
     cli="$(cli_name)"
+    # A light probe is a probe of a fleet; a dedicated lead is no probe and
+    # leads one. Through `all` (Grafana back, the agent still on), so that
+    # leaving the old fleet is a step the person takes, not a side effect.
+    if [ "$(host_role)" = probe ]; then
+        echo "This host is a light probe: a probe of a fleet, which a dedicated lead is not (it leads one and measures nothing). Nothing was changed." >&2
+        echo "Go back first: $cli role all; leave the fleet it sends to if it is to lead its own ($cli fleet leave); then $cli role lead." >&2
+        return 1
+    fi
     p="$(env_get COMPOSE_PROFILES)"
     case ",$p," in
         *,clickhouse,*)
@@ -169,9 +278,157 @@ role_to_lead() {
     fi
 }
 
-role_to_all() {
-    local cli
+# Whether this host's fleet agent is an enrolled probe whose data plane
+# sends (the agent's own status: fleet/agent.py data_report). Prints "ok",
+# or the reason it is not, in one sentence. Read, never interpolated.
+role_probe_verdict() {
+    ROLE_AGENT="$(fleet_agent_status)" python3 - <<'PY'
+import json, os
+
+def clean(value):
+    return " ".join(str(value).split())[:200]
+
+raw = os.environ.get("ROLE_AGENT", "").strip()
+try:
+    agent = json.loads(raw) if raw else None
+except ValueError:
+    agent = None
+if not isinstance(agent, dict) or not agent.get("state"):
+    print("Whether this host is an enrolled probe could not be checked: its fleet agent is not running, or did not answer.")
+elif agent.get("state") != "enrolled" or not agent.get("enrolled"):
+    print(f"This host's fleet agent is not an enrolled probe now (its state: {clean(agent.get('state'))}), "
+          "so its data would reach no lead.")
+else:
+    data = agent.get("data") if isinstance(agent.get("data"), dict) else {}
+    if not data.get("capable"):
+        print(f"This probe's data plane cannot send ({clean(data.get('why_not') or 'no reason given')}), "
+              "so its data would reach no lead.")
+    elif data.get("route") is not None:
+        print(f"This probe sends nothing to its lead now ({clean(data['route'])}).")
+    else:
+        print("ok")
+PY
+}
+
+# A lead's Grafana address as given (`role probe --lead-grafana`, `links
+# --lead-grafana`): http(s)://host[:port][/path], printed without a
+# trailing slash; refused (said, return 2) otherwise. Never guessed.
+lead_grafana_url_check() {
+    local v="${1%/}"
+    case "$v" in
+        http://*|https://*) ;;
+        *) echo "--lead-grafana takes the lead's Grafana as a URL, http(s)://host:port (a lead's Grafana listens on 3000)." >&2; return 2 ;;
+    esac
+    if [[ "$v" =~ [[:space:]\?\#@] ]]; then
+        echo "--lead-grafana: a URL without spaces, credentials, query or fragment." >&2; return 2
+    fi
+    case "${v#*://}" in
+        localhost|localhost[:/]*|127.*|\[::1\]*)
+            echo "$v only opens on this machine; the lead's Grafana is on the lead, and a link in an alert is read on a phone." >&2; return 2 ;;
+        ""|:*|/*) echo "--lead-grafana: $v names no host." >&2; return 2 ;;
+    esac
+    echo "$v"
+}
+
+# The lead's host as this probe knows it (the first lead URL), for a hint
+# only: the fleet port's URL is not Grafana's, so nothing is written from it.
+role_lead_host() {
+    local first; first="$(env_get FLEET_LEAD_URLS)"; first="${first%%,*}"
+    first="${first#*://}"; first="${first%%/*}"
+    case "$first" in
+        \[*\]*) echo "${first%%]*}]" ;;
+        *) echo "${first%%:*}" ;;
+    esac
+}
+
+role_to_probe() {
+    local lead_grafana="$1" cli p next name off=() verdict host
     cli="$(cli_name)"
+    if [ "$(host_role)" = lead ]; then
+        echo "This host is a dedicated lead: it leads and shows a fleet, and measures nothing; a light probe measures and shows nothing of its own. Nothing was changed." >&2
+        echo "To measure here again: $cli role all." >&2
+        return 1
+    fi
+    p="$(env_get COMPOSE_PROFILES)"
+    # A lead, active or standby, shows its fleet: in Grafana, which the
+    # light probe removes. Checked first: a lead may well be enrolled too.
+    case ",$p," in
+        *,fleet-lead,*)
+            echo "This host leads a fleet (its fleet-lead service is on: the active lead, or a standby): a lead shows its fleet in Grafana's Fleet views, which a light probe removes. Nothing was changed." >&2
+            echo "A light probe only sends. Hand the lead over first (docs/fleet.md, \"A second lead\"), then $cli disable fleet-lead." >&2
+            return 1 ;;
+    esac
+    case ",$p," in
+        *,clickhouse,*)
+            echo "A light probe's dashboards are its lead's, fed by what it sends; this host runs ClickHouse, which has no data plane to send with (docs/fleet-reference.md). Nothing was changed." >&2
+            return 1 ;;
+        *,influxdb,*) ;;
+        *)
+            echo "COMPOSE_PROFILES ('$p') names no measurement backend, so this host would store nothing to send. Put it back first: $cli config set COMPOSE_PROFILES influxdb${p:+,$p}. Nothing was changed." >&2
+            return 1 ;;
+    esac
+    case ",$p," in
+        *,fleet,*) ;;
+        *)
+            echo "This host is no probe of a fleet (its fleet agent is off): a light probe's dashboards are its lead's, and only an enrolled probe's data gets there. Nothing was changed." >&2
+            echo "Join a fleet first ($cli fleet join), check that it sends ($cli fleet status), then: $cli role probe" >&2
+            return 1 ;;
+    esac
+    # OpenClaw's automations call this host's MCP server, which goes.
+    if [ "$(env_get OPENCLAW_PUSH)" = agent ] || [ "$(env_get OPENCLAW_WEEKLY)" = agent ]; then
+        echo "OpenClaw's automations (the agent push and its weekly) call this host's MCP server, which a light probe removes: they would stop. Nothing was changed." >&2
+        echo "Switch alerts back to messages first ($cli openclaw --push message), then: $cli role probe" >&2
+        return 1
+    fi
+    if [ -n "$lead_grafana" ]; then
+        lead_grafana="$(lead_grafana_url_check "$lead_grafana")" || return 2
+    fi
+    verdict="$(role_probe_verdict)"
+    if [ "$verdict" != ok ]; then
+        echo "${verdict:-Whether this host is an enrolled probe could not be checked.} Nothing was changed." >&2
+        echo "A light probe's data is seen only on its lead. '$cli fleet status' says where it stands; then $cli role probe again." >&2
+        return 1
+    fi
+    next="$p"
+    for name in $ROLE_PROBE_EXCLUDED_PROFILES; do
+        case ",$next," in *",$name,"*) off+=("$name"); next="$(profiles_from "$next" remove "$name")" ;; esac
+    done
+    # The node's view on the lead is named by its id (fleet/store.py).
+    fleet_ensure_node_id || return 1
+    env_set SMOKING_PI_ROLE probe
+    [ -z "$lead_grafana" ] || env_set FLEET_LEAD_GRAFANA_URL "$lead_grafana"
+    env_set COMPOSE_PROFILES "$next"
+    echo "SMOKING_PI_ROLE=probe, COMPOSE_PROFILES=$next${lead_grafana:+, FLEET_LEAD_GRAFANA_URL=$lead_grafana}"
+    [ "${#off[@]}" -eq 0 ] || echo "Turned off (a light probe does not run them): ${off[*]}"
+    case " ${off[*]} " in
+        *" mcp "*) echo "Assistants connected to this host's MCP server (OpenClaw, Claude, ...) lose it here; the lead has none of this probe's tools." ;;
+    esac
+    if ! config_apply COMPOSE_PROFILES; then
+        echo "The role is written, but the stack did not apply it (see above): $cli up" >&2
+        return 3
+    fi
+    echo
+    echo "This host is a light probe: it measures, stores and sends to its lead. Grafana, the MCP server"
+    echo "and inference are removed from it; their volumes are kept (Grafana's holds any dashboard of yours)."
+    echo "Still here: every measurement (InfluxDB, and the lead's copy), SmokePing's own graphs on port 80,"
+    echo "the web admin, '$cli status' and alerts."
+    echo "Dashboards: $(role_probe_dashboards_line)"
+    if [ -z "$(env_get FLEET_LEAD_GRAFANA_URL)" ]; then
+        host="$(role_lead_host)"
+        echo "Until the lead's Grafana address is set, alerts carry no Grafana link (a guess would be a dead one)."
+        if [ -n "$host" ]; then
+            echo "If it is at http://$host:3000: $cli links --lead-grafana http://$host:3000"
+        else
+            echo "Give its address (port 3000 on the lead): $cli links --lead-grafana http://LEAD:3000"
+        fi
+    fi
+    echo "Back: $cli role all"
+}
+
+role_to_all() {
+    local cli was
+    cli="$(cli_name)"
+    was="$(host_role)"
     env_set SMOKING_PI_ROLE all
     echo "SMOKING_PI_ROLE=all"
     if ! config_apply COMPOSE_PROFILES; then
@@ -179,6 +436,12 @@ role_to_all() {
         return 3
     fi
     echo
+    if [ "$was" = probe ]; then
+        echo "This host shows again: Grafana and its own dashboards are back, over Grafana's kept volume, with every"
+        echo "measurement this host took meanwhile (it never stopped measuring). It still sends to its lead."
+        echo "The MCP server and inference stay off; turn on what you had: $cli enable mcp, $cli enable inference"
+        return 0
+    fi
     echo "This host measures again: SmokePing, the web admin and Grafana's own dashboards are back, over the data it kept."
     echo "Optional services stay as they are ('$cli enable' lists them). It still leads its fleet (fleet-lead is on)."
     if [ "$(env_get FLEET_LEAD_MODE)" = dedicated ]; then
@@ -189,14 +452,17 @@ role_to_all() {
 
 cmd_role() {
     need_edition
-    local want="" stop=0
+    local want="" stop=0 lead_grafana="" lg_given=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --stop-measuring) stop=1; shift ;;
+            --lead-grafana)
+                case "${2:-}" in ""|-*) echo "--lead-grafana needs the lead's Grafana URL (http(s)://host:3000)" >&2; return 2 ;; esac
+                lead_grafana="$2"; lg_given=1; shift 2 ;;
             -h|--help) command_help role; return 0 ;;
             -*) echo "unknown option $1" >&2; return 2 ;;
             *)
-                [ -z "$want" ] || { echo "one role only: all or lead" >&2; return 2; }
+                [ -z "$want" ] || { echo "one role only: all, lead or probe" >&2; return 2; }
                 want="$1"; shift ;;
         esac
     done
@@ -212,19 +478,30 @@ cmd_role() {
         return 2
     fi
     case "$want" in
-        all|lead) ;;
-        *) echo "unknown role: $want (all or lead)" >&2; return 2 ;;
+        all|lead|probe) ;;
+        *) echo "unknown role: $want (all, lead or probe)" >&2; return 2 ;;
     esac
-    if [ "$want" = all ] && [ "$stop" = 1 ]; then
-        echo "--stop-measuring goes with 'role lead'; 'role all' starts measuring." >&2
+    if [ "$want" != lead ] && [ "$stop" = 1 ]; then
+        echo "--stop-measuring goes with 'role lead'; 'role $want' does not stop measuring." >&2
+        return 2
+    fi
+    if [ "$want" != probe ] && [ "$lg_given" = 1 ]; then
+        echo "--lead-grafana goes with 'role probe' (or 'links --lead-grafana')." >&2
         return 2
     fi
     if [ "$want" = "$now" ]; then
+        # A probe that is one already may still be told where its lead's
+        # Grafana is: that changes no service but the links' readers.
+        if [ "$want" = probe ] && [ "$lg_given" = 1 ]; then
+            cmd_links --lead-grafana "$lead_grafana"
+            return
+        fi
         echo "This host's role is already $now: nothing changed."
         return 0
     fi
     case "$want" in
         lead) role_to_lead "$stop" ;;
+        probe) role_to_probe "$lead_grafana" ;;
         all) role_to_all ;;
     esac
 }

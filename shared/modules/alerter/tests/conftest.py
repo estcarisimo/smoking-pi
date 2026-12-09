@@ -41,6 +41,10 @@ SCRUB_ENV_VARS = [
     "MICROCUT_BURST_N",
     # These were missing, which made the tests that read them depend on the
     # developer's own shell. Anything the alerter reads belongs here.
+    # A light probe's links (common/links.py) go to its lead's Grafana.
+    "SMOKING_PI_ROLE",
+    "FLEET_NODE_ID",
+    "FLEET_LEAD_GRAFANA_URL",
     "OPENCLAW_GATEWAY_TOKEN",
     "OPENCLAW_HOOK_PATH",
     "OPENCLAW_PUSH",

@@ -91,6 +91,40 @@ version gets a matching GitHub release and git tag.
   with the reason, and runs every Fleet check. With the role `all` the
   stack renders exactly as before. Guide: docs/fleet.md, "A dedicated
   lead"; internals: docs/fleet-reference.md, "The lead role".
+- **A light probe: a probe that measures and sends, and leaves its
+  dashboards to the lead (`smoking-pi role probe`).** Every probe ran its
+  own Grafana, MCP server and, when on, inference, although once it sends
+  to a lead the lead's Fleet views already show it: on one Raspberry Pi 4
+  that is about 183 MiB for Grafana (plus a 1.5 GB image every upgrade
+  pulls), 57 MiB for the MCP server and 460 MiB for inference, memory a
+  small Pi needs for measuring. `role probe` adds one compose file
+  (`docker-compose.role-probe.yml`) that leaves those three services out
+  and nothing else; volumes are kept, and `role all` brings Grafana back
+  over its own. It refuses, changing nothing, unless the host is an
+  enrolled probe whose data reaches the lead, on InfluxDB, leading no
+  fleet (neither lead nor standby) and not pushing through the OpenClaw
+  agent, since a probe whose data goes nowhere would be measuring for
+  nobody. On a light probe `url`, the brief, `status`, `fleet status`, the
+  Avahi record, the quick tunnels and the web admin's menu say the
+  dashboards are on the lead instead of offering a Grafana that is not
+  there; `enable mcp`, `enable inference`, `connect`, `up grafana`,
+  `fleet leave` and `disable fleet` are refused with the way back; alert
+  links open this node's Fleet view on the lead when `smoking-pi links
+  --lead-grafana URL` says where that Grafana is, and are left out when
+  nothing does, rather than guessed. The doctor reports the dashboard
+  checks as absent by design and gains `light-probe`, which warns when the
+  probe has not reached its lead for six hours. Standalone hosts and the
+  role `all` render exactly as before (CI checks it, and that the probe
+  overlay removes exactly the three services). Guide: docs/fleet.md, "A
+  light probe"; internals: docs/fleet-reference.md, "The light probe role".
+- **`backup`, `restore` and `purge` include what a role leaves out.** On a
+  dedicated lead they skipped the SmokePing, PostgreSQL and other volumes
+  the host kept from when it measured, so a backup restored elsewhere and
+  then `role all` came back empty; a light probe's kept Grafana volume
+  would have been lost the same way. They now take those volumes when
+  Docker has them (`restore` puts back whatever the backup holds). On a
+  lead that kept its measuring volumes, `purge` now deletes them too,
+  after the same typed confirmation.
 
 ### Changed
 

@@ -30,8 +30,9 @@ profiles() {
 
 host_role() {
     # What this installation is for (cli/lib/role.sh): all (the default,
-    # and every edition but Pro) or lead. Any other value is printed as it
-    # is, for `role` to say it is unknown; only `lead` changes the stack.
+    # and every edition but Pro), lead or probe. Any other value is printed
+    # as it is, for `role` to say it is unknown; only `lead` and `probe`
+    # change the stack.
     [ "$SMOKING_PI_EDITION" = pro ] || { echo all; return 0; }
     local r; r="$(env_value SMOKING_PI_ROLE)"
     echo "${r:-all}"
@@ -73,6 +74,15 @@ compose() {
 
 compose_exec() {
     local p; p="$(profiles)"
+    # ROLE_KEPT=1: the services this host's role leaves out are rendered
+    # too, by the profile their overlay gives them -- for the volumes they
+    # kept (`backup`, `restore`, `purge`: volumes() below), never to start
+    # one.
+    if [ "${ROLE_KEPT:-0}" = 1 ]; then
+        case "$(host_role)" in
+            lead|probe) p="${p:+$p,}role-$(host_role)-excluded" ;;
+        esac
+    fi
     local extra=(--env-file "$ENV_FILE" -f docker-compose.yml)
     if [ "$SMOKING_PI_EDITION" = pro ] && [[ "$p" == *clickhouse* ]]; then
         extra+=(-f docker-compose.clickhouse.yml)
@@ -84,6 +94,13 @@ compose_exec() {
     # overlay, which a lead always has on InfluxDB.
     if [ "$(host_role)" = lead ] && [ -f "$EDITION_DIR/docker-compose.role-lead.yml" ]; then
         extra+=(-f docker-compose.role-lead.yml)
+    fi
+    # A light probe (SMOKING_PI_ROLE=probe) shows nothing of its own: the
+    # overlay leaves Grafana, the MCP server and inference out of this host
+    # and points the alerter's and the web admin's links at the lead. Read
+    # only with that role, like the lead's.
+    if [ "$(host_role)" = probe ] && [ -f "$EDITION_DIR/docker-compose.role-probe.yml" ]; then
+        extra+=(-f docker-compose.role-probe.yml)
     fi
     # A fleet lead's Grafana shows the Fleet folder (docs/fleet.md, "Seeing
     # the fleet"); without the fleet-lead profile the file is not read, so a
@@ -151,14 +168,20 @@ host_ready() {
 compose_up() {
     host_ready || return 1
     # Naming a service on `up` starts it even when its profile is off, and
-    # a dedicated lead's overlay removes measuring services by profile: so
-    # a lead refuses to name one, whichever command asks (cli/lib/role.sh).
-    if [ "$(host_role)" = lead ]; then
+    # a role's overlay removes services by profile: so a dedicated lead or
+    # a light probe refuses to name one, whichever command asks
+    # (cli/lib/role.sh).
+    local excluded; excluded="$(role_excluded_services)"
+    if [ -n "$excluded" ]; then
         local arg
         for arg in "$@"; do
-            case " $ROLE_LEAD_EXCLUDED_SERVICES " in
+            case " $excluded " in
                 *" $arg "*)
-                    echo "$arg does not run on a dedicated lead: this host measures nothing ($(cli_name) role). Nothing was started." >&2
+                    if [ "$(host_role)" = lead ]; then
+                        echo "$arg does not run on a dedicated lead: this host measures nothing ($(cli_name) role). Nothing was started." >&2
+                    else
+                        echo "$arg does not run on a light probe: this host shows nothing of its own, its lead does ($(cli_name) role). Nothing was started." >&2
+                    fi
                     return 2 ;;
             esac
         done
@@ -240,6 +263,26 @@ project() {
 }
 
 volumes() {
+    # --kept: also the volumes of the services this host's role leaves out
+    # (a dedicated lead's SmokePing and PostgreSQL, a light probe's
+    # Grafana), when they exist: what `backup` copies and `purge` deletes,
+    # so a backup taken under a role keeps what `role all` brings back.
+    # --kept-all: the same, existing or not (`restore`: a backup's Grafana
+    # goes into its volume even on a probe that never had one).
+    local kept=0
+    case "${1:-}" in --kept) kept=1 ;; --kept-all) kept=2 ;; esac
+    if [ "$kept" != 0 ] && [ -n "$(role_excluded_services)" ]; then
+        local key name active
+        active="$(volumes)"
+        while read -r key name; do
+            [ -n "$key" ] || continue
+            if grep -qx "$key $name" <<<"$active" || [ "$kept" = 2 ] \
+                    || docker volume inspect "$name" >/dev/null 2>&1; then
+                echo "$key $name"
+            fi
+        done < <(ROLE_KEPT=1 volumes)
+        return 0
+    fi
     # The volumes the ACTIVE services mount, by their Docker names -- the
     # set `backup` copies and `purge` deletes. Not "every volume with this
     # project's label": the base file declares the ClickHouse volumes with
@@ -268,7 +311,7 @@ for key, name in seen.items():
     print(key, name)'
 }
 
-volume_names() { volumes | cut -d" " -f2; }
+volume_names() { volumes "$@" | cut -d" " -f2; }
 
 
 volume_sizes() {

@@ -34,9 +34,9 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      COMPOSE_PROFILES and starts or removes them -- the one
                      way to change that list, so a later 'up' or 'down'
                      keeps what you chose. dns hands over to 'dns enable'.
-  role [all | lead [--stop-measuring]]
+  role [all | lead [--stop-measuring] | probe [--lead-grafana URL]]
                      What this installation is for (Pro, docs/fleet.md, "A
-                     dedicated lead"). No argument: the role now. all (the
+                     dedicated lead", "A light probe"). No argument: the role now. all (the
                      default): it measures, stores and shows. lead: a
                      dedicated lead -- it stores a fleet's data, leads the
                      fleet and shows the Fleet views in Grafana (which opens
@@ -48,6 +48,16 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      --stop-measuring says so; the DNS observer must be
                      turned off first ('dns disable'). Nothing is deleted:
                      'role all' measures again over the data it kept.
+                     probe: a light probe -- an enrolled probe of a fleet
+                     that measures, stores and sends, and runs no Grafana,
+                     MCP server or inference (it turns mcp and inference
+                     off); its dashboards are the lead's Fleet views, and its
+                     alerts link there once --lead-grafana (or 'links
+                     --lead-grafana') says where the lead's Grafana is.
+                     Refused unless the agent is enrolled and its data plane
+                     sends, on InfluxDB, on a host that leads no fleet, and
+                     while OpenClaw's agent push uses this host's MCP server.
+                     'role all' brings Grafana back over its kept volume.
   fleet status [--json]
                      This installation's place in a Fleet (Pro, docs/fleet.md):
                      its node id (the first run creates it and writes it to
@@ -246,11 +256,15 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      Credentials install generated are refused: the data
                      volumes hold them.
   links [--lan auto|mdns|ADDRESS] [--tunnel https://HOST] [--off]
+        [--lead-grafana URL|off]
                      Where the links in alerts and assistant answers point
                      (Pro). No option: show it. --lan auto: this machine's
                      address on the local network. --lan mdns: the .local
                      name the mdns service holds. --tunnel: the address that
                      works from anywhere (a Cloudflare tunnel), scheme included.
+                     --lead-grafana: on a light probe ('role probe'), the
+                     lead's Grafana (http://LEAD:3000): its Grafana links go
+                     to this node's Fleet views there; without it, none.
   alerts [--telegram [--to CHAT_ID] | --openclaw [--to RECIPIENT] | --webhook
          | --off] [--test] [--yes] [--weekly DAY HH:MM | --no-weekly]
          [--digest-tz ZONE] [--quiet HH:MM-HH:MM|off]
@@ -469,6 +483,9 @@ brief() {
             *) if [ "$(host_role)" = lead ]; then
                    echo "Role:     lead -- a dedicated lead: stores, leads and shows a fleet, measures nothing"
                    echo "Open:     http://$(host_address):3000/   (Grafana, on Fleet – Nodes)"
+               elif [ "$(host_role)" = probe ]; then
+                   echo "Role:     probe -- a light probe: measures and sends to its lead, no Grafana here"
+                   echo "Open:     http://$(host_address):8080/   (dashboards $(role_probe_dashboards_line))"
                else
                    echo "Open:     http://$(host_address):8080/   (Grafana on :3000)"
                fi ;;

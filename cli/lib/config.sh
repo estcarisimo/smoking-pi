@@ -327,7 +327,7 @@ cmd_config() {
             # The role starts or stops measurement: its own command says
             # which, and asks on a host that has measured (cli/lib/role.sh).
             if [ "$key" = SMOKING_PI_ROLE ]; then
-                echo "The role decides whether this host measures: change it with $(cli_name) role all | lead, which says what starts and stops." >&2
+                echo "The role decides what this host runs: change it with $(cli_name) role all | lead | probe, which says what starts and stops." >&2
                 return 2
             fi
             if [ "$key" = FLEET_LEAD_MODE ] && [ "$(host_role)" = lead ] && [ "$sub" = set ] && [ "${value,,}" != dedicated ]; then
@@ -345,6 +345,15 @@ cmd_config() {
                 esac
                 if [[ ",$value," != *,influxdb,* || ",$value," != *,fleet-lead,* ]]; then
                     echo "A dedicated lead needs influxdb and fleet-lead in COMPOSE_PROFILES (its store and its lead). Use $(cli_name) enable | disable NAME, or $(cli_name) role all first." >&2
+                    return 2
+                fi
+            fi
+            # A light probe's profiles must keep its store and its agent (its
+            # data is seen only on the lead), and cannot be ClickHouse (no
+            # data plane) or make it a lead (a lead shows in Grafana).
+            if [ "$key" = COMPOSE_PROFILES ] && [ "$(host_role)" = probe ]; then
+                if [[ ",$value," == *,clickhouse,* || ",$value," != *,influxdb,* || ",$value," != *,fleet,* || ",$value," == *,fleet-lead,* ]]; then
+                    echo "A light probe needs influxdb and fleet in COMPOSE_PROFILES (its store and its agent), and neither clickhouse nor fleet-lead. Use $(cli_name) enable | disable NAME, or $(cli_name) role all first." >&2
                     return 2
                 fi
             fi

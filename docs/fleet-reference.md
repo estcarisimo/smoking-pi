@@ -56,7 +56,8 @@ tells each node where to replicate, so the store can move with the role.
 ### The lead role
 
 A host's role is `SMOKING_PI_ROLE` in its env file: `all` (the default, and
-every install before roles existed) or `lead`. Only `smoking-pi role`
+every install before roles existed), `lead` or `probe` ([The light probe
+role](#the-light-probe-role)). Only `smoking-pi role`
 writes it (`cli/lib/role.sh`). The role is not a set of Compose profiles:
 it is one more compose file. With the role `lead`, the command adds
 `editions/pro/docker-compose.role-lead.yml` after the base file (and the
@@ -117,6 +118,57 @@ answer, the command refuses too. `smoking-pi doctor` passes the role to
 the doctor (`SMOKING_PI_ROLE` in its environment; by hand it reads the env
 file), which skips the live checks of absent services with the reason and
 checks the Fleet tree only against Grafana.
+
+### The light probe role
+
+`SMOKING_PI_ROLE=probe` ([the guide](fleet.md#a-light-probe)) adds
+`editions/pro/docker-compose.role-probe.yml` after the base file and
+before the Fleet views' overlay and packaged mode's override, as the lead
+role does. It gives `grafana`, `mcp-server` and `inference` the profile
+`role-probe-excluded`, with `!override` for the same reason as on a lead,
+and sets three variables on `alerter` and `web-admin`: `SMOKING_PI_ROLE`,
+`FLEET_NODE_ID` and `FLEET_LEAD_GRAFANA_URL`. Nothing else differs; CI
+renders the stack with every profile on and checks that exactly those
+three services are gone and every other one is identical but for those
+three variables. With `all` or `lead` the file is never read.
+
+`role probe` refuses, changing nothing, unless all of these hold:
+`COMPOSE_PROFILES` has `influxdb` and `fleet` and neither `clickhouse` nor
+`fleet-lead` (a standby has `fleet-lead` too); `SMOKING_PI_ROLE` is `all`
+(a dedicated lead goes back to `all` first, and a light probe becomes a
+lead only through `all`); neither `OPENCLAW_PUSH` nor `OPENCLAW_WEEKLY` is
+`agent`; and the agent's own status (`python -m fleet.status` in the
+`fleet-agent` container) says `enrolled`, with a data plane that is
+capable and has a route. It then takes `mcp` and `inference` out of
+`COMPOSE_PROFILES`, so `role all` does not bring them back unasked.
+
+**Links.** `common/links.py` reads the three variables. On a light probe,
+`grafana_url` maps the local dashboards that have a per-node twin in the
+Fleet folder (`smoking-pi-overview-v1`, `connectivity-quality-v1`,
+`target-detail-v1`) to `fleet-node-overview-v1`,
+`fleet-node-connectivity-quality-v1` and `fleet-node-target-detail-v1` on
+`FLEET_LEAD_GRAFANA_URL`, with `var-node=node-<FLEET_NODE_ID>` (the node's
+bucket name, which is what the views' **Node** variable holds) and the
+target's base name; any other dashboard gets no link. Without
+`FLEET_LEAD_GRAFANA_URL`, or without a valid node id, every Grafana link is
+left out, as a link to a host that has no Grafana would be broken. The
+setting is written only by `smoking-pi links --lead-grafana URL|off` (or
+`role probe --lead-grafana URL`), which takes an `http(s)` URL with a host
+and no credentials, query or fragment, and refuses loopback (the readers
+run in containers). The quick tunnels publish SmokePing and the web admin
+only.
+
+**Doctor.** On a light probe the static checks are unchanged (the compose
+files are the same files). `doctor --live` reports `dashboard-queries-run`
+as absent by design, and runs `light-probe`: OK with where the dashboards
+are; a warning when a Grafana container is running, when the agent is not
+running or its status cannot be read, or when its last heartbeat to the
+lead is more than six hours old.
+
+**Volumes.** `backup` and `purge` include the volumes of the services a
+role leaves out when Docker has them, and `restore` puts back every volume
+a backup holds, so Grafana's kept volume (on a light probe) and the
+measuring volumes a converted lead kept travel with the host.
 
 ## Identity
 

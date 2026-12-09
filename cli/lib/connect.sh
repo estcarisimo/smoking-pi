@@ -214,6 +214,9 @@ cmd_connect() {
         openclaw) shift; cmd_openclaw "$@"; return $? ;;
         --tailscale) shift; connect_tailscale "$@"; return $? ;;
     esac
+    # Every assistant connects to the MCP server, which a dedicated lead
+    # and a light probe do not run (cli/lib/role.sh).
+    if role_refuses_profile mcp; then return 2; fi
     local name="" kind="" check=0 list=0
     while [ $# -gt 0 ]; do
         case "$1" in

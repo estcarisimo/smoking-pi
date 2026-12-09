@@ -3,8 +3,8 @@
 One Smoking Pi measures one network from one place. **Fleet** is for
 several: Pis in different houses, offices or cities, all yours (or your
 organization's), shown together on one of them. Each Pi keeps measuring on
-its own, with its own Grafana and its own full history, whatever happens to
-the others.
+its own, with its own full history (and its own Grafana, unless it is a
+[light probe](#a-light-probe)), whatever happens to the others.
 
 !!! note "Status: released, still young"
     Fleet has been in every release since v2.56.0 (the current one is
@@ -406,10 +406,10 @@ leaves them out. So:
   every Fleet check as on any lead. Its dashboard check runs the Fleet
   dashboards only.
 - **`backup` covers what the lead runs**: InfluxDB (every probe's copy),
-  Grafana and the lead's state, its CA included. The volumes a converted
-  host kept from when it measured are not in it; `role all`, then
-  `backup`, if you want them saved too. `purge` does not reach them
-  either, for the same reason.
+  Grafana and the lead's state, its CA included, and the volumes a
+  converted host kept from when it measured, so `role all` after a
+  `restore` finds them. `purge` deletes those too, after its typed
+  confirmation.
 - **The watchdog** has no SmokePing to restart; its network check works as
   on any host.
 - **The lead's own address only has to answer from the probes.** A
@@ -454,6 +454,137 @@ new measurements stay out of the Fleet views until you put them in:
 `sudo smoking-pi config set FLEET_LEAD_MODE node`, then `sudo smoking-pi
 fleet join --self`. The optional services `role lead` turned off stay off;
 `smoking-pi enable` lists them.
+
+## A light probe
+
+A probe is, by default, a whole Smoking Pi: it measures, and it also shows
+its measurements in its own Grafana. Once it sends everything to a lead,
+the lead already shows it ([One probe's own views, on the
+lead](#one-probes-own-views-on-the-lead)), so a small Pi can give up its
+own dashboards and keep only the measuring. That is the role `probe`:
+
+```bash
+sudo smoking-pi role probe
+```
+
+It stops three services, and only those: `grafana`, `mcp-server` and
+`inference`. Everything that measures, stores and sends keeps running,
+and every volume is kept as it is.
+
+### What it saves
+
+Measured on one Raspberry Pi 4 that measures a home network (the
+services' memory as `docker stats` shows it):
+
+| Service | Memory | Also |
+| --- | --- | --- |
+| `grafana` | about 183 MiB | an image of about 1.5 GB that `upgrade` no longer pulls |
+| `inference` | about 460 MiB, when it is on | it is experimental and off by default |
+| `mcp-server` | about 57 MiB | |
+
+About 240 MiB on a probe without inference, about 700 MiB with it. Your
+figures will differ with the targets and the dashboards opened; the
+order of magnitude is what the role is for.
+
+### What you lose on the probe, and what you keep
+
+| Gone from the probe | Still on the probe |
+| --- | --- |
+| Every Grafana dashboard: Overview, Connectivity & Quality, Target Detail, Internet Topology, the DNS and the diagnostics ones | SmokePing's own graphs, on port 80 |
+| The MCP server, so an assistant (`smoking-pi connect`, OpenClaw) has nothing to ask on this probe | The web admin, on port 8080: targets, probes, settings |
+| The inference module (detected episodes) | `smoking-pi status`, `fleet status`, the doctor |
+| | The alerts, by message or webhook, as before |
+| | Its own full history, in its own InfluxDB, and sending to the lead |
+
+The dashboards of this probe are on the lead: **Fleet – Node overview**,
+**Node connectivity & quality**, **Node target detail** and **Node
+internet topology**, with this probe picked under **Node**. `smoking-pi
+url`, the brief `smoking-pi` prints, `smoking-pi status` and the web
+admin's menu say so instead of offering a Grafana that is not there.
+
+**When the lead is somewhere else and the probe's internet is cut**, there
+is no dashboard of this probe anywhere you can reach during the cut: the
+lead is on the other side of it. The probe keeps measuring and keeping
+everything, and sends what it queued once the cut is over ([When a probe
+or the lead is offline](#when-a-probe-or-the-lead-is-offline)); the
+lead's views show the cut afterwards, complete. SmokePing's graphs on port
+80 still show it live from inside the house. If seeing a cut as it
+happens, from the house, matters more than the memory, keep the default
+role.
+
+### Links in alerts
+
+An alert carries a link to the chart of what it is about. A light probe
+has no Grafana, so its alerts link to its view on the lead, if it knows
+where the lead's Grafana is. That is one setting, written by a command:
+
+```bash
+sudo smoking-pi links --lead-grafana http://192.0.2.20:3000
+```
+
+(or `sudo smoking-pi role probe --lead-grafana http://192.0.2.20:3000` in
+one step). Use the address you open the lead's Grafana at from where you
+read the alerts: a LAN address, a DNS name, or the URL of a proxy in front
+of it. Without it, the alerts carry no Grafana link at all, rather than a
+guessed one that does not open: the address a probe uses for the fleet
+(port 8443) is not always one where the lead's Grafana answers. `role
+probe` prints the command with the lead's address filled in as a hint,
+and writes nothing it guessed. The web admin's **Grafana (lead)** menu
+item follows the same setting. `smoking-pi links --lead-grafana off`
+removes it.
+
+### What it needs
+
+`role probe` changes nothing and says why unless:
+
+- this host is **enrolled in a fleet as a probe** (`fleet join` done),
+  and its **data plane sends**: `fleet status` says so. A probe whose
+  data does not reach the lead would leave its measurements visible
+  nowhere;
+- it stores in **InfluxDB**: the Fleet store is InfluxDB, and a probe on
+  ClickHouse sends nothing;
+- it **leads no fleet**, neither as the lead nor as a standby: a standby
+  takes the role with the lead's Grafana views, which need Grafana;
+- the weekly summary or the alerts are not pushed through the **OpenClaw
+  agent** (`OPENCLAW_PUSH=agent`), which needs the MCP server: `smoking-pi
+  openclaw --push message` first.
+
+### On a light probe
+
+Whatever `COMPOSE_PROFILES` says, the three services never start: the
+role adds a compose file (`docker-compose.role-probe.yml`) that leaves
+them out. So:
+
+- **What it does not run is refused by name**, with the way back:
+  `enable mcp`, `enable inference`, `connect`, and `up grafana` say
+  "does not run on a light probe" and name `smoking-pi role all`.
+  So are what would leave its measurements nowhere or need a Grafana:
+  `fleet leave` and `disable fleet` (go back to `role all` first), and
+  `fleet init`, `fleet lead join` and `enable fleet-lead`.
+- **The doctor excuses what is absent by design.** `doctor --live`
+  reports the dashboard checks as "absent by design on a light probe",
+  and a check of its own, `light-probe`, says where the dashboards are and
+  warns when the probe has not reached its lead for six hours, or when a
+  Grafana is running here after all.
+- **`upgrade`, `down`/`up`, `restart` and the watchdog keep the role**:
+  it lives in the env file, and every command reads it. An upgrade pulls
+  no Grafana image and starts no Grafana.
+- **`backup` covers Grafana's kept volume too**, while it exists, so a
+  backup taken on a light probe restores a whole host; `restore` puts it
+  back, and `purge` removes it with the rest.
+
+### Going back
+
+```bash
+sudo smoking-pi role all
+```
+
+Grafana comes back over the volume it kept, with every dashboard, and the
+host is a probe like any other. The MCP server and inference stay off
+until you turn them on (`smoking-pi enable mcp`, `smoking-pi enable
+inference`). A light probe does not become a lead in one step: `role
+all` first, and `fleet leave` if it should stop being a probe, then
+`role lead`.
 
 ## Joining a fleet
 
@@ -650,12 +781,13 @@ install finishes as a Pi on its own, as above.
 ## Seeing the fleet
 
 The lead's Grafana has a **Fleet** folder. Each probe keeps its own Grafana,
-unchanged.
+unchanged, unless you make it a [light probe](#a-light-probe), which has
+none: its dashboards are only the lead's.
 
 | Where you look | What you see |
 | --- | --- |
 | The lead's Grafana (`http://192.168.1.10:3000`), folder **Fleet** | **Fleet – Nodes**, **Fleet – Compare**, **Fleet – Node overview**, **Fleet – Node connectivity & quality**, **Fleet – Node target detail**, **Fleet – Node internet topology** |
-| Each probe's own Grafana (`http://<probe>:3000`) | exactly what it showed before it joined: its own dashboards over its own full history |
+| Each probe's own Grafana (`http://<probe>:3000`) | exactly what it showed before it joined: its own dashboards over its own full history (a [light probe](#a-light-probe) has none) |
 | A Pi on its own, or a probe that is not the lead | no Fleet folder, no new datasource, no change to any dashboard |
 
 The folder appears on the lead only, and only when the lead runs InfluxDB.
@@ -1895,7 +2027,7 @@ copy. `fleet status` shows `QUEUE FULL`, and **Fleet – Nodes** shows `queue
 full`. There is no way yet to copy that gap to the lead afterwards: the
 lead asks for a history copy only when a probe first sends, and after a
 rejoin only from the time it left. The data stays complete in the probe's
-own Grafana.
+own InfluxDB, and in its own Grafana (a light probe has none).
 
 **A probe is away.** The lead shows it `silent` after 5 minutes, its line
 stops, and the doctor on the lead warns after 15 minutes. When it comes
