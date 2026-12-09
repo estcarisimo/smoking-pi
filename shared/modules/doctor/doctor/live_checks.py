@@ -90,19 +90,55 @@ DEPLOYED_MODULES = {
     "smokeping-exporters": ("smokeping", "/exporters", False),
 }
 
-# Compose stamps this on every container it creates.
+# Modules laid out as a package (shared/modules/<module>/<package>/), whose
+# one image several services run: module directory -> (package, the compose
+# services, where the package and common sit in the container). Each
+# running service is compared on its own.
+DEPLOYED_PACKAGES = {
+    "fleet": ("fleet", ("fleet-agent", "fleet-lead"), "/app/fleet", "/app/common"),
+}
+
+# Compose stamps these on every container it creates.
 COMPOSE_SERVICE_LABEL = "com.docker.compose.service"
+COMPOSE_PROJECT_LABEL = "com.docker.compose.project"
+
+# The Compose project of this installation, as `smoking-pi doctor` resolves
+# it (cli/lib/core.sh run_doctor: Compose's own answer, so a
+# COMPOSE_PROJECT_NAME in the env file is honored). Unset when the doctor is
+# run by hand: then the service label alone, as before.
+PROJECT_ENV = "SMOKING_PI_COMPOSE_PROJECT"
 
 # Shared package copied into those images alongside the module's own source.
 COMMON_DIR = "common"
 
 
+def service_filters(service: str, project: str | None) -> list[str]:
+    """`docker ps` filters for one service of this installation.
+
+    The service label alone is not an identity: another Compose project on
+    the same host with an ``influxdb`` service matched too, and whichever the
+    daemon listed first won (staging, v2.56.0-rc.1: monitor-radio read the
+    other project's InfluxDB and reported a false skip). With the project
+    unknown, the service label alone, as before.
+    """
+    filters = ["--filter", f"label={COMPOSE_SERVICE_LABEL}={service}"]
+    if project:
+        filters += ["--filter", f"label={COMPOSE_PROJECT_LABEL}={project}"]
+    return filters
+
+
 class Docker:
     """Thin wrapper so the checks can be tested without a daemon."""
 
-    def __init__(self, binary: str = "docker", timeout: int = 30):
+    def __init__(self, binary: str = "docker", timeout: int = 30,
+                 project: str | None = None):
         self.binary = binary
         self.timeout = timeout
+        self.project = (project if project is not None
+                        else os.environ.get(PROJECT_ENV, "")).strip() or None
+
+    def service_filters(self, service: str) -> list[str]:
+        return service_filters(service, self.project)
 
     def available(self) -> bool:
         return shutil.which(self.binary) is not None
@@ -149,13 +185,7 @@ class Docker:
         ``<project>-<service>-1`` keeps this working under any project name.
         """
         code, out = self.run(
-            [
-                "ps",
-                "--filter",
-                f"label={COMPOSE_SERVICE_LABEL}={service}",
-                "--format",
-                "{{.Names}}",
-            ]
+            ["ps", *self.service_filters(service), "--format", "{{.Names}}"]
         )
         if code != 0:
             return None
@@ -235,10 +265,28 @@ def check_deployed_code_current(
     compared = 0
     checked_containers = 0
 
+    common_dir = repo.root / "shared/modules" / COMMON_DIR
+    # (service, [(label, source directory, path in the container), ...])
+    targets: list[tuple[str, list[tuple[str, pathlib.Path, str]]]] = []
     for module, (service, code_path, has_common) in sorted(DEPLOYED_MODULES.items()):
         module_dir = repo.root / "shared/modules" / module
         if not module_dir.is_dir():
             continue
+        comparisons = [(module, module_dir, code_path)]
+        if has_common:
+            comparisons.append(
+                (f"{module}:{COMMON_DIR}", common_dir, f"{code_path}/{COMMON_DIR}"))
+        targets.append((service, comparisons))
+    for module, (package, services, code_path, common_path) in sorted(
+            DEPLOYED_PACKAGES.items()):
+        package_dir = repo.root / "shared/modules" / module / package
+        if not package_dir.is_dir():
+            continue
+        for service in services:
+            targets.append((service, [(f"{module}/{package}", package_dir, code_path),
+                                      (f"{module}:{COMMON_DIR}", common_dir, common_path)]))
+
+    for service, comparisons in targets:
         container = docker.container_for_service(service)
         if not container:
             # Not running is not drift. A profile that is switched off is a
@@ -246,13 +294,6 @@ def check_deployed_code_current(
             continue
         checked_containers += 1
 
-        comparisons = [(module, module_dir, code_path)]
-        if has_common:
-            comparisons.append(
-                (f"{module}:{COMMON_DIR}",
-                 repo.root / "shared/modules" / COMMON_DIR,
-                 f"{code_path}/{COMMON_DIR}")
-            )
         for label, source_dir, container_path in comparisons:
             repo_files = _repo_py_files(source_dir)
             if not repo_files:
@@ -751,8 +792,8 @@ def check_targets_measured(docker: Docker | None = None, repo=None) -> CheckResu
         if body is None:
             # Not running is not "nothing to check": a SmokePing that exited
             # (Basic's entrypoint exits on a bad targets.yaml) measures nothing.
-            code, out = docker.run(["ps", "-a", "--filter",
-                                    f"label={COMPOSE_SERVICE_LABEL}=smokeping",
+            filters = service_filters("smokeping", getattr(docker, "project", None))
+            code, out = docker.run(["ps", "-a", *filters,
                                     "--format", "{{.Names}} {{.Status}}"])
             if code == 0 and out.strip():
                 return result(name, [Finding(
@@ -907,22 +948,616 @@ def _is_ipv6(host: str) -> bool:
         return False
 
 
-def run_all(repo, docker: Docker | None = None) -> list[CheckResult]:
+#: On a dedicated lead (SMOKING_PI_ROLE=lead, docs/fleet.md "A dedicated
+#: lead"), the checks of what it does not run by design, and why: skipped
+#: with that reason, never failed. Every Fleet check still runs.
+LEAD_ABSENT = {
+    "config-manager-database": "no config-manager or PostgreSQL here",
+    "targets-measured": "no SmokePing here: this host measures nothing",
+    "targets-labeled": "no config-manager here: no targets of its own",
+    "silent-series": "this host measures nothing, so it has no series of its own",
+    "targets-in-tsdb": "no SmokePing here: no measurements of its own to store",
+    "monitor-radio": "this host measures nothing, so no uplink radio is sampled",
+    "uplink-counters": "no traffic meter here",
+}
+
+
+def host_role(repo=None, environ=os.environ) -> str:
+    """This host's role (cli/lib/role.sh): what `smoking-pi doctor` passes,
+    else the env file's, else ``all``."""
+    if environ.get(dashboard_queries.ROLE_ENV, "").strip():
+        return dashboard_queries.host_role(environ=environ)
+    try:
+        env = dashboard_queries.read_env_file(dashboard_queries._env_path(repo, environ))
+    except (OSError, ValueError):
+        return "all"
+    return dashboard_queries.host_role(env, environ={})
+
+
+def lead_excused(name: str) -> CheckResult:
+    return skipped(name, f"absent by design on a dedicated lead ({LEAD_ABSENT[name]})")
+
+
+def run_all(repo, docker: Docker | None = None, environ=os.environ) -> list[CheckResult]:
     docker = docker or Docker()
+    lead = host_role(repo, environ) == "lead"
+
+    def unless_lead(name, check, *args):
+        return lead_excused(name) if lead else check(*args)
+
     return [
         check_deployed_code_current(repo, docker),
         check_container_dns_fresh(repo, docker),
-        check_config_manager_database(docker),
-        check_targets_measured(docker, repo),
-        check_targets_labeled(docker),
-        check_silent_series(docker),
-        check_targets_in_tsdb(docker, repo),
-        check_monitor_radio(docker, repo),
+        unless_lead("config-manager-database", check_config_manager_database, docker),
+        unless_lead("targets-measured", check_targets_measured, docker, repo),
+        unless_lead("targets-labeled", check_targets_labeled, docker),
+        unless_lead("silent-series", check_silent_series, docker),
+        unless_lead("targets-in-tsdb", check_targets_in_tsdb, docker, repo),
+        unless_lead("monitor-radio", check_monitor_radio, docker, repo),
         check_uplink_interface(),
+        check_public_address(),
+        unless_lead("uplink-counters", check_uplink_counters, docker),
         check_avahi_host_name(),
         check_disk_free(docker),
+        check_fleet_lead_role(docker),
+        check_fleet_lead_credential(docker),
+        check_fleet_probe_sending(docker),
+        check_fleet_probe_renewal(docker),
+        check_fleet_node_certificates(docker),
         dashboard_queries.check_dashboard_queries_run(repo, docker),
     ]
+
+
+#: The fleet lead's status file, in its own volume (fleet/status.py); no
+#: secret is ever written to it (fleet/tests/test_secrets.py).
+FLEET_LEAD_STATUS = "/var/lib/fleet/status.json"
+
+
+#: A refused catch-up warns this long after it happened (then the lead's
+#: own log keeps it).
+FLEET_REFUSAL_RECENT = 24 * 3600
+#: A standby's copy of the active lead's registry is taken every 10 minutes;
+#: older than this, the doctor warns (docs/fleet.md, "A second lead").
+FLEET_COPY_STALE = 3600
+#: The active lead looks gone to a standby when its copy is older than this
+#: AND this many copies in a row failed (one every 10 minutes): only then
+#: does the doctor name `fleet lead promote --old-lead-gone`. A restart, an
+#: upgrade or a short outage stays well under both (docs/fleet.md, "When the
+#: lead is lost").
+FLEET_LEAD_GONE_AFTER = 3600
+FLEET_LEAD_GONE_FAILURES = 6
+#: A lead's signing certificate (its intermediate, five years) warns this
+#: long before it expires: renewing it needs the root key.
+FLEET_INTERMEDIATE_WARN = 90 * 86400
+
+
+#: A probe's agent's status file, in its own volume (fleet/status.py).
+FLEET_AGENT_STATUS = "/var/lib/fleet/status.json"
+
+
+def check_fleet_probe_sending(docker: Docker | None = None) -> CheckResult:
+    """A fleet probe's data reaches its lead.
+
+    From 2026-11-30 21:15 UTC (found 2026-12-01 about 00:10 UTC) a probe
+    sent nothing while its heartbeats, its own measurements and every status
+    looked fine: the replication queue on
+    the probe grew, and only InfluxDB's log said why. The agent now marks
+    queued data that has not moved for ten minutes as stalled
+    (``stalled_since``); this check reads it.
+    """
+    name = "fleet-probe-sending"
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, "docker is not available here")
+    container = docker.container_for_service("fleet-agent")
+    if not container:
+        return skipped(name, "no fleet agent runs here")
+    code, out = docker.run(["exec", container, "cat", FLEET_AGENT_STATUS])
+    try:
+        report = json.loads(out) if code == 0 else None
+    except ValueError:
+        report = None
+    if not isinstance(report, dict):
+        return result(name, [Finding("could not read the fleet agent's status; see "
+                                     "smoking-pi logs fleet-agent")], "", status=Status.WARN)
+    if report.get("state") != "enrolled":
+        return skipped(name, f"this node is not sending to a fleet ({report.get('state')})")
+    rep = (report.get("data") or {}).get("replication")
+    if not isinstance(rep, dict):
+        return skipped(name, "this node does not replicate (no store yet, or not InfluxDB)")
+    if rep.get("stalled_since"):
+        why = ("the lead does not answer this node" if report.get("lead_link") == "failing"
+               else "the lead answers this node's reports, but the queue does not move")
+        return result(name, [Finding(
+            f"{why}: nothing has reached the lead since {rep.get('stalled_since')} while "
+            f"{rep.get('remaining_bytes')} bytes wait in the replication queue (InfluxDB's "
+            f"last answer {rep.get('latest_response_code')}: "
+            f"{(rep.get('latest_error') or 'none')[:160]}). This node's own data is complete; "
+            "the lead's copy is behind (docs/fleet.md, \"A probe sends nothing\")")], "",
+            status=Status.WARN)
+    if "stalled_since" not in rep:
+        return skipped(name, "this agent does not report whether its queue moves (an older "
+                             "release)")
+    return result(name, [], f"the replication queue moves ({rep.get('remaining_bytes')} "
+                            "bytes waiting)")
+
+
+#: A probe renews its certificate from two thirds of its 90-day life on
+#: (``renew_after``, 30 days before it expires), retrying every 15 minutes:
+#: still the same certificate this long after that, its renewal is overdue.
+FLEET_RENEW_OVERDUE = 24 * 3600
+#: Fewer days than this left on a probe's certificate fails on the probe:
+#: an expired one stops it sending until it joins again.
+FLEET_CERT_FAIL = 7 * 86400
+#: Fewer days than this left on an active probe's certificate warns on the
+#: lead (its registry knows every expiry: `fleet nodes`, CERTIFICATE UNTIL).
+FLEET_CERT_WARN_LEAD = 14 * 86400
+
+
+def _fleet_status(docker: Docker, service: str) -> tuple[str | None, dict | None]:
+    """The container running ``service`` and its status.json, if readable."""
+    container = docker.container_for_service(service)
+    if not container:
+        return None, None
+    code, out = docker.run(["exec", container, "cat", FLEET_AGENT_STATUS])
+    try:
+        report = json.loads(out) if code == 0 else None
+    except ValueError:
+        report = None
+    return container, report if isinstance(report, dict) else None
+
+
+def check_fleet_probe_renewal(docker: Docker | None = None, now=time.time) -> CheckResult:
+    """A fleet probe's certificate is renewed before it runs out.
+
+    The agent renews by itself from ``renew_after`` (two thirds of the
+    90-day life), retrying every 15 minutes. A probe whose renewal
+    keeps failing still measures and sends, until its certificate expires
+    and it stops sending; this says so a month before that.
+    """
+    name = "fleet-probe-renewal"
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, "docker is not available here")
+    container, report = _fleet_status(docker, "fleet-agent")
+    if not container:
+        return skipped(name, "no fleet agent runs here")
+    if report is None:
+        return result(name, [Finding("could not read the fleet agent's status; see "
+                                     "smoking-pi logs fleet-agent")], "", status=Status.WARN)
+    if report.get("state") not in ("enrolled", "cert_expired"):
+        return skipped(name, f"this node is not in a fleet ({report.get('state')})")
+    until = _epoch(report.get("cert_not_after") or "")
+    renew = _epoch(report.get("renew_after") or "")
+    if until is None:
+        return skipped(name, "the agent does not report its certificate's expiry")
+    err = report.get("renew_error")
+    last = (f" The last attempt failed at {err.get('at')} ({err.get('why')}; error id "
+            f"{err.get('error_id')}: smoking-pi logs fleet-agent | grep "
+            f"{err.get('error_id')} shows the line)." if isinstance(err, dict) else "")
+    look = (" Look at: smoking-pi fleet status (whether a lead answers this node), the "
+            "agent's log (smoking-pi logs fleet-agent, lines with 'renew'), and the lead's "
+            "(smoking-pi logs fleet-lead there) (docs/fleet.md, \"The doctor's Fleet "
+            "warnings\")")
+    left = until - now()
+    if left < FLEET_CERT_FAIL:
+        gone = left <= 0
+        return result(name, [Finding(
+            f"this probe's certificate {'expired' if gone else 'expires'} at "
+            f"{report.get('cert_not_after')}"
+            + (": it sends nothing to the lead until it joins again (smoking-pi fleet leave "
+               "--force, a new join string from the lead, smoking-pi fleet join)" if gone else
+               f", in {left / 86400:.1f} days, and it has not been renewed: once it expires, "
+               "this probe sends nothing until it joins again")
+            + "." + last + look)], "", status=Status.FAIL)
+    if renew is not None and now() - renew > FLEET_RENEW_OVERDUE:
+        return result(name, [Finding(
+            f"this probe's certificate should have been renewed from {report.get('renew_after')} "
+            f"and is still the one that expires at {report.get('cert_not_after')} "
+            f"({left / 86400:.0f} days left). The probe measures and sends as usual until "
+            "then." + last + look)], "", status=Status.WARN)
+    return result(name, [], f"certificate valid until {report.get('cert_not_after')}, renews "
+                            f"by itself from {report.get('renew_after')}"
+                  + (f" (an attempt failed at {err.get('at')}; it retries every 15 minutes)"
+                     if isinstance(err, dict) else ""))
+
+
+def check_fleet_node_certificates(docker: Docker | None = None,
+                                  now=time.time) -> CheckResult:
+    """On the lead: no active probe's certificate is about to run out.
+
+    The lead's registry holds each probe's newest certificate (``smoking-pi
+    fleet nodes``, CERTIFICATE UNTIL). A probe renews 30 days before its
+    certificate expires; one left with fewer than 14 days has failed to for
+    over two weeks, and the probe itself (``fleet-probe-renewal`` there)
+    says why.
+    """
+    name = "fleet-node-certificates"
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, "docker is not available here")
+    container, report = _fleet_status(docker, "fleet-lead")
+    if not container:
+        return skipped(name, "no fleet lead runs here")
+    if report is None or report.get("state") != "serving":
+        return skipped(name, "the fleet lead is not serving")
+    if ((report.get("lead") or {}).get("role")) not in (None, "active"):
+        return skipped(name, "this lead is not the fleet's active lead")
+    code, out = docker.run(["exec", container, "python", "-m", "fleet.admin", "nodes",
+                            "--json"])
+    try:
+        views = json.loads(out) if code == 0 else None
+    except ValueError:
+        views = None
+    if not isinstance(views, list):
+        return result(name, [Finding(
+            "could not list the fleet's nodes (smoking-pi fleet nodes says why)")], "",
+            status=Status.WARN)
+    active = [v for v in views if isinstance(v, dict) and v.get("state") == "active"]
+    soon = []
+    for v in active:
+        until = _epoch(v.get("cert_not_after") or "")
+        if until is not None and until - now() < FLEET_CERT_WARN_LEAD:
+            left = until - now()
+            soon.append(f"{v.get('node_name') or v.get('node_id')} (until "
+                        f"{v.get('cert_not_after')}, "
+                        + ("expired)" if left <= 0 else f"{left / 86400:.1f} days left)"))
+    if soon:
+        return result(name, [Finding(
+            f"{len(soon)} active probe(s) have fewer than "
+            f"{FLEET_CERT_WARN_LEAD // 86400} days left on their certificate: "
+            f"{', '.join(soon[:8])}. A probe renews from 30 days before, by itself; these "
+            "have not. On each, smoking-pi doctor --live (fleet-probe-renewal) names the "
+            "failed attempt and its error id; a probe whose certificate expired sends "
+            "nothing until it joins again (docs/fleet.md, \"The doctor's Fleet "
+            "warnings\")")], "", status=Status.WARN)
+    return result(name, [], f"{len(active)} active node(s), every certificate valid for "
+                            f"{FLEET_CERT_WARN_LEAD // 86400} days or more")
+
+
+#: A lead that should step down to this one asks every minute: one that has
+#: not after this long likely cannot reach this lead (the doctor fails).
+FLEET_TWO_LEADS_KEEP = 10 * 60
+#: Why two leads that each list the other retired do not resolve by
+#: themselves (fleet/stepdown.py UNRESOLVED_TEXT).
+FLEET_TWO_LEADS_WHY = {
+    "no_term_here": "this lead's term began before this release, so it does not know when",
+    "no_term_there": "the other lead does not say when its term began (an older release, or "
+                     "a term begun before it)",
+    "term_above_list": "the other lead claims a term above its own lead list",
+    "list_far_above": "the other lead's list is more than 8 versions above this lead's",
+    "awaited": "the other lead is the one this lead took the role from, and it has not said "
+               "it stepped down",
+    "refused": "its answer did not pass this lead's checks (smoking-pi logs fleet-lead says "
+               "which)",
+}
+
+
+def check_fleet_lead_credential(docker: Docker | None = None) -> CheckResult:
+    """The fleet lead runs on its own InfluxDB credential, not the operator
+    token (docs/fleet-reference.md, "Who holds which credential").
+
+    The lead is the one service the probes reach; on the operator token,
+    whoever takes it over administers InfluxDB. ``smoking-pi`` gives it its
+    own at ``enable fleet-lead``, ``role lead`` and every ``upgrade``, and
+    falls back to the operator token, so that the store never stops, when
+    that fails: this says so. A warning, on every role: a dedicated lead
+    runs this service too.
+    """
+    name = "fleet-lead-credential"
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, "docker is not available here")
+    container = docker.container_for_service("fleet-lead")
+    if not container:
+        return skipped(name, "no fleet lead runs here")
+    code, out = docker.run(["exec", container, "cat", FLEET_LEAD_STATUS])
+    try:
+        report = json.loads(out) if code == 0 else None
+    except ValueError:
+        report = None
+    if not isinstance(report, dict):
+        return result(name, [Finding("could not read the fleet lead's status; see "
+                                     "smoking-pi logs fleet-lead")], "", status=Status.WARN)
+    store = (report.get("lead") or {}).get("store")
+    if not isinstance(store, dict):
+        return skipped(name, "the fleet lead does not report a store")
+    if store.get("state") == "off":
+        return skipped(name, "this lead has no InfluxDB store (ClickHouse)")
+    credential = store.get("credential")
+    if credential == "operator":
+        return result(name, [Finding(
+            "the fleet lead runs on InfluxDB's operator token, not a credential of its own: "
+            "whoever takes that container over administers InfluxDB. sudo smoking-pi fleet "
+            "lead credential gives it its own, and says why when it cannot "
+            "(docs/fleet-reference.md, \"Who holds which credential\")")], "",
+            status=Status.WARN)
+    if credential != "own":
+        return skipped(name, "the fleet lead has not said whose InfluxDB token it runs on "
+                             "yet (its store is not ready, or an older release)")
+    return result(name, [], "the fleet lead runs on its own InfluxDB credential")
+
+
+def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckResult:
+    """A fleet lead that still runs is the fleet's current one.
+
+    Since the lead roster (docs/fleet-reference.md, "The lead roster and the
+    epoch"), a lead that a probe proves was replaced (another lead of its
+    roster published a newer lead list) stops serving and says so in its
+    status. It still runs, answering probes with where the lead is; left
+    running unnoticed, it is a second lead nobody looks at. A lead whose
+    probes hold a newer list than its own (from an agent that does not say
+    whose) is warned about: it may have been restored from an older backup.
+    """
+    name = "fleet-lead-role"
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, "docker is not available here")
+    container = docker.container_for_service("fleet-lead")
+    if not container:
+        return skipped(name, "no fleet lead runs here")
+    code, out = docker.run(["exec", container, "cat", FLEET_LEAD_STATUS])
+    try:
+        report = json.loads(out) if code == 0 else None
+    except ValueError:
+        report = None
+    if not isinstance(report, dict):
+        return result(name, [Finding("could not read the fleet lead's status; see "
+                                     "smoking-pi logs fleet-lead")], "", status=Status.WARN)
+    if report.get("state") != "serving":
+        return skipped(name, f"the fleet lead is not serving ({report.get('state')})")
+    lead = report.get("lead") or {}
+    role, epoch = lead.get("role"), lead.get("epoch")
+    if role is None:
+        return skipped(name, "the fleet lead has not reported its role yet")
+    sup = lead.get("superseded")
+    if isinstance(sup, dict):
+        return result(name, [Finding(
+            f"this lead was replaced: a probe reported lead list epoch {sup.get('epoch')} "
+            f"from lead {sup.get('lead_id')}, above this lead's {epoch} (at {sup.get('at')}). "
+            "It refuses every probe and serves no data; stop it: smoking-pi disable "
+            "fleet-lead (docs/fleet.md, \"The doctor's Fleet warnings\")"
+            + ("" if sup.get("saved", True) else
+               ". It could not record this on its disk: a restart would serve again until "
+               "a probe tells it again"))], "")
+    if isinstance(lead.get("removed"), dict):
+        return result(name, [Finding(
+            f"the active lead said this lead was removed from the fleet (at "
+            f"{lead['removed'].get('at')}): it takes no role and copies nothing. sudo "
+            "smoking-pi fleet lead leave turns it off and deletes its lead state (docs/fleet.md, "
+            "\"Security in plain words\")")], "", status=Status.WARN)
+    if role == "unlisted":
+        return result(name, [Finding(
+            "this lead is missing from its own fleet's lead roster (fleet.json), so it "
+            "serves no probe: its fleet.json was edited or comes from another lead. Nothing "
+            "deletes such a lead's state by itself; restore this lead's own backup "
+            "(docs/fleet.md, \"The doctor's Fleet warnings\")")], "")
+    until = _epoch(lead.get("intermediate_not_after") or "")
+    if until is not None and until - now() < FLEET_INTERMEDIATE_WARN:
+        return result(name, [Finding(
+            f"this lead's signing certificate expires at {lead.get('intermediate_not_after')}: "
+            "after that it cannot sign probes' certificates, and pinning probes refuse it. "
+            "There is no command to renew it yet (docs/fleet.md, \"Planned, not built\")")],
+            "", status=Status.WARN)
+    if role == "standby":
+        copy = lead.get("copy") or {}
+        taken = _epoch(copy.get("taken_at") or "")
+        if copy.get("state") == "refused":
+            return result(name, [Finding(
+                f"this standby's copy of the registry is refused by the active lead "
+                f"({copy.get('last_error')}): it was removed from the fleet's leads. "
+                "sudo smoking-pi fleet lead leave turns it off (docs/fleet.md, \"A second "
+                "lead\")")], "", status=Status.WARN)
+        gone = (copy.get("state") == "failing"
+                and (copy.get("failures") or 0) >= FLEET_LEAD_GONE_FAILURES
+                and taken is not None and now() - taken > FLEET_LEAD_GONE_AFTER)
+        if gone:
+            return result(name, [Finding(
+                f"the active lead has not answered this standby for over "
+                f"{FLEET_LEAD_GONE_AFTER // 60} minutes ({copy.get('failures')} copies in a "
+                f"row failed: {copy.get('last_error')}); its last copy was taken at "
+                f"{copy.get('taken_at')}. If the active lead is gone for good (not restarting, "
+                "not cut off for a while), this standby can take the role from that copy: "
+                "sudo smoking-pi fleet lead promote --old-lead-gone. It is refused while the "
+                "old lead answers (docs/fleet.md, \"When the lead is lost\")")], "",
+                status=Status.WARN)
+        if taken is None or now() - taken > FLEET_COPY_STALE:
+            age = "never taken" if taken is None else f"last taken at {copy.get('taken_at')}"
+            return result(name, [Finding(
+                f"this standby's copy of the active lead's registry is {age} "
+                f"({copy.get('last_error') or 'no error reported'}): if the active lead were "
+                "lost now, its copy would be that old (docs/fleet.md, \"A second lead\")")],
+                "", status=Status.WARN)
+        return result(name, [], f"standby lead, lead list epoch {epoch}, registry copied "
+                                f"{copy.get('taken_at')}")
+    # Only a lead that does not lead: one that stepped down and took the role
+    # back with v2.64.0 or older still carries the record (fleet/promote.py
+    # drops it since), and it serves every probe.
+    stepped = lead.get("stepped_down") if role != "active" else None
+    if isinstance(stepped, dict) and isinstance(stepped.get("rule"), dict):
+        rule, term = stepped["rule"], stepped.get("term") or {}
+        did = []
+        if isinstance(term, dict):
+            enrolled = len(term.get("enrolled") or []) + int(term.get("enrolled_not_listed") or 0)
+            revoked = len(term.get("revoked") or []) + int(term.get("revoked_not_listed") or 0)
+            did = [f"{enrolled} probe(s) enrolled", f"{revoked} revoked"]
+        return result(name, [Finding(
+            f"this lead stepped down by itself at {stepped.get('at')}: it and lead "
+            f"{stepped.get('lead_id')} both served as the fleet's lead, each listing the other "
+            f"retired, and that lead's term began later (lead list epoch {rule.get('theirs')}, "
+            f"this lead's {rule.get('own')}). It serves no probe and keeps its registry and "
+            "stores"
+            + (f"; during its term here: {', '.join(did)} (smoking-pi fleet status lists them)"
+               if did else "")
+            + (". It has not yet been able to tell that lead (it keeps trying, at most an "
+               "hour apart); until then that lead keeps warning" if stepped.get("notice")
+               == "pending" else
+               ". smoking-pi fleet status on the other lead says what it lacks of them"
+               if stepped.get("digest") == "kept" else
+               ". That lead did not compare this lead's records: compare smoking-pi fleet "
+               "nodes on both")
+            + ". On the active lead: sudo smoking-pi fleet lead standby NAME makes this one a "
+            "standby "
+            "again, or sudo smoking-pi fleet lead remove NAME takes it out (docs/fleet.md, "
+            "\"Two leads serve\")")], "", status=Status.WARN)
+    if isinstance(stepped, dict):
+        return result(name, [Finding(
+            f"this lead stepped down at {stepped.get('at')}: lead {stepped.get('lead_id')} "
+            "took the role while it was away (fleet lead promote --old-lead-gone). It serves "
+            "no probe and keeps what it received meanwhile. On the active lead: sudo "
+            "smoking-pi fleet lead standby NAME makes it a standby again, or sudo smoking-pi "
+            "fleet lead remove NAME takes it out (docs/fleet.md, \"When the lead is lost\")")],
+            "", status=Status.WARN)
+    two = [t for t in lead.get("two_leads") or [] if isinstance(t, dict)]
+    stuck = [t for t in two if t.get("why") != "keep"
+             or (_epoch(t.get("since") or "") is not None
+                 and now() - _epoch(t.get("since")) > FLEET_TWO_LEADS_KEEP)]
+    if role == "active" and stuck:
+        t = stuck[0]
+        why = FLEET_TWO_LEADS_WHY.get(t.get("why"), str(t.get("why")))
+        return result(name, [Finding(
+            f"lead {t.get('lead_id')} also serves as this fleet's lead (seen since "
+            f"{t.get('since')}), and each lead lists the other retired: two leads serve this "
+            "fleet"
+            + (f", and it does not resolve by itself: {why}" if t.get("why") != "keep" else
+               f"; its term began earlier, but it has not stepped down in "
+               f"{FLEET_TWO_LEADS_KEEP // 60} minutes (it may not reach this lead)")
+            + ". Keep one lead: on the other, sudo smoking-pi disable fleet-lead; then on the "
+            "one you keep, sudo smoking-pi fleet lead remove OTHER (docs/fleet.md, \"Two "
+            "leads serve\")")], "", status=Status.FAIL)
+    both = lead.get("replaced_publishing")
+    both_at = _epoch(both.get("at")) if isinstance(both, dict) and both.get("at") else None
+    if (role == "active" and both_at is not None
+            and now() - both_at < FLEET_REFUSAL_RECENT):
+        # Before the unplanned warning: in that state the old lead has not
+        # stepped down either, and the warning would hide this.
+        nodes = [str(n) for n in both.get("nodes") or [both.get("node_id")] if n]
+        return result(name, [Finding(
+            f"the lead this one replaced ({both.get('lead_id')}) is still publishing lead "
+            f"lists, by the report of {len(nodes)} probe(s) ({', '.join(nodes[:8])}; the last "
+            f"at {both.get('at')}, its list at epoch {both.get('epoch')}), after this lead had "
+            f"already published above that lead's lists {both.get('moves')} time(s). Two leads "
+            "serve this fleet. If that lead's Pi is verifiably off and one probe alone reports "
+            "it, that probe is the problem: sudo smoking-pi fleet revoke PROBE. Otherwise keep "
+            "one lead: on the other, sudo smoking-pi disable fleet-lead; then on the one you "
+            "keep, sudo smoking-pi fleet lead remove OTHER (docs/fleet.md, \"Two leads "
+            "serve\")")], "", status=Status.FAIL)
+    unplanned = lead.get("unplanned")
+    adopted = [a.get("node_name") or a.get("node_id")
+               for a in lead.get("adopted") or [] if isinstance(a, dict)]
+    if role == "active" and isinstance(unplanned, dict) and unplanned.get("unconfirmed"):
+        return result(name, [Finding(
+            f"this lead took the role without the old lead at {unplanned.get('at')} (from "
+            f"records as of {unplanned.get('as_of')}); lead(s) "
+            f"{', '.join(unplanned['unconfirmed'])} have not said they stepped down. A probe "
+            f"revoked on the old lead after {unplanned.get('as_of')} is active here: revoke "
+            "it again. Started again, such a lead normally steps down by itself (and its "
+            "later revocations are applied here); if it is running and still serves, see "
+            "docs/fleet.md, \"Two leads serve\"; one gone for good: sudo smoking-pi fleet "
+            "lead remove NAME"
+            + (f". Probes adopted (renewed by the old lead after the copy): "
+               f"{', '.join(adopted[:8])}" if adopted else "")
+            + " (docs/fleet.md, \"When the lead is lost\")")], "", status=Status.WARN)
+    pending = [a for a in lead.get("revocations_pending") or [] if isinstance(a, dict)]
+    if role == "active" and pending:
+        lines = "; ".join(f"sudo smoking-pi fleet revoke {a.get('node_id')} "
+                          f"({a.get('node_name')}, revoked there at {a.get('revoked_at')})"
+                          for a in pending[:8])
+        return result(name, [Finding(
+            f"the old lead reports {len(pending)} probe(s) revoked on it after the records "
+            "this lead took the role from, still active here. They are not applied by "
+            "themselves (only you can tell whether the old lead's word is good). To apply "
+            f"them: {lines} (docs/fleet.md, \"When the lead is lost\")")], "",
+            status=Status.WARN)
+    differs = [d for d in lead.get("differences") or [] if isinstance(d, dict)]
+    if role == "active" and differs:
+        parts = []
+        for d in differs[:4]:
+            n = {k: len(d.get(k) or []) + int(d.get(k + "_not_listed") or 0)
+                 for k in ("unknown_here", "state_there", "named_there")}
+            lines = [f"sudo smoking-pi fleet revoke {e.get('node_id')}"
+                     for e in (d.get("state_there") or [])[:4] if isinstance(e, dict)]
+            parts.append(
+                f"lead {d.get('lead_id')} (stepped down at {d.get('at')}): "
+                f"{n['unknown_here']} probe(s) enrolled there and unknown here (each must join "
+                f"again: smoking-pi fleet token, then fleet join on it), {n['state_there']} "
+                f"revoked or left there but active here"
+                + (f" ({'; '.join(lines)})" if lines else "")
+                + f", {n['named_there']} named differently there (smoking-pi fleet label)"
+                + (f", {d['malformed']} entr{'y' if d['malformed'] == 1 else 'ies'} not "
+                   "shown: malformed" if d.get("malformed") else "")
+                + ("; its registry was not looked at (too many entries): compare smoking-pi "
+                   "fleet nodes on both" if d.get("refused") else ""))
+        return result(name, [Finding(
+            "a lead that stepped down to this one had, by its own report (not verified here), "
+            "what this lead does not; nothing of it was applied (only you can tell whether "
+            "that lead's word is good; check each before running its command): "
+            + "; ".join(parts) + ". smoking-pi fleet status lists each with its command; each "
+            "goes by itself once this lead agrees, the rest with sudo smoking-pi fleet lead "
+            "dismiss-differences (docs/fleet.md, \"Two leads serve\")")], "",
+            status=Status.WARN)
+    ahead = lead.get("nodes_ahead") or 0
+    last = lead.get("catch_up_refused_last")
+    at = _epoch(last.get("at")) if isinstance(last, dict) and last.get("at") else None
+    if (role == "active" and at is not None and now() - at < FLEET_REFUSAL_RECENT
+            and last.get("lead_id")):
+        # The list of the lead this one took the role from (no backup involved).
+        return result(name, [Finding(
+            f"at {last.get('at')}, probe {last.get('node_id')} reported the list of lead "
+            f"{last.get('lead_id')}, which this lead took the role from, at epoch "
+            f"{last.get('epoch')}, too far above this lead's ({last.get('own')}) for a lead "
+            "that is gone, or too near the end of the range; this lead did not move "
+            f"({lead.get('catch_up_refused') or 0} refusal(s) since it started). Look at that "
+            "probe (smoking-pi fleet status there); if you trust it and that lead is gone, "
+            "sudo smoking-pi fleet lead catch-up publishes above it (docs/fleet.md, \"The "
+            "doctor's Fleet warnings\")")], "",
+            status=Status.WARN)
+    if role == "active" and at is not None and now() - at < FLEET_REFUSAL_RECENT:
+        return result(name, [Finding(
+            f"at {last.get('at')}, probe {last.get('node_id')} claimed this lead's own lead "
+            f"list at epoch {last.get('epoch')}, far above this lead's {epoch}: more than a "
+            "restored backup explains, so the lead did not act on it "
+            f"({lead.get('catch_up_refused') or 0} such report(s) since it started). Look at "
+            "that probe; if this lead was restored from an old backup: sudo smoking-pi fleet "
+            "lead catch-up (docs/fleet.md, \"The doctor's Fleet warnings\")")], "",
+            status=Status.WARN)
+    silent = ((lead.get("store") or {}).get("directory") or {}).get("no_new_data") or []
+    if role == "active" and silent:
+        names = []
+        for gone in silent[:8]:
+            newest = gone.get("newest_point")
+            age = (f"newest point {int((now() - newest) // 60)} min old"
+                   if isinstance(newest, (int, float)) else "no point at all")
+            names.append(f"{gone.get('node_name') or gone.get('node_id')} ({age})")
+        return result(name, [Finding(
+            f"{len(silent)} probe(s) report in, but no new data arrives from them: "
+            f"{', '.join(names)}. This lead cannot tell why (their data does not move, or "
+            "they measure nothing); on each, smoking-pi fleet status says which "
+            "(docs/fleet.md, \"A probe sends nothing\")")], "", status=Status.WARN)
+    if role == "active" and ahead:
+        return result(name, [Finding(
+            f"{ahead} probe(s) hold a lead list newer than this lead's (epoch {epoch}): this "
+            "lead may have been restored from an older backup, or replaced; smoking-pi fleet "
+            "nodes --json shows each probe's lead_epoch, and sudo smoking-pi fleet lead "
+            "catch-up brings a restored lead above them (docs/fleet.md, \"The doctor's Fleet "
+            "warnings\")")], "", status=Status.WARN)
+    other = lead.get("nodes_other_list") or 0
+    if role == "active" and other:
+        return result(name, [Finding(
+            f"{other} probe(s) hold another lead's lead list at this lead's own epoch "
+            f"({epoch}). One from the lead this one took the role from without it is "
+            "replaced at the probe's next heartbeat (this lead moves to the next epoch, at "
+            "most once every 10 minutes). One that stays is from another lead: two leads may "
+            "each believe they lead; smoking-pi fleet lead list on each says which "
+            "(docs/fleet.md, \"The doctor's Fleet warnings\")")], "",
+            status=Status.WARN)
+    adoption = lead.get("adoption")
+    return result(name, [], f"{role} lead, lead list epoch {epoch}"
+                  + (f"; probes adopted after the unplanned promotion: {', '.join(adopted[:8])}"
+                     if adopted else "")
+                  + (f"; adoption of the old lead's certificates {adoption.get('state')} "
+                     f"({adoption.get('why')}; until {adoption.get('until')} at the latest)"
+                     if isinstance(adoption, dict) and lead.get("unplanned") else ""))
 
 
 PROC_ROUTE = pathlib.Path("/proc/net/route")
@@ -996,6 +1631,142 @@ def check_uplink_interface(
                 f"metric, and takes over if {iface} goes down"
             )
     return result("uplink-interface", [], detail)
+
+
+#: Addresses that are not reachable from the Internet as such: private
+#: (RFC 1918), shared address space behind carrier-grade NAT (RFC 6598),
+#: link-local, loopback, "this network", IETF protocol assignments,
+#: benchmarking, and multicast with the reserved block above it. Listed, not
+#: ``ipaddress.is_private``: that one also calls the documentation ranges
+#: private, which a test uses as public. cli/lib/install.sh has the same
+#: list for its warning.
+NOT_PUBLIC_V4 = tuple(ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
+    "169.254.0.0/16", "127.0.0.0/8", "0.0.0.0/8", "192.0.0.0/24",
+    "198.18.0.0/15", "224.0.0.0/3"))
+#: What each edition publishes on every address of the host
+#: (editions/*/docker-compose.yml), each behind its own login at most.
+PUBLISHED_PORTS = ("3000 (Grafana), 8080 (the web admin) and 8086 (InfluxDB) on Pro, "
+                   "the web pages on Basic and Standard (8080, 8081)")
+PUBLIC_ADDRESS_REMEDY = (
+    "Docker publishes them past ufw and firewalld, so restrict them in the "
+    "host's DOCKER-USER chain or in the provider's firewall or security group, "
+    "allowing only your own addresses (docs/doctor.md, \"public-address\")")
+
+
+def _ipv4_addresses(iface: str, run=subprocess.run) -> list[str] | str:
+    """The interface's IPv4 addresses (``ip -j -4 addr``), or why not.
+
+    The doctor runs on the host (``smoking-pi doctor``), so this is the
+    host's ``ip`` (iproute2, in every supported distribution's base
+    install) and the host's interfaces."""
+    try:
+        done = run(["ip", "-j", "-4", "addr", "show", "dev", iface],
+                   capture_output=True, text=True, timeout=10)
+    except FileNotFoundError:
+        return "no ip command on this host (apt install iproute2)"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"ip did not answer ({type(exc).__name__})"
+    if done.returncode != 0:
+        return f"ip could not list {iface}'s addresses (exit {done.returncode})"
+    try:
+        links = json.loads(done.stdout or "[]")
+    except ValueError:
+        return "ip printed no JSON (an iproute2 older than 4.13?)"
+    return [a["local"] for link in links if isinstance(link, dict)
+            for a in link.get("addr_info") or []
+            if isinstance(a, dict) and a.get("local")]
+
+
+def is_public_v4(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return ip.version == 4 and not any(ip in net for net in NOT_PUBLIC_V4)
+
+
+def check_public_address(proc_route: pathlib.Path = PROC_ROUTE,
+                         run=subprocess.run) -> CheckResult:
+    """Warn when the uplink holds a public IPv4 address.
+
+    At home the Pi sits behind the router's NAT and the published ports are
+    reachable from the house only. A host whose default-route interface has
+    a public address (a server at a hosting provider, a network without
+    NAT) publishes them to the Internet. Nothing is changed here: which
+    ports are published stays the compose file's, and the firewall the
+    operator's. IPv6 is not looked at: a global IPv6 address is the norm
+    behind a home router, whose firewall drops unsolicited inbound traffic.
+    """
+    name = "public-address"
+    if not proc_route.is_file():
+        return skipped(name, "no /proc/net/route (not Linux?)")
+    iface = sources.default_route_iface(proc_route)
+    if iface is None:
+        return skipped(name, "no IPv4 default route")
+    addresses = _ipv4_addresses(iface, run)
+    if isinstance(addresses, str):
+        return skipped(name, addresses)
+    public = [a for a in addresses if is_public_v4(a)]
+    if public:
+        return result(name, [Finding(
+            f"{iface} carries the default route and holds the public address "
+            f"{', '.join(public)}: the published ports, {PUBLISHED_PORTS}, are open to the Internet, "
+            f"not only to your network. {PUBLIC_ADDRESS_REMEDY}")], "",
+            status=Status.WARN)
+    shown = ", ".join(addresses) or "no IPv4 address"
+    return result(name, [], f"{iface} holds {shown}, not a public address: the "
+                            "published ports reach the Internet only if the router forwards "
+                            "them")
+
+
+#: The uplink meter's state, in the smokeping container
+#: (smokeping-exporters/uplink_traffic.py).
+UPLINK_TRAFFIC_STATE = "/config/uplink_traffic.json"
+
+
+def check_uplink_counters(docker: Docker | None = None) -> CheckResult:
+    """The uplink meter's interface counters are whole.
+
+    A NIC driver that exposes 32-bit counters wraps them at 2^32 bytes
+    (4.29 GB); /proc/net/dev shows them in the same 64-bit field, so
+    nothing says so. The meter corrects one wrap per five-minute interval
+    and, once it has seen one, marks that interface's figures as a lower
+    bound (``counters_32bit`` in its state): a heavy transfer passes more
+    than 4.29 GB in five minutes, and the wraps beyond the first are lost.
+    The interface total then reads below the netmeter's Internet part.
+    """
+    name = "uplink-counters"
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, "docker is not available here")
+    container = docker.container_for_service("smokeping")
+    if not container:
+        return skipped(name, "smokeping is not running")
+    code, out = docker.run(["exec", container, "cat", UPLINK_TRAFFIC_STATE])
+    try:
+        state = json.loads(out) if code == 0 else None
+    except ValueError:
+        state = None
+    if not isinstance(state, dict):
+        return skipped(name, "no uplink meter state yet (Pro only; it writes after five "
+                             "minutes)")
+    last = state.get("last") if isinstance(state.get("last"), dict) else {}
+    flag = state.get("counters_32bit")
+    if isinstance(flag, dict) and flag.get("interface") == last.get("interface"):
+        return result(name, [Finding(
+            f"{flag.get('interface')}'s byte counters are 32-bit (its driver wraps them "
+            f"every 4.29 GB; {flag.get('wraps')} wrap(s) corrected since "
+            f"{_utc(float(flag.get('first') or 0))}). More than one wrap in five minutes "
+            "cannot be seen, so the uplink meter's totals (smoking-pi traffic, the "
+            "Overview's traffic panels) are a lower bound, marked \">=\", and can read "
+            "below the Internet figure. The netmeter's counters are 64-bit: its Internet "
+            "figure is whole (docs/measurement-budget.md, \"32-bit counters\")")], "",
+            status=Status.WARN)
+    iface = last.get("interface")
+    if not iface:
+        return skipped(name, "the uplink meter has no reading yet")
+    return result(name, [], f"{iface}: no counter wrap seen")
 
 
 PROC = pathlib.Path("/proc")

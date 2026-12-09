@@ -9,6 +9,1842 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Security
+
+- **The Fleet lead no longer runs on InfluxDB's administrator token.** The
+  `fleet-lead` container is the one service the probes reach, and it held
+  the host's operator token: whoever took it over (one bug in the code
+  that answers probes) administered the lead's InfluxDB: every user and
+  password, every token, every bucket, task and setting, and could have
+  made it permanent with a token or a user of its own. That mattered more
+  with a lead about to live outside the home. The lead now runs on a
+  credential of its own (`FLEET_LEAD_INFLUX_TOKEN`), a token of the
+  InfluxDB user `smoking-pi-fleet-lead` that may read the org and read and
+  write its buckets and bucket tokens, and nothing else. It needs a user
+  of its own because InfluxDB checks write on a token's owner to create or
+  delete it, and write on the operator's user would include its password.
+  `smoking-pi` mints it as the operator in a one-off container, never in
+  the serving one, at `enable fleet-lead` and `upgrade`; `smoking-pi fleet
+  lead credential [--rotate]` checks or replaces it; `disable fleet-lead`
+  (and `fleet lead leave`) deletes it. An existing lead moves at
+  `smoking-pi upgrade` with no step of its own: the probes' old tokens
+  (the operator's) are replaced at their next heartbeat, their writes held
+  meanwhile, none dropped. Until then, or if it cannot be made, the lead
+  falls back to the operator token, logs a warning and `fleet status`
+  says so. What the credential still allows, stated plainly in
+  docs/fleet-reference.md ("Who holds which credential"): read, change and
+  delete every bucket of the org, the lead's own measurements included on
+  a lead that also measures, since InfluxDB cannot scope a token to
+  buckets that do not exist yet; mint tokens as wide as itself, which
+  every `upgrade` deletes (with a warning); and give its own InfluxDB user
+  a password and sign in, a login that InfluxDB re-grants whatever that
+  user's tokens hold on every request (measured on 2.9.1). So `--rotate`
+  replaces the user, not only the token: the old user is deleted first
+  with all its tokens, which InfluxDB then refuses on every request,
+  sessions included; `disable fleet-lead` deletes it too. That user is
+  found by the id the command records (`FLEET_LEAD_INFLUX_USER`), so
+  renaming it does not hide it, and no other user is ever deleted. A lead
+  whose probe's token was deleted under it (by this move, a rotation, or by
+  hand) now issues a new one at that probe's next heartbeat, not up to 15
+  minutes later: a throwaway run of the move held a released probe's data
+  for 14 minutes, queued but not at the lead, because the lead waited out
+  its re-issue limit counted from when it had issued the deleted token. A
+  lead that cannot delete a token another user owns now keeps serving
+  instead of reporting InfluxDB unreachable.
+- **A lead still on InfluxDB's operator token is now said by the doctor,
+  and a dedicated lead gets its own credential too.** `smoking-pi role
+  lead` gives the lead service its own credential as `enable fleet-lead`
+  does, and `doctor --live` warns (`fleet-lead-credential`, on every role,
+  a dedicated lead included) when a lead still runs on the operator token,
+  which the command falls back to when making the credential failed.
+
+### Added
+
+- **A dedicated lead: a host that stores, leads and shows a fleet, and
+  measures nothing (`smoking-pi role lead`).** Until now every lead was a
+  full Pro installation that measured: `FLEET_LEAD_MODE=dedicated` only
+  kept its data out of the Fleet views, and the docs said a lead that only
+  leads was "not built yet". So the fleet's storage and Grafana had to sit
+  on a measuring Pi's SD card, and putting them on a server meant also
+  measuring that server's network, which nobody wanted to read. A new
+  setting, `SMOKING_PI_ROLE` (`all`, the default, or `lead`), written only
+  by the new `smoking-pi role` command, chooses. With `lead` the command
+  adds `editions/pro/docker-compose.role-lead.yml`, which leaves every
+  measuring service out of the host whatever `COMPOSE_PROFILES` says
+  (SmokePing, the traffic and path meters, inference, the DNS observer,
+  the config API, PostgreSQL, the web admin, the MCP server, the alerter
+  and the fleet agent): what runs is InfluxDB, Grafana, the fleet lead and
+  mDNS, on any Linux with Docker, arm64 or amd64. Its Grafana shows the
+  Fleet folder only, opens on Fleet – Nodes, and has no PostgreSQL
+  datasource (on a converted host Grafana deletes the one it had, and the
+  local dashboards' folders once empty); `FLEET_LEAD_MODE` is `dedicated`.
+  Because this is a measurement system, `role lead` refuses a host that has measured until
+  `--stop-measuring` says so, refuses while the DNS observer runs (the
+  house's DNS may go through it) and on ClickHouse (no fleet store), and
+  deletes nothing: InfluxDB, the SmokePing and PostgreSQL volumes stay,
+  and `role all` measures again over them. On a lead, `enable` of a
+  measuring service, `dns enable`, `fleet join`, `disable fleet-lead`,
+  `config set SMOKING_PI_ROLE` and any lead mode but `dedicated` are
+  refused with what to do instead; `status`, `fleet status`, `url` and
+  `smoking-pi` alone say the role and point at Grafana instead of the web
+  admin; `doctor --live` skips the checks of what a lead lacks by design,
+  with the reason, and runs every Fleet check. With the role `all` the
+  stack renders exactly as before. Guide: docs/fleet.md, "A dedicated
+  lead"; internals: docs/fleet-reference.md, "The lead role".
+
+### Changed
+
+- **The Fleet docs' images are retaken with `smoking-pi fleet
+  doc-images`, not a script.** v2.66.0 shipped the tool that regenerates
+  `docs/img/fleet-*.png` from invented data as a Python file in
+  `shared/scripts/` that a maintainer ran by its path, against the
+  project's rule that everything a person runs is a `smoking-pi` command:
+  it had no `--help` in the command's reference, nothing stopped it from
+  being started from an installed package (where it would have failed
+  halfway, with no clone to read the dashboards from or write the images
+  into), and it was one more path to remember. The command does what the
+  script did, with the same isolation (its own compose project
+  `fleet-doc-images`, loopback ports, everything removed at the end,
+  `--keep`/`--down` to look first), refuses in one sentence on a package
+  or anywhere that is not a clone, works whatever the edition, and is
+  tested in `cli/tests/cli.bats`. It checks `--out` before anything
+  starts, refuses when `SMOKING_PI_HOME` is another clone than the one the
+  command belongs to (it would have written into that tree), tears the
+  stack down on a `kill` as on Ctrl-C, and needs no sudo (under sudo the
+  PNGs stay the invoking user's). The Python is the command's internals
+  (`cli/lib/`), run only by it; the script is gone. The `.deb` leaves it
+  out; Homebrew installs the release tree whole, so it is there too, and
+  refused like on any package.
+
+## [2.66.1] — 2026-12-07
+
+One fix for fleets with a second lead: v2.66.0's `fleet join --self`
+overwrote the active lead's own addresses with the whole lead list, so at
+its next start the lead claimed the standby's addresses as its own. An
+upgrade repairs the lead's roster entry and certificate at its first start;
+`sudo smoking-pi fleet lead addresses <its own addresses>` then fixes the
+setting. Fleets with one lead were not affected.
+
+### Fixed
+
+- **`fleet join --self` no longer gives an active lead the standby's
+  addresses as its own.** On a lead whose fleet had a standby, v2.66.0's
+  join wrote the whole lead list from the join answer into this Pi's
+  `FLEET_LEAD_URLS`, which on a lead is its *own* addresses, read at each
+  start. At its next start the lead put the standby's addresses into its
+  own roster entry and into its TLS certificate, and took them as its own
+  in its step-down check and its copy loop. The lead list probes hold did
+  not change (it names each address once, the active lead's first), but
+  after a takeover by the standby this lead would not have recognized the
+  new lead's addresses as another lead's, and the roster showed one address
+  under two leads; it blocked a lead-loss drill. Now:
+  - `fleet join` on a Pi that runs a lead service, or has one turned off
+    with its state kept (the active lead's `--self`, a standby that is also
+    a probe), keeps `FLEET_LEAD_URLS` as it is and says so; `fleet leave`
+    now checks the same way. The agent does not need the setting: it
+    follows the lead list from its enrollment and every move after it
+    (tested with only the lead's own address set).
+  - The active lead never takes as its own an address the roster gives to
+    another lead. When its setting names one, the setting is ignored and
+    the lead serves under its roster's own addresses (less any another
+    lead also has), in its roster entry, certificate, join strings,
+    step-down check and copy loop alike. It logs a warning at every start,
+    and `fleet status` shows it under `problems:`, with the command that
+    sets exactly those addresses. A standby or retired lead uses its
+    setting as it is (its copy of the roster may be older than an address
+    change) and only says so; nothing at all when its setting is its own
+    roster entry (the other entry is then the one at fault). Whatever the
+    role, the copy loop and the step-down check never skip an address the
+    roster gives another lead as this lead's own: a replaced lead with such
+    a setting still asks the lead that replaced it.
+  - A lead that v2.66.0 left this way serves under its own addresses again
+    at its first start of this release. When the setting named the other
+    lead's addresses in the list's own order, as the join answer gives
+    them, the published list is the same and no new epoch is published;
+    in another order v2.66.0 had published a new epoch, and the repair
+    publishes one more, back to the list probes had. What is left is the
+    setting: `sudo smoking-pi fleet lead addresses <its own addresses>` on
+    the active lead (the ones the `problems:` line names) now sets it even
+    when the roster already has them, without a restart (Troubleshooting,
+    *A lead lists another lead's address as its own*, in `docs/fleet.md`).
+  - The existing tests missed it because every `join --self` test used a
+    fleet with one lead, where the join answer's list was the lead's own
+    address and the rewrite changed nothing.
+
+## [2.66.0] — 2026-12-07
+
+A lead's own measurements now follow the lead role when it moves: the
+lead's own agent joins the fleet it leads (`smoking-pi fleet join --self`,
+run by `fleet init` and `fleet lead promote`; once by hand on a lead set up
+before this release). A probe's `store:` line no longer reads as a fault
+when one of the lead's addresses is simply out of reach from its site, and
+the Fleet guide gains pictures made from invented data.
+
+### Changed
+
+- **The Fleet guide's pictures are made from invented data, and there is
+  one per view a reader opens first.** The three images in `docs/fleet.md`
+  were captures of a staging lead with one probe over 6 hours: two flat
+  lines that overlapped, empty charts, a "Views" cell cut to "Overvi…", and
+  no picture of a probe's Connectivity & quality or of what a wired probe
+  shows. A reader could not see what the Nodes table, Compare or a
+  per-probe view look like on a fleet with something to show, and a real
+  fleet's views cannot be used: they show private host names, sites,
+  addresses and networks. Fleet – Nodes, Fleet – Compare and Fleet – Node
+  overview are retaken, and Fleet – Node connectivity & quality is new,
+  from a week of synthetic measurements for three invented nodes at two
+  invented sites (an evening of loss at one site, a latency step and a
+  night off on the other, a queue that grows and drains); the overview is
+  a probe on a wired uplink, its Wi-Fi tiles reading "wired / not
+  measured", and Connectivity & quality one without the inference module.
+  `shared/scripts/fleet-doc-images.py` regenerates them after a dashboard
+  change: a throwaway InfluxDB and Grafana on loopback (compose project
+  `fleet-doc-images`) with the repository's Fleet dashboards, the fleet
+  rows written by the lead's own `fleet/directory.py`, headless Chromium
+  at a fixed window size, then everything torn down.
+
+### Fixed
+
+- **Fleet: a probe's `store:` line no longer calls an address it cannot
+  reach a fault.** A lead publishes several addresses (a LAN one, an
+  overlay one), and a probe at another site reaches only some of them, by
+  design. On such a probe, `smoking-pi fleet status` said the address the
+  lead gave "did not answer the last write" while replication through the
+  other address was healthy (the queue moving, the doctor's
+  `fleet-probe-sending` ok): it read as a failure and sent the operator
+  looking for a problem that did not exist. The line now says replication
+  works through the address that took the last write, and that the
+  address the lead gave has not answered from this node since the agent
+  started, or, when it answered before, until when; an address that
+  answers but refused the last write is said to, with its HTTP status,
+  never as "works". One write that did not get through is mentioned
+  without alarm (InfluxDB sends it again); after three in a row reached no
+  address, the line says `NOT REACHING THE LEAD`, that the measurements
+  stay queued on this node and InfluxDB keeps retrying, and the last
+  address that took a write; before, that case still read "replicating".
+  The forwarder keeps, in memory only, when each current address last
+  answered and how many writes in a row got nowhere (`store_answered_at`
+  and `unreachable_streak` in `fleet status --json`). The doctor's
+  verdicts are unchanged.
+
+- **Fleet: a lead's own measurements follow the lead role when it moves.**
+  A lead that measures keeps its own data in its local bucket, and its own
+  fleet agent was never a probe of the fleet it led (`fleet init` did not
+  join it; `fleet status` said `enrolled: not needed`). So the lead that
+  took the role over never heard of that Pi as a node: from the move on,
+  the old lead's measurements were in no Fleet view of the new lead, a
+  hole for the time another Pi led (minutes in a drill; for good after a
+  permanent move), unless the operator thought to join it by hand.
+  `fleet init` and `fleet lead promote` (planned and `--old-lead-gone`) now
+  have the lead's own agent join the fleet it leads, with a single-use join
+  string made on the spot and never shown (`smoking-pi fleet join --self`,
+  also the command for a lead set up before this release; `fleet status`
+  on such a lead says `enrolled: no, or its agent is off: its own
+  measurements would not follow the lead role…`). While the Pi leads nothing changes: a lead gives its own
+  node no store and refuses its writes, so no point is written twice. When
+  the role moves, its agent follows the lead list like any probe's, under
+  the same node id: the new lead gives it its `node-<id>` bucket, its new
+  data arrives within minutes, and it copies its history from when its
+  agent joined minus `FLEET_STORE_SEED_DAYS`, the minutes of the move
+  included (the old lead kept measuring into its own bucket). The Pi that
+  takes the role reads its own data from its local bucket, as before. A
+  dedicated lead (`FLEET_LEAD_MODE=dedicated`) is left out, by choice, and
+  a lead switched to it after its agent joined still gives its own node no
+  store: its data is never copied into a bucket of its own InfluxDB. A join
+  that fails (no lead answering after 6 attempts, 6 s apart: on a running
+  lead, its own address not reachable from its own containers) is said
+  with the command; it never fails `init` or `promote`. Nothing recorded is
+  deleted, rewritten or expired.
+
+## [2.65.0] — 2026-12-06
+
+A lead's addresses change in one command, and three rough edges of the
+lead commands that a lead-loss drill on real hosts turned up are gone: a
+pending step-down notice survives the planned move back, `fleet lead leave`
+says what it waits for, and the root-key example names the reader's own
+vault.
+
+### Added
+
+- **Fleet: `smoking-pi fleet lead addresses` changes a lead's addresses.**
+  A lead kept the addresses it was given at `fleet init` or `fleet lead
+  join` for good: a standby joined with only its LAN address could be given
+  a second one only by `fleet lead remove`, joining again, and a new
+  approval with the root key. It cost a full re-enrollment of a lead, root
+  key included, to add one address. On the active lead, `fleet lead
+  addresses [LEAD] URL[,URL...]` now replaces the addresses of a lead (this
+  one, a standby or a retired lead), checked as `fleet lead join --url`
+  checks them and never another lead's, and publishes the lead list at the
+  next epoch, as every roster change does: probes take it at their next
+  heartbeat, the standby at its next copy (its certificate then names the
+  new addresses, without a restart). No root key: like `fleet lead name`,
+  `standby` and `remove`, it is a roster change only the active lead makes;
+  no certificate is signed, since a lead is checked by its pinned signing
+  certificate, never by its address. Dropping an address asks first, and
+  says to keep it reachable until every probe and standby holds the new
+  list; an address moves between leads in two steps, 10 minutes apart.
+  Refused: another lead's address in any spelling (lead URLs now compare
+  by host and port, not by spelling, join requests included), a loopback
+  address, and addresses that would not all fit the 16 of the published
+  list. On a standby or a probe it is refused and says where to run it.
+
+### Fixed
+
+- **Fleet: the planned move back no longer loses a pending step-down
+  notice.** A lead that came back after another took the role without it
+  steps down and tells that lead so; if the notice was not delivered yet
+  (that lead unreachable, or this lead's service stopped before the next
+  try) when `fleet lead promote` moved the role back, the move dropped the
+  record with the notice in it, so the notice was never sent. It cost a
+  lead that kept awaiting a lead that had long stepped down (`unplanned`
+  unconfirmed), with its warning, for good. The move now sends a pending
+  notice first; when the active lead does not take it, the move is refused
+  with nothing changed, and running it again finishes it.
+
+- **Fleet: `fleet lead leave` on a lead that once led says what it waits
+  for.** On a standby or retired lead that had led the fleet, `leave` is
+  refused until it has heard from the active lead that it was removed (it
+  keeps the signing key its probe certificates were issued under), which it
+  hears only at its next registry copy, up to 10 minutes after `fleet lead
+  remove`. The refusal did not say so, so it read as if the remove had not
+  worked (a retired one was even told it "leads its fleet"). It cost a
+  confusing dead end in the middle of taking a lead out. The refusal now
+  says what it waits for, roughly how long, that `smoking-pi restart
+  fleet-lead` asks at once, and to run `leave` again then. The refusal
+  itself is unchanged.
+
+- **Docs: the 1Password example names your own vault.** The root-key
+  example in docs/fleet.md used `--vault Private`, a vault many accounts do
+  not have, so it failed as written. It cost the first step of storing the
+  root key offline. The example now sets `VAULT` to a placeholder for one
+  of the reader's own vaults (`op vault list` shows them), and the
+  `export-root` hint names the vault too.
+
+## [2.64.1] — 2026-12-06
+
+Three fixes found by using the fleet on real hosts. A lead that stepped down
+and then took the role back no longer warns that it stepped down, which the
+first lead-loss drill on real hosts left on the active lead. And on a node
+without the inference module, the episodes timeline and the period tiles of
+Connectivity & Quality say why they are empty instead of looking broken.
+
+### Fixed
+
+- **Fleet: a lead that took the role back no longer says it stepped down.**
+  A lead that came back after another took the role without it steps down by
+  itself, and records that. Moving the role back to it with `fleet lead
+  promote` kept the record, so `smoking-pi doctor --live` on the active lead
+  went on warning "this lead stepped down … It serves no probe" while it
+  served every probe; seen on production after the first lead-loss drill on
+  real hosts. It cost a permanent false warning on the fleet's lead, the one
+  place where that line should mean trouble. The planned move now drops the
+  record, as taking the role without the old lead already did, and the
+  doctor reads it only on a lead that does not lead, so a lead that already
+  carries it stops warning at the upgrade.
+
+- **Connectivity & Quality: an empty episodes timeline says why.** On a node
+  without the inference module, "Detected episodes, by target" in Fleet – Node
+  connectivity & quality read Grafana's "Data does not have a time field",
+  seen on production, while the tables beside it gave their note: a state
+  timeline never shows its no-data note. The same happened in the standalone
+  Connectivity & Quality on a Pi whose inference profile is off (it is by
+  default). It cost the reader the one hint that matters there, that the
+  module may be off, and looked like a broken panel. With no period in the
+  range the query now draws one transparent row across it, named "No episode
+  in the range · none detected, or the inference module is off" (in the Fleet
+  copy, "this node's inference module may be off"); hovering it gives the
+  whole note with the command. With periods, it draws them as before.
+  Whether there is a period is one narrow read of the periods' end times
+  (one row per series at most), not another run of the panel's sources.
+- **Fleet – Node connectivity & quality: the period tiles' note is readable.**
+  "Loss degradation periods" and "Persistent congestion periods" showed their
+  whole note in the tile, which a stat sizes down until it fits: a few pixels,
+  unreadable. The tiles now say "none found / module may be off", still
+  neutral, and the panel description says the rest (none found, or the node's
+  inference module may be off, and the command to run on the node itself).
+
+## [2.64.0] — 2026-12-05
+
+This release finishes what the first week of a real fleet asked for. The lead
+gets a sixth per-node view, Fleet – Node connectivity & quality, so a probe's
+loss, latency and episodes can be read without opening the probe's own
+Grafana. A wired host no longer shows its missing Wi-Fi as a fault, and the
+lead's own row has its version. The doctor gains three warnings: an uplink
+that holds a public address, a Fleet certificate that is not renewing, and
+interface counters that wrap at 32 bits. The uplink meter counts such a wrap
+once and says "at least" wherever its total is shown.
+
+### Added
+
+- **Fleet – Node connectivity & quality.** A probe's loss and latency over
+  time, its detected episodes and when its loss happens (day × hour) could be
+  seen only in the probe's own Grafana: Connectivity & Quality existed on the
+  lead for the lead's own data alone. A sixth Fleet dashboard, generated from
+  the standalone one like the other per-node views, reads the node picked
+  under **Node**, is offered from Fleet – Nodes (**Views**, Open) and linked
+  from the node's other views. Its inference panels (episodes, shared loss,
+  path segment) read what only the node's own inference module and path
+  meter write, both off by default: where the standalone shows a green "none
+  found", which on such a node reads as checked and clear, the copy says the
+  module may be off, names the command to run on the node, and stays neutral.
+  `check-fleet-flux.py` now runs each per-node view on every node bucket, not
+  only the picker's first, and treats a textbox variable as a value.
+
+- **The doctor warns when the uplink holds a public address
+  (`public-address`).** At home the router's NAT keeps the published ports in
+  the house. On a host whose default-route interface holds a public IPv4
+  address (a server at a hosting provider, a network without NAT),
+  Grafana (3000), the web admin (8080) and InfluxDB (8086) were open to the
+  Internet, each behind only its own login, and nothing said so. Docker
+  publishes them past ufw, so a firewall rule there gave no protection, and
+  nothing showed that it did not. The check names the ports and the remedy
+  (the host's `DOCKER-USER` chain, or the provider's firewall), and a Pro
+  `smoking-pi install` prints the same warning once at its end. Nothing is
+  changed: the published ports stay as they are, and no firewall is managed.
+  Private, carrier-grade NAT and link-local addresses are not public; IPv6
+  is not looked at (docs/doctor.md, "public-address").
+- **The doctor watches Fleet certificate renewal, on each probe and on the
+  lead.** A probe's certificate lasts 90 days and renews by itself from day
+  60. Renewal by the clock alone has not yet happened on a real host. A
+  renewal that kept failing was silent: the probe measured and sent as usual
+  until its certificate expired, and then it sent nothing until someone
+  joined it again. On a probe, `fleet-probe-renewal` warns once renewal is
+  over a day late and fails with fewer than 7 days left. It names the last
+  failed attempt and its error id, which the agent now keeps in its status
+  (`renew_error`, cleared by the next successful renewal). On the active
+  lead, `fleet-node-certificates` warns for every active probe with fewer
+  than 14 days left (docs/fleet.md, "The doctor's Fleet warnings").
+
+### Fixed
+
+- **A wired host's Wi-Fi tiles no longer read as a fault.** On a host whose
+  uplink is wired (a server with no Wi-Fi), the
+  Overview showed "no Wi-Fi" in red in the Wi-Fi signal tile, as if its radio
+  had failed, and on the lead's copy of its Overview the same. The network,
+  signal and drops tiles now read "wired / not measured" in the text color
+  when the uplink the host records (`host_uplink`) is wired and there is no
+  Wi-Fi sample; a wireless uplink with no sample still reads "no Wi-Fi
+  signal" in red. Fixed in the standalone Overview, which a wired Pi on its
+  own shares, and so in the Fleet copy.
+- **The lead's own row in Fleet – Nodes has its version.** The Version cell
+  of the lead's row was empty, and `smoking-pi fleet nodes` printed `?`: a
+  lead whose own agent never joined sends no heartbeat, the only place a
+  version came from, and the `fleet-lead` service was not given the release.
+  It now gets `SMOKING_PI_VERSION`, and the lead's row shows that release
+  (what its own agent last reported only on a source checkout).
+- **The traffic panels no longer imply the Internet part is inside the
+  total.** On a wired server, the Overview's "Internet only" read above
+  the interface total. The queries are not at fault: both sum their five-minute
+  intervals over the same range. The two meters count different things: the
+  total is the default route's interface over the time the uplink meter ran,
+  the Internet part the netmeter's count on every physical interface (unless
+  `NETMETER_INTERFACES` names them) over its own running time. The panels'
+  descriptions and docs/measurement-budget.md now say so and how to compare
+  them.
+- **The uplink meter retries a failed write, like the netmeter.** When
+  InfluxDB refused or timed out a write, the uplink meter lost that
+  five-minute interval from the `uplink_traffic` series (its state file kept
+  it, so `smoking-pi traffic` showed full coverage), while the netmeter holds
+  a failed batch and sends it with the next. Over a month with such failures
+  the Overview's interface total read short against the Internet part. It
+  now holds one failed point and sends it with the next interval's, as the
+  netmeter does.
+
+- **The uplink meter counts a 32-bit counter's wrap, and says when its total
+  is only a minimum.** A NIC driver that exposes 32-bit counters wraps them
+  every 4.29 GB, though `/proc/net/dev` shows a 64-bit field. The meter
+  read the step back as a reset and dropped the interval. With more than
+  one wrap in five minutes, it lost the extra wraps without a trace. On
+  such a host a day of heavy downloads read as a fraction of itself, and
+  the interface total fell below the netmeter's Internet part (64-bit,
+  whole), with nothing to say which figure was wrong. The meter now adds
+  2^32 for a backwards step below 2^32 with no link event (`carrier_changes`),
+  on the same boot (`boot_id`) and interface (`ifindex`), when the link could
+  have carried that many bytes in the time elapsed; anything else is still a
+  reset. From the first wrap on, it marks that interface's figures
+  as a lower bound in the ledger and the `uplink_traffic` series
+  (`lower_bound`). `smoking-pi traffic` and the web admin's Traffic card
+  print them as "at least". The Overview's traffic panels describe the
+  case, and the doctor warns (`uplink-counters`). The source of the
+  interface total is unchanged; docs/measurement-budget.md, "32-bit
+  counters", says why the netmeter's own 64-bit total would be the better
+  source there.
+- **`smoking-pi fleet status` on a probe names the store it actually writes
+  to.** The `store` line showed the URL from the enrollment even when the
+  writes went through another lead of the list because that one did not
+  answer. Someone checking where a probe's data went was sent to the wrong
+  lead. The line now shows the store of the last write and says when that is
+  not the store the lead named.
+
+### Changed
+
+- **docs/fleet.md says where Fleet stands.** Its banner still read "built,
+  not released yet" six releases after Fleet shipped in v2.56.0, and its
+  "not tried" list still held what a real fleet on three machines at two
+  sites has since done: commands from the installed package, separate
+  machines and sites, a standby lead on a real Pi, moving the lead role and
+  back. Both now say what has run on real hosts and what has not. In
+  particular, certificate renewal has run only on a lead's request, never
+  by the clock alone.
+
+## [2.63.1] — 2026-12-05
+
+This release tidies what the first real use of Fleet – Node internet topology
+showed. A table row with nothing to list printed the panel's empty-state
+sentence inside its cell; it is a dash now. Path per trace, with no
+destination picked, showed Grafana's own error instead of saying to pick one.
+A network without an organization name was printed as its number twice. The
+last one is fixed where the name is looked up, so Internet Topology and the
+other places that print a network get it too.
+
+### Fixed
+
+- **Internet Topology: a network no destination crosses no longer shows the
+  panel's note in its cell.** In "Networks on the paths", a network that is
+  only some destination's own has nobody in "crossed by"; Grafana printed the
+  panel's whole no-data note ("No path in the range: …") in that empty cell,
+  seen on production, so a full table read as if it had no data. The queries
+  of Internet Topology and its Fleet copy now write "–" in the cells that can
+  be empty ("crossed by", a missing organization, an empty AS path, nothing
+  before the destination's own network); the note stays for a panel with
+  nothing at all.
+- **Internet Topology: "path per trace" says why it is empty.** With no
+  destination picked under "Path evolution of" (the list is empty on a node
+  that traced nothing), the panel read "Data does not have a time field", seen
+  on staging: a state timeline with no answer shows Grafana's warning, never
+  the panel's note. The query now returns one bar across the range that says
+  so in words: no destination picked (the list holds the destinations traced
+  in the range), or no trace of the destination picked in the range. Whether
+  there is anything is one count of the traces, so the panel's joins still
+  run once.
+- **An AS without a name reads its number once.** CAIDA's AS2Org lists some
+  networks with neither a handle nor an organization; `common/asn.py` named
+  them by their own number, the path meter recorded that as the hop's network
+  name, and the AS tables and legends of Internet Topology and its Fleet copy
+  printed "AS64511 AS64511". The source no longer invents a name (`as_name()`
+  is empty, so new traces record none), and the dashboards drop a recorded
+  name that only repeats the number, which the traces already stored keep.
+  Target Detail already did. The names file on disk is rewritten only when
+  AS2Org publishes a newer month, so such a name is also dropped as the file
+  is read.
+
+## [2.63.0] — 2026-12-05
+
+This release lets the lead show a probe's Internet Topology. With the fleet
+at two sites, opening Internet Topology on the lead to look at a probe showed
+the lead's own traces and nothing said why. A fifth Fleet dashboard, Fleet –
+Node internet topology, reads the node picked under **Node**, is offered from
+Fleet – Nodes next to the node's Overview and Target detail, and says so when
+a node records no traces because its path meter is off. Before the release it
+was rendered in a real Grafana on the staging Pi, on that Pi's own traces and
+on a bucket without any; the walk from Fleet – Nodes to a probe's topology
+needs an active lead and is checked on production with this release.
+
+### Added
+
+- **Fleet – Node internet topology: a probe's own Internet Topology, on the
+  lead.** The lead's Internet Topology (folder Advanced) reads only the lead's
+  own bucket, and no Fleet view had one: with the fleet at two sites for the
+  first time (2026-12-04), opening Internet Topology on the lead to look at a
+  probe showed the lead's own traces, never the probe's, and nothing said why.
+  The probe's traces were on the lead all along (measured on production on
+  2026-12-04: 702 traces of the staging probe in the last 24 h, in its node
+  bucket), reachable only one target at a time from Fleet – Node target
+  detail's Path row. Cost: a probe's path, the networks it crosses, and how
+  its path changes were invisible from the lead, the one place that holds
+  every site.
+
+  A fifth Fleet dashboard, generated from the standalone Internet Topology
+  like the node Overview and Target detail
+  (`shared/scripts/build-fleet-dashboards.py`): pick a node under **Node**
+  (the lead itself is in the list) and every query reads that node's bucket.
+  Fleet – Nodes → **Open** offers it next to the Overview and Target detail,
+  and the three per-node views link each other for the same node. A node whose
+  path meter is off (it is off by default, and the second site's probe has it
+  off) records no traces: every path panel says the node traced nothing and
+  names the command to run on the node itself, `smoking-pi enable pathmeter`.
+  The path evolution opens on the node's first traced destination, not on the
+  lead's default. `check-fleet-flux.py` now substitutes Grafana's
+  `${x:regex}`, which this dashboard is the first Fleet view to use, and its
+  fixture has hourly traces on the lead and one node (none on the other): on a
+  throwaway InfluxDB its 478 queries ran clean, 72 of the new dashboard's 90
+  on rows. Validated in tests and on that throwaway InfluxDB only, not yet in
+  a real Grafana.
+
+## [2.62.1] — 2026-12-04
+
+This release is what the first install outside a house turned up: a wired
+Ubuntu 26.04 server, joined to the fleet as a probe at a second site. Pro
+did not start there, because the compose files mounted `/etc/timezone`,
+which that system does not ship; the mount is gone (no container read it),
+and the command removes the empty directory Docker may have left in its
+place. `smoking-pi doctor --live` failed that healthy host over two
+dashboards it had no data for by design; a host that never measured through
+Wi-Fi, and a profile that is off, are now reported as not applicable, while
+a Wi-Fi host whose radio vanished still fails. Ubuntu 26.04 joins the hosts
+each release is installed on.
+
+### Fixed
+
+- **Pro installs on a host without `/etc/timezone` (Ubuntu 26.04).** The Pro compose file
+  bind-mounted `/etc/timezone` into six services. Ubuntu 26.04 no longer
+  ships that file (only the `/etc/localtime` link), so Docker created it on
+  the host as an empty directory and every container whose image has the
+  file refused to start (`error mounting "/etc/timezone" ... not a
+  directory`). The first install on such a host, a wired amd64 server on
+  v2.62.0 from the apt repository, ended with three services of fourteen
+  running, the boot unit not enabled and a stray directory in the host's
+  `/etc`. Cost: Smoking Pi could not be installed on the current Ubuntu LTS
+  at all, and had to be repaired by hand.
+
+  No container reads `/etc/timezone`: each of the six already gets the zone
+  from `TZ` and the `/etc/localtime` mount, which stay, so an existing
+  install keeps the same local time in every container, Grafana and the
+  alerts. The mount is gone from both compose files (a test keeps it out of
+  every edition). Before every `up` (install, upgrade, the boot unit) the
+  command removes `/etc/timezone` when it is an empty directory, the shape
+  Docker leaves and no package ships, so a re-run on that host works
+  without deleting anything by hand; a file there, or a directory with
+  anything in it, is never touched. A host with no `/etc/localtime` at all
+  is refused before Docker can make that a directory too, with the
+  `timedatectl set-timezone` line to fix it. The install's time-zone
+  default now falls back to the zone `/etc/localtime` points to, not UTC,
+  where neither `timedatectl` nor `/etc/timezone` answers.
+
+  An install whose setup step fails now ends on "The install did not
+  finish" (it already exited 1, after Docker's error), and on a package
+  install names `sudo systemctl enable smoking-pi`: the unit is enabled only
+  by an install that finishes, and a later `smoking-pi up` does not enable
+  it, so on that server the boot service stayed off until enabled by hand.
+
+- **`doctor --live` no longer fails a healthy host for dashboards whose
+  data cannot exist there.** On the wired server, `dashboard-queries-run`
+  failed on the Wi-Fi Link dashboard (`variable $interface offers no
+  value`: the host has no wireless interface) and on Internet Topology
+  (`$focus`: the `pathmeter` profile is off, its default), so a healthy
+  install read `1 fail`. Cost: a red doctor on every wired host, the kind
+  of false alarm that teaches people to ignore it. A variable that offers
+  no value now fails only when what it reads should exist: when every
+  measurement it names is written only by the Wi-Fi collector on a host
+  with no `phy80211` interface whose InfluxDB bucket has never held a
+  `wifi_link` point (a Pi whose radio driver dropped has no `phy80211`
+  either, but its history says Wi-Fi, so it still fails; a history that
+  cannot be read excuses nothing), or by a module whose Compose profile is off
+  in `COMPOSE_PROFILES` (`pathmeter`, `inference`; their measurement names
+  come from the modules' source), the dashboard is named in the summary as
+  not applicable here, and panels reading only those measurements are not
+  listed as empty. The same variable still fails on a host with Wi-Fi, or
+  with the profile on, and when the env file's profiles cannot be read.
+
+### Changed
+
+- **The release installs the package on Ubuntu 26.04 too** (amd64 and
+  arm64 VMs, GitHub's `ubuntu-26.04` runners), beside 22.04 and 24.04. That
+  job starts Basic, which never mounted `/etc/timezone`: it proves the
+  package and engine on 26.04, not the Pro fix above, which the CLI and
+  compose tests guard.
+
+## [2.62.0] — 2026-12-03
+
+This release is what the first day of the real fleet with its root key
+offline turned up. The key went into a password manager by hand, through
+a file on the lead and a hash compared by eye; now `fleet ca export-root`
+and `fleet ca remove-root -` do it through pipes, the lead deletes its
+key only for an exact stored copy, and `fleet lead approve --root-key -
+--confirm LEAD_ID:KEY_SHA256` signs a new lead with the key on standard
+input, for the request the person compared. A standby lead's `fleet
+status` and `fleet lead list` say what they are counted from and as of
+when, instead of a number that looked wrong for up to ten minutes. The
+Internet Topology hop chart no longer fails, and no longer fails the
+doctor, when one trace is longer than 31 hops. A standalone install and
+a fleet whose root key stays on the lead behave as before. Tried before
+the candidate on a throwaway fleet on the staging Pi (the piped
+commands, with a plain pipe standing in for the password manager); not
+tried: the 1Password `op` lines themselves, the commands over `ssh` from
+another machine, and a standby's new status lines on the real fleet.
+
+### Added
+
+- **The Fleet root key goes to a password manager, and comes back, through
+  pipes.** On 2026-12-03 the real fleet's root key went into 1Password by
+  hand: `fleet ca offline-root` to a second file on the lead, an SSH pipe
+  into `op document create`, a SHA-256 of both copies compared by eye, and
+  `shred -u` of the file. It worked, but the key sat in a file on the lead
+  meanwhile, the check and the deletion were a person's to get right, and
+  a polluted pipe (a line a login script prints, which happened) would
+  have stored a copy that is not the key, and the docs said both "never
+  copy the key over the network" and "keep it in a password manager". A
+  slip there loses the only copy of the key that adds or moves a lead.
+  Now, from the computer the password manager runs on:
+  `ssh lead 'sudo smoking-pi fleet ca export-root' | <store>` writes the
+  key to the pipe (refused when the lead's own output is a terminal, and
+  when the lead service is down, whose one-off container would log the key
+  to the disk) and keeps it on the lead;
+  `<print the stored copy> | ssh lead 'sudo smoking-pi fleet ca remove-root -'`
+  deletes it from the lead only when the lead finds the stored copy is
+  exactly its root key: another key, a cut copy, or the key with other
+  text around it (which still loads as the key) deletes nothing.
+  `fleet ca restore-root -` and `fleet lead approve NAME --root-key -
+  --confirm LEAD_ID:KEY_SHA256` read it on stdin; the approve takes the id
+  and key SHA-256 the person compared in a first look without the key
+  (which prints them), since no prompt can read the stdin the key took,
+  and signs nothing if the request changed since. Each refuses a terminal,
+  an empty stdin and more than 16 KiB (refused, not cut).
+  `offline-root FILE`, `restore-root FILE` and `--root-key FILE` work as
+  before; a restored key is written without any text that came around it.
+  `docs/fleet.md`, "The root key", has the 1Password round trip, what
+  `sudo` over SSH does when it wants a password, and what is and is not a
+  safe way to move the key; standalone installs see no change.
+
+### Fixed
+
+- **Internet Topology: one long trace no longer blanks the hop chart.**
+  *Networks at each hop distance* counted how many traces reach each hop
+  with a histogram whose last bin was 31 hops. Flux refuses a value above
+  the last bin, so a single trace of 32 hops in the range (production
+  recorded one to `microsoft.com`) made the whole panel fail with `found
+  value greater than any bin` for as long as that trace stayed in the
+  range, and the doctor's `dashboard-queries-run` fail with it. The bins
+  now go to 64 hops and end in an open one, which no hop count can exceed.
+
+- **A standby lead says what it knows, and as of when.** Three lines of a
+  standby were wrong or looked wrong on the real fleet's standby (v2.61.0):
+  - `fleet lead list` printed `probes: 0 of 1 hold the current lead list`
+    while the active lead said `1 of 1`, which sends a person chasing a
+    probe that does not take its lead list when nothing is wrong. A probe
+    reports the list it holds to the lead it heartbeats, and the standby
+    counted from its own registry, which is not the fleet's: it is empty,
+    or frozen at when that Pi last led. It now counts from its copy of the
+    active lead's records, with that copy's time, and only from a copy at
+    the very list it holds (an older copy, kept from before that Pi led, is
+    not counted from); otherwise it says it cannot count. The same goes for
+    every lead that serves no probe: a retired lead (its registry frozen at
+    its retirement) and an active lead a probe reported replaced (its role
+    is still `active`, but its registry stopped hearing probes then) no
+    longer count from their own registry either. The active lead that
+    serves counts as before. `fleet lead list --json` gains `source`,
+    `epoch` and `as_of` under `probes`.
+  - `fleet status` printed `store: unreachable: InfluxDB not asked yet`.
+    A standby's lead service never asks its store, so that read as a fault
+    on a healthy standby, and a person could go looking for an InfluxDB
+    problem there. It now says `not used`, and why; so does a lead that
+    was replaced or is no longer in the roster. A retired lead, which asks
+    its store to delete the tokens it closed, shows its store's state as
+    before.
+  - Right after `fleet lead name`, `fleet lead list` on the standby showed
+    the new epoch while `fleet status` still showed the old one, with the
+    copy before. Not a bug, a lag: `fleet lead list` reads the list on
+    disk, which the copy writes at once; `fleet status` reads what the
+    lead service wrote at its last minute. It catches up within a minute;
+    `fleet status` now says the time it is as of, and `fleet lead list`
+    on a standby says the list is as of its copy.
+
+### Documentation
+
+- docs/fleet.md says what has now been tried on a real Pi about the root
+  key: taking it offline, approving with `--root-key`, the refusals and
+  restoring it, at the admin-command level; and that the `smoking-pi fleet
+  ca offline-root FILE` command itself has not.
+
+## [2.61.0] — 2026-12-03
+
+This release is what the first real lead move and the tests after it
+turned up. A probe that tried, once, a lead that did not know its
+certificate was answered `unauthenticated` and stopped reporting and
+forwarding for 6 hours, although its own lead was healthy: after any
+episode with two leads that was every probe the new lead had renewed.
+Now only the lead a probe's list names as current can stop it. Two leads
+that both serve (a planned move, the new lead lost, the old one taking
+the role back, the lost one returning) used to stay that way until a
+person stepped in; now the one whose term began earlier steps down by
+itself, tells the other what it had that the other lacks, and what does
+not resolve says so in `fleet status` and fails the doctor. A probe left
+on a replaced lead's list after an unplanned takeover is moved to the
+new lead's. `smoking-pi fleet lead name` names a lead, and `fleet
+status` on a lead says first what that lead is. A fleet with one lead,
+and a standalone install, behave as before. Tried before the candidate
+on throwaway fleets on the staging Pi (two leads and a probe on one
+host); not tried: two leads on separate machines with a real network
+split, and a lead of v2.60.0 beside one of this release.
+
+### Added
+
+- **`smoking-pi fleet lead name [LEAD] NEW_NAME` names a lead.** A
+  fleet's first lead never had a name (`fleet init` names the fleet, not
+  its lead), and nothing could give it one: every message about it said
+  `lead 0ca55c2b at https://…`, and in the 2026-12-01 move the old lead
+  could only be typed back by its id. Now, on the active lead, `fleet lead
+  name Production` names the lead it runs on, and `fleet lead name LEAD
+  NEW_NAME` any other (by name, id or its first 8 characters), saying the
+  old name. The name is checked as `fleet lead join --name` checks it, and
+  one another lead already has (in any case) is refused. It needs no
+  confirmation (no role changes, and it is undone by naming again); the
+  lead's Fleet service restarts for a few seconds, and the lead list goes to
+  the next epoch so standbys, including those of v2.60.0, take the name
+  with their next registry copy. Probes hold no lead names: nothing changes
+  for them. Standalone installs are not touched.
+
+### Fixed
+
+- **Two leads that both serve now settle it themselves: the later term
+  keeps the role.** After a planned move X → Y, with Y lost and X taking
+  the role back with `fleet lead promote --old-lead-gone`, Y returning
+  still believed it led; the same after `--old-lead-gone` in both
+  directions. Each listed the other as retired, and a lead never steps
+  down to a lead it lists retired, so both kept serving until a person
+  noticed `TWO LEADS:` or the doctor's failure and stopped one. Meanwhile
+  each lead enrolled, revoked and renamed probes the other never heard of,
+  and the probes were split between them. Now every lead records the lead
+  list version at which its term as the active lead began (first setup,
+  planned move or `--old-lead-gone`) and sends it to the other leads
+  (`active_since_epoch`, an optional field). In that deadlock alone the
+  lead whose term began lower steps down by itself (at equal versions,
+  the lower lead id). Both compare the same two fixed values, so exactly
+  one steps down, whatever the order. The one that kept the role publishes
+  once above the other's last list, and `TWO LEADS:` and the doctor's
+  failure go. The one that stepped down says why in `fleet status`, lists
+  the probes it enrolled and revoked during its term, and sends its
+  registry. The lead that kept the role compares that registry with its
+  own and lists, never applies, what differs: under `DIFFERS:` in `fleet
+  status`, with a doctor warning and the command for each line:
+  - probes enrolled there, which must join again (their data from that
+    time stays in the other lead's store);
+  - probes revoked there;
+  - probes named differently there.
+
+  Each line goes once the lead agrees; `smoking-pi fleet lead
+  dismiss-differences` drops the rest and touches no measurement. The
+  other lead's term is its word, so a lead steps down to one it lists
+  retired only within bounds: a term no later than that lead's own list, a
+  list at most 8 versions above its own, and never the lead it took the
+  role from and still awaits. Within them, whoever holds a retired lead's
+  key can make the active lead step down, which v2.60.0 never allowed; the
+  docs say so, and that removing a retired lead you do not keep takes it
+  away. A lead that steps down by this rule keeps its own entry as it held
+  it, and refuses a roster that gives a lead it knows another certificate.
+  When the deadlock is seen but cannot be decided (a lead of an older
+  release, a claim out of bounds, the lead it awaits), `fleet status` says
+  `TWO LEADS:` with the reason and the doctor fails. The step-down notice
+  is sent again until the other lead answers, and `fleet status` says when
+  it is not delivered yet. A probe that replicated to the lead that stepped
+  down is repointed at most 5 minutes after the other lead's last token
+  for it instead of up to 15, and what it queued meanwhile follows. Also for every
+  lead, with or without the rule: an answer from a lead listed retired no
+  longer ends the check of the other leads (on v2.60.0 it did). With a
+  lead of v2.60.0, or one whose term began before this release, nothing
+  changes from before: the docs' steps for "Two leads serve" still apply.
+  Standalone installs are not touched.
+
+- **A lead that is not a probe's current lead can no longer silence it
+  for 6 hours.** After two leads served (or after any `--old-lead-gone`
+  whose old lead came back), the lead that took the role renews its
+  probes' certificates; when it missed one heartbeat, the probe tried the
+  next lead of its list, the old one, which did not know that certificate
+  and answered `unauthenticated`. The agent then sent nothing, neither
+  reports nor data, for 6 hours, though its lead answered again seconds
+  later; its measurements waited in its queue. Found on the staging Pis.
+  Now only the lead the probe's list names as current can stop it: another
+  lead's refusal is logged, shown on the `failing:` line, and the probe
+  tries its current lead again at its usual pace. A refusal, or a
+  revocation, by the current lead stops it as before. And a lead answers a
+  certificate another lead of its roster issued while it led with where
+  the lead is, never `unauthenticated`, so probes of older releases are not
+  stopped by it either; a node it holds revoked, left or in conflict is
+  refused as before.
+
+- **A probe left on the old lead's list after an unplanned takeover now
+  takes the new lead's.** `fleet lead promote --old-lead-gone` gives the
+  new lead its copy's list version + 1; if the old lead had changed its
+  list once after that copy (a rename, a standby made or removed), both
+  published the same version. A probe that took the old lead's kept it,
+  with the old lead as its first address, until the new lead's next list
+  change: probes take only a higher version, and nothing said so. Its data
+  was unaffected, but it depended on the old lead refusing it first, and no
+  status or doctor check showed it. Now the serving lead compares whose
+  list a probe reports at its own version: one from the lead it took the
+  role from without it (`unplanned` in its `fleet.json`) makes it publish
+  its own at the next version, once (at most once in 10 minutes, a limit
+  apart from the restored-backup catch-up's; never near the end of the
+  range), and the probe takes it in the same answer. A list at that
+  version from any other lead changes nothing; it is counted, and `fleet
+  status` and the doctor say so. Only a serving lead acts, so a returning
+  old lead never does; it still steps down as before. No protocol change.
+- **Two leads that both serve no longer raise the list version in turn
+  without end.** When the role was taken without the old lead while it
+  was not gone (a planned move then `--old-lead-gone` back, or
+  `--old-lead-gone` both ways), both Pis serve and each lists the other
+  retired. A probe holding one's list that reached the other made it
+  publish one version above; the next probe the other way did the same,
+  every 10 minutes for as long as probes reached both, each move handing
+  every probe a new list. Now a lead moves above another lead's lists only
+  if it took the role from that lead without it, and at most 3 times per
+  such takeover (kept in `fleet.json`, so a restart does not renew it),
+  and only for a list at most 8 above its own (a claim further above is
+  refused and spends nothing). Past that, either the old lead still
+  serves or one probe keeps claiming it does: `fleet status` says `TWO
+  LEADS:` and names the probes, the doctor fails for a day after the last
+  report, and docs/fleet.md, "Two leads serve", says how to tell the two
+  apart and which lead to stop. `fleet lead remove` now publishes the
+  remaining list above the removed lead's lists that probes reported, and
+  `fleet lead catch-up` also lifts probes on another lead's list at this
+  lead's own version, so probes of the removed lead come over. (That
+  neither lead steps down by itself in that state is not changed here.)
+
+- **Four frictions of the first real lead move.** On 2026-12-01 the lead
+  role moved from production to staging and back with the packaged
+  commands, without a data gap, but four things misled or slowed the person
+  doing it. (1) `fleet status` on a lead that had stepped down still began
+  with `role: lead, lead mode node`, and only further down said `retired`:
+  the first line now says what the lead is now (`active lead`, `standby
+  lead`, `retired lead`, `removed lead`), from the same facts as the lines
+  below it. (2) A lead without a name (every fleet's first lead) was
+  printed as `The old lead, https://…:8443,https://…:8443`, its addresses
+  glued by a comma and no way to type it back: every message that names a
+  lead (promote preview and result, `fleet lead standby`, `remove`, `list`,
+  `fleet status`) now names it `lead 0ca55c2b at https://… (also https://…)`
+  (its name when it has one), and the commands accept those 8 characters.
+  (3) After the lead restarted during the move, a probe's `fleet status`
+  kept showing the lead's `'unavailable'` refusal as current while its
+  writes were taken again (queue empty, last answer 204): a refusal older
+  than the lead's last accepted write is now shown as `recovered`, with
+  both times. (4) After `smoking-pi upgrade` or a restore the fleet agent
+  starts before the node's InfluxDB answers, and waited 5 minutes to try
+  again, the doctor showing `fleet-probe-sending` skipped meanwhile: until
+  InfluxDB first answers, it now tries again after 5 s, 10 s, 20 s… up to
+  the usual 5 minutes, which stay as they were once it has answered. The
+  lead already tried its InfluxDB again every minute. Nothing was lost in
+  any of the four; a standalone install is not touched.
+
+## [2.60.0] — 2026-12-01
+
+This release lets a fleet change its lead. Until now a fleet could add a
+standby lead (v2.59.0) but nothing used it: replacing the lead meant
+re-joining every probe, and a lead that died took the fleet's records
+with it unless there was a backup. Now the role moves to a standby by
+one command and back, and a standby can take it without the old lead
+when that lead is gone for good. A fleet has one active lead at a time;
+the commands refuse what would give it two, and where they cannot tell
+(the old lead accepts a connection and never answers, something else
+answers at its address) they say the risk in words and ask for it to be
+accepted. A fleet with no standby, and a standalone install, behave as
+before. What was tried before the candidate, on throwaway fleets of two
+leads and a probe on the staging Pi: four planned moves in a row,
+including two with the probe off throughout, with every marker point
+found on the lead that held the role; and the takeover without the old
+lead from a copy two minutes old with a probe renewed after the copy,
+the refusals (old lead alive, frozen, a foreign TLS service or a plain
+HTTP server at its address, a wrong fleet name), the old lead stepping
+down on its return, becoming a standby again without a restart, and the
+planned move back. **Not tried on a Pi before this candidate:** the
+`smoking-pi fleet lead promote` and `fleet lead standby` commands on a
+package install (the runs called the modules inside the containers), and
+any move on a real fleet.
+
+### Added
+
+- **A standby takes the lead role when the lead is gone for good.** Until
+  now a fleet whose lead died (a dead SD card, a stolen Pi) waited for it:
+  the standby held a copy of its records but no command used it, and the
+  only way back was the lead's backup. `smoking-pi fleet lead promote
+  --old-lead-gone` on the standby takes the role from its last copy (at
+  most 10 minutes old while copies worked). It is refused while the old
+  lead answers at any of its addresses, and when another lead already took
+  the role. It says what is lost, asks for the fleet's name, and deletes
+  nothing. After it:
+  - Probes find the new lead by themselves.
+  - A probe the old lead renewed after the copy is adopted (`fleet nodes`:
+    `adopted`).
+  - A probe that joined after the copy must join again; a revocation made
+    after it must be made again.
+  - If the old lead is ever started again, it steps down by itself (also when
+    restored from an older backup), keeps what it received meanwhile (the new
+    lead copies that from the probes), and reports the revocations made on it
+    after the copy. The new lead lists them, with the `fleet revoke` lines to
+    run, and never applies them by itself. `fleet lead standby NAME` then
+    makes it a standby again.
+  - Adoption is bounded: only certificates issued before the takeover, of an
+    ordinary lifetime, once per probe, within 90 days. `fleet lead remove`
+    the old lead if it is not coming back.
+  - "Gone" means nothing accepts a connection at any of the old lead's
+    addresses (a connection attempt that times out is said, since a
+    firewall dropping this Pi's packets looks the same; one accepted that
+    then hangs, like a paused lead, is never gone), and a lead of this
+    fleet answering refuses: decided from the certificates the
+    peer actually presents, so a live lead with a TLS problem (an expired
+    certificate, a missing intermediate, a version mismatch) still refuses.
+    Something that is not this fleet's lead at the address, nothing
+    readable, an unresolvable name, or records over an hour old are risks
+    the person accepts by typing it. The prompt shows the copy's
+    real age and how the copies were going, and warns that "no answer from
+    here" can be a broken path.
+  - A standby removed from the roster is told so when it next reaches the
+    active lead, and refuses every promotion from then on.
+  - `fleet lead leave` never deletes a standby that led for a while (it
+    keeps the signing key it led with, as a retired lead does) until the
+    active lead removed it. `fleet lead standby`, `remove`, `promote` and
+    `catch-up` stop if the lead service did not stop, instead of
+    rewriting its state under it.
+  - The same command on a retired lead takes the role back when the lead it
+    handed over to is lost.
+  - The doctor names the command on a standby only after an hour without the
+    lead and six failed copies in a row, and warns on the new lead until the
+    old one has stepped down.
+  - Retired leads are now listed and pinned last in the probes' lead list,
+    so a probe can still reach them (docs/fleet.md, "When the lead is lost").
+
+- **The lead role moves to a standby by one command, and back.** Until now
+  a fleet could add a standby lead but never make it the lead: replacing
+  the lead meant re-joining every probe. `smoking-pi fleet lead promote` on
+  the standby asks the active lead to hand over: in one step it retires
+  (keeping its signing key, its probes' data up to then and its Fleet
+  views as they were), and every probe is handed a lead list naming the
+  standby at its next report. The new lead imports the old lead's records
+  of the probes, renews their certificates, takes their new data within
+  minutes, and copies each probe's history again from the probe, the same
+  range the old lead held (about 40 to 55 minutes per month of history at
+  64 KiB/s). The command is safe to stop and to run again at every step,
+  and running it on the old lead moves the role back, with no root key.
+  The new lead's own agent stops sending to the old lead by itself; the
+  old lead's own agent follows like any probe (or joins, with the printed
+  lines). A just-promoted lead counts a probe's silence from the move, so
+  no probe is shown `no new data` while its data is on its way
+  (docs/fleet.md, "Moving the lead"). An old lead too busy to hand over
+  says so and changes nothing on the new one (run the command again); the
+  lead commands on a lead an older release made ask to start it once
+  first; and the root key stays where it was, with `fleet ca restore-root`
+  refused on a standby (docs/fleet.md, "The root key"). Moving the role
+  back to a lead that led before reopens each probe's store there at the
+  probe's first heartbeat (a candidate of this change left it closed: the
+  15-minute limit on new tokens counted from the old term's token, so the
+  probe's data stayed queued); an active probe with no open store on the
+  active lead now reads `NO STORE here yet` and, after 30 minutes, counts
+  as a probe that sends nothing, but only where the lead could give it a
+  store: while the lead's InfluxDB is away it reads so, and a probe that
+  cannot replicate reads that it sends no data by design.
+
+## [2.59.0] — 2026-11-30
+
+This release fixes a fault that could silently stop a fleet probe's
+measurements from reaching its lead, and adds a second lead, as a
+standby. The fault is in every released Fleet (v2.56.0 to v2.58.0): once
+more than 16 writes were queued on a probe, as after an upgrade that
+restarts both Pis, its InfluxDB re-sent the same 16 forever while the
+lead still listed the probe as replicating. It was found on the real
+fleet the day after it was set up; nothing was lost, the probe keeps its
+queue. A queue that does not move is now said on the probe, on the lead
+and by the doctor. The standby lead is groundwork for moving the lead
+role by command, which is **not built yet**: a fleet gets one version of
+its lead list and a roster of its leads, probes check which lead they
+talk to, and a second Pi can be added and removed as a standby that
+keeps a copy of the lead's record of the probes. A fleet that adds no
+standby behaves as before, apart from one new lead list after the
+upgrade, and a standalone install is untouched. What was tried before
+the candidate: the fix on the live stuck probe, twice (its queue
+drained in minutes and the gap on the lead filled); the upgrade in all
+four orders, and the standby with the root key on the lead and offline,
+on throwaway fleets on the staging Pi. Not tried on a Pi: the
+`smoking-pi fleet lead` commands themselves (their tests use a stubbed
+Docker), a Pi that is both a probe and a standby, and the lead-side
+"no new data" signal. The release notes' Validation section says what
+the candidate showed. Nothing to do on upgrade.
+
+### Fixed
+
+- **A fleet probe could stop sending its measurements to the lead for
+  hours, silently.** The staging probe sent nothing from 2026-11-30 21:15
+  UTC until the fix reached it on 2026-12-01 at about 00:55 UTC, while its
+  heartbeats, its own measurements and every status looked fine (the lead
+  said `replicating`, the forwarder's last answer read 204); it was found by
+  chance, at about 00:10 UTC. InfluxDB 2.9's replication
+  opens a new connection for every queued write and leaves it open; the
+  probe's Fleet service kept each one alive, holding one of its 16 threads
+  for 30 seconds, and closed the 17th unanswered. With more than 16 writes
+  queued (an upgrade of both Pis had left a backlog), every attempt got 16
+  through and failed on the 17th, and InfluxDB, which resends its queue
+  from the last commit when any write fails, sent the same 16 again,
+  forever. Nothing was lost (the queue holds about two weeks, and the
+  probe's own data is complete), but the lead's copy stopped for hours.
+  The Fleet service now closes each connection after its answer, answers
+  every refusal over a fully read body (closing over unread bytes reset the
+  connection, and InfluxDB never saw a 429), enforces its 2-minute body
+  deadline whatever the peer's pace, serves up to 64 connections, and
+  counts and logs any it closes unanswered. A queue that does not move for
+  ten minutes is now said on the probe (`fleet status` `STALLED`, saying
+  whether the lead answers; its heartbeat; doctor `fleet-probe-sending`),
+  and the lead shows it (DATA `STALLED: its queue does not move`). Probes
+  of any release that report in while nothing new arrives from them for 30
+  minutes show `no new data` on the lead (`fleet nodes`, Fleet – Nodes,
+  `fleet status` `no data:`, doctor `fleet-lead-role`), without claiming a
+  cause the lead cannot know. Confirmed on the staging probe: its queue of
+  844,466 bytes drained in two minutes and the lead's gap filled.
+  Reproduced and checked against a real InfluxDB 2.9.1: a stuck queue of 51
+  writes drained within 10 seconds of the fix, and one of 301 as well
+  (docs/fleet.md, "A probe sends nothing").
+
+### Added
+
+- **A fleet can have a second lead, as a standby, added and removed by
+  command.** Until now a fleet had exactly one lead and nothing prepared
+  for losing or replacing it: its signing certificate, its record of the
+  probes and its address were in one place, and no probe knew of any other.
+  `smoking-pi fleet lead token` on the active lead prints a lead join
+  string; `smoking-pi fleet lead join --url ADDRESS` on another Pro Pi
+  (any of the fleet's own probes too) asks, and waits; `smoking-pi fleet
+  lead approve NAME` on the active lead signs its certificate with the root
+  key, from the lead or streamed from `--root-key FILE` (never written to
+  the lead). The active lead then hands every probe a lead list naming the
+  standby after itself, pinning both signing certificates, and the standby
+  copies the active lead's registry every ten minutes (no key, no token,
+  no store facts; 0600 in its own volume). A standby serves no probe and
+  keeps no data: it tells a probe where the active lead is. `fleet lead
+  list` shows the leads and how many probes hold the current list; `fleet
+  lead remove` (on the active lead) and `fleet lead leave` (on the standby,
+  deleting its lead state) undo it. `fleet status` explains a Pi that is a
+  probe and a standby at once, and the doctor warns when a standby's copy
+  is over an hour old or a lead's signing certificate has under 90 days.
+  Moving the lead role to a standby is not built yet (docs/fleet.md, "A
+  second lead").
+
+- **A fleet has one version of its lead list, a roster of its leads, and
+  probes that insist on the leads' signing certificates: the groundwork
+  for moving the lead role and adding a second lead.** Until now each lead
+  counted the version (epoch) of the lead list it hands its probes in its
+  own registry. With two leads, two counters could each publish the same
+  number with different contents, and a probe would keep whichever came
+  first; a former lead, or anything holding a certificate of the fleet,
+  could still answer probes, and a lead never learned it had been replaced,
+  so two leads could each take part of the fleet's data. The epoch now
+  lives in the fleet's identity (`fleet.json`) beside a roster of the
+  fleet's leads (`fleet/roster.py`), moved there from the registry on the
+  first start in one atomic write that keeps the number probes hold; the
+  list now names the active lead and every lead's intermediate, so the
+  first start publishes it once more at the next epoch, and each probe
+  takes it at its next report and pins those intermediates (control and
+  store connections alike; a list from an older lead pins nothing). A lead
+  that does not serve (standby, retired, missing from its roster, or
+  replaced) answers only where the lead is: `not_current_lead` on the
+  control routes, and `unavailable` with `Retry-After` on the store route,
+  which every agent since v2.56.0 keeps queued. A probe now says whose list
+  it holds; a lead told by a probe that another lead of its roster
+  published a newer list stops serving for good and the doctor fails on it
+  (`fleet-lead-role`), while a probe holding this lead's own list at a
+  higher epoch (an older backup restored) makes the lead publish above it,
+  at most 64 versions ahead and once in 10 minutes (a larger claim is
+  ignored, logged once and recorded for the doctor, so a broken or hostile
+  probe cannot spend the epoch's range); a lead restored from an older
+  backup than that is brought up by `sudo smoking-pi fleet lead catch-up`.
+  Agents of v2.56.0–v2.58.0 work unchanged against the new lead, and new
+  agents against an older lead. A node can also drop its store and stay in
+  the fleet (`python -m fleet.dropstore`, for the coming command that
+  moves the lead role). With one lead, as every fleet has today, nothing
+  else changes: `fleet status` on the lead shows the `lead list` epoch, and
+  `fleet nodes --json` each probe's `lead_epoch`
+  (docs/fleet-reference.md, "The lead roster and the epoch").
+
+## [2.58.0] — 2026-11-30
+
+This release moves the DNS observer to AdGuard Home v1.0.0 and keeps the
+way back open. v1.0.0's notes say the config schema is unchanged, but it
+migrates the file one way, from schema 34 to 35, and v0.107.80 then
+refuses to start on it. The supervisor now keeps the file as it was
+(`AdGuardHome.yaml.schema-34`) before AdGuard migrates it, and
+`smoking-pi dns config-restore 34` puts it back before going to an
+older release (docs/upgrades.md, *AdGuard Home*). On upgrade the
+observer restarts on the new AdGuard: a few seconds with no answers from
+it, which, if the router forwards the house's DNS to the Pi, are a few
+seconds without DNS for the house. The query log and statistics are
+kept. Nothing else to do. Before the candidate, the upgrade and the way
+back were tried both ways on Docker volumes on the dev machine, and on
+the staging Pi on its real volumes with the PR's image: v1.0.0 migrated
+the file and kept the history, and v0.107.80 started again on the copy
+put back by hand. Not tried on a Pi: the `config-restore` command itself
+(tested with a stubbed Docker), a Pi with filter lists on, and the
+canary through a router. The release notes' Validation section says what
+the candidate showed on the staging Pi.
+
+### Changed
+
+- **The DNS observer runs AdGuard Home v1.0.0, and a one-way config
+  migration can no longer arrive unnoticed.** Dependabot's #472 changed
+  only the `FROM` line to v1.0.0 and was merged on a green CI (reverted
+  before v2.57.1). v1.0.0's release notes say it keeps v0.107.x's config
+  schema; its source moves the file from schema 34 to 35, and v0.107.80
+  then refuses to start on it ("unknown current schema version 35"). No CI
+  job has an existing conf volume, so nothing caught that the way back was
+  gone: going back to an older release would have left AdGuard
+  crash-looping and, on a Pi the router sends DNS to, the whole house
+  without DNS. Now the pin, `adguard.ADGUARD_VERSION` and
+  `SCHEMA_VERSION` (35) move together, and a test fails when the `FROM`
+  moves alone. When the supervisor finds the file at an older schema it
+  keeps it as it was, `AdGuardHome.yaml.schema-34` next to it (written
+  whole or not at all; a copy that cannot be written is logged and never
+  keeps AdGuard from starting), and `smoking-pi dns config-restore 34`
+  puts it back before going to an older release, keeping the live file
+  as `.schema-35` so the restore can itself be undone (docs/upgrades.md,
+  *AdGuard Home*). The supervisor also stopped relabeling an existing
+  file to the current schema: a file at schema 29 had AdGuard's
+  migrations 30–34 skipped (the cache, optimistic-cache and DoH-route
+  defaults they add); now AdGuard runs them. Dependabot leaves
+  `adguard/adguardhome` alone, patches included: the schema went 29 → 34
+  across v0.107.x patch releases. Tried on Docker volumes written by
+  v0.107.80 first: v1.0.0 starts and migrates the file itself, the result
+  differs only in `schema_version` and stays byte-identical across
+  restarts, the query log written before the upgrade is still served,
+  `/control/querylog` and `/control/stats` keep the fields the observer
+  reads, and the self-test's `ANY` query still gets NOTIMP. Then, on
+  the staging Pi, v0.107.80 started again on the copy put back by hand
+  (the command itself is tested with a stubbed Docker, and its copy
+  script was run under `sh` on a scratch directory).
+
+- **The per-hop reply time screenshot no longer names the networks on the
+  path.** `docs/img/path-hop-rtt.png` showed a real congestion event with
+  the address and AS of every transit hop readable, next to a red "starts
+  here" cell. A hop that replies late is a place to look, not a verdict,
+  and a documentation picture that pairs a named network with that cell
+  reads as an accusation the data does not support. Every hop label in the
+  picture is now blurred, not only the house's own; the panels themselves
+  are unchanged and still name each hop on your own install.
+
+## [2.57.1] — 2026-11-30
+
+This patch fixes the Fleet views on a lead that no probe has joined yet.
+It was found on the production lead the day Fleet was turned on there:
+Fleet – Nodes showed join errors, and `doctor --live` went from 0 to 1
+failure. The Fleet views had only ever been accepted on a lead with a
+probe already joined. Before the candidate, the fixed queries were run
+read-only against the production lead's InfluxDB: 3 failures on main, 0
+of 191 on the fix. They have not yet been seen in Grafana on a released
+build; that is the candidate's acceptance on the staging Pi, and the
+release notes' Validation section says what it showed. Nothing to do
+on upgrade.
+
+### Fixed
+
+- **A lead that no probe had joined yet showed errors on Fleet – Nodes.**
+  The **Nodes** table said "table is missing label last_seen" and **Queued
+  on each node for this lead** "cannot join on an empty table", in Grafana
+  and as a `doctor --live` failure, on every new lead until its first probe
+  joined, and again once every probe left; the per-node charts and Fleet –
+  Compare's "Who measures" and category charts failed the same way while
+  nothing had been written. Flux's `join.left()` refuses a side with no row,
+  or a column no row has. Every join on Fleet – Nodes and Fleet – Compare
+  now pads both sides with a row holding every column it reads, and drops
+  it after the join: an empty lead lists its own row ("this lead", "—" for
+  heartbeat and queue), and its charts say why they are empty. A test fails
+  on a join side without its pad.
+- **`check-fleet-flux.py` reported the Overview's Upgrades annotation as
+  failing on any lead with an upgrade marker, which Grafana runs fine.** It
+  replaced `v.timeRangeStart` with a duration where Grafana sends a time. It
+  now sends times, and its fixtures add an upgrade window and a lead no
+  probe has joined.
+
+## [2.57.0] — 2026-11-29
+
+This release puts the signal behind Jitterbug's congestion verdict next
+to the verdict. Target Detail (and its Fleet per-node copy) and Internet
+Topology gain a jitter chart,
+computed in Flux from the pings already stored, so it covers the whole
+history with or without the experimental inference service. It also
+corrects the docs about what that jitter is. SmokePing stores each
+cycle's pings sorted, so the KS test reads the spread within each cycle,
+not the ping-to-ping jitter of the paper. The detector itself is
+unchanged. Nothing to do on upgrade: the dashboards are provisioned and
+there is no new setting and no new service. Before the candidate, the
+chart was tried against a local Grafana holding a copy of the production
+Pi's UBA pings. The release notes' Validation section says what the
+candidate showed on the staging Pi.
+
+### Added
+
+- **Target Detail and Internet Topology draw the jitter Jitterbug tests.**
+  Jitterbug's persistent-congestion verdict rests on a KS test of the
+  jitter, and that signal was nowhere to be seen: on UBA (2026-11-18, 19
+  and 26) three congestion humps came and went, and only the latency and
+  loss charts could be read next to the verdict, which caught two of the
+  three. A new chart under ICMP latency and loss (Target Detail) and under
+  the followed destination's RTT and loss (Internet Topology's *Path
+  evolution*) draws `rtt[i+1] − rtt[i]` over the stored pings, in the order
+  Jitterbug reads them: mean |jitter| as a line, the 10th–90th percentile as
+  a band, per window of at least 15 minutes. It is computed in Flux from the
+  stored pings (identical, sample for sample, to `jitterbug-inference`
+  2.6.0's own computation on the module's input), so it needs no inference
+  service and covers the whole history; on the production Pi it costs
+  about 0.15 s at 24 h, 0.9 s at 7 days and 3.2 s at 30 days. On UBA all three
+  humps raise it ten- to twentyfold, including the 11-18 one that
+  Jitterbug's verdict did not report.
+
+### Fixed
+
+- **The docs said Jitterbug's KS test does not depend on the order of the
+  pings; it does.** It compares the distribution of differences between
+  consecutive pings, and SmokePing stores each cycle's pings sorted, then
+  the module hands them over as `ping1, ping10, ping2 … ping9`. So the
+  jitter tested is a measure of each cycle's spread, not the ping-to-ping
+  jitter of the paper. Read as the paper's jitter, a congestion verdict (or
+  its absence) gets trusted or dismissed for a reason the detector never
+  tested. `docs/inference.md` and the module's docstring now say what it
+  tests; the detector itself is unchanged.
+
+## [2.56.0] — 2026-11-29
+
+This release adds Fleet: several Smoking Pis, each still measuring on its
+own, report to one of them, the lead, which keeps their measurements and
+shows them side by side in a Fleet folder in its Grafana. It is opt-in and
+Pro only. A standalone install is the default: the guided install asks one
+question whose default, "no", changes nothing, and on an install that
+never turns Fleet on, upgraded or new, no Fleet service runs and Grafana
+gains no folder and no restart beyond the upgrade's own; only turning a
+lead on restarts its Grafana, once. The lead runs a private certificate
+authority and talks to each probe over mutual TLS; a probe sends its new
+data and its history with InfluxDB's own replication, without restarting
+its InfluxDB. What was tried: a lead and one probe as two copies of the
+project on one staging Pi (joining, new data on the lead within 10
+seconds, a lead outage and a lead InfluxDB outage with nothing lost,
+`fleet leave` draining its queue, the four Fleet dashboards on real data).
+What was not: a lead and probes on separate machines or sites, more than
+two probes, the install's Fleet screen on a real Pi, the commands from an
+installed package, and a real certificate renewal (docs/fleet.md, "What
+has and has not been tried"). The lead's retention default,
+`FLEET_STORE_RETENTION_DAYS=0`, keeps every probe's data forever. The
+Fleet entries below are in the order the pieces were built, so an early
+entry's "comes next" or "Not built" is often delivered by a later one.
+Separately, the SmokePing exporter and the CPE microcut detector now write
+each cycle in one request instead of one per RRD, which matters most once
+a probe replicates every write to a lead.
+
+### Added
+
+- **Fleet, first piece: each installation's identity, and the protocol.**
+  A Smoking Pi could only ever be looked at on its own: nothing named an
+  installation, so several Pis in several places could not report to one
+  place, and building that later without a fixed contract would have let the
+  lead and the node agent (two pieces of work in parallel) drift apart on
+  message shapes, compatibility and where secrets live. This release adds
+  the foundation, and nothing that sends anything:
+  - every Pro installation gets a **node id** (a random UUID, created by the
+    first `smoking-pi fleet status` or `enable fleet`), kept in the env file
+    so upgrades keep it and `backup`/`restore` carry it; `config set`
+    refuses it. Node and site names are settings (`## Fleet`);
+  - **`smoking-pi fleet status`** (`--json`): node id, names, role, lead
+    URLs, and whether the agent is enrolled;
+  - a **`fleet` image** with two services, `fleet-agent` (profile `fleet`)
+    and `fleet-lead` (profile `fleet-lead`), both off by default, handled
+    by `enable`/`disable` like the other optional services. They only log
+    their state ("not enrolled", "no fleet initialized") and idle: no port,
+    no network call;
+  - the **versioned protocol** (`shared/modules/fleet/fleet/protocol.py`,
+    standard library only): the join string, enroll, heartbeat with
+    directives, renew, leave, the store descriptor, the lead list and the
+    error shape, with strict validation, per-request version negotiation,
+    defined handling of unknown fields, directives and error codes, and
+    secrets that never reach a `repr`, a log or a status. A second live copy
+    of a node (a backup restored onto another machine while the first runs)
+    is detected through a per-process instance id and refused by the lead.
+    docs/fleet-reference.md's protocol section is generated from the code;
+  - the doctor's deployed-code check covers both services, and a test fails
+    when the image would miss a module its entrypoints import.
+  Creating a fleet, joining it, heartbeats and replication come next; the
+  docs say so plainly.
+- **Fleet, the node's side: `smoking-pi fleet join`, heartbeats, renewal,
+  `smoking-pi fleet leave`.** A node had an identity and a protocol but no
+  way to use them: it could not join a lead, so a person running several
+  Pis still had to look at each one, and the agent that would talk to a lead
+  had to be written so that a lead that goes away, lies, or revokes the node
+  can never cost the node a measurement or leak its key. This adds the
+  agent (it needs a lead to join; the lead is the entry below):
+  - **`smoking-pi fleet join`** reads the join string from the terminal
+    (not echoed) or stdin, never from an argument, which every user sees
+    in `ps`; it runs the enrollment in the fleet image, where the key is
+    made (P-256, 0600, never sent), refuses a lead root whose SHA-256 is not
+    the join string's before sending anything, checks the certificate it
+    gets (the chain up to that root, this key, this node id), records
+    `FLEET_LEAD_URLS` and turns the agent on. A failed join keeps nothing,
+    and each failure (unreachable, wrong root, used token, node already
+    known) says what to do;
+  - the **agent** heartbeats over mutual TLS, with the pinned root as its
+    only trust anchor, at the interval the lead returns, trying the leads
+    in order with backoff and jitter; it applies `revoked` (stops for good,
+    keeps measuring), `lead_endpoints`, `renew_now`, keeps `repoint_store`
+    and `start_seed` for the data plane and reports them not applied, and
+    renews its certificate with a new key from two thirds of its life on,
+    replacing the old pair only once the new one is stored;
+  - a lead away for hours or days changes nothing on the node; the agent
+    never exits on a bad state (`state_corrupt`, `identity_mismatch`,
+    `revoked`, `cert_expired`, `stopped` are states `fleet status` shows),
+    and `fleet status` tells "not in a fleet" from "in a fleet and its link
+    to the lead failing", while Docker's healthcheck says only whether the
+    agent process is alive (a lead away is not an unhealthy container);
+  - **`smoking-pi fleet leave`** tells the lead, removes the key and
+    certificate and turns the agent off; `--force` when no lead answers. It
+    never touches the measurements;
+  - **`fleet status`** shows the lead in use, the last heartbeat, the
+    certificate's end and the states above.
+  The fleet image now installs `cryptography` (the protocol stays the
+  standard library only). Heartbeats do not report the doctor's counts,
+  measurement freshness or the uplink yet, and nothing is replicated.
+- **Fleet, the lead: a fleet, its CA, its registry and its endpoints.**
+  The protocol existed, and the node could join, but nothing could speak
+  the protocol from the lead's side: no fleet could be created and no node
+  could be issued a credential, so `fleet join` had nothing to join. Done
+  carelessly, this is the piece that decides whether a stolen join string,
+  a cloned SD card or a compromised lead becomes a compromised fleet. This
+  adds the lead:
+  - **`smoking-pi fleet init --url …`** creates the fleet: its id, a private
+    CA made of a **root** (it signs only intermediates, and
+    **`fleet ca offline-root FILE`** moves its key off the lead once the copy
+    is flushed to disk and checked; the serving lead never loads it) and
+    **this lead's intermediate**, which signs node
+    certificates and the lead's own TLS certificate for the hosts of
+    `FLEET_LEAD_URLS`; then it turns the `fleet-lead` service on. All keys
+    are P-256, written 0600 in the `fleet-lead-state` volume;
+  - **`fleet token`** prints a join string once (URLs, fleet id, root
+    fingerprint, a single-use token that expires in 15 minutes by default;
+    the lead keeps its SHA-256 only), optionally binding the node's name and
+    site; **`fleet nodes`** lists the registry; **`fleet revoke`** cuts a
+    node off; `fleet status` shows what the lead serves;
+  - the lead serves the protocol's five routes over HTTPS (gunicorn,
+    `gthread`, client certificates verified against the root): enrollment
+    checks the token, refuses a second installation of a node id that holds
+    a live certificate (`node_exists`; one whose certificates all expired
+    may join again) and validates the certificate request (P-256, signature,
+    no other node's id) before signing a 90-day client certificate sent as
+    a chain; heartbeat, renew and leave require a certificate the registry
+    knows, for that node id, unrevoked, looked up on every request.
+    Heartbeats are recorded and answered with `revoked`, `lead_endpoints`
+    and `renew_now` directives as due; a replaced instance that speaks again
+    is `duplicate_node`. A valid join token always enrolls; an address that
+    sent five invalid ones in 15 minutes gets `rate_limited` for its
+    further invalid ones, and nothing ever locks enrollment out. Every error
+    is the protocol's fixed sentence plus an `error_id`;
+  - new setting `FLEET_LEAD_PORT` (8443): the one port the lead uses.
+    Docker publishes it whenever the `fleet-lead` service is on; before
+    `fleet init` nothing listens behind it, so connections there are reset.
+    The image now also installs `gunicorn` (pinned, like `cryptography`).
+  Not built: renewing the intermediate or rotating the root, moving the
+  lead role or adding a second lead (the CA layout and signing step are
+  ready, the commands are not), and the data plane: enrollment answers
+  `store: null`, "no store yet", as the protocol already defines.
+- **Fleet, the lead's store: where the nodes' data lands.** A lead could
+  enroll nodes and hear their heartbeats, but had nowhere to put their
+  measurements, so a fleet was a list of names, not a place to see several
+  networks together. Done carelessly, this is where one node's credential
+  writes over another's history, where a revoked node keeps writing, or
+  where the lead's database gets opened to the internet. This adds the
+  lead's side of the data plane (docs/fleet-reference.md, "Data: what the lead
+  stores"):
+  - each node gets **its own bucket** on the lead's InfluxDB,
+    `node-<node_id>`, and a **write-only token for that bucket alone**,
+    handed over once in the enrollment answer (InfluxDB 2.9 shows a token
+    only when it creates it; the lead keeps only InfluxDB's id for it). A
+    node enrolled before, or while InfluxDB was away, gets them from a
+    later heartbeat (`repoint_store`, at most every 15 minutes, only to a
+    node that says it can replicate). Once a node replicates, the lead asks
+    it once to copy its history (`start_seed`, `FLEET_STORE_SEED_DAYS`, 30
+    by default; after a rejoin, only the gap). Nothing local is tagged: the
+    bucket is the attribution;
+  - a **store route** on the lead's existing HTTPS port takes the nodes'
+    writes: only from an active node's client certificate, only InfluxDB's
+    write call, only into that node's bucket and org, every check made
+    before a byte of the body is read; the body then streams unchanged
+    (gzip included) with the node's token to the lead's InfluxDB, whose
+    answer comes back as it was. The lead's own refusals carry
+    `X-Fleet-Refused` (a revoked node gets `revoked`, which tells its agent
+    to stop); an InfluxDB that is down is a retryable 503. A node's body
+    is read with a 15 s per-read and 120 s total limit (gunicorn's gthread
+    worker reads with no timeout, so one stalled node could otherwise hold
+    a write slot until restart), a gzip body may inflate to 256 MiB at
+    most, and InfluxDB gets 30 s per write. A revoked node's refusals are
+    logged once a minute, not at its retry rate; a token a crash left
+    untracked is deleted within the hour;
+  - **revoke and leave** refuse the node's writes at once and delete its
+    token; **its data stays** until `smoking-pi fleet delete-data NODE`,
+    which asks for the node's name first (`--yes` for scripts) and refuses
+    an active node. Retention is the lead's: `FLEET_STORE_RETENTION_DAYS`,
+    **by default `0`: the lead keeps every node's data forever** (the
+    maintainer's decision: no one's history is lost by a default); a number
+    of days is applied to every node bucket at restart, and lowering it
+    deletes the older data on the lead, never on a node;
+  - **`smoking-pi fleet label NODE --name … --site …`** sets the names the
+    lead shows, which win over what the node proposes (`--reset` hands them
+    back); `fleet token --name/--site` set the same labels up front;
+  - **`smoking-pi fleet nodes`** shows where each node's data is
+    (`replicating`, `token sent`, `closed (kept)`…), and lists a lead that
+    also measures first, with its own local bucket as its data (it never
+    replicates to itself); `--json` adds the bucket name and id and the
+    replication and history-copy states each node last reported;
+  - a lead on **ClickHouse** has no store and says so in `fleet status`;
+    nodes still enroll and heartbeat. A lead whose InfluxDB is down keeps
+    serving and catches up;
+  - new settings `FLEET_STORE_RETENTION_DAYS`, `FLEET_STORE_QUEUE_MB` (256:
+    the queue each node keeps while the lead is away) and
+    `FLEET_STORE_SEED_DAYS`; the `fleet-lead` service now gets the stack's
+    InfluxDB settings. The lead's registry moves to schema 2 in place.
+  Not built: the node's side (replicating into the store, the forwarder,
+  the history copy) comes next, so nodes of this release keep their store
+  without sending data; showing the nodes' data on the lead; re-asking for
+  a history copy that failed.
+- **Fleet, the node's data plane: a node sends its measurements to the
+  lead, and its history.** A node held a store but sent nothing, so the
+  lead's buckets stayed empty and a fleet still meant looking at each Pi on
+  its own. Done carelessly, this is where a node's `influxdb` gets
+  reconfigured and restarted (a gap in months of history), where an outage
+  quietly loses data, where leaving throws away what was queued, or where a
+  revoked node hammers the lead forever. This adds the node's side
+  (docs/fleet-reference.md, "Data: what a node sends"):
+  - the agent sets up **InfluxDB's own replication** on the node (a remote
+    and a replication named `smoking-pi-fleet`) from the measurement bucket
+    to the node's bucket on the lead, through the stack's API with the
+    operator token; **the `influxdb` service is not changed or restarted**.
+    It is idempotent across restarts, set up again if InfluxDB loses it, and
+    a new store (`repoint_store`) **updates it in place**, so whatever is
+    queued goes to the new store. A lead that measures sends nothing to its
+    own store; a ClickHouse node has no data plane and says so;
+  - a **forwarder** in the `fleet-agent` container (port 8186, compose
+    network only) takes each replication write and streams it, byte for
+    byte, to the lead's store route over the node's mutual TLS, failing
+    over in lead order, with bounded memory (64 KiB pieces, four writes at
+    most in flight). With nowhere to send (no store, revoked) it answers
+    503 so InfluxDB keeps the data queued. Every answer has a stated fate
+    (docs/fleet-reference.md, "What happens to a write the lead does not take"): a
+    lead refusal, or the lead's InfluxDB refusing the node's token or
+    bucket, is held (503, one try a minute) instead of retried several times
+    a second forever; `revoked` makes the agent heartbeat at once and delete
+    the replication; a refused token makes it ask the lead for a new one,
+    applied in place; a batch the lead's InfluxDB rejects as invalid points
+    is skipped (the replication runs with `dropNonRetryableData`), counted
+    and shown, rather than blocking the queue. Connecting waits 8 s per lead
+    and 20 s in all, and at most 16 connections are served at once;
+  - every heartbeat carries the replication's state (bytes queued, the
+    store's last answer and error, the queue's limit) and whether the queue
+    was **full**, which InfluxDB says only in its log (when full it drops
+    the newest points): the agent infers it from the queue at its limit,
+    and keeps saying so until a heartbeat carrying it is answered;
+  - the **history seed** (`start_seed`) copies the node's past to the lead,
+    one hour at a time, streamed (half a megabyte in memory), gzip, through
+    the same forwarder, paced to the lower of the lead's rate and the new
+    `FLEET_SEED_KIBPS` (64 KiB/s), resuming from the hour reached after a
+    restart, backing off on a busy lead; a rejected batch is skipped and
+    counted; states pending, running, paused, done, failed (with an error
+    id);
+  - **`smoking-pi fleet leave`** waits (up to `--wait`, 15 minutes by
+    default, with progress) for the queue to empty, since deleting a
+    replication discards it; then tells the lead, removes the replication
+    and the remote, then the credentials. A queue that does not empty
+    removes nothing unless `--force`. Local measurements are never touched;
+  - **`smoking-pi fleet status`** shows the store, the queue, the store's
+    last answer and the seed (`--json`: under `data`).
+  Not built: reading InfluxDB's log for a full queue (inferred instead);
+  a data plane for ClickHouse nodes.
+- **Fleet, the lead's views: a Fleet folder in the lead's Grafana.** Nodes'
+  data reached the lead, but nothing showed it: every node was still looked
+  at on its own Grafana, and the lead's copy (in buckets named by node id,
+  with names only in the lead's registry) was invisible. Done carelessly,
+  this is where a standalone install's Grafana gains a folder, a datasource
+  or a restart it never asked for, where hand-copied dashboards drift from
+  the standalone ones, or where a Flux query over every node's bucket
+  freezes a Pi. This adds (docs/fleet.md, "Seeing the fleet"):
+  - the lead's **node directory**: every minute the lead writes each node's
+    name, site, state (silent included), version, data state (replicating,
+    seeding with progress, queue full…) and its newest point's time into a
+    bucket of its own, `fleet`, on its InfluxDB (`fleet_node`, tagged by node
+    id only, so a rename starts no series and shows within a minute); every
+    5 minutes a headline per node and per category (`fleet_quality`,
+    `fleet_category`: median latency across its ICMP targets, mean loss),
+    and hourly who measures which target (`fleet_target`, with the probe
+    step when known), each from one bounded query on one node bucket; a node
+    with nothing yet is asked again within minutes, and again when its
+    history copy finishes. It runs on its own thread (a slow InfluxDB never
+    delays the lead's status) and creates the `fleet` bucket as the lead
+    starts; a query that fails is logged once, with an error id, and shown
+    in `smoking-pi fleet status` (`directory:`). The views read this small bucket, never every node's at once.
+    No plugin, no new datasource, no new port;
+  - **Fleet – Nodes** (one row per node: state, last heartbeat, version,
+    data, queue, freshness, latency and loss over the range; charts per
+    node) and **Fleet – Compare** (one destination and layer, one line per
+    node on the same axes, up to eight at once, with each node's probe step;
+    one category across nodes);
+  - **Fleet – Node overview** and **Fleet – Node target detail**, the
+    standalone Overview and Target Detail for a picked node, **generated**
+    from them (`shared/scripts/build-fleet-dashboards.py`; a test fails on a
+    stale copy), every query on the picked node's bucket;
+  - **a lead only**: the folder is provisioned from `dashboards-fleet/`,
+    outside the scanned tree, and only when `docker-compose.fleet-lead.yml`
+    (added by the command with the `fleet-lead` profile alone) sets
+    `FLEET_VIEWS=on` for the grafana entrypoint. A standalone install or a
+    node renders exactly the same Grafana service as before and is never
+    restarted for it; turning the lead on restarts Grafana once and says so.
+    A ClickHouse lead has no store, gets no folder and no restart;
+  - the doctor checks the Fleet tree like the InfluxDB one (and, on a lead,
+    that Grafana provisions it), reads Grafana's named-group variable
+    regexes (`(?<value>…)`) and `text : value` custom variables as Grafana
+    does, and says "Fleet: no node with data on this lead yet" (a warning)
+    instead of failing a lead that has nothing to show yet.
+  Not built: a consensus signal across nodes, decoupled planes (both
+  documented under "Planned, not built").
+- **Fleet at install: one question, "no" by default.** Creating or joining a
+  fleet meant installing a standalone Pi first and then finding the right
+  `smoking-pi fleet` commands in the docs, and nothing in the install said a
+  fleet existed. The guided install of Pro now asks *Is this Pi part of a
+  fleet?* after the optional services. **No, it runs on its own** (the
+  default) asks and changes nothing more: the env file, the profiles and
+  every command the install runs are the same as without the question
+  (tested against the previous command, guided and `--yes`, Pro and Basic).
+  **Create a fleet** asks the address the other Pis reach the lead at (this
+  Pi's address on its network offered, checked as the fleet checks it),
+  this Pi's name and site, runs what `smoking-pi fleet init` runs once the
+  stack is up, and prints the next steps: the first join string, where the
+  views are, and that port 8443 must be reachable, with what that means at
+  home and across sites. **Join an existing fleet** asks this Pi's name and
+  site, shows what joining shares with the lead (measurements, their
+  history, and the public address, network and location its Overview shows
+  there) and asks to agree; once the stack runs it asks for the join string,
+  hidden, and passes it on stdin to `fleet join`. A join or a lead that
+  fails, or is interrupted (Ctrl-C at any Fleet prompt), leaves a working
+  standalone install, its env file put back exactly as before the fleet
+  step, and the boot service enabled as usual; it says so and names the
+  command to try again, or the one that clears or finishes what a volume
+  kept (`fleet leave --force`; `config set FLEET_LEAD_URLS` then `enable
+  fleet-lead`). On an installed Pi, install refuses before any Fleet
+  question or join string is read. The lead's address is never a `.local`
+  name (the agent's container cannot resolve it), `localhost` or loopback. Unattended: `--fleet-init --fleet-url URL [--fleet-name N]`,
+  `--fleet-join` (the string on stdin) or `--fleet-join-file FILE` (yours,
+  `chmod 600`), with `--fleet-node-name` and `--fleet-site`; contradictory or
+  invalid combinations are refused before anything changes, and the join
+  string is never an argument or a setting. After install, `fleet init` and
+  `fleet join` ask the same questions on a terminal when something is
+  missing (the same code: the installer calls them), and `fleet join` shows
+  the same list to agree to (asked before the node id is created, so a
+  "no" changes nothing); `--yes` skips both. In a script they behave as
+  before, except that a fleet created or joined whose service then does
+  not start now exits 3 with the command to run (`smoking-pi up`), where it
+  printed success; `enable` and `config set` of the profiles return the
+  failure of `compose up` instead of carrying on. Basic and Standard never see the question. Not
+  built, and said so in docs/fleet.md: a lead that does not measure, and
+  setting up remote access to the lead (explained, not automated).
+- **Fleet: a guide for a person, and a separate reference.** docs/fleet.md
+  had grown with each Fleet PR into 1,900 lines in the order the pieces were
+  built: the install screen came first, but creating a fleet, joining one,
+  and what you see on the lead were scattered between the forwarder's
+  answer table, the certificate layout and the generated protocol
+  reference. Someone setting up a second Pi would have had to read the
+  internals to find the three commands they needed, and could easily miss
+  the one setting that deletes data (`FLEET_STORE_RETENTION_DAYS`) or that
+  a `.local` name cannot reach a lead. docs/fleet.md is now a guide, in the
+  order a person needs it: what a fleet is and that staying alone changes
+  nothing; requirements; creating a fleet (with a text rendering of the
+  install screen, pending a real capture); joining one; the Fleet folder,
+  with the three dashboard screenshots; day-to-day commands; leaving,
+  revoking and deleting; the history copy; retention, with the one thing
+  that deletes data called out; what happens when a probe or the lead is
+  offline; security in plain words; troubleshooting; settings; known
+  limits, what has and has not been tried, and what is planned. The
+  protocol, the data path, the store's refusals, the node directory and
+  how the dashboards are generated moved, unchanged, to
+  docs/fleet-reference.md, whose protocol section is now the generated
+  one (`shared/modules/fleet/write_reference.py` writes it there). The
+  README, Getting started, Upgrading and the doctor's page link to both.
+
+### Fixed
+
+- **Fleet: eight frictions from the first candidate on the staging Pi.**
+  `v2.56.0-rc.1`, installed from its `.deb` on the staging Pi, worked end to
+  end but said wrong or useless things in eight places; each would have
+  sent a first user the wrong way. Fixed before the release:
+  - `fleet init --url 192.168.1.10` failed, after pulling the image, with
+    `FLEET_LEAD_URLS: FLEET_LEAD_URLS: every item must be an https:// URL`,
+    while the install's `--fleet-url` and the prompt take a bare address.
+    `--url` now takes the same forms (a name, an IPv4 or IPv6 address,
+    `host:port`, as `https://` on `FLEET_LEAD_PORT`; a URL as it is), and
+    refuses one the probes cannot use (a bare token with a path or
+    credentials included, never echoed back) before anything runs; the
+    lead names the setting once.
+  - `fleet label` on the lead's own row answered "No node matches". Until
+    its own agent joins, that row is in no registry and its names are the
+    lead's `FLEET_NODE_NAME`/`FLEET_SITE_NAME`, by design; `fleet label`
+    now says so and names `smoking-pi config set FLEET_NODE_NAME`.
+    `fleet nodes` writes that row's STATE as the Fleet views do, `this
+    lead` (or `active (this lead)`), not `not joined`.
+  - A successful join (`fleet join`, and the install's) ended with "The
+    agent idles until this node joins a fleet". Not after a join any more;
+    `enable fleet` says it conditionally ("if this node has not joined"),
+    since whether it has is not known there.
+  - `fleet status` on a lead suggested joining a fleet and `enable fleet`.
+    A lead does not join (its own data is local either way): the join hint
+    shows only on a Pi that is neither lead nor enrolled, the role line
+    says what the lead mode means, and "enrolled" reads "not needed".
+  - After `disable fleet-lead` an empty Grafana folder "Fleet" stayed, and
+    `fleet status` showed the kept `FLEET_LEAD_URLS` as "leads". The same
+    step now removes the folder titled Fleet when nothing but Fleet's own
+    dashboards was in it (no other dashboard, subfolder, alert rule or
+    library panel: any keeps it, and it says so; a Grafana that refuses the
+    login or does not answer is said, with what to do by hand); the
+    setting and the fleet's volume are kept on purpose so `enable
+    fleet-lead` resumes, the command says so, and `fleet status` shows the
+    setting as "none in use". docs/fleet.md, "What remains after disable".
+  - A failed or refused join left an empty `fleet-agent-state` volume,
+    although it said "nothing was changed" (and the install, "nothing of
+    the fleet is … kept"). It is removed when the attempt created it and a
+    check that ran says it holds no enrollment; a check that could not run
+    keeps it and says so.
+  - `smoking-pi purge` reported the OpenClaw heartbeat automation "could
+    not be removed" while the gateway had removed it (the next `openclaw
+    automations` created it anew): the command trusted `rm`'s exit status.
+    It now checks the gateway's list (once, after every `rm`), removes every
+    job of the name (a duplicate too), and shows OpenClaw's own words when
+    one really stays.
+    `restore` names `smoking-pi openclaw automations` when the agent push
+    was set up: the automations are not in a backup, and without them the
+    weekly was sent by nobody. (`openclaw automations` already updated a
+    job of the same name rather than adding a second; a test now says so.)
+  - The doctor's live checks took the first running container with a
+    service's name, whatever its Compose project: with a second project on
+    the host that also had an `influxdb`, `monitor-radio` read the other
+    InfluxDB and reported a false skip. `smoking-pi doctor` now passes this
+    installation's project, and the checks look in it only (by service
+    alone, as before, when the doctor is run without it).
+- **Fleet: a node that stopped sending failed the lead's doctor.** On a
+  lead, `smoking-pi doctor --live` reported a failure whenever a node had
+  sent nothing for 15 minutes: the generated *Fleet – Node overview*'s
+  "Most loss first" table joins the last 15 minutes with the usual, and
+  Flux refuses to join an empty table. A lead would have shown a red doctor
+  every time a node was switched off. The doctor now turns that error on a
+  lead's per-node views into a warning that names the node ("Fleet: no
+  recent data from Cabin · Lake"), after asking the node's bucket whether
+  it really holds nothing from the last 15 minutes; any other error, or the
+  same one on a node with recent data, still fails, and a standalone
+  Overview on a Pi that stopped measuring fails as before.
+- **Fleet – Nodes: the Views column was cut to "Overvi…".** Grafana 13 shows
+  a cell's text and puts the links in a menu, and the text did not fit the
+  column even widened to 170 px at 1600 px. The cell now says **Open**,
+  which fits any width; the menu offers the node's Overview and Target
+  detail, by name.
+- **Fleet: no node could ever send data; an empty list from InfluxDB was
+  taken for a broken answer.** InfluxDB 2.9 answers an empty list as
+  `null` (`{"remotes": null}`), and the node agent required a list: on a
+  freshly joined node, which has no remote yet, setting up the replication
+  failed and was retried every 5 minutes forever, so nothing reached the
+  lead. Found on the staging Pi (2026-11-28 UTC) before any release. The
+  node now reads a `null` list as empty (a missing key or another type is
+  still an error), skips items without an id, and treats every replication
+  number as optional: a replication that has sent nothing has no last
+  response, and `fleet status` says "none yet" rather than "cannot be
+  reached"; a queue size InfluxDB does not report is "unknown", never
+  "empty", so `fleet leave` does not take it for a drained queue. The lead
+  already read `null` lists as empty. The test fakes of both now answer
+  `null` for an empty list, as InfluxDB does, so this class of mistake
+  cannot come back unseen.
+- **Fleet: replication delivered nothing; the forwarder refused every
+  write InfluxDB's replication sent.** InfluxDB 2.9.1's replication sends
+  its body chunked, with no Content-Length (captured on the staging Pi),
+  and the forwarder required a length: every replicated write got 411,
+  retried every 3–4 s, the queue grew, and nothing reached the lead (the
+  history seed, which sends a length, was unaffected). The refusals were
+  not even counted, so `fleet status` showed nothing wrong. Found on the
+  staging Pi (captured 2026-11-28T23:56Z UTC) before any release. The
+  forwarder now reads a chunked body whole in memory (16 MiB for one
+  write, 24 MiB for all at once, within 2 minutes; a replication write is
+  one local write, tens of KiB) and sends it to the lead with its length,
+  as the lead requires; an empty write is answered at once. A larger
+  chunked write is refused (413), counted and shown, and stays at the head
+  of the queue, retried, blocking what follows: a conscious choice, since
+  the only alternative InfluxDB offers is to drop it silently. Every
+  request it turns away, cuts or cannot deliver is counted and shown
+  (`turned away:`, `cut:`, `unreachable:`, `busy:`), on the node only: the
+  heartbeat does not carry these yet. `fleet status` says when the
+  replication was last looked at (once a minute), and tells the lead's
+  answer (`last_lead_status`) from what InfluxDB was told (`last_answer`).
+  A transfer encoding other than exactly `chunked`, or two of them, is
+  refused and the connection closed. InfluxDB's replication waits for
+  `Retry-After` only on a 429 (its source), so the forwarder's "keep it
+  queued, come back later" answer is now 429 instead of 503, which
+  InfluxDB ignored and retried every few seconds. The replication runs
+  with `dropNonRetryableData` on, so a 400 drops that one write. Only
+  points the lead's InfluxDB rejects as invalid get a 400; the docs'
+  answer table now says so, along with the retry timings measured on
+  staging. The joint test's replicated write now has exactly the captured
+  shape (chunked, gzip, no length), since the length-carrying shape is
+  what hid this. Re-run on staging (2026-11-29T00:07Z–00:15Z UTC): live
+  writes arrive within 10 s; a 60 s lead outage and a 90 s outage of the
+  lead's InfluxDB lose nothing, and during the latter InfluxDB waited out
+  each 429 (~10 s); `fleet leave` drained, then removed everything.
+
+### Changed
+
+- **The SmokePing exporter and the CPE microcut detector write a cycle in
+  one request.** `rrd2influx` sent one InfluxDB write per RRD, so at the
+  300 s step about 250 requests every five minutes (≈ 72,000 a day), and the
+  microcut detector's batching writer flushed every 5 s while its IPv4 and
+  IPv6 probes finish 10 s apart, so two requests per 30 s cycle (≈ 5,800 a
+  day). Locally that was only overhead, but with Fleet's InfluxDB
+  replication every local write request becomes its own queued entry, its
+  own fsync'd append on the SD card and its own POST to the lead, and the
+  Fleet spike measured the wire as almost all per-request HTTP (≈ 50 MiB/day
+  up per node at today's shape). While InfluxDB was down, the exporter also
+  spent three attempts and 3 s of backoff on *every* RRD before giving up,
+  some 12 minutes per cycle at 250 targets. Now:
+  - `rrd2influx` collects the cycle's points and sends them in requests of
+    up to 5,000 lines (one per 60 s cycle that has new rows; a 24 h backfill
+    takes a few), never splitting one RRD across requests. An RRD's state
+    advances only
+    when the request carrying its points succeeded, so a failure costs
+    what it did before: those RRDs are read again next cycle, within the
+    24 h backfill, and nothing is held in memory between cycles. A request
+    InfluxDB refuses as malformed (400/413/422) is not retried as is but
+    split one RRD per request, so one bad RRD cannot hold back the rest;
+    any other failure ends the cycle's writes after one request's retries,
+    including partway through that split;
+  - the microcut detector writes both points in one synchronous request at
+    the end of the cycle; a failed request is kept and resent with the next
+    cycle's points for 180 s (what the batching writer retried for), then
+    dropped with an error; a request InfluxDB refuses as malformed is
+    dropped at once. It is never retried inside a cycle, but it is
+    synchronous: an InfluxDB that does not answer costs up to the 10 s
+    timeout, which the default 20 s idle absorbs (an idle under 10 s
+    stretches the cycle by the rest). The IPv4 point reaches InfluxDB about 10 s later
+    than before (after the IPv6 probe), still well inside the alerter's
+    60 s round.
+
+  The points are the same: measurements, tags, fields, second timestamps
+  and precision. The tests prove it by running the per-RRD cycle this
+  replaced on the same RRDs and comparing the line protocol line for line.
+  The other writers already send one request per cycle (Wi-Fi link every
+  10 s, uplink traffic, netmeter and the measurement budget every 300 s,
+  public address and resolver identity every 15 min, the DNS wizard, the
+  pathmeter and inference passes, the alerter's incident history) and are
+  unchanged; ClickHouse mode already inserted in batches of 1,000 rows.
+
+## [2.55.0] — 2026-11-26
+
+This release lets Target Detail say where on the path a destination's RTT
+rose: the Path row gains a table of each hop's reply time when the target
+was calm and when it was hot, and a status history of each trace's reply
+time against the hop's calm median, both from the hourly traces already
+recorded. It also fixes an mDNS responder that could stop hearing the LAN
+while staying healthy, inference operator tags lost to the Pi's filtering
+resolver, and a triage sentence that could omit what ICMP did.
+
+### Added
+
+- **Target Detail: where on the path the RTT rose.** In the week of
+  2026-11-18, the production Pi's RTT to a distant destination went from
+  160 to 450 ms with loss on two evenings, and the dashboard could say when
+  but not where: the Path row showed only the last trace, and the hourly
+  per-hop reply times sat in InfluxDB unread. Finding the hop took an
+  offline analysis. Two built-in panels in the Path row now do it from what
+  is already recorded (no new probe, no change of cadence). A table gives
+  each hop's reply time when the target was calm and when it was hot
+  (p10/p50/p90, trace counts, the step and whether it persists through to
+  the destination). A status history shows each trace's reply time minus
+  the hop's calm median, with the end-to-end RTT as the last row.
+  Hot and calm come from the target's own ICMP RTT against the range's
+  median (≥ 1.5× and +20 ms; within 10 % and 5 ms), not from Jitterbug, whose
+  persistent-congestion period missed the first of those humps. On
+  production data the step starts at the transit network's first router
+  and persists to the destination in all 14 hot traces. Each panel is one
+  query of 2–3 s over 7 days and ~8 s over 30 days on the Pi; they sit in
+  the collapsed Path row, so nothing runs until it is opened. The
+  ClickHouse tree has no Target Detail. docs/path.md.
+
 ### Fixed
 
 - **The routing table no longer costs every process that asks about 160 MB.**

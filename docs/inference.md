@@ -33,7 +33,9 @@ stays at its default.
 2. BCP finds the change points of that minimum.
 3. A period is a candidate when its minimum rose over the previous one's by
    more than 0.5 ms (the latency jump).
-4. The KS test compares the RTT distributions on either side.
+4. The KS test compares the jitter on either side: the distribution of the
+   differences between consecutive RTT samples, `rtt[i+1] − rtt[i]`, taken
+   from the raw pings, not from the minimums.
 5. A period is congested when both say so.
 
 What it finds is a queue that stays built up: the floor of the RTT rises and
@@ -42,9 +44,19 @@ however jittery or lossy it is; that is a correct answer, not a miss. Each
 period carries Jitterbug's confidence and the size of the latency jump.
 
 SmokePing stores the pings of each cycle sorted, so the order in which they
-were sent is lost. The KS test compares distributions and does not depend on
-that order, which is one more reason the paper's configuration is the one
-used here.
+were sent is lost, and the jitter the KS test compares is not the jitter
+between pings in the order they were sent. The module reads each cycle's
+`ping1` .. `pingN` one field at a time, in the database's lexicographic
+order, and keeps that order inside a cycle: Jitterbug sees `ping1, ping10,
+ping2 … ping9`, then the next cycle. Its jitter samples are then the
+cycle's range (`ping10 − ping1`), minus most of it again (`ping2 −
+ping10`), the small gaps between the sorted pings, and the step to the next
+cycle's fastest ping. The signal is well defined, and it is what the
+production detector has been testing, but it measures how spread out the
+pings of each cycle are (and the floor's steps between cycles), not the
+variation from one ping to the next. Target Detail draws it under the
+latency and loss charts ([Jitter, as Jitterbug sees
+it](target-detail.md#jitter-as-jitterbug-sees-it)).
 
 ### Anycast destinations
 

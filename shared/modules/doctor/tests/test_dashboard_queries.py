@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import tempfile
 
 import pytest
 
@@ -83,8 +84,15 @@ def _dash(uid, panels=(), variables=(), annotations=(), **extra):
             "annotations": {"list": list(annotations)}, **extra}
 
 
+# A sysfs with a wireless interface: the tests that are not about Wi-Fi
+# never depend on the machine they run on, and send no history query.
+_WIFI_SYS_NET = pathlib.Path(tempfile.mkdtemp()) / "net"
+(_WIFI_SYS_NET / "wlan0" / "phy80211").mkdir(parents=True)
+
+
 def _run(grafana, **kwargs):
     kwargs.setdefault("timezone", "America/Chicago")
+    kwargs.setdefault("sys_net", _WIFI_SYS_NET)
     return dq.check_dashboard_queries_run(grafana=grafana, **kwargs)
 
 
@@ -579,3 +587,379 @@ def test_a_custom_all_value_is_sent_when_saved_on_all():
     assert res.status is Status.OK, res.findings
     assert 'names for "__all"' in g.queries
     assert g.queries[-1] == "r.target =~ /^(.*)$/"
+
+
+def test_a_fleet_lead_also_compares_the_fleet_tree(tmp_path):
+    # docs/fleet.md, "Seeing the fleet": a lead on InfluxDB provisions the
+    # Fleet tree beside the standalone one; a node or a standalone does not.
+    repo = _repo_with(tmp_path, "dashboards", ["a"])
+    _repo_with(tmp_path, "dashboards-fleet", ["fleet-nodes-v1"])
+    env = tmp_path / "env"
+    env.write_text("COMPOSE_PROFILES=influxdb,fleet\n")
+    res = _run(FakeGrafana({"a": _dash("a", [_panel("P", "q")])}), repo=repo, env_file=env)
+    assert res.status is Status.OK, res.findings
+    env.write_text("COMPOSE_PROFILES=influxdb,fleet,fleet-lead\n")
+    res = _run(FakeGrafana({"a": _dash("a", [_panel("P", "q")])}), repo=repo, env_file=env)
+    assert [f.message.split(" is not")[0] for f in res.findings] == [
+        "dashboards-fleet/Folder/fleet-nodes-v1.json (uid fleet-nodes-v1)"]
+    # A ClickHouse lead has no store, and no Fleet folder.
+    _repo_with(tmp_path, "dashboards-clickhouse", ["a"])
+    env.write_text("TSDB_TYPE=clickhouse\nCOMPOSE_PROFILES=clickhouse,fleet-lead\n")
+    res = _run(FakeGrafana({"a": _dash("a", [_panel("P", "q")])}), repo=repo, env_file=env)
+    assert res.status is Status.OK, res.findings
+
+
+def test_a_dedicated_lead_compares_the_fleet_tree_only(tmp_path, monkeypatch):
+    # docs/fleet.md, "A dedicated lead": its Grafana provisions the Fleet
+    # folder and nothing else (the entrypoint leaves the local provider out),
+    # so a local dashboard it does not have is no failure there.
+    repo = _repo_with(tmp_path, "dashboards", ["a"])
+    _repo_with(tmp_path, "dashboards-fleet", ["fleet-nodes-v1"])
+    env = tmp_path / "env"
+    env.write_text("COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\n")
+    fleet = FakeGrafana({"fleet-nodes-v1": _dash("fleet-nodes-v1", [_panel("P", "q")])})
+    res = _run(fleet, repo=repo, env_file=env)
+    assert res.status is Status.OK, res.findings
+    # ...whether the role comes from the env file or from `smoking-pi doctor`.
+    env.write_text("COMPOSE_PROFILES=influxdb,fleet-lead\n")
+    monkeypatch.setenv("SMOKING_PI_ROLE", "lead")
+    res = _run(FakeGrafana({"fleet-nodes-v1": _dash("fleet-nodes-v1", [_panel("P", "q")])}),
+               repo=repo, env_file=env)
+    assert res.status is Status.OK, res.findings
+    # The same Grafana on a lead that measures (role all) misses the local tree.
+    monkeypatch.setenv("SMOKING_PI_ROLE", "all")
+    res = _run(FakeGrafana({"fleet-nodes-v1": _dash("fleet-nodes-v1", [_panel("P", "q")])}),
+               repo=repo, env_file=env)
+    assert res.status is Status.FAIL
+    assert "dashboards/Folder/a.json (uid a) is not provisioned" in res.findings[0].message
+
+
+def test_host_role_defaults_to_all():
+    assert dq.host_role({}, environ={}) == "all"
+    assert dq.host_role({"SMOKING_PI_ROLE": "lead"}, environ={}) == "lead"
+    # What `smoking-pi doctor` passes wins over the file.
+    assert dq.host_role({"SMOKING_PI_ROLE": "lead"}, environ={"SMOKING_PI_ROLE": "all"}) == "all"
+
+
+def test_named_groups_pick_the_value_as_grafana_does():
+    # The Fleet views' node picker: "<bucket>|<name> · <site>" shows the
+    # name and sends the bucket.
+    regex = "/^(?<value>[^|]+)\\|(?<text>.*)$/"
+    assert dq._apply_regex(["node-6f1c|Kitchen Pi · Home", "fleet|", "smokeping|Lead · Home"],
+                           regex) == ["node-6f1c", "fleet", "smokeping"]
+    assert dq._apply_regex(["a|b"], "/(?<text>[^|]+)\\|/") == ["a"]
+
+
+# -- the Fleet dashboards, as a lead's Grafana provisions them ---------------------------
+
+_FLEET = (pathlib.Path(__file__).resolve().parents[2]
+          / "grafana/provisioning/dashboards-fleet/Fleet")
+
+
+def _fleet_grafana(entries, targets, categories, measuring=None, extra=None):
+    dashboards = {}
+    for path in sorted(_FLEET.glob("*.json")):
+        data = json.loads(path.read_text())
+        dashboards[data["uid"]] = data
+    # First matching needle wins: the most specific queries first.
+    answers = dict(extra or {})
+    answers.update({
+        "picked = strings.split": (measuring if measuring is not None else entries)[:1]
+        or ["fleet|"],
+        "contains(value: r.node_id, set: measuring)": measuring if measuring is not None
+        else entries,
+        'distinct(column: "target")': targets,
+        'distinct(column: "category")': categories,
+        'r._field == "entry")': entries,
+        'tag: "target"': ["Google"],
+    })
+    return FakeGrafana(dashboards, answers)
+
+
+def test_custom_variables_send_the_value_of_text_colon_value():
+    var = {"type": "custom", "name": "layer", "query": "ICMP : latency, TCP handshake : tcp_latency",
+           "current": {"text": "ICMP", "value": "latency"}}
+    g = FakeGrafana({"a": _dash("a", [_panel("P", 'm =~ /^${layer}$/')], [var])})
+    _run(g)
+    assert g.queries[-1] == "m =~ /^latency$/"
+    var["current"] = {}
+    _run(g)
+    assert g.queries[-1] == "m =~ /^latency$/"
+
+
+def test_a_fleet_lead_with_a_node_runs_every_fleet_query_with_real_values():
+    g = _fleet_grafana(["smokeping|Lead Pi · Home", "node-6f1c|Cabin · Lake"],
+                       ["Google"], ["topsites"])
+    res = _run(g)
+    assert res.status is Status.OK, [f.message for f in res.findings]
+    sent = "\n".join(g.queries)
+    assert 'r.layer == "latency"' in sent and "r._measurement =~ /^latency$/" in sent
+    assert 'from(bucket: "smokeping")' in sent  # the node picker's value, not its text
+    assert "${" not in sent
+
+
+def test_a_fleet_lead_with_no_node_yet_warns_once_and_fails_nothing():
+    g = _fleet_grafana([], [], [])
+    res = _run(g)
+    assert res.status is Status.WARN, [f.message for f in res.findings]
+    fleet = [f for f in res.findings if f.message.startswith("Fleet: no node with data")]
+    assert len(fleet) == 1
+    for name in ("$node", "$target", "$category"):
+        assert name in fleet[0].message
+    assert not any("query fails" in f.message for f in res.findings)
+
+
+def test_a_node_that_just_joined_warns_until_its_targets_are_listed():
+    g = _fleet_grafana(["smokeping|Lead Pi · Home", "node-6f1c|Cabin · Lake"], [], [])
+    res = _run(g)
+    assert res.status is Status.WARN
+    assert [f.message for f in res.findings
+            if "fail" in f.message or "invalid token" in f.message] == []
+    assert any("Fleet – Compare ($target)" in f.message for f in res.findings)
+
+
+def test_the_first_seconds_of_a_lead_before_its_fleet_bucket_exists():
+    missing = 'failed to initialize execute state: could not find bucket "fleet"'
+    g = _fleet_grafana([], [], [], extra={'from(bucket: "fleet")': missing})
+    res = _run(g)
+    assert res.status is Status.WARN, [f.message for f in res.findings]
+    assert not any("query fails" in f.message for f in res.findings)
+
+
+def test_outside_the_fleet_folder_an_empty_variable_still_fails():
+    var = {"type": "query", "name": "node", "datasource": {"uid": "influxdb"},
+           "query": "list nodes"}
+    g = FakeGrafana({"a": _dash("a", [_panel("P", "${node}")], [var], tags=["smokeping"])},
+                    {"list nodes": []})
+    assert _run(g).status is Status.FAIL
+
+
+# A lead's per-node views on a node that stopped sending: the Overview's "now"
+# tables join nothing (staging, PR #479). A warning naming the node, once its
+# bucket confirms nothing recent; a real error still fails.
+_EMPTY_JOIN = ("runtime error @5:1-5:400: join.left: error preparing left side of join: "
+               "cannot join on an empty table")
+_PROBE = 'limit(n: 1) |> keep(columns: ["_time"])'
+
+
+def test_a_silent_node_on_a_lead_is_a_warning_that_names_it():
+    g = _fleet_grafana(["node-6f1c|Cabin · Lake"], ["Google"], ["topsites"],
+                       extra={_PROBE: [], "join.left(left: now": _EMPTY_JOIN})
+    res = _run(g)
+    assert res.status is Status.WARN, [f.message for f in res.findings]
+    silent = [f.message for f in res.findings if "no recent data from" in f.message]
+    assert len(silent) == 1
+    assert silent[0].startswith("Fleet: no recent data from Cabin · Lake:")
+    assert "Fleet – Node overview" in silent[0]
+    assert not any("query fails" in f.message for f in res.findings)
+    # The bucket was asked once, by its value, not its name.
+    probes = [q for q in g.queries if _PROBE in q]
+    assert len(probes) == 1 and 'from(bucket: "node-6f1c")' in probes[0]
+    assert "range(start: -15m)" in probes[0]
+
+
+def test_an_empty_join_on_a_node_with_recent_data_still_fails():
+    g = _fleet_grafana(["node-6f1c|Cabin · Lake"], ["Google"], ["topsites"],
+                       extra={_PROBE: [1.0], "join.left(left: now": _EMPTY_JOIN})
+    res = _run(g)
+    assert res.status is Status.FAIL
+    assert any("query fails" in f.message and "empty table" in f.message
+               for f in res.findings)
+    assert not any("no recent data" in f.message for f in res.findings)
+
+
+def test_any_other_error_on_a_lead_still_fails():
+    g = _fleet_grafana(["node-6f1c|Cabin · Lake"], ["Google"], ["topsites"],
+                       extra={_PROBE: [], "join.left(left: now": "type error @3:1: missing column"})
+    res = _run(g)
+    assert res.status is Status.FAIL
+    assert not any("no recent data" in f.message for f in res.findings)
+
+
+def test_a_probe_that_cannot_answer_leaves_the_failure():
+    g = _fleet_grafana(["node-6f1c|Cabin · Lake"], ["Google"], ["topsites"],
+                       extra={_PROBE: "bucket not readable", "join.left(left: now": _EMPTY_JOIN})
+    assert _run(g).status is Status.FAIL
+
+
+def test_a_standalone_overview_on_a_pi_that_stopped_still_fails():
+    # Outside the Fleet folder nothing changes: a Pi that stopped measuring
+    # is a failure, as before.
+    g = FakeGrafana({"o": _dash("o", [_panel("Most loss first", "join.left(left: now")],
+                                tags=["overview"])},
+                    {"join.left(left: now": _EMPTY_JOIN, _PROBE: []})
+    res = _run(g)
+    assert res.status is Status.FAIL
+    assert not any(_PROBE in q for q in g.queries)
+
+
+# ── absent by design: no wireless interface, a profile that is off ──────
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
+
+
+class _Root:
+    root = REPO_ROOT
+
+
+def _wifi_and_paths():
+    wifi_var = {"type": "query", "name": "interface", "datasource": {"uid": "influxdb"},
+                "query": 'v1.tagValues(predicate: (r) => r._measurement == "wifi_link", '
+                         'tag: "interface")'}
+    focus_var = {"type": "query", "name": "focus", "datasource": {"uid": "influxdb"},
+                 "query": 'schema.tagValues(tag: "target", predicate: (r) => '
+                          'r._measurement == "path_trace")'}
+    wifi = _dash("wifi", [
+        _panel("Signal", 'r._measurement == "wifi_link" and r.interface == "${interface}"'),
+        _panel("Roams", 'r._measurement == "wifi_link" and r._field == "roams"'),
+    ], [wifi_var], title="Wi-Fi Link")
+    topo = _dash("topo", [_panel("AS map", 'r._measurement == "path_hop" and "${focus}"')],
+                 [focus_var], title="Internet Topology (experimental)")
+    return FakeGrafana({"wifi": wifi, "topo": topo},
+                       {"wifi_link": [], "path_trace": [], "path_hop": []})
+
+
+def _env(tmp_path, profiles):
+    path = tmp_path / "env"
+    path.write_text(f"COMPOSE_PROFILES={profiles}\n")
+    return path
+
+
+def _sys_net(tmp_path, wireless):
+    net = tmp_path / "net"
+    (net / "eth0").mkdir(parents=True)
+    if wireless:
+        (net / "wlan0" / "phy80211").mkdir(parents=True)
+    return net
+
+
+def test_a_wired_host_without_pathmeter_is_not_a_failure(tmp_path):
+    # The first install on a wired server (v2.62.0): "27 ok, 0 warn, 1 fail"
+    # for two dashboards whose data cannot exist there.
+    res = _run(_wifi_and_paths(), repo=_Root(), env_file=_env(tmp_path, "influxdb,alerts"),
+               sys_net=_sys_net(tmp_path, wireless=False))
+    assert res.status is Status.OK, res.findings
+    assert "not applicable here: Internet Topology (experimental) (the pathmeter " \
+           "profile is off), Wi-Fi Link (no wireless interface on this host)" in res.summary
+    # 'Roams' reads only wifi_link: empty by design, so not listed either.
+    assert "empty panel" not in res.summary
+
+
+def test_the_same_variables_fail_where_their_data_should_exist(tmp_path):
+    res = _run(_wifi_and_paths(), repo=_Root(),
+               env_file=_env(tmp_path, "influxdb,pathmeter"),
+               sys_net=_sys_net(tmp_path, wireless=True))
+    assert res.status is Status.FAIL
+    messages = sorted(f.message for f in res.findings if res.status is Status.FAIL)
+    assert any("variable $interface offers no value" in m for m in messages)
+    assert any("variable $focus offers no value" in m for m in messages)
+    assert "not applicable" not in res.summary
+
+
+def test_only_what_is_absent_is_excused(tmp_path):
+    # Wireless here, pathmeter off: Wi-Fi Link must have data, the topology
+    # need not.
+    res = _run(_wifi_and_paths(), repo=_Root(), env_file=_env(tmp_path, "influxdb"),
+               sys_net=_sys_net(tmp_path, wireless=True))
+    assert res.status is Status.FAIL
+    fails = [f for f in res.findings if "offers no value" in f.message]
+    assert [f.where for f in fails] == ["Wi-Fi Link"]
+    assert "Internet Topology (experimental) (the pathmeter profile is off)" in res.summary
+
+
+def test_without_the_profiles_nothing_is_excused_by_profile(tmp_path):
+    # No env file: which profiles are on is unknown, so a missing
+    # path_trace is still a failure.
+    res = _run(_wifi_and_paths(), repo=_Root(), sys_net=_sys_net(tmp_path, wireless=True))
+    assert res.status is Status.FAIL
+    assert len([f for f in res.findings if "offers no value" in f.message]) == 2
+
+
+def test_a_variable_reading_a_present_measurement_too_still_fails(tmp_path):
+    var = {"type": "query", "name": "t", "datasource": {"uid": "influxdb"},
+           "query": 'r._measurement == "wifi_link" or r._measurement == "latency" mixed'}
+    g = FakeGrafana({"m": _dash("m", [], [var])}, {"mixed": []})
+    res = _run(g, repo=_Root(), env_file=_env(tmp_path, "influxdb"),
+               sys_net=_sys_net(tmp_path, wireless=False))
+    assert res.status is Status.FAIL
+
+
+def test_profile_writers_name_the_compose_profiles_and_their_measurements():
+    import yaml
+
+    compose = yaml.safe_load((REPO_ROOT / "editions/pro/docker-compose.yml").read_text())
+    profiles = {p for svc in compose["services"].values() for p in svc.get("profiles") or []}
+    for profile, path in dq.PROFILE_WRITERS.items():
+        assert profile in profiles, profile
+        assert dq.sources.exporter_vocabulary(REPO_ROOT / path).measurements, path
+    absent = dq.absent_by_design(_Root(), {"COMPOSE_PROFILES": "influxdb"},
+                                 pathlib.Path("/nonexistent"))
+    assert {"path_trace", "path_hop", "wifi_link"} <= absent.keys()
+    assert "latency" not in absent
+
+
+@pytest.mark.parametrize("wireless, profiles, status", [
+    (False, "influxdb", Status.OK),
+    (True, "influxdb,pathmeter", Status.FAIL),
+])
+def test_the_shipped_wifi_and_topology_dashboards(tmp_path, wireless, profiles, status):
+    tree = REPO_ROOT / "shared/modules/grafana/provisioning/dashboards"
+    dashboards = {}
+    for rel in ("Network/wifi_link.json", "Advanced/internet_topology.json"):
+        data = json.loads((tree / rel).read_text())
+        dashboards[data["uid"]] = data
+    g = FakeGrafana(dashboards, {"wifi_link": [], "path_trace": [], "path_hop": []})
+    res = _run(g, repo=_Root(), env_file=_env(tmp_path, profiles),
+               sys_net=_sys_net(tmp_path, wireless=wireless))
+    fails = [f.message for f in res.findings if "offers no value" in f.message]
+    if status is Status.OK:
+        assert not fails, res.findings
+        assert "Wi-Fi Link (no wireless interface" in res.summary
+        assert "Internet Topology (experimental) (the pathmeter profile is off)" \
+            in res.summary
+    else:
+        assert res.status is Status.FAIL
+        assert any("$interface" in m for m in fails)
+        assert any("$focus" in m for m in fails)
+
+
+# A radio whose driver dropped has no phy80211 either: the history decides.
+
+def test_a_wifi_host_whose_radio_vanished_still_fails(tmp_path):
+    g = _wifi_and_paths()
+    g.answers = {"schema.measurements": ["latency", "wifi_link"], **g.answers}
+    res = _run(g, repo=_Root(), env_file=_env(tmp_path, "influxdb"),
+               sys_net=_sys_net(tmp_path, wireless=False))
+    assert res.status is Status.FAIL
+    fails = [f for f in res.findings if "offers no value" in f.message]
+    assert [f.where for f in fails] == ["Wi-Fi Link"]
+    assert "no wireless interface" not in res.summary
+    sent = [q for q in g.queries if "schema.measurements" in q]
+    assert sent and 'bucket: "smokeping", start: 1970-01-01T00:00:00Z' in sent[0]
+
+
+def test_a_wired_host_that_never_wrote_wifi_is_excused(tmp_path):
+    g = _wifi_and_paths()
+    g.answers = {"schema.measurements": ["latency", "host_uplink"], **g.answers}
+    res = _run(g, repo=_Root(), env_file=_env(tmp_path, "influxdb"),
+               sys_net=_sys_net(tmp_path, wireless=False))
+    assert res.status is Status.OK, res.findings
+    assert "Wi-Fi Link (no wireless interface on this host)" in res.summary
+
+
+@pytest.mark.parametrize("answer", ["compile error", "timeout"])
+def test_an_unreadable_history_excuses_nothing(tmp_path, answer):
+    g = _wifi_and_paths()
+    g.answers = {"schema.measurements": answer, **g.answers}
+    res = _run(g, repo=_Root(), env_file=_env(tmp_path, "influxdb"),
+               sys_net=_sys_net(tmp_path, wireless=False))
+    assert res.status is Status.FAIL
+    assert any(f.where == "Wi-Fi Link" and "offers no value" in f.message
+               for f in res.findings)
+
+
+def test_a_host_with_wifi_sends_no_history_query(tmp_path):
+    g = _wifi_and_paths()
+    _run(g, repo=_Root(), env_file=_env(tmp_path, "influxdb"),
+         sys_net=_sys_net(tmp_path, wireless=True))
+    assert not any("schema.measurements" in q for q in g.queries)

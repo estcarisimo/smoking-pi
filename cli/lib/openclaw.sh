@@ -684,16 +684,43 @@ openclaw_put_job() {
 }
 
 openclaw_rm_job() {
-    # $1 role, $2 name, $3 why (words).
-    local id
-    id="$(openclaw_job_field "$1" 2)"
-    [ -n "$id" ] || return 0
-    if as_openclaw_user "$OPENCLAW_BIN" automations rm "$id" >/dev/null 2>&1; then
-        echo "  $2: removed ($3)."
-    else
-        echo "  WARNING: '$2' could not be removed: openclaw automations list, then rm it." >&2
-        return 1
-    fi
+    # $1 role, $2 name, $3 why (words). Every job of that name: a duplicate
+    # left by hand or by an older release goes too.
+    local id said rc failed=() to jobs
+    to="$(env_get OPENCLAW_TO)"
+    while IFS= read -r id; do
+        [ -n "$id" ] || continue
+        rc=0
+        said="$(as_openclaw_user "$OPENCLAW_BIN" automations rm "$id" 2>&1)" || rc=$?
+        if [ "$rc" = 0 ]; then
+            echo "  $2: removed ($3)."
+        else
+            [ -z "$to" ] || said="${said//"$to"/<chat>}"
+            failed+=("$id"$'\t'"$(printf '%s' "${said:-(nothing)}" | tail -3 | tr '\n\t' '  ')")
+        fi
+    done < <(printf '%s\n' "$OC_JOBS" | awk -F'\t' -v r="$1" '$1 == r { print $2 }')
+    [ "${#failed[@]}" -gt 0 ] || return 0
+    # The exit status is not the outcome: on the staging Pi (v2.56.0-rc.1)
+    # a purge reported the heartbeat "could not be removed" while the
+    # gateway had removed it (the next 'openclaw automations' created it
+    # anew). The list is the evidence, read once for all of them (bounded
+    # by openclaw_jobs' own timeout); a list that cannot be read proves
+    # nothing gone.
+    jobs="$(openclaw_jobs)" || jobs=$'\t__unreadable__'
+    local entry still=0
+    for entry in "${failed[@]}"; do
+        id="${entry%%$'\t'*}"
+        if [ "$jobs" != $'\t__unreadable__' ] \
+            && ! printf '%s\n' "$jobs" | awk -F'\t' '{ print $2 }' | grep -Fqx -- "$id"; then
+            echo "  $2: removed ($3)."
+        else
+            echo "  WARNING: '$2' ($id) could not be removed. OpenClaw said:" >&2
+            echo "    | ${entry#*$'\t'}" >&2
+            echo "    Remove it by hand: openclaw automations rm $id" >&2
+            still=1
+        fi
+    done
+    return "$still"
 }
 
 # Create, update or remove the two automations to match the env file.
@@ -949,6 +976,9 @@ cmd_openclaw_automations() {
 
 cmd_openclaw() {
     local check=0 push=""
+    # Everything here goes through the MCP server, which a dedicated lead
+    # does not run (cli/lib/role.sh); --help still answers.
+    case "${1:-}" in -h|--help) ;; *) if role_refuses_profile mcp; then return 2; fi ;; esac
     case "${1:-}" in
         automations) shift; need_edition
             if [ "$SMOKING_PI_EDITION" != pro ]; then

@@ -202,7 +202,9 @@ config_apply() {
     local key="$1" services
     if [ "$key" = COMPOSE_PROFILES ]; then
         echo "Applying: the profiles decide which services run, so the whole stack."
-        compose up -d --remove-orphans
+        # Said, not swallowed: a caller in an `if` (install's fleet step)
+        # runs without errexit, and must not report a service that is off.
+        compose up -d --remove-orphans || return 1
         remove_disabled
         return
     fi
@@ -322,6 +324,34 @@ cmd_config() {
                 esac
             done
             check_known_key "$key" || return 2
+            # The role starts or stops measurement: its own command says
+            # which, and asks on a host that has measured (cli/lib/role.sh).
+            if [ "$key" = SMOKING_PI_ROLE ]; then
+                echo "The role decides whether this host measures: change it with $(cli_name) role all | lead, which says what starts and stops." >&2
+                return 2
+            fi
+            if [ "$key" = FLEET_LEAD_MODE ] && [ "$(host_role)" = lead ] && [ "$sub" = set ] && [ "${value,,}" != dedicated ]; then
+                echo "A dedicated lead (SMOKING_PI_ROLE=lead) measures nothing, so its lead mode is dedicated. To measure here: $(cli_name) role all first." >&2
+                return 2
+            fi
+            # A lead's profiles must keep its store and its lead, and cannot
+            # be ClickHouse (no fleet store): `enable`/`disable` and `role`
+            # say why for each.
+            if [ "$key" = COMPOSE_PROFILES ] && [ "$(host_role)" = lead ]; then
+                case ",$value," in
+                    *,clickhouse,*)
+                        echo "A dedicated lead keeps its fleet in InfluxDB; ClickHouse has no fleet store." >&2
+                        return 2 ;;
+                esac
+                if [[ ",$value," != *,influxdb,* || ",$value," != *,fleet-lead,* ]]; then
+                    echo "A dedicated lead needs influxdb and fleet-lead in COMPOSE_PROFILES (its store and its lead). Use $(cli_name) enable | disable NAME, or $(cli_name) role all first." >&2
+                    return 2
+                fi
+            fi
+            if [ "$key" = FLEET_LEAD_MODE ] && [ "$(host_role)" = lead ] && [ "$sub" = unset ]; then
+                echo "A dedicated lead (SMOKING_PI_ROLE=lead) keeps FLEET_LEAD_MODE=dedicated. To measure here: $(cli_name) role all first." >&2
+                return 2
+            fi
             if is_install_key "$key"; then
                 echo "$key was generated or fixed at install, and the data volumes hold it:" >&2
                 echo "changing it in the env file alone would lock the service it feeds out." >&2

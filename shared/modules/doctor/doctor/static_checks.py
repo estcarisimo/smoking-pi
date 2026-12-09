@@ -27,6 +27,10 @@ from .report import CheckResult, Finding, Status, result, skipped
 # The two dashboard trees, and the datasource each is provisioned alongside.
 INFLUX_TREE = "dashboards"
 CLICKHOUSE_TREE = "dashboards-clickhouse"
+# A fleet lead's Grafana also provisions this tree, beside INFLUX_TREE
+# (docs/fleet.md, "Seeing the fleet"): its dashboards are checked as
+# InfluxDB ones, and their uids must not collide with that tree's.
+FLEET_TREE = "dashboards-fleet"
 # Where the .deb installs the command (packaging/deb/build.sh).
 PACKAGED_CLI_DIR = pathlib.Path("/usr/lib/smoking-pi")
 
@@ -46,6 +50,8 @@ class Repo:
                         root / "shared/modules/pathmeter",
                         # loss_incident (incident_history.py)
                         root / "shared/modules/alerter",
+                        # a fleet lead's node directory (fleet/directory.py)
+                        root / "shared/modules/fleet/fleet",
                         # watchdog_event, as line protocol from the host
                         self.cli_dir(root) / "lib/watchdog.sh",
                         # upgrade (the upgrade's start and end), the same way
@@ -93,12 +99,16 @@ def run_all(repo: Repo) -> list[CheckResult]:
             )
         ]
 
-    influx, influx_broken = sources.load_dashboards(repo.provisioning, INFLUX_TREE)
+    standalone, influx_broken = sources.load_dashboards(repo.provisioning, INFLUX_TREE)
+    fleet, fleet_broken = sources.load_dashboards(repo.provisioning, FLEET_TREE)
+    # The Fleet tree is InfluxDB dashboards too, provisioned with the
+    # standalone tree on a lead: every InfluxDB check reads both.
+    influx = standalone + fleet
     clickhouse, ch_broken = sources.load_dashboards(
         repo.provisioning, CLICKHOUSE_TREE
     )
     dashboards = influx + clickhouse
-    broken = influx_broken + ch_broken
+    broken = influx_broken + fleet_broken + ch_broken
     datasources, ds_broken = sources.load_datasources(repo.datasources_dir)
 
     return [
@@ -170,7 +180,8 @@ def check_dashboard_uids_unique(influx, clickhouse) -> CheckResult:
 
     The two trees are never provisioned together — influxdb mode scans only
     `dashboards/`, clickhouse mode builds a tree from `dashboards-clickhouse/`
-    — so a UID shared ACROSS trees is fine and deliberate.
+    — so a UID shared ACROSS trees is fine and deliberate. A fleet lead adds
+    `dashboards-fleet/` to the influxdb tree, so it counts as part of it.
     """
     findings = []
     total = 0
@@ -313,7 +324,12 @@ def check_dashboards_are_scanned(repo: Repo, influx, clickhouse) -> CheckResult:
     was on disk and looked fine.
     """
     findings = []
-    for tree, dashboards in ((INFLUX_TREE, influx), (CLICKHOUSE_TREE, clickhouse)):
+    trees = {INFLUX_TREE: [], FLEET_TREE: []}
+    for dashboard in influx:
+        trees.setdefault(dashboard.tree, []).append(dashboard)
+    for tree, dashboards in ((INFLUX_TREE, trees[INFLUX_TREE]),
+                             (FLEET_TREE, trees[FLEET_TREE]),
+                             (CLICKHOUSE_TREE, clickhouse)):
         directory = repo.provisioning / tree
         provider_file = directory / "dashboard.yaml"
         providers, _ = sources.load_providers(provider_file)

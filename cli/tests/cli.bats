@@ -22,8 +22,9 @@ setup() {
     # scripts it calls, and CITATION.cff for `version`.
     mkdir -p "$STUB_HOME/editions/pro" "$STUB_HOME/editions/basic" "$STUB_HOME/shared/modules/doctor"
     cp "$REPO/editions/pro/docker-compose.yml" "$REPO/editions/pro/docker-compose.clickhouse.yml" \
+       "$REPO/editions/pro/docker-compose.fleet-lead.yml" "$REPO/editions/pro/docker-compose.role-lead.yml" \
        "$REPO/editions/pro/docker-compose.packaged.yml" "$STUB_HOME/editions/pro/"
-    printf '#!/bin/sh\necho SETUP "$@" >> "%s"\necho SETUP_INSTALL=$SMOKING_PI_INSTALL >> "%s"\nprintf "COMPOSE_PROFILES=%%s\\n" "${2:-influxdb}" > "$SMOKING_PI_ENV_FILE"\n' "$DOCKER_LOG" "$DOCKER_LOG" > "$STUB_HOME/editions/pro/setup.sh"
+    printf '#!/bin/sh\necho SETUP "$@" >> "%s"\necho SETUP_INSTALL=$SMOKING_PI_INSTALL >> "%s"\nenv >> "%s.env"\nprintf "COMPOSE_PROFILES=%%s\\n" "${2:-influxdb}" > "$SMOKING_PI_ENV_FILE"\n' "$DOCKER_LOG" "$DOCKER_LOG" "$DOCKER_LOG" > "$STUB_HOME/editions/pro/setup.sh"
     mkdir -p "$STUB_HOME/shared/scripts"
     printf '#!/bin/sh\necho PASSWORDS "$@" >> "%s"\necho PASSWORDS_CWD "$(pwd)" >> "%s"\n' "$DOCKER_LOG" "$DOCKER_LOG" > "$STUB_HOME/shared/scripts/show-passwords.sh"
     cp "$STUB_HOME/editions/pro/setup.sh" "$STUB_HOME/editions/basic/"
@@ -33,15 +34,25 @@ setup() {
     export SMOKING_PI_ENV_FILE="$BATS_TEST_TMPDIR/env"
     printf 'COMPOSE_PROFILES=influxdb,mcp\nPOSTGRES_USER=smokeping\n' > "$SMOKING_PI_ENV_FILE"
     unset SMOKING_PI_PACKAGED SMOKING_PI_VERSION SMOKING_PI_CONFIG_DIR SMOKING_PI_OUTPUT_DIR SMOKING_PI_EDITION
+    # The host's /etc as the command sees it: never the real one.
+    export SMOKING_PI_HOST_ETC="$BATS_TEST_TMPDIR/etc"
+    mkdir -p "$SMOKING_PI_HOST_ETC"
+    ln -s /usr/share/zoneinfo/Etc/UTC "$SMOKING_PI_HOST_ETC/localtime"
 
     # The stub. Anything not answered here is only logged.
     mkdir -p "$BATS_TEST_TMPDIR/bin"
     cat > "$BATS_TEST_TMPDIR/bin/docker" <<'STUB'
 #!/bin/sh
 echo "docker $*" >> "$DOCKER_LOG"
+# Every call's environment too: a secret must reach no command's argv or env.
+env >> "$DOCKER_LOG.env"
 case "$*" in
     # `compose up` fails its first STUB_UP_FAILS times (unset = never).
     *" up -d"*)
+        # (STUB_UP_FAIL_MATCH: every `up -d` whose arguments hold it fails.)
+        if [ -n "${STUB_UP_FAIL_MATCH:-}" ]; then
+            case "$*" in *"$STUB_UP_FAIL_MATCH"*) exit 1 ;; esac
+        fi
         if [ -n "${STUB_UP_FAILS:-}" ]; then
             n=$(cat "$DOCKER_LOG.up" 2>/dev/null || echo 0)
             echo $((n + 1)) > "$DOCKER_LOG.up"
@@ -63,7 +74,116 @@ case "$*" in
     *"ps --status running --services"*) printf 'postgres\n' ;;
     # The mdns service's status (STUB_MDNS; unset = not running).
     *"exec -T mdns python status.py --json"*) [ -n "${STUB_MDNS:-}" ] || exit 1; printf '%b' "$STUB_MDNS" ;;
+    # The fleet agent's status (STUB_FLEET_AGENT; unset = not running).
+    *"exec -T fleet-agent python -m fleet.status"*) [ -n "${STUB_FLEET_AGENT:-}" ] || exit 1; printf '%b' "$STUB_FLEET_AGENT" ;;
+    # Whether the agent runs (STUB_FLEET_AGENT_ID; unset = no), and its
+    # queue wait before a leave: stdout STUB_FLEET_DRAIN, exit
+    # STUB_FLEET_DRAIN_RC (unset = 0), a progress line on stderr.
+    *"ps -q --status running fleet-agent"*) printf '%b' "${STUB_FLEET_AGENT_ID:-}" ;;
+    *"exec -T fleet-agent python -m fleet.drain"*)
+        echo "  1.0 MiB still to send" >&2
+        printf '%s\n' "${STUB_FLEET_DRAIN:-}"
+        exit "${STUB_FLEET_DRAIN_RC:-0}" ;;
+    # `fleet join` / `fleet leave` in a one-off agent container: stdin kept
+    # in $DOCKER_LOG.fleet-stdin, the result STUB_FLEET_RESULT, the exit
+    # status STUB_FLEET_RC (unset = 0).
+    *"run --rm --no-deps -T fleet-agent python -m fleet."*)
+        cat >> "$DOCKER_LOG.fleet-stdin"
+        # Ctrl-C as a terminal sends it: to the whole foreground group.
+        # Through python3, not the shell's kill: this stub runs under /bin/sh,
+        # dash on Ubuntu, whose kill takes no "--" before a negative pid.
+        if [ -n "${STUB_FLEET_INT:-}" ]; then
+            python3 -c 'import os, signal; os.killpg(os.getpgid(0), signal.SIGINT)'; sleep 1
+        fi
+        # STUB_FLEET_RESULTS: one result per run, "|"-separated, each
+        # "RC JSON" (the last one repeats); else STUB_FLEET_RESULT/_RC.
+        if [ -n "${STUB_FLEET_RESULTS:-}" ]; then
+            n=$(cat "$DOCKER_LOG.runs" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$DOCKER_LOG.runs"
+            r=$(printf '%s' "$STUB_FLEET_RESULTS" | awk -v n="$n" -F'|' '{print (n <= NF ? $n : $NF)}')
+            printf '%s\n' "${r#* }"; exit "${r%% *}"
+        fi
+        printf '%s\n' "${STUB_FLEET_RESULT:-}"
+        exit "${STUB_FLEET_RC:-0}" ;;
+    # The fleet agent's volume: there when STUB_FLEET_VOLUME is set, or
+    # once a one-off agent container ran (it creates it); whether it holds
+    # an enrollment (STUB_FLEET_ENROLLED; unset = no).
+    *"volume ls -q "*"com.docker.compose.volume=fleet-agent-state"*)
+        if [ -n "${STUB_FLEET_VOLUME:-}" ] || [ -f "$DOCKER_LOG.fleet-stdin" ]; then
+            echo pro_fleet-agent-state
+        fi ;;
+    # (STUB_FLEET_ENROLLED_FAIL: that container does not run.)
+    *"fleet-agent python -c"*)
+        [ -z "${STUB_FLEET_ENROLLED_FAIL:-}" ] || exit 1
+        [ -n "${STUB_FLEET_ENROLLED:-}" ] && echo enrolled || echo no ;;
+    # The fleet lead: its status (STUB_FLEET_LEAD; unset = not running),
+    # whether it runs (STUB_FLEET_LEAD_ID; unset = no), and its admin
+    # command: stdout STUB_FLEET_ADMIN_OUT, stderr STUB_FLEET_ADMIN_ERR,
+    # exit STUB_FLEET_ADMIN_RC; the root-key commands' stdin is kept.
+    *"exec -T fleet-lead python -m fleet.status"*) [ -n "${STUB_FLEET_LEAD:-}" ] || exit 1; printf '%b' "$STUB_FLEET_LEAD" ;;
+    *"ps -q --status running fleet-lead"*) printf '%b' "${STUB_FLEET_LEAD_ID:-}" ;;
+    # Stopping it: exit STUB_LEAD_STOP_RC (unset = 0).
+    *"stop fleet-lead"*) exit "${STUB_LEAD_STOP_RC:-0}" ;;
+    # `fleet lead join` in a one-off lead container: stdin kept in
+    # $DOCKER_LOG.lead-stdin, the result STUB_LEAD_JOIN, the exit status
+    # STUB_LEAD_JOIN_RC (unset = 0). The lead's volume: there when
+    # STUB_LEAD_VOLUME is set.
+    # `fleet lead promote` in a one-off lead container: STUB_PROMOTE, exit
+    # STUB_PROMOTE_RC (unset = 0).
+    # The lead's own InfluxDB credential, minted in a one-off lead container
+    # (fleet/credential.py): stdin kept in $DOCKER_LOG.cred-stdin; ensure
+    # answers STUB_CRED_ENSURE and exits STUB_CRED_ENSURE_RC (unset = 0);
+    # settle and remove answer counts and exit STUB_CRED_SETTLE_RC /
+    # STUB_CRED_REMOVE_RC. Whether InfluxDB runs: STUB_INFLUX_ID.
+    *"fleet-lead python -m fleet.credential"*)
+        cat >> "$DOCKER_LOG.cred-stdin"; echo >> "$DOCKER_LOG.cred-stdin"
+        case "$*" in
+            *"credential ensure"*) printf '%s\n' "${STUB_CRED_ENSURE:-}"; exit "${STUB_CRED_ENSURE_RC:-0}" ;;
+            *"credential settle"*)
+                settled='{"retired": 0, "adopted": 0, "evicted": 0, "orphans": 0}'
+                printf '%s\n' "${STUB_CRED_SETTLE:-$settled}"; exit "${STUB_CRED_SETTLE_RC:-0}" ;;
+            *"credential remove"*) printf '{"removed": 1}\n'; exit "${STUB_CRED_REMOVE_RC:-0}" ;;
+        esac ;;
+    *"ps -q --status running influxdb"*) printf '%b' "${STUB_INFLUX_ID:-}" ;;
+    *"fleet-lead python -m fleet.promote"*)
+        printf '%s\n' "${STUB_PROMOTE:-}"
+        exit "${STUB_PROMOTE_RC:-0}" ;;
+    *"fleet-lead python -m fleet.standby join"*)
+        cat >> "$DOCKER_LOG.lead-stdin"
+        printf '%s\n' "${STUB_LEAD_JOIN:-}"
+        exit "${STUB_LEAD_JOIN_RC:-0}" ;;
+    *"volume ls -q "*"com.docker.compose.volume=fleet-lead-state"*)
+        if [ -n "${STUB_LEAD_VOLUME:-}" ] || [ -f "$DOCKER_LOG.lead-stdin" ]; then
+            echo pro_fleet-lead-state
+        fi ;;
+    *"python -m fleet.admin"*)
+        # A lead's own state and its join string, when a test sets them
+        # (STUB_FLEET_LEAD_SELF from the STUB_FLEET_LEAD_SELF_FROM-th
+        # lead-self call on, 1 when unset; STUB_FLEET_TOKEN), each call
+        # counted in $DOCKER_LOG.lead-self / .token; else as any admin call.
+        # (STUB_FLEET_REVOKE_RC, when set: a revoke's exit status, no output.)
+        case "$*" in
+            *"fleet.admin lead-self"*)
+                n=$(cat "$DOCKER_LOG.lead-self" 2>/dev/null || echo 0); n=$((n + 1))
+                echo "$n" > "$DOCKER_LOG.lead-self"
+                if [ -n "${STUB_FLEET_LEAD_SELF:-}" ] && [ "$n" -ge "${STUB_FLEET_LEAD_SELF_FROM:-1}" ]; then
+                    printf '%s\n' "$STUB_FLEET_LEAD_SELF"; exit 0
+                fi ;;
+            *"fleet.admin token"*)
+                n=$(cat "$DOCKER_LOG.token" 2>/dev/null || echo 0); echo $((n + 1)) > "$DOCKER_LOG.token"
+                [ -z "${STUB_FLEET_TOKEN:-}" ] || { printf '%s\n' "$STUB_FLEET_TOKEN"; exit 0; } ;;
+            *"fleet.admin revoke"*) [ -z "${STUB_FLEET_REVOKE_RC:-}" ] || exit "$STUB_FLEET_REVOKE_RC" ;;
+        esac
+        case "$*" in *-root-key*) cat >> "$DOCKER_LOG.stdin" ;; esac
+        printf '%b' "${STUB_FLEET_ADMIN_OUT:-}"; printf '%b' "${STUB_FLEET_ADMIN_ERR:-}" >&2
+        # An --apply call alone can fail: STUB_FLEET_ADMIN_APPLY_RC; a
+        # --confirm call alone: STUB_FLEET_ADMIN_CONFIRM_RC.
+        case "$*" in *" --apply"*) exit "${STUB_FLEET_ADMIN_APPLY_RC:-${STUB_FLEET_ADMIN_RC:-0}}" ;; esac
+        case "$*" in *" --confirm "*) exit "${STUB_FLEET_ADMIN_CONFIRM_RC:-${STUB_FLEET_ADMIN_RC:-0}}" ;; esac
+        exit "${STUB_FLEET_ADMIN_RC:-0}" ;;
     *"exec -T postgres pg_dumpall"*) echo "-- dump" ;;
+    # The SmokePing data volume: there (this host has measured) when
+    # STUB_MEASURED is set, its creation time; else no such volume.
+    *"volume inspect -f {{.CreatedAt}} pro_smokeping-data"*) [ -n "${STUB_MEASURED:-}" ] || exit 1; echo "$STUB_MEASURED" ;;
     # Quick tunnels: labeled ones as "page name" (STUB_TUNNELS), every
     # container name (STUB_NAMES), and a log with two hostnames, the
     # current one last.
@@ -173,6 +293,29 @@ fail_docker_on() {
     [ "$status" -eq 0 ]
     run compose_calls
     [[ "$output" == *"-f docker-compose.yml -f docker-compose.clickhouse.yml -f docker-compose.packaged.yml up -d"* ]]
+}
+
+@test "only the fleet-lead profile adds the Fleet views overlay, before packaged mode's override" {
+    # A node (fleet) and a standalone install: no overlay, Grafana untouched.
+    printf 'COMPOSE_PROFILES=influxdb,fleet\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" up
+    [ "$status" -eq 0 ]
+    run compose_calls
+    [[ "$output" != *"fleet-lead.yml"* ]]
+    : > "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=influxdb,fleet,fleet-lead\n' > "$SMOKING_PI_ENV_FILE"
+    SMOKING_PI_PACKAGED=1 run "$CLI" up
+    [ "$status" -eq 0 ]
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.yml -f docker-compose.fleet-lead.yml -f docker-compose.packaged.yml up -d"* ]]
+    # A ClickHouse lead has no store and no Fleet folder: Grafana is left alone.
+    : > "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=clickhouse,fleet,fleet-lead\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" up
+    [ "$status" -eq 0 ]
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.clickhouse.yml"* ]]
+    [[ "$output" != *"fleet-lead.yml"* ]]
 }
 
 @test "paths reports development mode and the never-published dev image tag" {
@@ -960,6 +1103,46 @@ make_backup_dir() {
     grep -q 'SETUP_INSTALL=1' "$DOCKER_LOG"
 }
 
+@test "install warns once when the uplink holds a public address, never behind NAT or CGNAT" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    export STUB_V4=203.0.113.7
+    run "$CLI" install --edition pro --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"public address 203.0.113.7"* ]]
+    [[ "$output" == *"3000"*"8080"*"8086"* ]]
+    [[ "$output" == *"DOCKER-USER"* ]]
+    [ "$(grep -c 'public address' <<<"$output")" -eq 1 ]
+    for a in 192.168.1.10 10.1.2.3 172.20.0.5 100.100.1.1 198.18.0.9 192.0.0.8 \
+             0.1.2.3 224.0.0.251 240.1.1.1 ""; do
+        rm -f "$SMOKING_PI_ENV_FILE"
+        export STUB_V4="$a"
+        run "$CLI" install --edition pro --yes
+        [ "$status" -eq 0 ]
+        [[ "$output" != *"public address"* ]]
+    done
+}
+
+@test "install's public-address warning never fails it: ip failing or missing" {
+    # Advisory: under set -euo pipefail a failing `ip` once ended a Pro
+    # install with exit 1 right after "Installed:", skipping the rest.
+    rm -f "$SMOKING_PI_ENV_FILE"
+    printf '#!/bin/sh\nexit 2\n' > "$BATS_TEST_TMPDIR/bin/ip"
+    chmod +x "$BATS_TEST_TMPDIR/bin/ip"
+    run "$CLI" install --edition pro --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Installed:"* ]] && [[ "$output" != *"public address"* ]]
+    rm -f "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/bin/ip"
+    # No `ip` anywhere on PATH (the stub dir first; the system's hidden).
+    mkdir -p "$BATS_TEST_TMPDIR/noip"
+    for tool in $(ls "$BATS_TEST_TMPDIR/bin"); do ln -sf "$BATS_TEST_TMPDIR/bin/$tool" "$BATS_TEST_TMPDIR/noip/$tool"; done
+    for tool in bash sh sed head grep cat awk mkdir rm cp mv chmod ln date tr cut sort uniq tee wc env printf dirname basename readlink id hostname sleep touch stat mktemp find xargs python3 tail od install; do
+        p="$(command -v "$tool" 2>/dev/null)" && [ -n "$p" ] && [ ! -e "$BATS_TEST_TMPDIR/noip/$tool" ] && ln -sf "$p" "$BATS_TEST_TMPDIR/noip/$tool"
+    done
+    PATH="$BATS_TEST_TMPDIR/noip" run "$CLI" install --edition pro --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Installed:"* ]] && [[ "$output" != *"public address"* ]]
+}
+
 # whiptail as a person would answer it: the menus by their text, the
 # answer on stderr (install reads it through 3>&1 1>&2 2>&3).
 stub_whiptail() {
@@ -967,9 +1150,10 @@ stub_whiptail() {
 #!/bin/sh
 echo "whiptail $*" >> "$DOCKER_LOG"
 case "$*" in
-    *"Which edition?"*) echo pro >&2 ;;
+    *"Which edition?"*) echo "${STUB_EDITION:-pro}" >&2 ;;
     *"Time-series backend?"*) echo influxdb >&2 ;;
     *"Optional services"*) printf '%s' "${STUB_PICKS:-}" >&2 ;;
+    *"part of a fleet?"*) printf '%s' "${STUB_FLEET:-}" >&2 ;;
     *"chat assistant"*) echo "${STUB_ASSISTANT:-later}" >&2 ;;
 esac
 STUB
@@ -3588,6 +3772,19 @@ case "\$*" in
     *"ps -q --status running config-manager"*) echo "docker \$*" >> "\$DOCKER_LOG"; [ -z "\${STUB_CM_RUNNING:-}" ] || echo cm123; exit 0 ;;
     *"exec -T config-manager python wizard_adopt.py"*) echo "docker \$*" >> "\$DOCKER_LOG"; echo "Would add 230 targets for 46 services"; exit 0 ;;
     *"exec -T dns-observer python connection_test.py"*) echo "docker \$*" >> "\$DOCKER_LOG"; echo "FAIL  router forwards to the Pi: 0/10"; exit "\${STUB_DNS_TEST_RC:-0}" ;;
+    # The conf volume through a one-off observer container: the kept copy
+    # is AdGuardHome.yaml.schema-\$STUB_DNS_COPY (unset = none), the live
+    # file at schema \$STUB_DNS_CUR (35); the restore exits STUB_DNS_CP_RC,
+    # stopping the observer STUB_DNS_STOP_RC (unset = 0).
+    *"run --rm --no-deps -T --entrypoint sh dns-observer -c test -s "*)
+        echo "docker \$*" >> "\$DOCKER_LOG"
+        case "\$*" in *".schema-\${STUB_DNS_COPY:-none} && "*) echo "\${STUB_DNS_CUR-35}"; exit 0 ;; *) exit 1 ;; esac ;;
+    *"run --rm --no-deps -T --entrypoint sh dns-observer -c set -e"*)
+        echo "docker \$*" >> "\$DOCKER_LOG"; exit "\${STUB_DNS_CP_RC:-0}" ;;
+    *"run --rm --no-deps -T --entrypoint sh dns-observer -c cd "*)
+        echo "docker \$*" >> "\$DOCKER_LOG"; echo "schema_version: 35"
+        [ -z "\${STUB_DNS_COPY:-}" ] && echo "no kept copies" || echo "-rw------- 1 root root 3903 AdGuardHome.yaml.schema-\$STUB_DNS_COPY"; exit 0 ;;
+    *"stop dns-observer"*) echo "docker \$*" >> "\$DOCKER_LOG"; exit "\${STUB_DNS_STOP_RC:-0}" ;;
 esac
 exec "$BATS_TEST_TMPDIR/bin/docker" "\$@"
 STUB
@@ -3642,6 +3839,74 @@ STUB
     [ "$status" -eq 0 ]
     [[ "$output" == *"point it back"* ]]
     grep -qx 'COMPOSE_PROFILES=influxdb,mcp' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "dns config-restore lists the kept copies, through the observer's own image and volume" {
+    dns_setup
+    export STUB_DNS_COPY=34
+    run "$CLI" dns config-restore
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"schema_version: 35"* ]]
+    [[ "$output" == *"AdGuardHome.yaml.schema-34"* ]]
+    grep -q 'compose.* run --rm --no-deps -T --entrypoint sh dns-observer -c cd /opt/adguardhome/conf' "$DOCKER_LOG"
+    if grep -q 'alpine\|volume ls' "$DOCKER_LOG"; then false; fi
+}
+
+@test "dns config-restore N asks first, keeps the live file, restores through a tmp file, and says DNS is down" {
+    dns_setup
+    export STUB_DNS_COPY=34
+    run "$CLI" dns config-restore 34 < /dev/null
+    [ "$status" -eq 2 ]
+    if grep -q 'stop dns-observer\|-c set -e' "$DOCKER_LOG"; then false; fi
+    run "$CLI" dns config-restore 34 --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"DNS is DOWN now"* ]]
+    [[ "$output" == *"do not reboot"* ]]
+    [[ "$output" == *"smoking-pi dns config-restore 35 --yes && smoking-pi up"* ]]
+    grep -q 'stop dns-observer' "$DOCKER_LOG"
+    # the live (schema-35) file is kept, then the copy goes in by tmp + rename
+    grep -q 'cp -p AdGuardHome.yaml keep.tmp; sync; mv keep.tmp AdGuardHome.yaml.schema-35' "$DOCKER_LOG"
+    grep -q 'cp -p AdGuardHome.yaml.schema-34 restore.tmp; sync; mv restore.tmp AdGuardHome.yaml' "$DOCKER_LOG"
+    [ "$(grep -n 'stop dns-observer' "$DOCKER_LOG" | cut -d: -f1)" -lt "$(grep -n -- '-c set -e' "$DOCKER_LOG" | cut -d: -f1)" ]
+    if grep -q 'up -d dns-observer\|start dns-observer\|restart dns-observer' "$DOCKER_LOG"; then false; fi
+}
+
+@test "dns config-restore: a stop that fails copies nothing; a copy that fails says DNS is down and how to start it" {
+    dns_setup
+    export STUB_DNS_COPY=34 STUB_DNS_STOP_RC=1
+    run "$CLI" dns config-restore 34 --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"nothing restored"* ]]
+    if grep -q -- '-c set -e' "$DOCKER_LOG"; then false; fi
+    export STUB_DNS_STOP_RC=0 STUB_DNS_CP_RC=1
+    run "$CLI" dns config-restore 34 --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"DNS is DOWN"* ]]
+    [[ "$output" == *"smoking-pi up"* ]]
+    [[ "$output" != *"Restored schema"* ]]
+}
+
+@test "dns config-restore refuses a missing or empty copy, the live schema, several numbers, and non-numbers" {
+    dns_setup
+    export STUB_DNS_COPY=34
+    run "$CLI" dns config-restore 29 --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"No AdGuardHome.yaml.schema-29 (or it is empty)"* ]]
+    grep -q -- '-c test -s /opt/adguardhome/conf/AdGuardHome.yaml.schema-29 && ' "$DOCKER_LOG"
+    STUB_DNS_CUR=34 run "$CLI" dns config-restore 34 --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"already at schema 34"* ]]
+    STUB_DNS_CUR= run "$CLI" dns config-restore 34 --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"declares no schema_version"* ]]
+    run "$CLI" dns config-restore 34 35 --yes
+    [ "$status" -eq 2 ]
+    run "$CLI" dns config-restore '34;rm' --yes
+    [ "$status" -eq 2 ]
+    if grep -q 'stop dns-observer\|-c set -e' "$DOCKER_LOG"; then false; fi
+    run "$CLI" dns config-restore --help
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"config-restore [N] [--yes]"* ]]
 }
 
 @test "dns status: the observer's own verdict when running, 'down' and why when not" {
@@ -4997,4 +5262,3143 @@ smokeping_stub() {
     run "$CLI" backup "$BATS_TEST_TMPDIR/bk"
     [ "$status" -eq 0 ]
     [ -f "$BATS_TEST_TMPDIR/bk/postgres.sql" ]
+}
+
+# --- fleet: the installation's identity and place in a Fleet ------------------
+
+FLEET_ID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+
+@test "fleet status creates the node id once, keeps it, and says what it is" {
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Created this installation's Fleet node id"* ]]
+    id="$(sed -n 's/^FLEET_NODE_ID=//p' "$SMOKING_PI_ENV_FILE")"
+    [[ "$id" =~ $FLEET_ID_RE ]]
+    [[ "$output" == *"node id:    $id"* ]]
+    [[ "$output" == *"node name:  node-${id:0:8}"* ]]
+    [[ "$output" == *"site:       default"* ]]
+    [[ "$output" == *"role:       none (Fleet is off: smoking-pi enable fleet)"* ]]
+    [[ "$output" == *"leads:      none set"* ]]
+    [[ "$output" == *"Join a fleet: smoking-pi fleet join"* ]]
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"Created"* ]]
+    [ "$(grep -c '^FLEET_NODE_ID=' "$SMOKING_PI_ENV_FILE")" -eq 1 ]
+    grep -qx "FLEET_NODE_ID=$id" "$SMOKING_PI_ENV_FILE"
+    # Reading it starts nothing.
+    if compose_calls | grep -q ' up '; then false; fi
+}
+
+@test "fleet status --json: names, role, leads and the agent's own state" {
+    id=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b
+    printf 'COMPOSE_PROFILES=influxdb,fleet,fleet-lead\nFLEET_NODE_ID=%s\nFLEET_NODE_NAME='"'"'Kitchen Pi'"'"'\nFLEET_SITE_NAME=Home\nFLEET_LEAD_URLS=https://a.example:8443,https://b.example\nFLEET_LEAD_MODE=dedicated\n' "$id" > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001"}'
+    run bash -c "'$CLI' fleet status --json 2>/dev/null"
+    [ "$status" -eq 0 ]
+    echo "$output" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["node_id"] == "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", d
+assert d["node_name"] == "Kitchen Pi" and d["site_name"] == "Home", d
+assert d["role"] == "node+lead" and d["lead_mode"] == "dedicated", d
+assert d["lead_urls"] == ["https://a.example:8443", "https://b.example"], d
+assert d["agent"] == "enrolled" and d["enrolled"] is True, d
+assert d["fleet_id"] == "0b1e2f3a-0000-4000-8000-000000000001", d
+'
+    compose_calls | grep -q 'exec -T fleet-agent python -m fleet.status'
+}
+
+@test "fleet status: an agent that is on but not running is not known, not 'no'" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"role:       node (the fleet agent is on)"* ]]
+    [[ "$output" == *"enrolled:   not known (the fleet agent is not running: smoking-pi up)"* ]]
+    export STUB_FLEET_AGENT='{"state": "not_enrolled", "enrolled": false}'
+    run "$CLI" fleet status
+    [[ "$output" == *"enrolled:   no"* ]]
+    [[ "$output" == *"agent:      not_enrolled"* ]]
+}
+
+@test "fleet status: a corrupt or mismatched enrollment is not 'no'" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_AGENT='{"state": "identity_mismatch", "enrolled": false}'
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"enrolled:   not as this node"* ]]
+    export STUB_FLEET_AGENT='{"state": "state_corrupt", "enrolled": false}'
+    run bash -c "'$CLI' fleet status --json 2>/dev/null"
+    echo "$output" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["enrolled"] is None and d["agent"] == "state_corrupt", d'
+}
+
+@test "fleet status never replaces a node id that is there, even a malformed one" {
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_NODE_ID=not-a-uuid\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet status
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"is not a node id"* ]]
+    grep -qx 'FLEET_NODE_ID=not-a-uuid' "$SMOKING_PI_ENV_FILE"
+    # Matched whole: a valid id with something after it is not one.
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4bX\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet status
+    [ "$status" -eq 1 ]
+}
+
+@test "fleet: Pro only, every subcommand known, help reads nothing" {
+    run "$CLI" fleet promote
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"unknown fleet command: promote (one of: status, join, leave, init, token, nodes, label, revoke, delete-data, ca, lead, doc-images)"* ]]
+    run "$CLI" fleet
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"fleet status [--json]"* ]]
+    chmod 000 "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet --help
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"fleet status [--json]"* ]]
+    chmod 600 "$SMOKING_PI_ENV_FILE"
+    cp "$REPO/editions/basic/docker-compose.yml" "$STUB_HOME/editions/basic/"
+    SMOKING_PI_EDITION=basic run "$CLI" fleet status
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"Fleet is part of the Pro edition"* ]]
+    if grep -q '^FLEET_NODE_ID=' "$SMOKING_PI_ENV_FILE"; then false; fi
+}
+
+@test "fleet join: the join string from stdin to the container, never an argument; leads recorded, agent on" {
+    printf 'COMPOSE_PROFILES=influxdb,mcp\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    # As an argument it would show in `ps` and the shell's history: refused.
+    run "$CLI" fleet join spfleet1_SECRETTOKENxyz
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"Not as an argument"* ]]
+    if grep -q 'fleet.join' "$DOCKER_LOG"; then false; fi
+    export STUB_FLEET_RESULT='{"joined": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "site_id": "5e1e0000-0000-4000-8000-0000000000a1", "node_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "lead_urls": ["https://a.example:8443", "https://b.example"], "lead_in_use": "https://a.example:8443", "not_after": "2027-02-25T12:00:00Z", "store_received": false}'
+    run bash -c "printf 'spfleet1_SECRETTOKENxyz\n' | '$CLI' fleet join"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Joined fleet 0b1e2f3a-0000-4000-8000-000000000001"* ]]
+    [[ "$output" == *"valid until 2027-02-25T12:00:00Z"* ]]
+    # It reached the container on stdin, and nowhere else.
+    grep -qx 'spfleet1_SECRETTOKENxyz' "$DOCKER_LOG.fleet-stdin"
+    compose_calls | grep -q 'run --rm --no-deps -T fleet-agent python -m fleet.join'
+    if grep -q SECRETTOKEN "$DOCKER_LOG" "$DOCKER_LOG.env" "$SMOKING_PI_ENV_FILE"; then false; fi
+    [[ "$output" != *SECRETTOKEN* ]]
+    grep -qx 'FLEET_LEAD_URLS=https://a.example:8443,https://b.example' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'COMPOSE_PROFILES=influxdb,mcp,fleet' "$SMOKING_PI_ENV_FILE"
+    compose_calls | grep -q 'up -d --remove-orphans'
+}
+
+@test "fleet join: a refused join changes nothing on the host" {
+    printf 'COMPOSE_PROFILES=influxdb,mcp\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
+    export STUB_FLEET_RESULT='{"joined": false, "code": "token_invalid"}' STUB_FLEET_RC=1
+    run bash -c "printf 'spfleet1_abc\n' | '$CLI' fleet join"
+    [ "$status" -eq 1 ]
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
+    if compose_calls | grep -q ' up '; then false; fi
+    # Not a join string at all: the container is never started.
+    : > "$DOCKER_LOG"
+    run bash -c "printf 'hello\n' | '$CLI' fleet join"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"not a join string"* ]]
+    run bash -c "'$CLI' fleet join < /dev/null"
+    [ "$status" -eq 2 ]
+    if grep -q 'fleet.join' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet leave: agent stopped first, then the leave, then off; FLEET_LEAD_URLS cleared, no volume touched" {
+    printf 'COMPOSE_PROFILES=influxdb,mcp,fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://a.example\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_RESULT='{"left": true, "told_lead": true}'
+    run "$CLI" fleet leave
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"standalone again"* ]]
+    stop_line="$(grep -n 'stop fleet-agent' "$DOCKER_LOG" | head -1 | cut -d: -f1)"
+    run_line="$(grep -n 'python -m fleet.leave' "$DOCKER_LOG" | head -1 | cut -d: -f1)"
+    [ -n "$stop_line" ] && [ "$stop_line" -lt "$run_line" ]
+    grep -qx 'COMPOSE_PROFILES=influxdb,mcp' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_URLS=' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b' "$SMOKING_PI_ENV_FILE"
+    if grep -Eq 'volume rm|down -v|--volumes' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet leave: refused when no lead answers, and the agent goes back to work; --force is passed on" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://a.example\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_RESULT='{"left": false, "told_lead": false}' STUB_FLEET_RC=1
+    run "$CLI" fleet leave
+    [ "$status" -eq 1 ]
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_URLS=https://a.example' "$SMOKING_PI_ENV_FILE"
+    compose_calls | grep -q 'up -d fleet-agent'
+    export STUB_FLEET_RESULT='{"left": true, "told_lead": false}' STUB_FLEET_RC=0
+    run "$CLI" fleet leave --force
+    [ "$status" -eq 0 ]
+    compose_calls | grep -q 'python -m fleet.leave --force'
+    # A host that is also the lead keeps its lead list.
+    printf 'COMPOSE_PROFILES=influxdb,fleet,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://a.example\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet leave
+    [ "$status" -eq 0 ]
+    grep -qx 'FLEET_LEAD_URLS=https://a.example' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet-lead' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "fleet leave: the running agent empties the queue first, bounded; what it saw is passed on" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://a.example\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_AGENT_ID=abc STUB_FLEET_DRAIN='{"drained": true, "remaining_bytes": 0, "replication": true}'
+    export STUB_FLEET_RESULT='{"left": true, "told_lead": true}'
+    run "$CLI" fleet leave --wait 60
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"still to send"* ]]
+    drain_line="$(grep -n 'python -m fleet.drain --timeout 60' "$DOCKER_LOG" | head -1 | cut -d: -f1)"
+    stop_line="$(grep -n 'stop fleet-agent' "$DOCKER_LOG" | head -1 | cut -d: -f1)"
+    [ -n "$drain_line" ] && [ "$drain_line" -lt "$stop_line" ]
+    compose_calls | grep -q 'python -m fleet.leave --drained'
+    # The wait ran out: the leave is told what is left, and refuses.
+    printf 'COMPOSE_PROFILES=influxdb,fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://a.example\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_DRAIN='{"drained": false, "remaining_bytes": 4096, "replication": true}' STUB_FLEET_DRAIN_RC=1
+    export STUB_FLEET_RESULT='{"left": false, "told_lead": false}' STUB_FLEET_RC=1
+    run "$CLI" fleet leave
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"did not empty in 900 s"* ]]
+    compose_calls | grep -q 'python -m fleet.leave --remaining 4096'
+    compose_calls | grep -q 'up -d fleet-agent'
+    # --force does not wait.
+    : > "$DOCKER_LOG"
+    export STUB_FLEET_RESULT='{"left": true, "told_lead": true}' STUB_FLEET_RC=0
+    run "$CLI" fleet leave --force
+    [ "$status" -eq 0 ]
+    if grep -q 'fleet.drain' "$DOCKER_LOG"; then false; fi
+    run "$CLI" fleet leave --wait soon
+    [ "$status" -eq 2 ]
+}
+
+@test "fleet status says when nothing reaches the lead, on the probe and on the lead" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://a.example\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-11-30T21:48:50Z", "local": false, "replication": {"remaining_bytes": 712105, "max_queue_bytes": 268435456, "latest_response_code": 0, "latest_error": "Post: EOF", "queue_full": false, "stalled_since": "2026-11-30T21:20:00Z", "as_of": "2026-12-01T00:20:00Z"}, "forwarder": {"saturated": 9, "last_saturated_at": "2026-12-01T00:19:00Z"}}}'
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"STALLED:    nothing has reached the lead since 2026-11-30T21:20:00Z, while 695.4 KiB wait here: the lead answers this node's reports, but the queue does not move"* ]]
+    [[ "$output" == *"saturated:  9 connection(s) from this node's InfluxDB closed unanswered (too many open at once), last at 2026-12-01T00:19:00Z"* ]]
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {"active": 1}, "store": {"state": "ready", "retention_days": 0, "directory": {"state": "ok", "no_new_data": [{"node_id": "971408b3", "node_name": "Staging", "newest_point": 1796246100}]}}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"no data:    Staging reports in, but nothing new from it here since 2026-12-02T21:15:00Z; this lead cannot tell why"* ]]
+}
+
+@test "fleet status: the store line names the lead's address the writes go through" {
+    # A lead with two addresses; the probe reaches only the second (the
+    # first, the one the lead gave, is on a network this site does not
+    # reach). Replication works: the line says so, never a fault.
+    printf 'COMPOSE_PROFILES=influxdb,fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://a.example,https://b.example\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false, "forwarder": {"last_store": "https://b.example/fleet/store", "last_at": "2026-12-05T10:05:00Z", "last_accepted_at": "2026-12-05T10:05:00Z", "store_answered_at": {"https://b.example/fleet/store": "2026-12-05T10:05:00Z"}}}}'
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"store:      https://b.example/fleet/store (bucket node-x), replicating since 2026-12-05T10:00:00Z: replication works through this address of the lead. The address the lead gave, https://a.example/fleet/store, has not answered from this node since the agent started; nothing to fix if it is on a network this site does not reach"* ]]
+    [[ "$output" != *"did not answer the last write"* ]]
+    [[ "$output" != *"NOT REACHING"* ]]
+    [[ "$output" != *"did not get through"* ]]
+    # The address the lead gave answered before and stopped: told apart.
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false, "forwarder": {"last_store": "https://b.example/fleet/store", "last_at": "2026-12-05T10:05:00Z", "last_accepted_at": "2026-12-05T10:05:00Z", "store_answered_at": {"https://a.example/fleet/store": "2026-12-05T10:01:00Z", "https://b.example/fleet/store": "2026-12-05T10:05:00Z"}}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"replication works through this address of the lead. The address the lead gave, https://a.example/fleet/store, answered until 2026-12-05T10:01:00Z and not since; the writes take this one meanwhile"* ]]
+    [[ "$output" != *"has not answered from this node"* ]]
+    # The address answers, but the lead refused the last write: not "works".
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false, "forwarder": {"last_store": "https://b.example/fleet/store", "last_at": "2026-12-05T10:06:00Z", "last_lead_status": 401, "last_accepted_at": "2026-12-05T10:05:00Z", "upstream_refused": 401, "upstream_refused_at": "2026-12-05T10:06:00Z"}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"store:      https://b.example/fleet/store (bucket node-x), replicating since 2026-12-05T10:00:00Z: the lead answers through this address, but did not take the last write (HTTP 401). The address the lead gave"* ]]
+    [[ "$output" != *"replication works"* ]]
+    # One write cut: said, but no alarm.
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false, "forwarder": {"last_store": "https://b.example/fleet/store", "last_at": "2026-12-05T10:05:00Z", "last_accepted_at": "2026-12-05T10:05:00Z", "unreachable": 1, "unreachable_streak": 1, "last_unreachable_at": "2026-12-05T10:06:00Z"}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"; the last write did not get through (at 2026-12-05T10:06:00Z), InfluxDB sends it again"* ]]
+    [[ "$output" != *"NOT REACHING"* ]]
+    # Several writes in a row reached no address: a problem, and what the
+    # probe does about it.
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false, "forwarder": {"last_store": "https://b.example/fleet/store", "last_at": "2026-12-05T10:05:00Z", "last_accepted_at": "2026-12-05T10:05:00Z", "unreachable": 3, "unreachable_streak": 3, "last_unreachable_at": "2026-12-05T10:20:00Z"}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"store:      https://a.example/fleet/store (bucket node-x), set up since 2026-12-05T10:00:00Z; NOT REACHING THE LEAD: the last 3 writes got through to none of its addresses (no connection, or cut on the way; last at 2026-12-05T10:20:00Z); the measurements stay queued on this node and InfluxDB keeps retrying (last through https://b.example/fleet/store at 2026-12-05T10:05:00Z)"* ]]
+    [[ "$output" != *"replicating since"* ]]
+    # Never reached at all: no "last through".
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false, "forwarder": {"unreachable": 5, "unreachable_streak": 5, "last_unreachable_at": "2026-12-05T10:20:00Z"}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"NOT REACHING THE LEAD: the last 5 writes got through to none of its addresses"* ]]
+    [[ "$output" != *"last through"* ]]
+    # Through the address the lead gave: the line is as it was.
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false, "forwarder": {"last_store": "https://a.example/fleet/store", "last_at": "2026-12-05T10:05:00Z", "last_accepted_at": "2026-12-05T10:05:00Z"}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"store:      https://a.example/fleet/store (bucket node-x), replicating since 2026-12-05T10:00:00Z"* ]]
+    [[ "$output" != *"address of the lead"* ]]
+    [[ "$output" != *"NOT REACHING"* ]]
+    [[ "$output" != *"did not get through"* ]]
+}
+
+@test "fleet status: what leaves the node, the queue and the seed" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://a.example\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "applied": true, "applied_at": "2026-11-27T12:00:00Z", "local": false, "replication": {"remaining_bytes": 3145728, "max_queue_bytes": 268435456, "latest_response_code": 0, "latest_error": "Post: EOF", "queue_full": false, "as_of": "2026-11-27T12:09:00Z"}, "token_refused": 401, "forwarder": {"last_refused": "bad_request", "last_refused_at": "2026-11-27T12:05:00Z", "rejected": 2, "rejected_last_at": "2026-11-27T12:06:00Z", "local_refused": 5, "last_local_status": 411, "last_local_at": "2026-11-27T12:07:00Z", "cut_by_influxdb": 3, "last_cut_at": "2026-11-27T12:08:00Z", "unreachable": 4, "last_unreachable_at": "2026-11-27T12:08:30Z"}, "seed": {"state": "running", "since": "2026-10-01T00:00:00Z", "until": "2026-11-27T12:00:00Z", "cursor": "2026-10-15T00:00:00Z", "bytes_sent": 1048576, "rate": 32768, "as_of": "2026-11-27T12:09:00Z"}}}'
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    # Its last write did not get through (no streak recorded: no alarm).
+    [[ "$output" == *"store:      https://a.example/fleet/store (bucket node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b), set up since 2026-11-27T12:00:00Z; the last write did not get through (at 2026-11-27T12:08:30Z), InfluxDB sends it again"* ]]
+    [[ "$output" == *"queue:      3.0 MiB waiting, limit 256.0 MiB; InfluxDB's last answer: none (the store cannot be reached) (as of 2026-11-27T12:09:00Z; looked at once a minute)"* ]]
+    [[ "$output" == *"cut:        3 write(s) from this node's InfluxDB cut short or unreadable, last at 2026-11-27T12:08:00Z"* ]]
+    [[ "$output" == *"unreachable: 4 write(s) no lead could take"* ]]
+    [[ "$output" == *"last error: Post: EOF"* ]]
+    [[ "$output" == *"token:      the lead's InfluxDB refused this node's token or bucket (HTTP 401)"* ]]
+    [[ "$output" == *"turned away: 5 request(s) from this node's InfluxDB the forwarder refused, last 411 at 2026-11-27T12:07:00Z"* ]]
+    [[ "$output" == *"rejected:   2 batch(es) the lead's InfluxDB refused as invalid points, last at 2026-11-27T12:06:00Z"* ]]
+    [[ "$output" == *"refused:    the lead last refused this node's writes ('bad_request') at 2026-11-27T12:05:00Z"* ]]
+    [[ "$output" != *"recovered"* ]]
+    [[ "$output" == *"seed:       running (as of 2026-11-27T12:09:00Z), 2026-10-01T00:00:00Z to 2026-11-27T12:00:00Z, copied up to 2026-10-15T00:00:00Z, 1.0 MiB sent at most 32.0 KiB/s"* ]]
+    run bash -c "'$CLI' fleet status --json 2>/dev/null"
+    echo "$output" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["data"]["replication"]["remaining_bytes"] == 3145728, d
+assert d["data"]["seed"]["state"] == "running", d
+'
+    # The lead took a write after the refusal (it restarted during a move):
+    # the refusal is past, shown with its time, never as the current state.
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "applied": true, "local": false, "replication": {"remaining_bytes": 0, "max_queue_bytes": 268435456, "latest_response_code": 204, "queue_full": false}, "forwarder": {"last_refused": "unavailable", "last_refused_at": "2026-12-01T18:29:04Z", "last_accepted_at": "2026-12-01T18:30:10Z"}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"refused:    last at 2026-12-01T18:29:04Z ('unavailable'), recovered: the lead takes this node's writes again (last at 2026-12-01T18:30:10Z)"* ]]
+    [[ "$output" != *"they stay queued here"* ]]
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "data": {"capable": false, "why_not": "this node stores its measurements in ClickHouse"}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"data:       not sent: this node stores its measurements in ClickHouse"* ]]
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "data": {"capable": true, "store_id": null, "replication": {"remaining_bytes": 268000000, "max_queue_bytes": 268435456, "latest_response_code": 0, "queue_full": true}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"store:      none named by the lead yet"* ]]
+    [[ "$output" == *"QUEUE FULL"* ]]
+    # A replication that has sent nothing yet is not a store that cannot be reached.
+    [[ "$output" == *"InfluxDB's last answer: none yet (nothing sent so far)"* ]]
+}
+
+@test "fleet status: once enrolled, the lead in use, heartbeats, the certificate, and revoked" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://a.example\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "lead_in_use": "https://b.example", "lead_urls": ["https://b.example", "https://a.example"], "last_heartbeat": "2026-11-27T12:00:00Z", "next_heartbeat": "2026-11-27T12:01:00Z", "failures": 0, "cert_not_after": "2027-02-25T12:00:00Z", "renew_after": "2027-01-26T12:00:00Z"}'
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"enrolled:   yes, fleet 0b1e2f3a-0000-4000-8000-000000000001"* ]]
+    [[ "$output" == *"agent:      enrolled (link to the lead: ok)"* ]]
+    [[ "$output" == *"lead now:   https://b.example"* ]]
+    [[ "$output" == *"lead list:  https://b.example, https://a.example"* ]]
+    [[ "$output" == *"heartbeat:  last 2026-11-27T12:00:00Z, next 2026-11-27T12:01:00Z"* ]]
+    [[ "$output" == *"cert until: 2027-02-25T12:00:00Z"* ]]
+    [[ "$output" != *"Join a fleet"* ]]
+    run bash -c "'$CLI' fleet status --json 2>/dev/null"
+    echo "$output" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["lead_in_use"] == "https://b.example" and d["lead_link"] == "ok", d
+assert d["cert_not_after"] == "2027-02-25T12:00:00Z" and d["revoked_at"] is None, d
+assert d["agent_lead_urls"] == ["https://b.example", "https://a.example"], d
+'
+    export STUB_FLEET_AGENT='{"state": "revoked", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "failing", "revoked_at": "2026-11-27T13:00:00Z"}'
+    run "$CLI" fleet status
+    [[ "$output" == *"enrolled:   revoked from fleet 0b1e2f3a-0000-4000-8000-000000000001 at 2026-11-27T13:00:00Z"* ]]
+    [[ "$output" == *"smoking-pi fleet leave"* ]]
+    export STUB_FLEET_AGENT='{"state": "cert_expired", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "failing", "cert_not_after": "2026-11-01T00:00:00Z"}'
+    run "$CLI" fleet status
+    [[ "$output" == *"certificate expired (2026-11-01T00:00:00Z)"* ]]
+    [[ "$output" == *"fleet leave --force"* ]]
+}
+
+@test "enable fleet creates the node id before the agent starts, and lists both services" {
+    run "$CLI" enable
+    [[ "$output" == *"fleet      off "* ]]
+    [[ "$output" == *"fleet-lead off "* ]]
+    run "$CLI" enable fleet
+    [ "$status" -eq 0 ]
+    grep -qx 'COMPOSE_PROFILES=influxdb,mcp,fleet' "$SMOKING_PI_ENV_FILE"
+    id="$(sed -n 's/^FLEET_NODE_ID=//p' "$SMOKING_PI_ENV_FILE")"
+    [[ "$id" =~ $FLEET_ID_RE ]]
+    [[ "$output" == *"smoking-pi fleet status"* ]]
+    compose_calls | grep -q 'up -d --remove-orphans'
+    run "$CLI" enable fleet-lead
+    [ "$status" -eq 0 ]
+    grep -qx "FLEET_NODE_ID=$id" "$SMOKING_PI_ENV_FILE"
+    run "$CLI" disable fleet fleet-lead
+    [ "$status" -eq 0 ]
+    grep -qx 'COMPOSE_PROFILES=influxdb,mcp' "$SMOKING_PI_ENV_FILE"
+    # Disabling keeps the identity: it belongs to the installation.
+    grep -qx "FLEET_NODE_ID=$id" "$SMOKING_PI_ENV_FILE"
+}
+
+@test "config set refuses FLEET_NODE_ID: it is created once, never set" {
+    cp "$REPO/editions/pro/.env.template" "$STUB_HOME/editions/pro/"
+    run "$CLI" config set FLEET_NODE_ID 6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b
+    [ "$status" -eq 2 ]
+    if grep -q '^FLEET_NODE_ID=' "$SMOKING_PI_ENV_FILE"; then false; fi
+    run "$CLI" config set FLEET_LEAD_MODE elected
+    [ "$status" -ne 0 ]
+    run "$CLI" config set FLEET_LEAD_MODE dedicated --no-apply
+    [ "$status" -eq 0 ]
+    grep -qx 'FLEET_LEAD_MODE=dedicated' "$SMOKING_PI_ENV_FILE"
+}
+
+# --- fleet: the lead's commands --------------------------------------------------
+
+FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1e2f3a-0000-4000-8000-000000000002", "name": "Home", "created_at": "2026-11-27T12:00:00Z", "root_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}'
+
+@test "fleet init asks where nodes reach the lead, then creates the fleet and turns the lead on" {
+    run "$CLI" fleet init
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"fleet init --url https://192.0.2.10:8443"* ]]
+    if grep -q 'fleet.admin' "$DOCKER_LOG"; then false; fi
+    export STUB_FLEET_ADMIN_OUT="$FLEET_MADE"
+    run "$CLI" fleet init --url https://lead.example:8443 --url https://192.0.2.10:8443 --name Home
+    [ "$status" -eq 0 ]
+    # Not running: a one-off container, told the URLs directly.
+    compose_calls | grep -q 'run --rm --no-deps -T -e FLEET_LEAD_URLS=https://lead.example:8443,https://192.0.2.10:8443 fleet-lead python -m fleet.admin init --name Home'
+    grep -qx 'FLEET_LEAD_URLS=https://lead.example:8443,https://192.0.2.10:8443' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'COMPOSE_PROFILES=influxdb,mcp,fleet-lead' "$SMOKING_PI_ENV_FILE"
+    grep -q '^FLEET_NODE_ID=' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"Created fleet 0b1e2f3a-0000-4000-8000-000000000001 (Home)"* ]]
+    [[ "$output" == *"fleet token"* ]]
+    [[ "$output" == *"fleet ca offline-root FILE"* ]]
+    compose_calls | grep -q 'up -d --remove-orphans'
+}
+
+@test "fleet init that the lead refuses changes nothing in the env file" {
+    export STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_ERR='A fleet is already initialized here (x).\n'
+    run "$CLI" fleet init --url https://lead.example:8443
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"already initialized"* ]]
+    if grep -q '^FLEET_LEAD_URLS=' "$SMOKING_PI_ENV_FILE"; then false; fi
+    grep -qx 'COMPOSE_PROFILES=influxdb,mcp' "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet init --url "https://lead.example:8443/it's"
+    [ "$status" -eq 2 ]
+}
+
+@test "fleet init on a running lead runs inside it and recreates it with the new URLs" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://pi.example:8443\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_LEAD_ID=abc123 STUB_FLEET_ADMIN_OUT="$FLEET_MADE"
+    run "$CLI" fleet init
+    [ "$status" -eq 0 ]
+    compose_calls | grep -q 'exec -T -e FLEET_LEAD_URLS=https://pi.example:8443 fleet-lead python -m fleet.admin init --name fleet'
+    compose_calls | grep -q 'up -d --no-deps --force-recreate fleet-lead'
+}
+
+@test "fleet token prints the join string alone on stdout, once" {
+    export STUB_FLEET_ADMIN_OUT='spfleet1_eyJmbGVldCI6IngifQ\n'
+    export STUB_FLEET_ADMIN_ERR='{"token_id": "1a2b3c4d", "expires_at": "2026-11-27T14:00:00Z", "node_name": "Office Pi", "site_name": null}\n'
+    run bash -c "'$CLI' fleet token --name 'Office Pi' --ttl 2h 2>/dev/null"
+    [ "$status" -eq 0 ]
+    [ "$output" = "spfleet1_eyJmbGVldCI6IngifQ" ]
+    compose_calls | grep -q 'fleet.admin token --name Office Pi --ttl 2h'
+    run "$CLI" fleet token
+    [[ "$output" == *"expires 2026-11-27T14:00:00Z"* ]]
+    [[ "$output" == *"the lead is off"* ]]
+    [ "$(grep -c '^spfleet1_' <<<"$output")" -eq 1 ]
+    run "$CLI" fleet token --bogus
+    [ "$status" -eq 2 ]
+    export STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_OUT='' STUB_FLEET_ADMIN_ERR='No fleet is initialized on this lead: smoking-pi fleet init\n'
+    run "$CLI" fleet token
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"No fleet is initialized"* ]]
+}
+
+@test "fleet nodes and revoke ask the lead, and check their arguments" {
+    export STUB_FLEET_ADMIN_OUT='[]\n'
+    run "$CLI" fleet nodes --json
+    [ "$status" -eq 0 ]
+    compose_calls | grep -q 'fleet-lead python -m fleet.admin nodes --json'
+    run "$CLI" fleet nodes --all
+    [ "$status" -eq 2 ]
+    run "$CLI" fleet revoke
+    [ "$status" -eq 2 ]
+    export STUB_FLEET_ADMIN_OUT='Revoked node 6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b (Kitchen Pi).\n'
+    run "$CLI" fleet revoke "Kitchen Pi"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Revoked node"* ]]
+    compose_calls | grep -q 'fleet.admin revoke Kitchen Pi'
+}
+
+@test "fleet label passes names on to the lead, and needs something to set" {
+    run "$CLI" fleet label
+    [ "$status" -eq 2 ]
+    run "$CLI" fleet label "Kitchen Pi"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"fleet label NODE [--name NAME] [--site SITE] [--reset]"* ]]
+    run "$CLI" fleet label "Kitchen Pi" --name
+    [ "$status" -eq 2 ]
+    if grep -q 'fleet.admin label' "$DOCKER_LOG"; then false; fi
+    export STUB_FLEET_ADMIN_OUT="Node 6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b: name 'Cocina'.\n"
+    run "$CLI" fleet label "Kitchen Pi" --name Cocina --site 'Casa de Ana'
+    [ "$status" -eq 0 ]
+    compose_calls | grep -q 'fleet.admin label Kitchen Pi --name Cocina --site Casa de Ana'
+    run "$CLI" fleet label 6f1c2a3b --reset
+    [ "$status" -eq 0 ]
+    compose_calls | grep -q 'fleet.admin label 6f1c2a3b --reset'
+}
+
+@test "fleet delete-data asks for the node's name, and deletes by id only then" {
+    export STUB_FLEET_ADMIN_OUT='{"node_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "node_name": "Kitchen Pi", "bucket_name": "node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "bucket_id": "0123456789abcdef", "deleted": false}\n'
+    run "$CLI" fleet delete-data
+    [ "$status" -eq 2 ]
+    # Not on a terminal and no --yes: told what would go, nothing deleted.
+    run bash -c "'$CLI' fleet delete-data 'Kitchen Pi' < /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"bucket node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b"* ]]
+    [[ "$output" == *"--yes"* ]]
+    if grep -q -- '--confirm' "$DOCKER_LOG"; then false; fi
+    run "$CLI" fleet delete-data 'Kitchen Pi' --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Deleted bucket node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b"* ]]
+    compose_calls | grep -q 'fleet.admin delete-data 6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b --confirm 6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b'
+    # The lead refuses (an active node): nothing more is asked.
+    : > "$DOCKER_LOG"
+    export STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_OUT='' STUB_FLEET_ADMIN_ERR='Node x is active: revoke it first.\n'
+    run "$CLI" fleet delete-data 'Kitchen Pi' --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"revoke it first"* ]]
+    if grep -q -- '--confirm' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet lead token prints a lead join string once, its facts on stderr" {
+    export STUB_FLEET_ADMIN_OUT='spfleetlead1_SECRETxyz\n' STUB_FLEET_ADMIN_ERR='{"expires_at": "2027-01-15T09:00:00Z", "name": "Staging"}\n'
+    run bash -c "'$CLI' fleet lead token --name Staging 2>/dev/null"
+    [ "$status" -eq 0 ]
+    [ "$output" = "spfleetlead1_SECRETxyz" ]
+    compose_calls | grep -q 'fleet.admin lead-token --name Staging'
+    run "$CLI" fleet lead token --name Staging
+    [[ "$output" == *"expires 2027-01-15T09:00:00Z"* ]]
+    [[ "$output" == *"fleet lead join --url"* ]]
+    [[ "$output" == *"fleet lead approve NAME"* ]]
+    export STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_OUT='' STUB_FLEET_ADMIN_ERR='This is not the fleet'"'"'s active lead: run this on the active lead.\n'
+    run "$CLI" fleet lead token
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not the fleet's active lead"* ]]
+}
+
+@test "fleet lead join: the string from stdin only, its own URLs, then the lead turned on" {
+    LJS="spfleetlead1_$(printf '{"fleet_id":"0b1e2f3a-0000-4000-8000-000000000001","lead_urls":["https://lead.example:8443"],"token":"SECRETTOKENxyzSECRETTOKENxyz12345678","root_sha256":"%064d"}' 0 | python3 -c 'import base64,sys; print(base64.urlsafe_b64encode(sys.stdin.buffer.read()).decode().rstrip("="))')"
+    # Never as an argument.
+    run "$CLI" fleet lead join "$LJS"
+    [ "$status" -eq 2 ]
+    if grep -q 'fleet.standby' "$DOCKER_LOG"; then false; fi
+    # Its own address is required: never the env file's (on a probe, the active lead's).
+    printf 'COMPOSE_PROFILES=influxdb,fleet\nFLEET_LEAD_URLS=https://lead.example:8443\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_NODE_NAME=Staging\n' > "$SMOKING_PI_ENV_FILE"
+    run bash -c "printf '%s\n' '$LJS' | '$CLI' fleet lead join"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"fleet lead join --url https://"* ]]
+    # ClickHouse: refused before anything runs.
+    printf 'TSDB_TYPE=clickhouse\n' >> "$SMOKING_PI_ENV_FILE"
+    run bash -c "printf '%s\n' '$LJS' | '$CLI' fleet lead join --url 192.0.2.20"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"ClickHouse"* ]]
+    sed -i '/TSDB_TYPE/d' "$SMOKING_PI_ENV_FILE"
+    export STUB_LEAD_JOIN='{"joined": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "role": "standby", "epoch": 4, "active": "https://lead.example:8443"}'
+    run bash -c "printf '%s\n' '$LJS' | '$CLI' fleet lead join --url 192.0.2.20 --wait 600"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Joined as a standby lead (lead id 1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a)"* ]]
+    [[ "$output" == *"lead list epoch 4"* ]]
+    [[ "$output" != *"SECRETTOKEN"* ]]
+    grep -q "$LJS" "$DOCKER_LOG.lead-stdin"
+    if grep -q 'SECRETTOKEN' "$DOCKER_LOG"; then false; fi
+    compose_calls | grep -q 'run --rm --no-deps -T -e FLEET_LEAD_URLS=https://192.0.2.20:8443 fleet-lead python -m fleet.standby join --name Staging --wait 600'
+    grep -qx 'FLEET_LEAD_URLS=https://192.0.2.20:8443' "$SMOKING_PI_ENV_FILE"
+    grep -q '^COMPOSE_PROFILES=.*fleet-lead' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "fleet lead join refuses a Pi that already has lead state, and keeps nothing of a failed join" {
+    LJS="spfleetlead1_eyJmbGVldF9pZCI6IjBiMWUyZjNhLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSJ9"
+    export STUB_LEAD_VOLUME=1
+    run bash -c "printf '%s\n' '$LJS' | '$CLI' fleet lead join --url 192.0.2.20"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"already has a lead's state"* ]]
+    if grep -q 'fleet.standby' "$DOCKER_LOG"; then false; fi
+    unset STUB_LEAD_VOLUME
+    export STUB_LEAD_JOIN='{"joined": false, "code": "token_invalid"}' STUB_LEAD_JOIN_RC=1
+    # The volume the one-off container made is kept when it cannot be
+    # confirmed empty (here the lead's state cannot be read)...
+    run bash -c "printf '%s\n' '$LJS' | '$CLI' fleet lead join --url 192.0.2.20"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"is kept: it could not be confirmed empty"* ]]
+    if grep -q 'volume rm' "$DOCKER_LOG"; then false; fi
+    # ...and removed when it positively holds no lead state.
+    rm -f "$DOCKER_LOG.lead-stdin"
+    export STUB_FLEET_ADMIN_OUT='{"state": "none"}\n'
+    run bash -c "printf '%s\n' '$LJS' | '$CLI' fleet lead join --url 192.0.2.20"
+    [ "$status" -eq 1 ]
+    grep -q 'volume rm pro_fleet-lead-state' "$DOCKER_LOG"
+    if grep -q '^FLEET_LEAD_URLS=https://192.0.2.20' "$SMOKING_PI_ENV_FILE"; then false; fi
+    if grep -q 'fleet-lead' <(grep '^COMPOSE_PROFILES' "$SMOKING_PI_ENV_FILE"); then false; fi
+}
+
+@test "fleet lead approve shows the request, asks for its name, and sends an offline root key on stdin only" {
+    export STUB_FLEET_ADMIN_OUT='{"token_id": "ab12cd34", "lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "lead_name": "Staging", "urls": ["https://192.0.2.20:8443"], "requested_at": "2027-01-15T08:00:00Z", "key_sha256": "ff00", "root_key_online": false, "approved": false}\n'
+    run "$CLI" fleet lead approve
+    [ "$status" -eq 2 ]
+    # The root key is offline and no FILE: refused before anything is signed.
+    run "$CLI" fleet lead approve Staging --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"https://192.0.2.20:8443"* ]]
+    [[ "$output" == *"--root-key FILE"* ]]
+    if grep -q -- '--confirm' "$DOCKER_LOG"; then false; fi
+    # Not on a terminal, no --yes: nothing signed.
+    key="$BATS_TEST_TMPDIR/root-key.pem"
+    printf -- '-----BEGIN PRIVATE KEY-----\nROOTKEYBODY\n-----END PRIVATE KEY-----\n' > "$key"
+    run bash -c "'$CLI' fleet lead approve Staging --root-key '$key' < /dev/null"
+    [ "$status" -eq 1 ]
+    if grep -q -- '--confirm' "$DOCKER_LOG"; then false; fi
+    run "$CLI" fleet lead approve Staging --root-key "$key" --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Approved."* ]]
+    compose_calls | grep -q 'fleet.admin lead-approve Staging --confirm 1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a:ff00 --root-key-stdin'
+    grep -q 'ROOTKEYBODY' "$DOCKER_LOG.stdin"
+    if grep -q 'ROOTKEYBODY' "$DOCKER_LOG"; then false; fi
+    [[ "$output" != *"ROOTKEYBODY"* ]]
+}
+
+@test "fleet lead remove asks, and restarts the lead around the change" {
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Staging", "role": "standby", "urls": ["https://192.0.2.20:8443"], "removed": false}\n'
+    run bash -c "'$CLI' fleet lead remove Staging < /dev/null"
+    [ "$status" -eq 1 ]
+    if grep -q -- '--confirm' "$DOCKER_LOG"; then false; fi
+    export STUB_FLEET_LEAD_ID=abc123
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead remove Staging --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"fleet lead leave"* ]]
+    [[ "$output" == *"it can still claim the fleet from probes that have not taken the new lead list"* ]]
+    compose_calls | grep -n 'stop fleet-lead\|fleet.admin lead-remove 1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a --confirm\|up -d --no-deps fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
+    grep -c . "$BATS_TEST_TMPDIR/order" | grep -qx 3
+    head -1 "$BATS_TEST_TMPDIR/order" | grep -q 'stop fleet-lead'
+}
+
+@test "fleet lead list shows the leads, what waits, and the probes" {
+    export STUB_FLEET_ADMIN_OUT='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "aaaa", "epoch": 4, "superseded": null, "leads": [{"lead_id": "aaaaaaaa-0000-4000-8000-000000000001", "name": null, "role": "active", "urls": ["https://lead.example:8443"], "this_lead": true, "intermediate_not_after": "2031-11-27T00:00:00Z", "snapshot_at": null}, {"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Staging", "role": "standby", "urls": ["https://192.0.2.20:8443"], "this_lead": false, "intermediate_not_after": "2031-12-01T00:00:00Z", "snapshot_at": "2027-01-15T08:10:00Z"}], "waiting": [{"token_id": "x", "lead_id": null, "lead_name": "Cabin", "urls": [], "state": "pending", "expires_at": "2027-01-15T09:00:00Z"}], "probes": {"active": 2, "on_epoch": 1}}\n'
+    run "$CLI" fleet lead list
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"lead list epoch 4"* ]]
+    [[ "$output" == *"active   lead aaaaaaaa (this Pi): https://lead.example:8443"* ]]
+    [[ "$output" == *"standby  Staging: https://192.0.2.20:8443; signs until 2031-12-01T00:00:00Z; registry copied 2027-01-15T08:10:00Z"* ]]
+    [[ "$output" == *"waiting for approval: smoking-pi fleet lead approve Cabin"* ]]
+    [[ "$output" == *"probes:  1 of 2 hold the current lead list"* ]]
+    run bash -c "'$CLI' fleet lead list --json | python3 -c 'import json,sys; assert json.load(sys.stdin)[\"epoch\"] == 4'"
+    [ "$status" -eq 0 ]
+}
+
+@test "fleet lead leave deletes only a lead state it positively reads as a standby" {
+    export STUB_LEAD_VOLUME=1
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.20:8443\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    # Anything but a positive "standby that fleet lead join made": refused,
+    # nothing stopped, nothing deleted.
+    for case in fail empty nostate active retired unlisted standby-not-joined removed-first standby-led retired-led partial corrupt; do
+        export STUB_FLEET_ADMIN_RC=0 STUB_FLEET_ADMIN_ERR=''
+        case "$case" in
+            fail) export STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_OUT='' STUB_FLEET_ADMIN_ERR='database is locked\n' ;;
+            empty) export STUB_FLEET_ADMIN_OUT='{}\n' ;;
+            nostate) export STUB_FLEET_ADMIN_OUT='not json\n' ;;
+            active) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "active", "joined_as": null}\n' ;;
+            retired) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "retired", "joined_as": "standby"}\n' ;;
+            unlisted) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "unlisted", "joined_as": "standby"}\n' ;;
+            standby-not-joined) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "joined_as": null}\n' ;;
+            removed-first) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "removed", "joined_as": null}\n' ;;
+            # Joined as a standby, promoted, moved back (or stepped down) and
+            # made a standby again: it keeps the key it led with.
+            standby-led) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "joined_as": "standby", "has_led": true}\n' ;;
+            # The same, handed back by the planned move: retired, and removed
+            # on the active lead, but this Pi has not heard so yet.
+            retired-led) export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "retired", "joined_as": "standby", "has_led": true}\n' ;;
+            partial) export STUB_FLEET_ADMIN_OUT='{"state": "partial"}\n' ;;
+            corrupt) export STUB_FLEET_ADMIN_OUT='{"state": "corrupt"}\n' ;;
+        esac
+        : > "$DOCKER_LOG"
+        run "$CLI" fleet lead leave --yes
+        [ "$status" -eq 1 ] || { echo "case $case: status $status"; false; }
+        [[ "$output" == *"Nothing was deleted"* ]] || { echo "case $case: $output"; false; }
+        if grep -q 'volume rm\|stop fleet-lead\|rm -f' "$DOCKER_LOG"; then echo "case $case acted"; false; fi
+        grep -q '^COMPOSE_PROFILES=.*fleet-lead' "$SMOKING_PI_ENV_FILE"
+        case "$case" in standby-not-joined|removed-first)
+            [[ "$output" == *"it was the fleet's first lead"* ]] || { echo "case $case: $output"; false; } ;;
+        esac
+        case "$case" in standby-led|retired-led)
+            [[ "$output" == *"it led the fleet for a while"* ]] || { echo "case $case: $output"; false; }
+            [[ "$output" == *"fleet lead remove NAME' first"* ]] || { echo "case $case: $output"; false; }
+            # What it waits for, how long, and what to run then.
+            [[ "$output" == *"until the active lead has removed it and this Pi has heard so"* ]] || { echo "case $case: $output"; false; }
+            [[ "$output" == *"every 10 minutes while its lead service runs, so up to 10 minutes after the remove"* ]] || { echo "case $case: $output"; false; }
+            [[ "$output" == *"smoking-pi restart fleet-lead' here asks at once"* ]] || { echo "case $case: $output"; false; }
+            [[ "$output" == *"Then 'smoking-pi fleet lead leave' here again"* ]] || { echo "case $case: $output"; false; } ;;
+        esac
+        case "$case" in retired-led)
+            [[ "$output" == *"This Pi's lead role is retired now"* ]] || { echo "case $case: $output"; false; }
+            [[ "$output" != *"This Pi leads its fleet"* ]] || { echo "case $case: $output"; false; } ;;
+        esac
+    done
+    # One that led, once the active lead removed it: deleted, and the text
+    # says its signing key and its records from when it led go too.
+    export STUB_FLEET_ADMIN_RC=0 STUB_FLEET_ADMIN_ERR='' STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "removed", "joined_as": "standby", "has_led": true, "name": "Staging"}\n'
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead leave --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"its SIGNING KEY, under which it issued probe certificates, and its RECORDS FROM WHEN IT LED are deleted too"* ]]
+    grep -q 'volume rm pro_fleet-lead-state' "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.20:8443\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    # A standby the active lead removed (it joined as a standby): deleted.
+    export STUB_FLEET_ADMIN_RC=0 STUB_FLEET_ADMIN_ERR='' STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "removed", "joined_as": "standby", "name": "Staging"}\n'
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead leave --yes
+    [ "$status" -eq 0 ]
+    grep -q 'volume rm pro_fleet-lead-state' "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.20:8443\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_ADMIN_RC=0 STUB_FLEET_ADMIN_ERR='' STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "joined_as": "standby", "name": "Staging"}\n'
+    : > "$DOCKER_LOG"
+    run bash -c "'$CLI' fleet lead leave < /dev/null"
+    [ "$status" -eq 1 ]
+    if grep -q 'volume rm' "$DOCKER_LOG"; then false; fi
+    run "$CLI" fleet lead leave --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"no longer a lead"* ]]
+    grep -q 'volume rm pro_fleet-lead-state' "$DOCKER_LOG"
+    if grep -q '^COMPOSE_PROFILES=.*fleet-lead' "$SMOKING_PI_ENV_FILE"; then false; fi
+    grep -qx 'FLEET_LEAD_URLS=' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "fleet lead leave on a Pi that is also a probe: the agent's list back, or the setting kept" {
+    export STUB_LEAD_VOLUME=1 STUB_FLEET_VOLUME=1
+    printf 'COMPOSE_PROFILES=influxdb,fleet,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.20:8443\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "joined_as": "standby"}\n'
+    # The agent's list cannot be read (the stub answers "no"): kept, and said.
+    run "$CLI" fleet lead leave --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"FLEET_LEAD_URLS keeps https://192.0.2.20:8443"* ]]
+    grep -qx 'FLEET_LEAD_URLS=https://192.0.2.20:8443' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "fleet status on a probe that is also a standby says both roles" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.20:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {}, "role": "standby", "epoch": 4, "copy": {"state": "ok", "taken_at": "2027-01-15T08:10:00Z", "from": "https://lead.example:8443", "nodes": 2}}}'
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"role:       probe and standby lead: its agent reports and sends its data to the active lead"* ]]
+    [[ "$output" == *"lead:       standby of fleet 0b1e2f3a-0000-4000-8000-000000000001 (Home)"* ]]
+    [[ "$output" == *"copy:       the active lead's registry (2 node(s)), taken 2027-01-15T08:10:00Z from https://lead.example:8443"* ]]
+    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {}, "role": "standby", "epoch": 4, "copy": {"state": "refused", "last_error": "not a standby"}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"copy:       REFUSED: not a standby"* ]]
+    [[ "$output" == *"fleet lead leave"* ]]
+}
+
+@test "fleet status on a standby: its store is not used, and its list is as of the status time" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.20:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "at": 1800000000, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {}, "role": "standby", "epoch": 6, "copy": {"state": "ok", "taken_at": "2027-01-15T07:58:27Z", "from": "https://lead.example:8443", "nodes": 1}, "store": {"state": "not_used", "detail": "a standby serves no probe and asks no store; once promoted (fleet lead promote) it keeps the probes'"'"' data in this Pi'"'"'s InfluxDB"}}}'
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"lead list:  epoch 6 as of 2027-01-15T08:00:00Z (this status is written every minute; the list changes at each copy below; 'smoking-pi fleet lead list' reads it now); this lead is standby"* ]]
+    [[ "$output" == *"store:      not used: a standby serves no probe and asks no store"* ]]
+    [[ "$output" != *"unreachable"* ]]
+    # The time is the status file's own top-level "at", never the copy's.
+    run bash -c "'$CLI' fleet status --json | python3 -c 'import json,sys; assert json.load(sys.stdin)[\"lead\"][\"as_of\"] == 1800000000'"
+    [ "$status" -eq 0 ]
+}
+
+@test "fleet lead list on a standby counts the probes from its copy, with that copy's time" {
+    local leads='"leads": [{"lead_id": "aaaaaaaa-0000-4000-8000-000000000001", "name": "Production", "role": "active", "urls": ["https://lead.example:8443"], "this_lead": false, "intermediate_not_after": "2031-11-27T00:00:00Z", "snapshot_at": null}, {"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Staging", "role": "standby", "urls": ["https://192.0.2.20:8443"], "this_lead": true, "intermediate_not_after": "2031-12-01T00:00:00Z", "snapshot_at": null}], "waiting": []'
+    export STUB_FLEET_ADMIN_OUT='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "epoch": 7, "superseded": null, '"$leads"', "probes": {"source": "copy", "active": 1, "on_epoch": 1, "epoch": 7, "as_of": "2027-01-15T08:08:27Z"}}\n'
+    run "$CLI" fleet lead list
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"lead list epoch 7 (as of this lead's copy of the active lead's records, taken 2027-01-15T08:08:27Z)"* ]]
+    [[ "$output" == *"probes:  1 of 1 held lead list epoch 7 when this lead's copy of the active lead's records was taken (2027-01-15T08:08:27Z); now: 'smoking-pi fleet lead list' on the active lead"* ]]
+    [[ "$output" != *"hold the current lead list"* ]]
+    export STUB_FLEET_ADMIN_OUT='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "epoch": 7, "superseded": null, '"$leads"', "probes": {"source": "none", "active": 0, "on_epoch": 0, "epoch": null, "as_of": null}}\n'
+    run "$CLI" fleet lead list
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Fleet 0b1e2f3a-0000-4000-8000-000000000001: lead list epoch 7"* ]]
+    [[ "$output" != *"as of"* ]]
+    [[ "$output" == *"probes:  this lead serves none and holds no copy of the active lead's records to count from"* ]]
+}
+
+@test "fleet lead promote: refused unless this Pi is a standby or a retired lead" {
+    for out in '' '{"state": "none"}\n' '{"state": "lead", "role": "unlisted"}\n'; do
+        export STUB_FLEET_ADMIN_OUT="$out"
+        : > "$DOCKER_LOG"
+        run "$CLI" fleet lead promote --yes
+        [ "$status" -eq 1 ]
+        if grep -q 'fleet.promote\|stop fleet-lead' "$DOCKER_LOG"; then false; fi
+    done
+}
+
+@test "fleet lead promote: stop, promote, own URLs, the agent's old store dropped, start" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.20:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_VOLUME=1 STUB_FLEET_LEAD_ID=abc123
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "joined_as": "standby", "name": "Staging", "urls": ["https://192.0.2.20:8443"]}\n'
+    export STUB_PROMOTE='{"promoted": true, "already": false, "epoch": 7, "urls": ["https://192.0.2.20:8443"], "old_lead": {"lead_id": "0ca55c2b-1111-4222-8333-444455556666", "name": null, "urls": ["https://192.0.2.10:8443", "https://100.64.0.10:8443"], "label": "lead 0ca55c2b", "described": "lead 0ca55c2b at https://192.0.2.10:8443 (also https://100.64.0.10:8443)"}}'
+    run bash -c "'$CLI' fleet lead promote < /dev/null"
+    [ "$status" -eq 1 ]
+    if grep -q 'fleet.promote' "$DOCKER_LOG"; then false; fi
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead promote --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"This Pi is the fleet's lead (lead list epoch 7)"* ]]
+    # A lead without a name: its short id and its first URL, never a joined list.
+    [[ "$output" == *"The old lead, lead 0ca55c2b at https://192.0.2.10:8443 (also https://100.64.0.10:8443), is retired"* ]]
+    [[ "$output" != *"8443,https"* ]]
+    compose_calls | grep -n 'stop fleet-lead\|fleet.promote\|stop fleet-agent\|fleet.dropstore --force\|up -d --no-deps --force-recreate fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
+    head -1 "$BATS_TEST_TMPDIR/order" | grep -q 'stop fleet-lead'
+    sed -n 2p "$BATS_TEST_TMPDIR/order" | grep -q 'fleet.promote'
+    tail -1 "$BATS_TEST_TMPDIR/order" | grep -q 'force-recreate fleet-lead'
+    grep -q 'fleet.dropstore --force' "$BATS_TEST_TMPDIR/order"
+    grep -qx 'FLEET_LEAD_URLS=https://192.0.2.20:8443' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "fleet lead promote: a failed drop of the agent's old store is said, with the command to finish" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.20:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_VOLUME=1 STUB_FLEET_RC=1 STUB_FLEET_RESULT='{"dropped": false}'
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "active", "urls": ["https://192.0.2.20:8443"]}\n'
+    run "$CLI" fleet lead promote
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"still sends its data to the old lead"* ]]
+    [[ "$output" == *"fleet lead promote' again here"* ]]
+    [[ "$output" == *"STALLED after 10 minutes"* ]]
+    compose_calls | grep -q 'force-recreate fleet-lead'
+}
+
+@test "fleet lead promote: a failure puts the lead service back and says to run it again" {
+    export STUB_FLEET_LEAD_ID=abc123
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "joined_as": "standby", "urls": ["https://192.0.2.20:8443"]}\n'
+    export STUB_PROMOTE='{"promoted": false, "code": "unreachable"}' STUB_PROMOTE_RC=1
+    run "$CLI" fleet lead promote --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Not promoted"* ]]
+    compose_calls | grep -q 'up -d --no-deps fleet-lead'
+    if compose_calls | grep -q 'fleet.dropstore'; then false; fi
+}
+
+@test "fleet lead promote on a Pi that is already the lead only finishes its own steps" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.99:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "active", "urls": ["https://192.0.2.20:8443"]}\n'
+    run "$CLI" fleet lead promote
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"already the fleet's lead"* ]]
+    if compose_calls | grep -q 'fleet.promote'; then false; fi
+    grep -qx 'FLEET_LEAD_URLS=https://192.0.2.20:8443' "$SMOKING_PI_ENV_FILE"
+}
+
+SELF_JOINED='{"joined": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "site_id": "5e1e0000-0000-4000-8000-0000000000a1", "node_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "lead_urls": ["https://192.0.2.10:8443"], "lead_in_use": "https://192.0.2.10:8443", "not_after": "2027-02-25T12:00:00Z", "store_received": false}'
+LEAD_ENV='COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.10:8443\n'
+
+# The join string never leaves the lead's admin command and the enrollment's stdin.
+no_self_token_anywhere() {
+    [[ "$output" != *SELFSECRET* ]]
+    if grep -q SELFSECRET "$DOCKER_LOG" "$SMOKING_PI_ENV_FILE"; then false; fi
+    # (every call's environment holds the stub's own STUB_FLEET_TOKEN)
+    if grep SELFSECRET "$DOCKER_LOG.env" 2>/dev/null | grep -qv '^STUB_FLEET_TOKEN='; then false; fi
+}
+
+@test "fleet join --self: on the active lead its own agent joins with a string made there, never shown" {
+    printf "$LEAD_ENV" > "$SMOKING_PI_ENV_FILE"
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.10:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_TOKEN=spfleet1_SELFSECRETxyz
+    # Not the active lead (a standby, a replaced lead): refused, nothing run,
+    # and no node id created (the check comes first).
+    for me in '{"state": "lead", "role": "standby"}' '{"state": "lead", "role": "active", "superseded": true}' '{"state": "none"}'; do
+        : > "$DOCKER_LOG"
+        STUB_FLEET_LEAD_SELF="$me" run "$CLI" fleet join --self
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"Only the fleet's active lead joins its own fleet this way"* ]]
+        if grep -q 'fleet.join\|fleet.admin token' "$DOCKER_LOG"; then false; fi
+        if grep -q '^FLEET_NODE_ID=' "$SMOKING_PI_ENV_FILE"; then false; fi
+    done
+    printf "$LEAD_ENV" > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_LEAD_SELF='{"state": "lead", "role": "active", "superseded": false}'
+    # A dedicated lead keeps its own data out of the fleet: nothing to join.
+    printf 'FLEET_LEAD_MODE=dedicated\n' >> "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet join --self
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"dedicated"* ]]
+    sed -i '/^FLEET_LEAD_MODE=/d' "$SMOKING_PI_ENV_FILE"
+    # Whether the agent is enrolled cannot be checked: nothing is tried.
+    : > "$DOCKER_LOG"
+    STUB_FLEET_VOLUME=1 STUB_FLEET_ENROLLED_FAIL=1 run "$CLI" fleet join --self
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"could not be checked"*"nothing was tried"* ]]
+    if grep -q 'fleet.join\|fleet.admin token' "$DOCKER_LOG"; then false; fi
+    : > "$DOCKER_LOG"; rm -f "$DOCKER_LOG.token"
+    export STUB_FLEET_RESULT="$SELF_JOINED"
+    run "$CLI" fleet join --self
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"this lead gives it no store, since its data is this lead's own bucket"* ]]
+    [[ "$output" == *"Joined fleet 0b1e2f3a-0000-4000-8000-000000000001"* ]]
+    # The string went from the lead's admin command to the enrollment's stdin, nowhere else.
+    compose_calls | grep -q 'fleet-lead python -m fleet.admin token$'
+    [ "$(cat "$DOCKER_LOG.token")" -eq 1 ]
+    grep -qx 'spfleet1_SELFSECRETxyz' "$DOCKER_LOG.fleet-stdin"
+    no_self_token_anywhere
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet-lead,fleet' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_URLS=https://192.0.2.10:8443' "$SMOKING_PI_ENV_FILE"
+    # Enrolled and on: nothing to do, nothing run again.
+    : > "$DOCKER_LOG"; rm -f "$DOCKER_LOG.fleet-stdin"
+    STUB_FLEET_VOLUME=1 STUB_FLEET_ENROLLED=1 run "$CLI" fleet join --self
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"already enrolled and on: nothing to do"* ]]
+    if grep -q 'fleet.join\|fleet.admin token' "$DOCKER_LOG"; then false; fi
+    # Enrolled but its profile off: turned on, no new join.
+    printf "$LEAD_ENV" > "$SMOKING_PI_ENV_FILE"; : > "$DOCKER_LOG"
+    STUB_FLEET_VOLUME=1 STUB_FLEET_ENROLLED=1 run "$CLI" fleet join --self
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"enrolled but turned off: turning it on"* ]]
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet-lead,fleet' "$SMOKING_PI_ENV_FILE"
+    if grep -q 'fleet.join\|fleet.admin token' "$DOCKER_LOG"; then false; fi
+}
+
+# A fleet with a standby: the join answer lists every lead, the standby's
+# addresses after the active lead's own.
+TWO_LEADS_JOINED='{"joined": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "site_id": "5e1e0000-0000-4000-8000-0000000000a1", "node_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "lead_urls": ["https://192.168.1.10:8443", "https://100.64.0.10:8443", "https://192.168.1.11:8443", "https://100.64.0.11:8443"], "lead_in_use": "https://192.168.1.10:8443", "not_after": "2027-02-25T12:00:00Z", "store_received": false}'
+
+@test "fleet join on a Pi that runs a lead keeps FLEET_LEAD_URLS: the lead's own addresses, never the whole list" {
+    # --self on an active lead whose fleet has a standby.
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.168.1.10:8443,https://100.64.0.10:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_TOKEN=spfleet1_SELFSECRETxyz
+    export STUB_FLEET_LEAD_SELF='{"state": "lead", "role": "active", "superseded": false}'
+    export STUB_FLEET_RESULT="$TWO_LEADS_JOINED"
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet join --self
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"FLEET_LEAD_URLS kept: https://192.168.1.10:8443,https://100.64.0.10:8443"* ]]
+    grep -qx 'FLEET_LEAD_URLS=https://192.168.1.10:8443,https://100.64.0.10:8443' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet-lead,fleet' "$SMOKING_PI_ENV_FILE"
+    # The lead is not restarted: nothing it reads changed.
+    if compose_calls | grep -q 'force-recreate\|up .* fleet-lead'; then false; fi
+    no_self_token_anywhere
+    # A plain join on a standby that is also a probe keeps its own addresses too.
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.168.1.11:8443,https://100.64.0.11:8443\n' > "$SMOKING_PI_ENV_FILE"
+    unset STUB_FLEET_LEAD_SELF
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet join <<< "spfleet1_SELFSECRETxyz"
+    [ "$status" -eq 0 ]
+    grep -qx 'FLEET_LEAD_URLS=https://192.168.1.11:8443,https://100.64.0.11:8443' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet-lead,fleet' "$SMOKING_PI_ENV_FILE"
+    if compose_calls | grep -q 'force-recreate\|up .* fleet-lead'; then false; fi
+    # A probe-only Pi still records the whole list (its last resort).
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet join <<< "spfleet1_SELFSECRETxyz"
+    [ "$status" -eq 0 ]
+    grep -qx 'FLEET_LEAD_URLS=https://192.168.1.10:8443,https://100.64.0.10:8443,https://192.168.1.11:8443,https://100.64.0.11:8443' "$SMOKING_PI_ENV_FILE"
+    # A lead whose service is off but kept (its state volume; `disable
+    # fleet-lead` keeps the setting for `enable`): join and leave keep it too.
+    export STUB_LEAD_VOLUME=1
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.168.1.10:8443\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet join <<< "spfleet1_SELFSECRETxyz"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"FLEET_LEAD_URLS kept: https://192.168.1.10:8443"* ]]
+    grep -qx 'FLEET_LEAD_URLS=https://192.168.1.10:8443' "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_RESULT='{"left": true, "told_lead": true}'
+    run "$CLI" fleet leave
+    [ "$status" -eq 0 ]
+    grep -qx 'FLEET_LEAD_URLS=https://192.168.1.10:8443' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "fleet join --self: a lead that does not answer is tried again with one string, then the likely cause is said" {
+    printf "$LEAD_ENV" > "$SMOKING_PI_ENV_FILE"
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
+    export STUB_FLEET_LEAD_SELF='{"state": "lead", "role": "active"}' STUB_FLEET_TOKEN=spfleet1_SELFSECRETxyz
+    export STUB_FLEET_RESULT='{"joined": false, "code": "unreachable"}' STUB_FLEET_RC=1 STUB_FLEET_LEAD_ID=abc123
+    run "$CLI" fleet join --self
+    [ "$status" -eq 1 ]
+    [ "$(compose_calls | grep -c 'fleet-agent python -m fleet.join')" -eq 6 ]
+    [ "$(grep -c '^sleep 6$' "$DOCKER_LOG")" -eq 5 ]
+    [ "$(cat "$DOCKER_LOG.token")" -eq 1 ]
+    [[ "$output" == *"trying again in 6 s"* ]]
+    [[ "$output" == *"this host's firewall or the route to that address is the likely cause"*"Reaching the lead"* ]]
+    [[ "$output" == *"stays unused on this lead until it expires (15 minutes)"* ]]
+    no_self_token_anywhere
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
+    # Refused at once for another reason: not tried again, nothing released.
+    : > "$DOCKER_LOG"; rm -f "$DOCKER_LOG.token"
+    STUB_FLEET_RESULT='{"joined": false, "code": "node_exists"}' run "$CLI" fleet join --self
+    [ "$(compose_calls | grep -c 'fleet-agent python -m fleet.join')" -eq 1 ]
+    if compose_calls | grep -q 'fleet.admin revoke'; then false; fi
+    [[ "$output" != *"firewall"* ]]
+    no_self_token_anywhere
+}
+
+@test "fleet join --self: an answer lost after the lead enrolled it is released and joined once more" {
+    printf "$LEAD_ENV" > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_LEAD_SELF='{"state": "lead", "role": "active"}' STUB_FLEET_TOKEN=spfleet1_SELFSECRETxyz
+    # unreachable (the lead committed, the answer was lost), then the same
+    # string is spent, then a fresh one after the release joins.
+    export STUB_FLEET_RESULTS='1 {"joined": false, "code": "unreachable"}|1 {"joined": false, "code": "token_invalid"}|0 '"$SELF_JOINED"
+    run "$CLI" fleet join --self
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"lost the lead's answer"* ]]
+    compose_calls | grep -q 'fleet.admin revoke 6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b'
+    [ "$(cat "$DOCKER_LOG.token")" -eq 2 ]
+    [[ "$output" == *"Joined fleet"* ]]
+    no_self_token_anywhere
+    # The release refused: said, with the two commands; once only.
+    printf "$LEAD_ENV" > "$SMOKING_PI_ENV_FILE"
+    : > "$DOCKER_LOG"; rm -f "$DOCKER_LOG.runs" "$DOCKER_LOG.token"
+    STUB_FLEET_REVOKE_RC=1 STUB_FLEET_RESULTS='1 {"joined": false, "code": "unreachable"}|1 {"joined": false, "code": "node_exists"}' run "$CLI" fleet join --self
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"fleet revoke 6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b' here, then 'smoking-pi fleet join --self'"* ]]
+    [ "$(compose_calls | grep -c 'fleet.admin revoke')" -eq 1 ]
+    no_self_token_anywhere
+}
+
+@test "fleet lead promote: this Pi's own agent joins the fleet it now leads, unless it is a probe already" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.20:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "name": "Staging", "urls": ["https://192.0.2.20:8443"]}\n'
+    export STUB_PROMOTE='{"promoted": true, "already": false, "epoch": 7, "urls": ["https://192.0.2.20:8443"], "old_lead": {"lead_id": "0ca55c2b-1111-4222-8333-444455556666", "name": "Home", "urls": ["https://192.0.2.10:8443"], "described": "Home at https://192.0.2.10:8443"}}'
+    # The promote's own lead-self call reads standby; from the second on
+    # (once promoted), active.
+    export STUB_FLEET_LEAD_SELF='{"state": "lead", "role": "active"}' STUB_FLEET_LEAD_SELF_FROM=2 STUB_FLEET_TOKEN=spfleet1_SELFSECRETxyz
+    export STUB_FLEET_RESULT='{"joined": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "site_id": "5e1e0000-0000-4000-8000-0000000000a1", "node_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "lead_urls": ["https://192.0.2.20:8443"], "lead_in_use": "https://192.0.2.20:8443", "not_after": "2027-02-25T12:00:00Z", "store_received": false}'
+    run "$CLI" fleet lead promote --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"This Pi's own fleet agent joins the fleet it leads"* ]]
+    [[ "$output" == *"Joined fleet"* ]]
+    [[ "$output" == *"This Pi is the fleet's lead (lead list epoch 7)"* ]]
+    [[ "$output" == *"The old lead's own measurements follow it here if its agent is in the fleet"* ]]
+    compose_calls | grep -n 'fleet.promote\|force-recreate fleet-lead\|fleet-agent python -m fleet.join' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
+    sed -n 1p "$BATS_TEST_TMPDIR/order" | grep -q 'fleet.promote'
+    sed -n 2p "$BATS_TEST_TMPDIR/order" | grep -q 'force-recreate fleet-lead'
+    sed -n 3p "$BATS_TEST_TMPDIR/order" | grep -q 'fleet.join'
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet-lead,fleet' "$SMOKING_PI_ENV_FILE"
+    no_self_token_anywhere
+    # Its agent a probe already, and on (it drops its old store, as before): no join.
+    : > "$DOCKER_LOG"; rm -f "$DOCKER_LOG.lead-self" "$DOCKER_LOG.fleet-stdin"
+    STUB_FLEET_VOLUME=1 STUB_FLEET_ENROLLED=1 run "$CLI" fleet lead promote --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"own fleet agent joins"* ]]
+    compose_calls | grep -q 'fleet.dropstore --force'
+    if compose_calls | grep -q 'fleet-agent python -m fleet.join'; then false; fi
+    # A join that fails is a note: the promote still succeeds.
+    : > "$DOCKER_LOG"; rm -f "$DOCKER_LOG.lead-self" "$DOCKER_LOG.fleet-stdin"
+    STUB_FLEET_RESULT='{"joined": false, "code": "token_invalid"}' STUB_FLEET_RC=1 run "$CLI" fleet lead promote --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Note: this Pi's own agent is not in the fleet"*"fleet join --self"* ]]
+    # Joined, but its agent did not start (fleet join's 3): said as such.
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.20:8443\n' > "$SMOKING_PI_ENV_FILE"
+    : > "$DOCKER_LOG"; rm -f "$DOCKER_LOG.lead-self" "$DOCKER_LOG.fleet-stdin"
+    STUB_UP_FAIL_MATCH=--remove-orphans run "$CLI" fleet lead promote --yes
+    [[ "$output" == *"Note: this Pi's own agent is in the fleet, but the step above is left"* ]]
+    [[ "$output" != *"own agent is not in the fleet"* ]]
+}
+
+@test "fleet init: this Pi's own agent joins the fleet it leads; a dedicated lead's does not" {
+    export STUB_FLEET_ADMIN_OUT="$FLEET_MADE"
+    export STUB_FLEET_LEAD_SELF='{"state": "lead", "role": "active"}' STUB_FLEET_TOKEN=spfleet1_SELFSECRETxyz
+    export STUB_FLEET_RESULT='{"joined": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "site_id": "5e1e0000-0000-4000-8000-0000000000a1", "node_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "lead_urls": ["https://lead.example:8443"], "lead_in_use": "https://lead.example:8443", "not_after": "2027-02-25T12:00:00Z", "store_received": false}'
+    run "$CLI" fleet init --url https://lead.example:8443 --name Home
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Created fleet"* ]]
+    [[ "$output" == *"Joined fleet 0b1e2f3a-0000-4000-8000-000000000001"* ]]
+    [[ "$output" == *"fleet token"* ]]
+    compose_calls | grep -q 'fleet-agent python -m fleet.join'
+    grep -qx 'COMPOSE_PROFILES=influxdb,mcp,fleet-lead,fleet' "$SMOKING_PI_ENV_FILE"
+    no_self_token_anywhere
+    # No join string to be had (the lead refused): a note, the fleet still made.
+    printf 'COMPOSE_PROFILES=influxdb,mcp\nPOSTGRES_USER=smokeping\n' > "$SMOKING_PI_ENV_FILE"
+    : > "$DOCKER_LOG"; rm -f "$DOCKER_LOG.fleet-stdin"
+    STUB_FLEET_TOKEN= run "$CLI" fleet init --url https://lead.example:8443 --name Home
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Note: this Pi's own agent is not in the fleet"* ]]
+    grep -qx 'COMPOSE_PROFILES=influxdb,mcp,fleet-lead' "$SMOKING_PI_ENV_FILE"
+    # Dedicated: its own data stays out of the fleet by choice; nothing joins.
+    printf 'COMPOSE_PROFILES=influxdb,mcp\nFLEET_LEAD_MODE=dedicated\n' > "$SMOKING_PI_ENV_FILE"
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet init --url https://lead.example:8443 --name Home
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"own fleet agent joins"* ]]
+    if compose_calls | grep -q 'fleet.join\|fleet.admin token'; then false; fi
+}
+
+@test "fleet status on the active lead whose own agent is not in its fleet says what that costs" {
+    printf "$LEAD_ENV" > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {}, "role": "active", "epoch": 3}}'
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"enrolled:   no, or its agent is off: its own measurements would not follow the lead role to another Pi ('smoking-pi fleet join --self' does both)"* ]]
+    # A replaced lead (which join --self refuses): no such hint.
+    STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {}, "role": "active", "epoch": 3, "superseded": {"epoch": 4, "lead_id": "x", "at": "2027-01-15T08:00:00Z"}}}' run "$CLI" fleet status
+    [[ "$output" != *"join --self"* ]]
+    [[ "$output" == *"enrolled:   not needed (this host is the lead)"* ]]
+    printf 'FLEET_LEAD_MODE=dedicated\n' >> "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet status
+    [[ "$output" == *"enrolled:   not needed (this host is the lead)"* ]]
+}
+
+@test "fleet lead promote --old-lead-gone: says what is lost, needs the fleet's name, then takes the role" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.0.2.20:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_LEAD_ID=abc123
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "name": "Staging", "urls": ["https://192.0.2.20:8443"]}\n'
+    export STUB_PROMOTE='{"preview": true, "fleet_name": "Home fleet", "role": "standby", "as_of": "2027-01-15T08:00:00Z", "age_seconds": 2400, "age_text": "40 min old", "needs_ack": false, "risks": [], "known_epoch": 8, "copy": {"state": "failing", "taken_at": "2027-01-15T08:00:00Z", "failures": 4, "last_error": "https://192.0.2.10:8443: timeout"}, "nodes": 3, "old_lead": {"lead_id": "x", "name": "Home", "urls": ["https://192.0.2.10:8443"], "label": "Home", "described": "Home at https://192.0.2.10:8443"}, "promoted": true, "unplanned": true, "epoch": 9, "urls": ["https://192.0.2.20:8443"]}'
+    # Not on a terminal, no name: what it would do, nothing changed.
+    run bash -c "'$CLI' fleet lead promote --old-lead-gone < /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"No lead of this fleet answers, from this Pi, at the address(es) of the active lead, Home at https://192.0.2.10:8443."* ]]
+    [[ "$output" == *"taken at 2027-01-15T08:00:00Z: it is 40 min old (3 probe(s)). Enrollments, labels and REVOCATIONS"* ]]
+    [[ "$output" == *"Its copy loop: failing, last success 2027-01-15T08:00:00Z, 4 failure(s) in a row, last error: https://192.0.2.10:8443: timeout"* ]]
+    [[ "$output" == *"a broken path between these two Pis rather than a dead lead"* ]]
+    [[ "$output" == *"REVOKE THEM AGAIN"* ]]
+    [[ "$output" == *"Nothing is deleted"* ]]
+    [[ "$output" == *"--fleet-name NAME"* ]]
+    if [[ "$output" == *"--accept-risk"* ]]; then false; fi
+    if grep -q -- '--confirm\|stop fleet-lead' "$DOCKER_LOG"; then false; fi
+    # The wrong name: nothing changed.
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead promote --old-lead-gone --fleet-name "Home"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not the fleet's name"* ]]
+    if grep -q -- '--confirm\|stop fleet-lead' "$DOCKER_LOG"; then false; fi
+    # The name: stop, promote with it, own URLs, start.
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead promote --old-lead-gone --fleet-name "Home fleet"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"without the old lead"* ]]
+    [[ "$output" == *"REVOKE AGAIN, here, any probe you revoked on the old lead after 2027-01-15T08:00:00Z"* ]]
+    [[ "$output" == *"adopted"* ]]
+    [[ "$output" == *"steps down by itself"* ]]
+    [[ "$output" == *"fleet lead standby Home"* ]]
+    compose_calls | grep -n 'stop fleet-lead\|fleet.promote --old-lead-gone --confirm Home fleet\|force-recreate fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
+    grep -c . "$BATS_TEST_TMPDIR/order" | grep -qx 3
+    head -1 "$BATS_TEST_TMPDIR/order" | grep -q 'stop fleet-lead'
+    tail -1 "$BATS_TEST_TMPDIR/order" | grep -q 'force-recreate fleet-lead'
+}
+
+@test "fleet lead promote --old-lead-gone: each risk is shown and needs a second acknowledgement; --yes is refused" {
+    export STUB_FLEET_LEAD_ID=abc123
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "retired", "urls": ["https://192.0.2.20:8443"]}\n'
+    export STUB_PROMOTE='{"preview": true, "fleet_name": "Home fleet", "role": "retired", "as_of": "2027-01-15T08:00:00Z", "age_seconds": 11520, "age_text": "3 h 12 min old", "needs_ack": true, "risks": ["the records this Pi would lead from are 3 h 12 min old (more than 60 minutes): enrollments, labels and revocations made on the old lead since then are not on this Pi.", "something answers at https://192.0.2.30:8443, but it is not this fleet'"'"'s lead (no TLS at all)"], "notes": ["nothing accepted a connection at https://192.0.2.31:8443 within 5 s: from here, a Pi that is off and a firewall dropping this Pi'"'"'s packets look the same."], "known_epoch": 8, "copy": null, "nodes": 3, "old_lead": {"lead_id": "x", "name": "Cabin", "urls": ["https://192.0.2.30:8443", "https://192.0.2.31:8443"]}, "promoted": true, "unplanned": true, "epoch": 9, "urls": ["https://192.0.2.20:8443"]}'
+    run "$CLI" fleet lead promote --old-lead-gone --yes
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"--yes does not apply to --old-lead-gone"* ]]
+    run bash -c "'$CLI' fleet lead promote --old-lead-gone --fleet-name 'Home fleet' < /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"last knew the fleet at lead list epoch 8, when it handed the lead role over at 2027-01-15T08:00:00Z (3 h 12 min old)"* ]]
+    # A lead image older than the command sends no "described": its URLs.
+    [[ "$output" == *"at the address(es) of the active lead, https://192.0.2.30:8443, https://192.0.2.31:8443."* ]]
+    [[ "$output" == *"RISK: the records this Pi would lead from are 3 h 12 min old"* ]]
+    [[ "$output" == *"RISK: something answers at https://192.0.2.30:8443, but it is not this fleet's lead (no TLS at all)"* ]]
+    [[ "$output" == *"NOTE: nothing accepted a connection at https://192.0.2.31:8443 within 5 s: from here, a Pi that is off and a firewall dropping this Pi's packets look the same."* ]]
+    [[ "$output" == *"run it again with --accept-risk as well"* ]]
+    if grep -q -- '--confirm\|stop fleet-lead' "$DOCKER_LOG"; then false; fi
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead promote --old-lead-gone --fleet-name "Home fleet" --accept-risk
+    [ "$status" -eq 0 ]
+    compose_calls | grep -q -- '--confirm Home fleet --accept-risk'
+}
+
+@test "fleet lead promote --old-lead-gone: refused while the old lead answers, and on the active lead" {
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "standby", "urls": ["https://192.0.2.20:8443"]}\n'
+    export STUB_PROMOTE='{"promoted": false, "code": "old_lead_answers"}' STUB_PROMOTE_RC=1
+    run "$CLI" fleet lead promote --old-lead-gone --fleet-name "Home fleet"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Not promoted"* ]]
+    if grep -q -- '--confirm\|stop fleet-lead' "$DOCKER_LOG"; then false; fi
+    export STUB_FLEET_ADMIN_OUT='{"state": "lead", "role": "active", "urls": ["https://192.0.2.20:8443"]}\n'
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead promote --old-lead-gone --fleet-name "Home fleet"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no lead to replace"* ]]
+    if grep -q 'fleet.promote' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet lead standby asks, and restarts the lead around the change" {
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Home", "urls": ["https://192.0.2.10:8443"], "label": "Home", "described": "Home at https://192.0.2.10:8443", "standby": false}\n'
+    run bash -c "'$CLI' fleet lead standby Home < /dev/null"
+    [ "$status" -eq 1 ]
+    if grep -q -- '--confirm' "$DOCKER_LOG"; then false; fi
+    export STUB_FLEET_LEAD_ID=abc123
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead standby Home --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"This makes Home at https://192.0.2.10:8443 (a retired lead; id 1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a) a standby again"* ]]
+    compose_calls | grep -n 'stop fleet-lead\|fleet.admin lead-standby 1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a --confirm\|up -d --no-deps fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
+    grep -c . "$BATS_TEST_TMPDIR/order" | grep -qx 3
+    head -1 "$BATS_TEST_TMPDIR/order" | grep -q 'stop fleet-lead'
+    # The service did not stop: nothing is written under it.
+    export STUB_LEAD_STOP_RC=1
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead standby Home --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"did not stop"*"nothing was changed"* ]]
+    if compose_calls | grep -q -- '--confirm\|up -d'; then false; fi
+}
+
+@test "fleet lead commands that rewrite the lead's state never do it under a service that did not stop" {
+    export STUB_FLEET_LEAD_ID=abc123 STUB_LEAD_STOP_RC=1
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Home", "urls": ["https://192.0.2.10:8443"]}\n'
+    run "$CLI" fleet lead remove Home --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"did not stop"* ]]
+    if compose_calls | grep -q -- '--confirm'; then false; fi
+}
+
+@test "fleet lead catch-up shows the probes, asks, and restarts the lead around the change" {
+    export STUB_FLEET_ADMIN_OUT='{"epoch": 1, "target": 201, "done": false, "nodes": [{"node_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "node_name": "Kitchen Pi", "lead_epoch": 200}]}\n'
+    # Not on a terminal and no --yes: told what would happen, nothing changed.
+    run bash -c "'$CLI' fleet lead catch-up < /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"This lead publishes lead list epoch 1"* ]]
+    [[ "$output" == *"Kitchen Pi (6f1c2a3b): epoch 200"* ]]
+    [[ "$output" == *"It will publish epoch 201"* ]]
+    [[ "$output" == *"Never while another lead still serves"* ]]
+    [[ "$output" == *"--yes"* ]]
+    if grep -q -- '--confirm' "$DOCKER_LOG"; then false; fi
+    if compose_calls | grep -q 'stop fleet-lead'; then false; fi
+    # With --yes, on a running lead: stopped, set, started again, in that order.
+    export STUB_FLEET_LEAD_ID=abc123
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead catch-up --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"This lead now publishes lead list epoch 201."* ]]
+    compose_calls | grep -n 'stop fleet-lead\|fleet.admin catch-up --confirm 201\|up -d --no-deps fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
+    grep -c . "$BATS_TEST_TMPDIR/order" | grep -qx 3
+    head -1 "$BATS_TEST_TMPDIR/order" | grep -q 'stop fleet-lead'
+    tail -1 "$BATS_TEST_TMPDIR/order" | grep -q 'up -d --no-deps fleet-lead'
+    # The lead refuses (no probe ahead): nothing is stopped.
+    : > "$DOCKER_LOG"
+    export STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_OUT='' STUB_FLEET_ADMIN_ERR='No active probe holds a newer lead list than this lead'"'"'s (epoch 1): nothing to catch up with.\n'
+    run "$CLI" fleet lead catch-up --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"nothing to catch up with"* ]]
+    if compose_calls | grep -q 'stop fleet-lead'; then false; fi
+    run "$CLI" fleet lead bogus
+    [ "$status" -eq 2 ]
+}
+
+@test "fleet lead dismiss-differences shows what goes, asks, and applies nothing else" {
+    export STUB_FLEET_ADMIN_OUT='{"dismissed": 0, "leads": ["0ca55c2b-0000-4000-8000-000000000001"], "preview": true}\n'
+    # Not on a terminal and no --yes: said what goes, nothing dismissed.
+    run bash -c "'$CLI' fleet lead dismiss-differences < /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"What lead(s) 0ca55c2b had that this lead does not"* ]]
+    [[ "$output" == *"no probe, revocation, name or measurement changes"* ]]
+    [[ "$output" == *"--yes"* ]]
+    if grep -q -- 'dismiss-differences.*--apply' "$DOCKER_LOG"; then false; fi
+    # One lead's, with --yes: the lead applies the dismissal; nothing restarts.
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead dismiss-differences 0ca55c2b --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Dismissed."* ]]
+    grep -q -- 'fleet.admin dismiss-differences --lead 0ca55c2b --apply' "$DOCKER_LOG"
+    if compose_calls | grep -q 'stop fleet-lead'; then false; fi
+    # Nothing pending: said so, nothing applied.
+    : > "$DOCKER_LOG"
+    export STUB_FLEET_ADMIN_OUT='{"dismissed": 0, "leads": [], "preview": true}\n'
+    run "$CLI" fleet lead dismiss-differences --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Nothing to dismiss"* ]]
+    if grep -q -- '--apply' "$DOCKER_LOG"; then false; fi
+    run "$CLI" fleet lead dismiss-differences a b
+    [ "$status" -eq 2 ]
+}
+
+@test "fleet status after two leads resolved: why one stepped down, what the other lacks" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    base='"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001"'
+    # The lead that stepped down says to whom and why, and what it did in its term.
+    down='"stepped_down": {"at": "2027-01-15T08:00:00Z", "epoch": 6, "lead_id": "0ca55c2b-0000-4000-8000-000000000001", "rule": {"own": 4, "theirs": 5}, "notice": "pending", "term": {"since": "2027-01-10T08:00:00Z", "enrolled": [{"node_id": "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d", "node_name": "Garage Pi", "state": "active"}], "enrolled_not_listed": 0, "revoked": [], "revoked_not_listed": 0}}'
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"retired\", \"epoch\": 6, $down}}"
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"stepped down: at 2027-01-15T08:00:00Z, to lead 0ca55c2b: both served as the fleet's lead"* ]]
+    [[ "$output" == *"its term began at lead list epoch 5, this lead's at 4"* ]]
+    [[ "$output" == *"this lead enrolled 1 probe(s) (Garage Pi (7a8b9c0d)) and revoked 0"* ]]
+    [[ "$output" != *"TWO LEADS"* ]]
+    [[ "$output" == *"notice:     NOT DELIVERED YET: lead 0ca55c2b has not answered"* ]]
+    # Delivered to a lead of an older release: it compared nothing.
+    export STUB_FLEET_LEAD="${STUB_FLEET_LEAD/\"notice\": \"pending\"/\"notice\": \"older_release\", \"digest\": \"not_taken\"}"
+    run "$CLI" fleet status
+    [[ "$output" == *"notice:     delivered; lead 0ca55c2b runs an older release: it compared nothing"* ]]
+    export STUB_FLEET_LEAD="${STUB_FLEET_LEAD/\"notice\": \"older_release\"/\"notice\": \"lead_gone\"}"
+    run "$CLI" fleet status
+    [[ "$output" == *"notice:     not delivered: lead 0ca55c2b is no longer in this lead's roster"* ]]
+    # Two leads that do not resolve, and the one that keeps the role meanwhile.
+    two='"two_leads": [{"lead_id": "9e8d7c6b-5a49-4382-a716-151413121110", "why": "awaited", "since": "2027-01-15T08:00:00Z", "own": 5, "theirs": 6}, {"lead_id": "1a2b3c4d-5a49-4382-a716-151413121110", "why": "keep", "since": "2027-01-15T08:00:00Z", "own": 7, "theirs": 5}]'
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"active\", \"epoch\": 7, \"nodes_ahead\": 0, $two}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"TWO LEADS:  lead 9e8d7c6b also serves as this fleet's lead (seen since 2027-01-15T08:00:00Z), and it does not resolve by itself: the other lead is the one this lead took the role from"* ]]
+    [[ "$output" == *"sudo smoking-pi fleet lead remove 9e8d7c6b"* ]]
+    [[ "$output" == *"TWO LEADS:  lead 1a2b3c4d also serves as this fleet's lead (seen since 2027-01-15T08:00:00Z); its term began earlier (lead list epoch 5, this lead's 7), so it steps down by itself"* ]]
+    # The lead that kept the role: no TWO LEADS once resolved; the
+    # differences, each with its command, a name with a quote quoted.
+    diff='"differences": [{"lead_id": "9e8d7c6b-5a49-4382-a716-151413121110", "at": "2027-01-15T08:00:00Z", "unknown_here": [{"node_id": "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d", "node_name": "Garage Pi", "site_name": null}], "unknown_here_not_listed": 0, "state_there": [{"node_id": "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e", "node_name": "Attic Pi", "state": "revoked"}], "state_there_not_listed": 0, "named_there": [{"node_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "node_name": "O'"'"'Brien Pi", "site_name": null, "here_name": "Kitchen Pi", "here_site": "Home"}, {"node_id": "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f", "node_name": "-rf Pi", "site_name": null, "here_name": "Den Pi", "here_site": "Home"}], "named_there_not_listed": 2, "malformed": 3, "refused": null}]'
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"active\", \"epoch\": 7, \"nodes_ahead\": 0, \"replaced_publishing\": null, $diff}}"
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"TWO LEADS"* ]]
+    [[ "$output" == *"DIFFERS:    lead 9e8d7c6b stepped down to this one at 2027-01-15T08:00:00Z"* ]]
+    [[ "$output" == *"unknown here: Garage Pi (7a8b9c0d), enrolled on 9e8d7c6b: it must join again"* ]]
+    [[ "$output" == *"revoked there: Attic Pi (2b3c4d5e), active here: sudo smoking-pi fleet revoke 2b3c4d5e"* ]]
+    [[ "$output" == *"sudo smoking-pi fleet label 6f1c2a3b --name 'O'\"'\"'Brien Pi'"* ]]
+    [[ "$output" == *"by its own report, not verified here"* ]]
+    [[ "$output" == *"is '-rf Pi' on 9e8d7c6b: a name starting with '-' is not one smoking-pi fleet label takes"* ]]
+    [[ "$output" != *"--name -rf"* && "$output" != *"--name '-rf"* ]]
+    [[ "$output" == *"and 2 more not listed"* ]]
+    [[ "$output" == *"3 entries not shown: malformed"* ]]
+    [[ "$output" == *"sudo smoking-pi fleet lead dismiss-differences 9e8d7c6b"* ]]
+    run bash -c "'$CLI' fleet status --json 2>/dev/null"
+    echo "$output" | python3 -c 'import json,sys; d=json.load(sys.stdin)["lead"]; assert d["differences"][0]["malformed"] == 3, d'
+}
+
+@test "fleet ca offline-root refuses a RAM-backed path: the only copy would vanish at reboot" {
+    export STUB_FLEET_ADMIN_OUT='-----BEGIN PRIVATE KEY-----\nMIGHAgEA\n-----END PRIVATE KEY-----\n'
+    for f in /dev/shm/fleet-root.pem /run/fleet-root.pem /tmp/fleet-root-$$.pem; do
+        run "$CLI" fleet ca offline-root "$f"
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"RAM-backed"* ]]
+        [ ! -e "$f" ]
+    done
+    if grep -q 'fleet.admin' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet ca offline-root writes the key 0600 and removes it only after the lead checked the copy" {
+    # The test's scratch directory is under /tmp, which the command refuses.
+    export FLEET_TMPFS_CHECK=off
+    key="$BATS_TEST_TMPDIR/root-key.pem"
+    export STUB_FLEET_ADMIN_OUT='-----BEGIN PRIVATE KEY-----\nMIGHAgEA\n-----END PRIVATE KEY-----\n'
+    # Run from a terminal, stdin stays open: no admin call that is not
+    # given the key may read it. A FIFO opened read-write never ends, so
+    # the stub's read of it would wait, and timeout fails the test.
+    mkfifo "$BATS_TEST_TMPDIR/open-stdin"
+    run bash -c "timeout 20 '$CLI' fleet ca offline-root '$key' <> '$BATS_TEST_TMPDIR/open-stdin'"
+    [ "$status" -eq 0 ]
+    [ "$(stat -c %a "$key")" = 600 ]
+    grep -q 'BEGIN PRIVATE KEY' "$key"
+    compose_calls | grep -n 'fleet.admin ca' | grep -q 'export-root-key'
+    [ "$(compose_calls | grep 'fleet.admin ca' | tail -1 | grep -c remove-root-key)" -eq 1 ]
+    grep -q 'BEGIN PRIVATE KEY' "$DOCKER_LOG.stdin"
+    # Never over an existing file.
+    run "$CLI" fleet ca offline-root "$key"
+    [ "$status" -eq 1 ]
+    # An export that fails leaves no file behind.
+    export STUB_FLEET_ADMIN_RC=1
+    run "$CLI" fleet ca offline-root "$BATS_TEST_TMPDIR/other.pem"
+    [ "$status" -eq 1 ]
+    [ ! -e "$BATS_TEST_TMPDIR/other.pem" ]
+    run "$CLI" fleet ca bogus
+    [ "$status" -eq 2 ]
+}
+
+@test "fleet ca export-root: the key to a pipe, never a terminal, and still on the lead" {
+    export STUB_FLEET_ADMIN_OUT='-----BEGIN PRIVATE KEY-----\nROOTKEYBODY\n-----END PRIVATE KEY-----\n'
+    # The lead service is down: never through a one-off container, whose
+    # stdout Docker logs to the disk.
+    run bash -c "'$CLI' fleet ca export-root > /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not running"* ]]
+    if grep -q 'export-root-key' "$DOCKER_LOG"; then false; fi
+    export STUB_FLEET_LEAD_ID=abc123
+    # stdout is the key alone: what a password manager stores is exactly it.
+    run bash -c "'$CLI' fleet ca export-root 2>/dev/null"
+    [ "$status" -eq 0 ]
+    [ "$output" = "$(printf -- '-----BEGIN PRIVATE KEY-----\nROOTKEYBODY\n-----END PRIVATE KEY-----')" ]
+    compose_calls | grep -q 'fleet.admin ca export-root-key'
+    # Exported only: nothing removed, and the next step said (on stderr).
+    if compose_calls | grep -q 'remove-root-key'; then false; fi
+    compose_calls | grep -q 'exec -T fleet-lead python -m fleet.admin ca export-root-key'
+    if compose_calls | grep -q 'run --rm.*export-root-key'; then false; fi
+    run bash -c "'$CLI' fleet ca export-root 2>&1 >/dev/null"
+    [[ "$output" == *"still on this lead"* ]]
+    [[ "$output" == *"fleet ca remove-root -"* ]]
+    [[ "$output" != *"ROOTKEYBODY"* ]]
+    # On a terminal: refused before the lead is asked.
+    : > "$DOCKER_LOG"
+    run on_a_tty "$CLI fleet ca export-root" ""
+    [[ "$output" == *"never to a terminal"* ]]
+    [[ "$output" != *"ROOTKEYBODY"* ]]
+    if grep -q 'export-root-key' "$DOCKER_LOG"; then false; fi
+    # No argument (it writes no file).
+    run bash -c "'$CLI' fleet ca export-root /media/usb/key.pem > /dev/null"
+    [ "$status" -eq 2 ]
+    # On a lead without it (taken offline, or a standby): the lead refuses.
+    export STUB_FLEET_ADMIN_OUT='' STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_ERR='The root key is not on this lead (it was taken offline).\n'
+    run bash -c "'$CLI' fleet ca export-root > /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not on this lead"* ]]
+    [[ "$output" != *"still on this lead"* ]]
+}
+
+@test "fleet ca remove-root -: the stored copy comes back on stdin, and only the lead's check removes the key" {
+    printf -- '-----BEGIN PRIVATE KEY-----\nROOTKEYBODY\n-----END PRIVATE KEY-----\n' > "$BATS_TEST_TMPDIR/stored.pem"
+    run bash -c "'$CLI' fleet ca remove-root - < '$BATS_TEST_TMPDIR/stored.pem'"
+    [ "$status" -eq 0 ]
+    compose_calls | grep -q 'fleet.admin ca remove-root-key'
+    grep -q 'ROOTKEYBODY' "$DOCKER_LOG.stdin"
+    # Never an argument, never on the screen.
+    if grep -q 'ROOTKEYBODY' "$DOCKER_LOG"; then false; fi
+    [[ "$output" != *"ROOTKEYBODY"* ]]
+    [[ "$output" == *"the only one now"* ]]
+    # A FILE works the same way.
+    rm -f "$DOCKER_LOG.stdin"
+    run "$CLI" fleet ca remove-root "$BATS_TEST_TMPDIR/stored.pem"
+    [ "$status" -eq 0 ]
+    grep -q 'ROOTKEYBODY' "$DOCKER_LOG.stdin"
+    # Empty stdin (an empty item; a password manager that printed nothing):
+    # refused before the lead is asked.
+    : > "$DOCKER_LOG"
+    run bash -c "printf '\n  \n' | '$CLI' fleet ca remove-root -"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Nothing came on standard input"* ]]
+    if grep -q 'remove-root-key' "$DOCKER_LOG"; then false; fi
+    # A terminal: a key is never typed or pasted.
+    run on_a_tty "$CLI fleet ca remove-root -" ""
+    [[ "$output" == *"never typed or pasted"* ]]
+    # Over the size cap: refused whole, never cut to fit.
+    run bash -c "{ cat '$BATS_TEST_TMPDIR/stored.pem'; head -c 20000 /dev/zero | tr '\\0' '#'; } | '$CLI' fleet ca remove-root -"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not one key"* ]]
+    if grep -q 'remove-root-key' "$DOCKER_LOG"; then false; fi
+    # The wrong key, or a copy with other text in it: the lead refuses, the
+    # command says the key is still there.
+    export STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_ERR='The key offered is not this fleet'"'"'s root key; nothing was removed.\n'
+    run bash -c "'$CLI' fleet ca remove-root - < '$BATS_TEST_TMPDIR/stored.pem'"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"nothing was removed"* ]]
+    [[ "$output" == *"still on the lead"* ]]
+    [[ "$output" != *"the only one now"* ]]
+    run "$CLI" fleet ca remove-root
+    [ "$status" -eq 2 ]
+    # offline-root writes a file: - is not one, and it says where to go.
+    run "$CLI" fleet ca offline-root -
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"fleet ca export-root"* ]]
+    [ ! -e ./- ]
+}
+
+@test "fleet ca restore-root -: the key on stdin, refused on a terminal, empty, wrong or on a standby" {
+    printf -- '-----BEGIN PRIVATE KEY-----\nROOTKEYBODY\n-----END PRIVATE KEY-----\n' > "$BATS_TEST_TMPDIR/stored.pem"
+    export STUB_FLEET_ADMIN_OUT='The root key is back on this lead (mode 0600).\n'
+    run bash -c "'$CLI' fleet ca restore-root - < '$BATS_TEST_TMPDIR/stored.pem'"
+    [ "$status" -eq 0 ]
+    compose_calls | grep -q 'fleet.admin ca restore-root-key'
+    grep -q 'ROOTKEYBODY' "$DOCKER_LOG.stdin"
+    if grep -q 'ROOTKEYBODY' "$DOCKER_LOG"; then false; fi
+    : > "$DOCKER_LOG"
+    run bash -c "'$CLI' fleet ca restore-root - < /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Nothing came on standard input"* ]]
+    run on_a_tty "$CLI fleet ca restore-root -" ""
+    [[ "$output" == *"never typed or pasted"* ]]
+    if grep -q 'restore-root-key' "$DOCKER_LOG"; then false; fi
+    export STUB_FLEET_ADMIN_OUT='' STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_ERR='This lead is a standby: it never holds the root key. Nothing was written.\n'
+    run bash -c "'$CLI' fleet ca restore-root - < '$BATS_TEST_TMPDIR/stored.pem'"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"standby"* ]]
+    export STUB_FLEET_ADMIN_ERR='The key offered is not this fleet'"'"'s root key; nothing was written.\n'
+    run bash -c "'$CLI' fleet ca restore-root - < '$BATS_TEST_TMPDIR/stored.pem'"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"nothing was written"* ]]
+}
+
+@test "fleet lead approve --root-key -: the key on stdin, signed only for the id and key the person compared" {
+    export STUB_FLEET_ADMIN_OUT='{"token_id": "ab12cd34", "lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "lead_name": "Staging", "urls": ["https://192.0.2.20:8443"], "requested_at": "2027-01-15T08:00:00Z", "key_sha256": "ff00", "root_key_online": false, "approved": false}\n'
+    shown='1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a:ff00'
+    printf -- '-----BEGIN PRIVATE KEY-----\nROOTKEYBODY\n-----END PRIVATE KEY-----\n' > "$BATS_TEST_TMPDIR/stored.pem"
+    # The look (no key): it shows the request and the exact line to sign it.
+    run "$CLI" fleet lead approve Staging
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"--root-key - --confirm $shown"* ]]
+    # No --confirm: stdin is the key, no prompt can be answered, and --yes
+    # is not enough (it would sign whatever this run finds).
+    for extra in "" "--yes"; do
+        run bash -c "'$CLI' fleet lead approve Staging --root-key - $extra < '$BATS_TEST_TMPDIR/stored.pem'"
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"key SHA-256: ff00"* ]]
+        [[ "$output" == *"--confirm $shown"* ]]
+    done
+    if grep -q -- '--confirm' "$DOCKER_LOG"; then false; fi
+    if grep -qs 'ROOTKEYBODY' "$DOCKER_LOG.stdin"; then false; fi
+    # The request changed since the look: nothing signed.
+    run bash -c "'$CLI' fleet lead approve Staging --root-key - --confirm 1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a:ee11 < '$BATS_TEST_TMPDIR/stored.pem'"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not the one you compared"* ]]
+    if grep -q -- '--confirm' "$DOCKER_LOG"; then false; fi
+    # Empty stdin and a terminal: refused before the lead is asked.
+    : > "$DOCKER_LOG"
+    run bash -c "'$CLI' fleet lead approve Staging --root-key - --confirm $shown < /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Nothing came on standard input"* ]]
+    run on_a_tty "$CLI fleet lead approve Staging --root-key - --confirm $shown" ""
+    [[ "$output" == *"never typed or pasted"* ]]
+    if grep -q 'lead-approve' "$DOCKER_LOG"; then false; fi
+    # With what was compared: the key reaches the signing call alone; the
+    # call that shows the request does not swallow it.
+    rm -f "$DOCKER_LOG.stdin"
+    run bash -c "'$CLI' fleet lead approve Staging --root-key - --confirm $shown < '$BATS_TEST_TMPDIR/stored.pem'"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Approved."* ]]
+    compose_calls | grep -q "fleet.admin lead-approve Staging --confirm $shown --root-key-stdin"
+    [ "$(grep -c 'ROOTKEYBODY' "$DOCKER_LOG.stdin")" -eq 1 ]
+    if grep -q 'ROOTKEYBODY' "$DOCKER_LOG"; then false; fi
+    [[ "$output" != *"ROOTKEYBODY"* ]]
+    # The wrong key: the look succeeds, the signing call is refused by the
+    # lead, and the command says nothing was approved.
+    export STUB_FLEET_ADMIN_CONFIRM_RC=1 STUB_FLEET_ADMIN_ERR='The key offered is not this fleet'"'"'s root key; nothing was signed.\n'
+    : > "$DOCKER_LOG"
+    run bash -c "'$CLI' fleet lead approve Staging --root-key - --confirm $shown < '$BATS_TEST_TMPDIR/stored.pem'"
+    [ "$status" -eq 1 ]
+    compose_calls | grep -q "lead-approve Staging --confirm $shown --root-key-stdin"
+    [[ "$output" == *"nothing was signed"* ]]
+    [[ "$output" != *"Approved."* ]]
+    # A key exported into the environment never reaches a child: FLEET_KEY
+    # is the command's own.
+    unset STUB_FLEET_ADMIN_CONFIRM_RC STUB_FLEET_ADMIN_ERR
+    rm -f "$DOCKER_LOG.stdin"
+    run bash -c "export FLEET_KEY=inherited; '$CLI' fleet lead approve Staging --root-key - --confirm $shown < '$BATS_TEST_TMPDIR/stored.pem'"
+    [ "$status" -eq 0 ]
+}
+
+@test "fleet status shows the lead's role and lead list" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    base='"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001"'
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"active\", \"epoch\": 4, \"nodes_ahead\": 0}}"
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"lead list:  epoch 4"* ]]
+    [[ "$output" != *"newer one"* ]]
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"active\", \"epoch\": 4, \"nodes_ahead\": 2}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"lead list:  epoch 4; 2 probe(s) hold a newer one (smoking-pi doctor --live)"* ]]
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"active\", \"epoch\": 4, \"nodes_ahead\": 0, \"nodes_other_list\": 1}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"lead list:  epoch 4; 1 probe(s) hold another lead's list at this epoch (smoking-pi doctor --live)"* ]]
+    run bash -c "'$CLI' fleet status --json 2>/dev/null"
+    echo "$output" | python3 -c 'import json,sys; d=json.load(sys.stdin)["lead"]; assert d["nodes_other_list"] == 1, d'
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"active\", \"epoch\": 4, \"nodes_ahead\": 0, \"replaced_publishing\": {\"lead_id\": \"0ca55c2b-0000-4000-8000-000000000001\", \"epoch\": 5, \"at\": \"2027-01-15T08:00:00Z\", \"nodes\": [\"6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\"]}}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"TWO LEADS:  the lead this one replaced (0ca55c2b) still publishes lead lists, by the report of 1 probe(s) (6f1c2a3b; "* ]]
+    [[ "$output" == *"one probe alone reports it, that probe is the problem: sudo smoking-pi fleet revoke PROBE"* ]]
+    [[ "$output" == *"sudo smoking-pi fleet lead remove 0ca55c2b"* ]]
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"active\", \"epoch\": 4, \"superseded\": {\"epoch\": 5, \"lead_id\": \"9e8d7c6b-5a49-4382-a716-151413121110\"}}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"lead list:  REPLACED: a probe reported epoch 5 from lead 9e8d7c6b-5a49-4382-a716-151413121110, above this lead's 4; this lead serves no probe"* ]]
+    run bash -c "'$CLI' fleet status --json 2>/dev/null"
+    echo "$output" | python3 -c 'import json,sys; d=json.load(sys.stdin)["lead"]; assert d["superseded"]["epoch"] == 5 and d["epoch"] == 4, d'
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"standby\", \"epoch\": 4}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"lead list:  epoch 4; this lead is standby: it serves no probe"* ]]
+    # A lead of v2.58 or older reports neither: nothing is shown.
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}}}"
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"lead list:"* && "$output" != *"REPLACED"* && "$output" != *"serves no probe"* ]]
+}
+
+@test "fleet status shows what the lead serves" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_PORT=9443\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"lead:       not running (smoking-pi up)"* ]]
+    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {"active": 2, "revoked": 1}, "root_key_online": true}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"lead:       serving fleet 0b1e2f3a-0000-4000-8000-000000000001 (Home) on port 9443: 2 active, 1 revoked"* ]]
+    [[ "$output" == *"root key:   on this lead; take it offline: smoking-pi fleet ca offline-root FILE"* ]]
+    run bash -c "'$CLI' fleet status --json 2>/dev/null"
+    echo "$output" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["lead"]["state"] == "serving" and d["lead"]["nodes"] == {"active": 2, "revoked": 1}, d
+assert d["lead"]["port"] == 9443 and d["lead"]["root_key_online"] is True, d
+'
+    # The store: ready, or none on a ClickHouse lead.
+    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {"active": 2}, "store": {"state": "ready", "retention_days": 365}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"store:      ready: each node in its own bucket node-<id>, kept 365 days"* ]]
+    [[ "$output" != *"directory:"* ]]
+    # The node directory, when it fails: which round, how many nodes, the error id.
+    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {"active": 2}, "store": {"state": "ready", "retention_days": 0, "directory": {"state": "failing", "failing": ["targets"], "nodes_failing": 2, "error_ids": ["abc123"]}}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"kept forever"* ]]
+    [[ "$output" == *"directory:  targets failing for 2 node(s): the Fleet views lack it (error id abc123; smoking-pi logs fleet-lead)"* ]]
+    run bash -c "'$CLI' fleet status --json 2>/dev/null"
+    echo "$output" | python3 -c 'import json,sys; assert json.load(sys.stdin)["lead"]["store"]["state"] == "ready"'
+    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {}, "store": {"state": "off", "retention_days": 365}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"store:      none: this lead runs ClickHouse"* ]]
+    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {}, "store": {"state": "unreachable", "detail": "InfluxDB did not answer"}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"store:      unreachable: InfluxDB did not answer"* ]]
+    export STUB_FLEET_LEAD='{"role": "lead", "state": "no_fleet", "lead": null}'
+    run "$CLI" fleet status
+    [[ "$output" == *"lead:       no fleet yet (smoking-pi fleet init --url https://<this host>:9443)"* ]]
+    # Not a lead: no lead line, and null in JSON.
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    run bash -c "'$CLI' fleet status --json 2>/dev/null"
+    echo "$output" | python3 -c 'import json,sys; assert json.load(sys.stdin)["lead"] is None'
+}
+
+# --- fleet at install: one question, "no" by default ---------------------------
+
+# The fleet module's own checks of an address and a name (fleet/protocol.py),
+# which the command runs on the host.
+fleet_lib() {
+    mkdir -p "$STUB_HOME/shared/modules/fleet/fleet"
+    cp "$REPO/shared/modules/fleet/fleet/__init__.py" "$REPO/shared/modules/fleet/fleet/protocol.py" \
+       "$STUB_HOME/shared/modules/fleet/fleet/"
+}
+
+# CMD (words, split by the shell) on a pty, fed INPUT as typed answers.
+on_a_tty() {
+    command -v script >/dev/null || skip "no script(1) for a pty"
+    printf '%b' "$2" | SHELL=/bin/bash timeout 60 script -qec "$1" /dev/null | tr -d '\r'
+}
+
+FLEET_JOINED='{"joined": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "site_id": "5e1e0000-0000-4000-8000-0000000000a1", "node_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "lead_urls": ["https://lead.example:8443"], "lead_in_use": "https://lead.example:8443", "not_after": "2027-02-25T12:00:00Z", "store_received": true}'
+
+@test "install, Fleet screen: the default answer changes nothing (the same env file and commands as --yes)" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    stub_whiptail
+    # Enter on the screen (the default), and an Esc: both "no".
+    STUB_PICKS='"alerts"' STUB_FLEET=standalone run "$CLI" install
+    [ "$status" -eq 0 ]
+    grep -q 'whiptail .*--default-item standalone --menu Is this Pi part of a fleet?' "$DOCKER_LOG"
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.guided"
+    compose_calls > "$BATS_TEST_TMPDIR/calls.guided"
+    guided_output="$output"
+    rm -f "$SMOKING_PI_ENV_FILE"; : > "$DOCKER_LOG"
+    STUB_PICKS='"alerts"' STUB_FLEET= run "$CLI" install
+    [ "$status" -eq 0 ]
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.guided"
+    # The path that never shows the screen.
+    rm -f "$SMOKING_PI_ENV_FILE"; : > "$DOCKER_LOG"
+    run "$CLI" install --yes --database influxdb --profiles alerts
+    [ "$status" -eq 0 ]
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.guided"
+    diff <(compose_calls) "$BATS_TEST_TMPDIR/calls.guided"
+    if grep -q 'FLEET' "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.guided"; then false; fi
+    if grep -q 'fleet' "$BATS_TEST_TMPDIR/calls.guided"; then false; fi
+    [[ "$guided_output" != *"fleet"* ]]
+    [[ "$guided_output" != *"Fleet"* ]]
+}
+
+@test "install, Basic and Standard never see the Fleet screen; the fleet flags are Pro's" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    stub_whiptail
+    STUB_EDITION=basic run "$CLI" install
+    [ "$status" -eq 0 ]
+    if grep -q 'part of a fleet' "$DOCKER_LOG"; then false; fi
+    [[ "$output" != *"leet"* ]]
+    rm -f "$SMOKING_PI_ENV_FILE"; : > "$DOCKER_LOG"
+    run "$CLI" install --yes --edition basic --fleet-init --fleet-url https://192.0.2.10:8443
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"Fleet is part of the Pro edition"* ]]
+    if grep -q SETUP "$DOCKER_LOG"; then false; fi
+}
+
+@test "install, Fleet screen, lead: the questions on a terminal, then fleet init, and what is next" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    cp "$REPO/editions/pro/.env.template" "$STUB_HOME/editions/pro/"
+    fleet_lib
+    stub_whiptail
+    export STUB_FLEET=lead STUB_FLEET_ADMIN_OUT="$FLEET_MADE"
+    # Enter takes this Pi's address; then a name and a site.
+    run on_a_tty "$CLI install" '\nLead Pi\nHome\n'
+    [[ "$output" == *"Where will the other probes reach this lead?"* ]]
+    [[ "$output" == *"Address or name [192.0.2.10]"* ]]
+    compose_calls | grep -q 'run --rm --no-deps -T -e FLEET_LEAD_URLS=https://192.0.2.10:8443 fleet-lead python -m fleet.admin init --name fleet'
+    grep -qx "FLEET_NODE_NAME='Lead Pi'" "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_SITE_NAME=Home' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet-lead' "$SMOKING_PI_ENV_FILE"
+    # The next commands, then again under "Still to do".
+    [[ "$output" == *"smoking-pi fleet token --name NAME"* ]]
+    [[ "$output" == *"folder Fleet"* ]]
+    [[ "$output" == *"Port 8443 (FLEET_LEAD_PORT) must be reachable from every probe"* ]]
+    [[ "$output" == *"Still to do:"*"fleet: smoking-pi fleet token --name NAME"* ]]
+    [[ "$output" == *"Installed: the pro edition"* ]]
+}
+
+@test "install, Fleet screen, lead without a terminal: this host's address, the default names" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    stub_whiptail
+    STUB_FLEET=lead STUB_FLEET_ADMIN_OUT="$FLEET_MADE" run "$CLI" install
+    [ "$status" -eq 0 ]
+    compose_calls | grep -q 'FLEET_LEAD_URLS=https://192.0.2.10:8443 fleet-lead python -m fleet.admin init'
+    if grep -q '^FLEET_NODE_NAME=.' "$SMOKING_PI_ENV_FILE"; then false; fi
+}
+
+@test "install --fleet-init: the unattended lead, with its names" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    fleet_lib
+    STUB_FLEET_ADMIN_OUT="$FLEET_MADE" run "$CLI" install --yes --database influxdb \
+        --fleet-init --fleet-url 192.0.2.10 --fleet-url https://lead.example:8443 \
+        --fleet-name Home --fleet-node-name "Lead Pi" --fleet-site Home
+    [ "$status" -eq 0 ]
+    compose_calls | grep -q 'FLEET_LEAD_URLS=https://192.0.2.10:8443,https://lead.example:8443 fleet-lead python -m fleet.admin init --name Home'
+    grep -qx "FLEET_NODE_NAME='Lead Pi'" "$SMOKING_PI_ENV_FILE"
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet-lead' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"Still to do:"*"fleet: smoking-pi fleet token"* ]]
+}
+
+@test "install, a lead the fleet command refuses: installed, standalone, and the command to try again" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_ERR='A fleet is already initialized here (x).\n'
+    run "$CLI" install --yes --database influxdb --fleet-init --fleet-url https://lead.example:8443
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"The fleet was not created"* ]]
+    [[ "$output" == *"Installed: the pro edition"* ]]
+    [[ "$output" == *"Still to do:"*"fleet: not created, this Pi runs on its own. Try again: smoking-pi fleet init --url https://lead.example:8443"* ]]
+    grep -qx 'COMPOSE_PROFILES=influxdb' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "install, Fleet screen, join on a terminal: names, what is shared, a yes, then the hidden join string" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    cp "$REPO/editions/pro/.env.template" "$STUB_HOME/editions/pro/"
+    fleet_lib
+    stub_whiptail
+    export STUB_FLEET=join STUB_FLEET_RESULT="$FLEET_JOINED"
+    run on_a_tty "$CLI install" 'Cabin\nLake\ny\nspfleet1_SECRETTOKENxyz\n'
+    [[ "$output" == *"This Pi's name in the fleet [node-<the first 8 characters of its id>]"* ]]
+    [[ "$output" == *"its public address, its"* ]]
+    [[ "$output" == *"Join, and share this with the lead? [y/N]"* ]]
+    [[ "$output" == *"Paste the join string"* ]]
+    [[ "$output" == *"Joined fleet 0b1e2f3a-0000-4000-8000-000000000001"* ]]
+    # The string reached the enrollment on its stdin, and no command line,
+    # log or setting.
+    grep -qx 'spfleet1_SECRETTOKENxyz' "$DOCKER_LOG.fleet-stdin"
+    if grep -q SECRETTOKEN "$DOCKER_LOG" "$DOCKER_LOG.env" "$SMOKING_PI_ENV_FILE"; then false; fi
+    grep -qx 'FLEET_NODE_NAME=Cabin' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_SITE_NAME=Lake' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_URLS=https://lead.example:8443' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"Installed: the pro edition"* ]]
+}
+
+@test "install, Fleet screen, join declined (or no terminal): standalone, nothing of the fleet" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    cp "$REPO/editions/pro/.env.template" "$STUB_HOME/editions/pro/"
+    stub_whiptail
+    export STUB_FLEET=join
+    run on_a_tty "$CLI install" '\n\nn\n'
+    [[ "$output" == *"Not joining. This Pi will run on its own. Join later: smoking-pi fleet join"* ]]
+    [[ "$output" == *"Installed: the pro edition"* ]]
+    if grep -q 'fleet\.' "$DOCKER_LOG"; then false; fi
+    if grep -q '^FLEET_\(NODE\|SITE\)_NAME=.' "$SMOKING_PI_ENV_FILE"; then false; fi
+    grep -qx 'COMPOSE_PROFILES=influxdb' "$SMOKING_PI_ENV_FILE"
+    # The screen without a terminal: nobody to agree, nothing to paste into.
+    rm -f "$SMOKING_PI_ENV_FILE"; : > "$DOCKER_LOG"
+    run "$CLI" install
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Not on a terminal, so not joining a fleet"* ]]
+    if grep -q 'fleet\.' "$DOCKER_LOG"; then false; fi
+}
+
+@test "install --fleet-join: the join string from stdin to the enrollment only, never argv, log or env file" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    fleet_lib
+    export STUB_FLEET_RESULT="$FLEET_JOINED"
+    run bash -c "printf 'spfleet1_SECRETTOKENxyz\n' | '$CLI' install --yes --database influxdb --fleet-join --fleet-node-name Cabin --fleet-site Lake"
+    [ "$status" -eq 0 ]
+    grep -qx 'spfleet1_SECRETTOKENxyz' "$DOCKER_LOG.fleet-stdin"
+    compose_calls | grep -q 'run --rm --no-deps -T fleet-agent python -m fleet.join'
+    # $DOCKER_LOG holds every docker and setup.sh command line.
+    if grep -q SECRETTOKEN "$DOCKER_LOG" "$DOCKER_LOG.env" "$SMOKING_PI_ENV_FILE"; then false; fi
+    [[ "$output" != *SECRETTOKEN* ]]
+    grep -qx 'FLEET_NODE_NAME=Cabin' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet' "$SMOKING_PI_ENV_FILE"
+    # --yes: what is shared is the operator's call, not asked.
+    [[ "$output" != *"share this with the lead"* ]]
+}
+
+@test "install --fleet-join that fails: the install completes standalone, no fleet profile left on, and says so" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_RESULT='{"joined": false, "code": "token_invalid"}' STUB_FLEET_RC=1
+    run bash -c "printf 'spfleet1_SECRETTOKENxyz\n' | '$CLI' install --yes --database influxdb --fleet-join"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"The join did not complete"* ]]
+    [[ "$output" == *"standalone"* ]]
+    [[ "$output" == *"Installed: the pro edition"* ]]
+    [[ "$output" == *"Still to do:"*"fleet: not joined, this Pi runs on its own. Try again: smoking-pi fleet join"* ]]
+    grep -qx 'COMPOSE_PROFILES=influxdb' "$SMOKING_PI_ENV_FILE"
+    if grep -q '^FLEET_LEAD_URLS=.' "$SMOKING_PI_ENV_FILE"; then false; fi
+    if grep -q SECRETTOKEN "$DOCKER_LOG" "$DOCKER_LOG.env" "$SMOKING_PI_ENV_FILE"; then false; fi
+    [[ "$output" != *SECRETTOKEN* ]]
+}
+
+@test "install --fleet-join-file: a file only its owner reads, and the string from it" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    printf 'spfleet1_SECRETTOKENxyz\n' > "$BATS_TEST_TMPDIR/join"
+    chmod 644 "$BATS_TEST_TMPDIR/join"
+    run "$CLI" install --yes --database influxdb --fleet-join-file "$BATS_TEST_TMPDIR/join" < /dev/null
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"chmod 600"* ]]
+    if grep -q SETUP "$DOCKER_LOG"; then false; fi
+    [ ! -f "$SMOKING_PI_ENV_FILE" ]
+    chmod 600 "$BATS_TEST_TMPDIR/join"
+    STUB_FLEET_RESULT="$FLEET_JOINED" run "$CLI" install --yes --database influxdb --fleet-join-file "$BATS_TEST_TMPDIR/join" < /dev/null
+    [ "$status" -eq 0 ]
+    grep -qx 'spfleet1_SECRETTOKENxyz' "$DOCKER_LOG.fleet-stdin"
+    if grep -q SECRETTOKEN "$DOCKER_LOG" "$DOCKER_LOG.env" "$SMOKING_PI_ENV_FILE"; then false; fi
+}
+
+@test "install refuses contradictory or wrong fleet flags before changing anything" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    fleet_lib
+    refused() {
+        run "$@" < /dev/null
+        [ "$status" -eq 2 ] || { echo "not refused: $*"; return 1; }
+        if grep -q SETUP "$DOCKER_LOG"; then echo "setup ran: $*"; return 1; fi
+        [ ! -f "$SMOKING_PI_ENV_FILE" ]
+    }
+    refused "$CLI" install --yes --fleet-init --fleet-join --fleet-url https://lead.example
+    [[ "$output" == *"not both"* ]]
+    refused "$CLI" install --yes --fleet-url https://lead.example
+    [[ "$output" == *"go with --fleet-init"* ]]
+    refused "$CLI" install --yes --fleet-node-name Cabin
+    refused "$CLI" install --yes --fleet-init
+    [[ "$output" == *"--fleet-init needs --fleet-url"* ]]
+    refused "$CLI" install --yes --fleet-init --fleet-url https://user:pw@lead.example
+    [[ "$output" == *"not an address other probes can use"* ]]
+    refused "$CLI" install --yes --fleet-init --fleet-url https://lead.example --fleet-node-name "it's"
+    refused "$CLI" install --yes --fleet-join
+    [[ "$output" == *"no join string on stdin"* ]]
+    refused "$CLI" install --yes --fleet-join spfleet1_SECRETTOKENxyz
+    [[ "$output" == *"Not as an argument"* ]]
+    run bash -c "printf 'hello\n' | '$CLI' install --yes --fleet-join"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"not a join string"* ]]
+    if grep -q SETUP "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet init and fleet join on a terminal ask what they lack; join shows what it shares first" {
+    cp "$REPO/editions/pro/.env.template" "$STUB_HOME/editions/pro/"
+    fleet_lib
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_NODE_NAME=\nFLEET_SITE_NAME=\n' > "$SMOKING_PI_ENV_FILE"
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
+    # A wrong address is asked again; then the node id's default name.
+    STUB_FLEET_ADMIN_OUT="$FLEET_MADE" run on_a_tty "$CLI fleet init" 'https://lead.example:8443?x\nlead.example\n\nHome\n'
+    [[ "$output" == *"Not an address other probes can use"* ]]
+    [[ "$output" == *"This Pi's name in the fleet [node-6f1c2a3b]"* ]]
+    compose_calls | grep -q 'FLEET_LEAD_URLS=https://lead.example:8443 fleet-lead python -m fleet.admin init'
+    grep -qx 'FLEET_NODE_NAME=' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_SITE_NAME=Home' "$SMOKING_PI_ENV_FILE"
+    # join: declined after the list, nothing run or written.
+    cp "$BATS_TEST_TMPDIR/env.before" "$SMOKING_PI_ENV_FILE"; : > "$DOCKER_LOG"
+    run on_a_tty "$CLI fleet join" 'Cabin\nLake\n\n'
+    [[ "$output" == *"Never its passwords"* ]]
+    [[ "$output" == *"Not joined. Nothing was changed."* ]]
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
+    if grep -q 'fleet\.join' "$DOCKER_LOG"; then false; fi
+    # --yes: no questions, only the join string.
+    STUB_FLEET_RESULT="$FLEET_JOINED" run on_a_tty "$CLI fleet join --yes" 'spfleet1_SECRETTOKENxyz\n'
+    [[ "$output" != *"name in the fleet"* ]]
+    [[ "$output" == *"Joined fleet"* ]]
+    grep -qx 'spfleet1_SECRETTOKENxyz' "$DOCKER_LOG.fleet-stdin"
+}
+
+# --- fleet at install: interruptions, failures and re-runs (review of #480) ----
+
+# CMD (a bash -c string) as a terminal starts a job: SIGINT at its default
+# disposition and a process group of its own. CI starts bats with SIGINT
+# ignored, and a shell cannot trap a signal ignored on entry: there, Ctrl-C
+# would do nothing at all, which is not what a person at a terminal gets.
+as_a_terminal_job() {
+    python3 -c 'import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+os.setpgid(0, 0)
+os.execvp("bash", ["bash", "-c", sys.argv[1]])' "$1"
+}
+
+@test "install --fleet-join interrupted (Ctrl-C) at the join: the install finishes, a standalone's env file" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    # The stub sends SIGINT to the whole process group, as Ctrl-C does: the
+    # install's shell, the subshell running fleet join, docker.
+    STUB_FLEET_INT=1 run as_a_terminal_job "printf 'spfleet1_SECRETTOKENxyz\n' | '$CLI' install --yes --database influxdb --fleet-join --fleet-node-name Cabin --fleet-site Lake"
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    [[ "$output" == *"Interrupted."* ]] || { echo "$output"; false; }
+    [[ "$output" == *"The join did not complete"* ]]
+    [[ "$output" == *"Installed: the pro edition"* ]]
+    [[ "$output" == *"Still to do:"*"fleet: not joined, this Pi runs on its own. Try again: smoking-pi fleet join"* ]]
+    # Exactly what setup.sh wrote: no names, no node id, no profile.
+    [ "$(cat "$SMOKING_PI_ENV_FILE")" = "COMPOSE_PROFILES=influxdb" ]
+    if ls -a "$(dirname "$SMOKING_PI_ENV_FILE")" | grep -q '^\.env\.fleet\.'; then false; fi
+    if grep -q SECRETTOKEN "$DOCKER_LOG" "$DOCKER_LOG.env" "$SMOKING_PI_ENV_FILE"; then false; fi
+}
+
+@test "install, a failed join with names given leaves exactly a standalone's env file" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_RESULT='{"joined": false, "code": "token_invalid"}' STUB_FLEET_RC=1
+    run bash -c "printf 'spfleet1_SECRETTOKENxyz\n' | '$CLI' install --yes --database influxdb --fleet-join --fleet-node-name Cabin --fleet-site Lake"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$SMOKING_PI_ENV_FILE")" = "COMPOSE_PROFILES=influxdb" ]
+    [[ "$output" == *"nothing of the fleet is turned on or kept"* ]]
+}
+
+@test "install, a join that enrolled before it failed: the id stays, and leave --force is named" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    # Enrolled, then an answer the command cannot read; the probe finds the enrollment.
+    export STUB_FLEET_RESULT='{"joined": true}'
+    sed -i 's|^case "\$\*" in|case "$*" in\n    *"python -c from fleet.layout"*) echo enrolled; exit 0 ;;|' "$BATS_TEST_TMPDIR/bin/docker"
+    run bash -c "printf 'spfleet1_SECRETTOKENxyz\n' | '$CLI' install --yes --database influxdb --fleet-join --fleet-node-name Cabin"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Still to do:"*"fleet: not joined, an enrollment is left. Clear it: smoking-pi fleet leave --force, then smoking-pi fleet join"* ]]
+    grep -q '^FLEET_NODE_ID=.' "$SMOKING_PI_ENV_FILE"
+    if grep -q '^FLEET_NODE_NAME=' "$SMOKING_PI_ENV_FILE"; then false; fi
+    grep -qx 'COMPOSE_PROFILES=influxdb' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "fleet init and fleet join that cannot start their service exit 3 and name the command; install says so" {
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    STUB_UP_FAILS=1 STUB_FLEET_ADMIN_OUT="$FLEET_MADE" run "$CLI" fleet init --url https://lead.example:8443
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"The fleet was created, but the lead did not start (see above): smoking-pi up"* ]]
+    [[ "$output" != *"Next:"* ]]
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    rm -f "$DOCKER_LOG.up"
+    export STUB_FLEET_RESULT="$FLEET_JOINED"
+    run bash -c "printf 'spfleet1_abc\n' | STUB_UP_FAILS=1 '$CLI' fleet join"
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"Joined, but the fleet agent did not start (see above): smoking-pi up"* ]]
+    [[ "$output" != *"keeps measuring as before"* ]]
+    # From the installer: the fleet is there, only its service is not.
+    rm -f "$SMOKING_PI_ENV_FILE" "$DOCKER_LOG.up"
+    STUB_UP_FAILS=1 STUB_FLEET_ADMIN_OUT="$FLEET_MADE" run "$CLI" install --yes --database influxdb --fleet-init --fleet-url https://lead.example:8443
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Still to do:"*"fleet: created, but its service did not start: smoking-pi up"* ]]
+    [[ "$output" != *"fleet token --name NAME for each probe"* ]]
+}
+
+@test "install, a lead refused before it exists: a standalone's env file, and fleet init to try again" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_ERR='refused\n'
+    run "$CLI" install --yes --database influxdb --fleet-init --fleet-url https://lead.example:8443 --fleet-node-name "Lead Pi"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$SMOKING_PI_ENV_FILE")" = "COMPOSE_PROFILES=influxdb" ]
+    [[ "$output" == *"Try again: smoking-pi fleet init --url https://lead.example:8443"* ]]
+}
+
+@test "install on an installed Pi asks no fleet question and reads no join string" {
+    stub_whiptail
+    STUB_FLEET=join run "$CLI" install
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"already installed"* ]]
+    if grep -q 'part of a fleet' "$DOCKER_LOG"; then false; fi
+    [[ "$output" != *"shares"* ]]
+    # stdin left as it was: what follows the command still reads it all.
+    run bash -c "printf 'spfleet1_SECRETTOKENxyz\nnext\n' | { '$CLI' install --yes --fleet-join; echo rc=\$?; cat; }"
+    [[ "$output" == *"rc=1"*"spfleet1_SECRETTOKENxyz"*"next"* ]]
+    printf 'spfleet1_SECRETTOKENxyz\n' > "$BATS_TEST_TMPDIR/join"; chmod 600 "$BATS_TEST_TMPDIR/join"
+    run "$CLI" install --yes --fleet-join-file "$BATS_TEST_TMPDIR/join"
+    [ "$status" -eq 1 ]
+    if grep -q 'fleet\.' "$DOCKER_LOG"; then false; fi
+}
+
+@test "install --fleet-join piped without --yes is refused before anything is read" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    stub_whiptail
+    run bash -c "printf 'spfleet1_SECRETTOKENxyz\n' | '$CLI' install --fleet-join"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"add --yes"* ]]
+    if grep -q -e whiptail -e SETUP "$DOCKER_LOG"; then false; fi
+}
+
+@test "install --fleet-join-file: the sudo caller's own file, never a link, another's, or one in an open directory" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_RESULT="$FLEET_JOINED"
+    me="$(id -u)"
+    printf '#!/bin/sh\nif [ "$1" = -u ] && [ -n "${STUB_ID_U:-}" ]; then echo "$STUB_ID_U"; else exec /usr/bin/id "$@"; fi\n' > "$BATS_TEST_TMPDIR/bin/id"
+    chmod +x "$BATS_TEST_TMPDIR/bin/id"
+    mkdir -p "$BATS_TEST_TMPDIR/mine"; chmod 700 "$BATS_TEST_TMPDIR/mine"
+    printf 'spfleet1_SECRETTOKENxyz\n' > "$BATS_TEST_TMPDIR/mine/join"; chmod 600 "$BATS_TEST_TMPDIR/mine/join"
+    # Under sudo: running as root (id -u 0), the file is the caller's (SUDO_UID).
+    STUB_ID_U=0 SUDO_UID="$me" run "$CLI" install --yes --database influxdb --fleet-join-file "$BATS_TEST_TMPDIR/mine/join" < /dev/null
+    [ "$status" -eq 0 ]
+    grep -qx 'spfleet1_SECRETTOKENxyz' "$DOCKER_LOG.fleet-stdin"
+    # Someone else's.
+    rm -f "$SMOKING_PI_ENV_FILE"; : > "$DOCKER_LOG"
+    STUB_ID_U=12345 run "$CLI" install --yes --database influxdb --fleet-join-file "$BATS_TEST_TMPDIR/mine/join" < /dev/null
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"belongs to another user"* ]]
+    # A link.
+    ln -s "$BATS_TEST_TMPDIR/mine/join" "$BATS_TEST_TMPDIR/mine/link"
+    run "$CLI" install --yes --database influxdb --fleet-join-file "$BATS_TEST_TMPDIR/mine/link" < /dev/null
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"symbolic link"* ]]
+    # A directory anyone can write to, without the sticky bit.
+    mkdir -p "$BATS_TEST_TMPDIR/open"; chmod 777 "$BATS_TEST_TMPDIR/open"
+    cp -p "$BATS_TEST_TMPDIR/mine/join" "$BATS_TEST_TMPDIR/open/join"
+    run "$CLI" install --yes --database influxdb --fleet-join-file "$BATS_TEST_TMPDIR/open/join" < /dev/null
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"can be written by anyone"* ]]
+    if grep -q SETUP "$DOCKER_LOG"; then false; fi
+}
+
+@test "the lead's address: never .local, localhost or loopback; asked again on a terminal" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    for url in smoking-pi.local https://Smoking-Pi.LOCAL:8443 localhost 127.0.0.1 '[::1]'; do
+        run "$CLI" install --yes --database influxdb --fleet-init --fleet-url "$url" < /dev/null
+        [ "$status" -eq 2 ] || { echo "accepted: $url"; false; }
+    done
+    [[ "$output" == *"each probe itself"* ]]
+    run "$CLI" install --yes --database influxdb --fleet-init --fleet-url smoking-pi.local < /dev/null
+    [[ "$output" == *"cannot resolve it"* ]]
+    if grep -q SETUP "$DOCKER_LOG"; then false; fi
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_NODE_NAME=x\nFLEET_SITE_NAME=y\n' > "$SMOKING_PI_ENV_FILE"
+    STUB_FLEET_ADMIN_OUT="$FLEET_MADE" run on_a_tty "$CLI fleet init" 'smoking-pi.local\n192.0.2.20\n'
+    [[ "$output" == *"Not https://smoking-pi.local:8443: a .local name does not reach a lead"* ]]
+    compose_calls | grep -q 'FLEET_LEAD_URLS=https://192.0.2.20:8443 fleet-lead'
+    # By hand with --url, as before (exit status unchanged), with a warning.
+    STUB_FLEET_ADMIN_OUT="$FLEET_MADE" run "$CLI" fleet init --url https://smoking-pi.local:8443
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Warning: https://smoking-pi.local:8443: a .local name"* ]]
+}
+
+@test "fleet names without the fleet module: a strict check, never a sign awk or a shell reads" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    for name in 'a$b' 'a\b' "$(printf 'a\nb')" 'a`b`' 'a;b' ' a'; do
+        run "$CLI" install --yes --database influxdb --fleet-init --fleet-url 192.0.2.10 --fleet-node-name "$name" < /dev/null
+        [ "$status" -eq 2 ] || { echo "accepted: $name"; false; }
+    done
+    run "$CLI" install --yes --database influxdb --fleet-init --fleet-url 'https://lead.example:8443/a$b' < /dev/null
+    [ "$status" -eq 2 ]
+    STUB_FLEET_ADMIN_OUT="$FLEET_MADE" run "$CLI" install --yes --database influxdb --fleet-init --fleet-url 192.0.2.10 --fleet-node-name "Lead Pi (2)" --fleet-site "Café" < /dev/null
+    [ "$status" -eq 0 ]
+}
+
+@test "fleet join declined on a node with no id yet: the env file is untouched, no id created" {
+    printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
+    run on_a_tty "$CLI fleet join" '\n\nn\n'
+    [[ "$output" == *"This Pi's name in the fleet [node-<the first 8 characters of its id>]"* ]]
+    [[ "$output" == *"Not joined. Nothing was changed."* ]]
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
+}
+
+@test "what joining shares: the command's list and docs/fleet.md's are the same, word for word" {
+    printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
+    run on_a_tty "$CLI fleet join" '\n\nn\n'
+    shown="$output"
+    # The docs' copy: the text block under "#### What joining shares".
+    docs="$(awk '/^#### What joining shares/ { on = 1 } on && /^```text/ { body = 1; next } body && /^```/ { exit } body' "$REPO/docs/fleet.md")"
+    [ "$(printf '%s\n' "$docs" | wc -l)" -gt 10 ]
+    while IFS= read -r line; do
+        [[ "$shown" == *"$line"* ]] || { echo "not shown: $line"; false; }
+    done <<< "$docs"
+    [[ "$shown" == *"alerts' records"* ]]
+}
+
+# --- fleet: the v2.56.0-rc.1 staging frictions ----------------------------------
+
+@test "fleet init --url takes what install's --fleet-url takes, checked before anything runs" {
+    fleet_lib
+    export STUB_FLEET_ADMIN_OUT="$FLEET_MADE"
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_LEAD_PORT=9443\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet init --url 192.168.1.10 --url lead.example --url lead.example:7000 \
+        --url 2001:db8::10 --url https://pi.example:8443
+    [ "$status" -eq 0 ]
+    want='https://192.168.1.10:9443,https://lead.example:9443,https://lead.example:7000,https://[2001:db8::10]:9443,https://pi.example:8443'
+    compose_calls | grep -qF -- "-e FLEET_LEAD_URLS=$want fleet-lead python -m fleet.admin init"
+    # Quoted in the env file: an IPv6 address's brackets are not plain characters.
+    grep -qxF "FLEET_LEAD_URLS='$want'" "$SMOKING_PI_ENV_FILE"
+    # Not an address the probes can use: refused before any container runs
+    # (no image pulled, no node id created).
+    printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"; : > "$DOCKER_LOG"
+    for bad in 'fe80::1' 'http://lead.example' 'lead.example/x?y=1' 'lead.example/x'; do
+        run "$CLI" fleet init --url "$bad"
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"--url $bad: not an address other probes can use"* ]]
+    done
+    # Credentials are refused and never shown back.
+    run "$CLI" fleet init --url 'ana:s3cret@lead.example'
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"--url <credentials removed>@lead.example: not an address"* ]]
+    [[ "$output" != *s3cret* ]]
+    run "$CLI" fleet init --url 'https://ana:s3cret@lead.example:8443'
+    [ "$status" -eq 2 ]
+    [[ "$output" != *s3cret* ]]
+    # From the env file: named as such, not as --url.
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_LEAD_URLS=http://lead.example\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet init --yes
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"FLEET_LEAD_URLS (the env file): http://lead.example: not an address"* ]]
+    printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
+    if grep -q 'fleet.admin' "$DOCKER_LOG"; then false; fi
+    if grep -q '^FLEET_' "$SMOKING_PI_ENV_FILE"; then false; fi
+}
+
+@test "fleet join and install's join: no 'join a fleet' hint once joined; enable fleet says it only when not joined" {
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_RESULT="$FLEET_JOINED"
+    run bash -c "printf 'spfleet1_abc\n' | '$CLI' fleet join"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Joined fleet"* ]]
+    [[ "$output" != *"idles until"* ]]
+    [[ "$output" != *"fleet join'"* ]]
+    # enable fleet otherwise: whether the node joined is not known there
+    # (FLEET_LEAD_URLS is also a former lead's, kept on purpose), so the
+    # hint is conditional, never "it reports to its fleet".
+    for env in 'COMPOSE_PROFILES=influxdb\n' \
+               'COMPOSE_PROFILES=influxdb\nFLEET_LEAD_URLS=https://192.0.2.10:8443\n'; do
+        printf "$env" > "$SMOKING_PI_ENV_FILE"
+        run "$CLI" enable fleet
+        [ "$status" -eq 0 ]
+        [[ "$output" == *"If this node has not joined a fleet, the agent idles until it does: 'smoking-pi fleet join'"* ]]
+        [[ "$output" != *"reports to"* ]]
+    done
+    # The install's join is the same fleet join.
+    rm -f "$SMOKING_PI_ENV_FILE"; rm -f "$DOCKER_LOG.fleet-stdin"
+    fleet_lib
+    run bash -c "printf 'spfleet1_abc\n' | '$CLI' install --yes --database influxdb --fleet-join"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Joined fleet"* ]]
+    [[ "$output" != *"idles until"* ]]
+}
+
+@test "fleet status on a lead: no join hint, and the role says what the lead mode means" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.10:8443\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"role:       lead, lead mode node (its own measurements are in the Fleet views)"* ]]
+    [[ "$output" == *"leads:      https://192.0.2.10:8443"* ]]
+    [[ "$output" == *"enrolled:   not needed (this host is the lead)"* ]]
+    [[ "$output" != *"Join a fleet"* ]]
+    [[ "$output" != *"enable fleet"* ]]
+    printf 'FLEET_LEAD_MODE=dedicated\n' >> "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet status
+    [[ "$output" == *"lead mode dedicated (its own measurements stay out of the Fleet views)"* ]]
+    # Neither a lead nor a node any more: the setting is kept, not "leads".
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.10:8443\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet status
+    [[ "$output" == *"leads:      none in use (FLEET_LEAD_URLS keeps https://192.0.2.10:8443 for when Fleet is turned on again)"* ]]
+    [[ "$output" == *"Join a fleet"* ]]
+}
+
+# A Grafana answering grafana_api: its folders, the Fleet folder's contents
+# ($BATS_TEST_TMPDIR/fleet-folder, "[]" when absent), and DELETE logged.
+stub_grafana() {
+    cat > "$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
+#!/bin/sh
+cfg=$(cat)
+url=$(printf '%s\n' "$cfg" | sed -n 's/^url = "\(.*\)"$/\1/p')
+req=$(printf '%s\n' "$cfg" | sed -n 's/^request = "\(.*\)"$/\1/p')
+echo "GRAFANA $req ${url#http://127.0.0.1:3000}" >> "$DOCKER_LOG"
+case "$req ${url#http://127.0.0.1:3000}" in
+    "GET /api/folders") printf '[{"uid":"net","title":"Network"},{"uid":"flt","title":"Fleet"}]\n200' ;;
+    "GET /api/search?folderUIDs=flt") cat "$BATS_TEST_TMPDIR/fleet-folder" 2>/dev/null || printf '[]'; printf '\n200' ;;
+    "DELETE /api/folders/flt?forceDeleteRules=false") printf '{}\n200' ;;
+    "GET /api/v1/provisioning/alert-rules") cat "$BATS_TEST_TMPDIR/alert-rules" 2>/dev/null || printf '[]'; printf '\n200' ;;
+    "GET /api/library-elements?folderFilterUIDs=flt&perPage=1") printf '{"result":{"totalCount":%s}}\n200' "${STUB_LIBRARY:-0}" ;;
+    *) printf '\n404' ;;
+esac
+STUB
+    chmod +x "$BATS_TEST_TMPDIR/bin/curl"
+}
+
+@test "disable fleet-lead: the empty Fleet folder goes, one with your dashboards stays; the fleet and its URLs are kept" {
+    stub_grafana
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nGF_SECURITY_ADMIN_PASSWORD=pw\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.10:8443\n' > "$SMOKING_PI_ENV_FILE"
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.lead"
+    # Grafana still unprovisioning Fleet's own dashboards: waited for.
+    printf '[{"uid":"fleet-nodes-v1","type":"dash-db"}]' > "$BATS_TEST_TMPDIR/fleet-folder"
+    sed -i 's|^echo "sleep \$\*" >> .*|&\nrm -f "$BATS_TEST_TMPDIR/fleet-folder"|' "$BATS_TEST_TMPDIR/bin/sleep"
+    run "$CLI" disable fleet-lead
+    [ "$status" -eq 0 ]
+    grep -q '^GRAFANA DELETE /api/folders/flt?forceDeleteRules=false' "$DOCKER_LOG"
+    [[ "$output" == *"Removed the empty Grafana folder Fleet."* ]]
+    [[ "$output" == *"FLEET_LEAD_URLS stays set: 'smoking-pi enable fleet-lead' serves it again"* ]]
+    grep -qx 'FLEET_LEAD_URLS=https://192.0.2.10:8443' "$SMOKING_PI_ENV_FILE"
+    if grep -Eq 'volume rm|down -v|--volumes' "$DOCKER_LOG"; then false; fi
+    # Something of yours in it: kept, at once, and never the other folders.
+    cp "$BATS_TEST_TMPDIR/env.lead" "$SMOKING_PI_ENV_FILE"; : > "$DOCKER_LOG"
+    printf '[{"uid":"fleet-nodes-v1","type":"dash-db"},{"uid":"my-own","type":"dash-db"}]' > "$BATS_TEST_TMPDIR/fleet-folder"
+    run "$CLI" disable fleet-lead
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"holds dashboards of yours: it stays"* ]]
+    if grep -q '^GRAFANA DELETE' "$DOCKER_LOG"; then false; fi
+    # An alert rule or a library panel in it: kept, and said.
+    rm -f "$BATS_TEST_TMPDIR/fleet-folder"
+    cp "$BATS_TEST_TMPDIR/env.lead" "$SMOKING_PI_ENV_FILE"; : > "$DOCKER_LOG"
+    printf '[{"uid":"r1","folderUID":"flt"}]' > "$BATS_TEST_TMPDIR/alert-rules"
+    run "$CLI" disable fleet-lead
+    [[ "$output" == *"holds alert rules"*"it stays"* ]]
+    rm -f "$BATS_TEST_TMPDIR/alert-rules"
+    cp "$BATS_TEST_TMPDIR/env.lead" "$SMOKING_PI_ENV_FILE"
+    STUB_LIBRARY=2 run "$CLI" disable fleet-lead
+    [[ "$output" == *"holds library panels"*"it stays"* ]]
+    if grep -q '^GRAFANA DELETE' "$DOCKER_LOG"; then false; fi
+    # A ClickHouse lead never had the folder: Grafana is not asked.
+    printf 'COMPOSE_PROFILES=clickhouse,fleet-lead\nGF_SECURITY_ADMIN_PASSWORD=pw\n' > "$SMOKING_PI_ENV_FILE"; : > "$DOCKER_LOG"
+    run "$CLI" disable fleet-lead
+    if grep -q '^GRAFANA' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet join that does not complete removes the agent volume it created, and only that" {
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_RESULT='{"joined": false, "code": "token_invalid"}' STUB_FLEET_RC=1
+    run bash -c "printf 'spfleet1_abc\n' | '$CLI' fleet join"
+    [ "$status" -eq 1 ]
+    grep -qx 'docker volume rm pro_fleet-agent-state' "$DOCKER_LOG"
+    # It was there before (an earlier join, a leave): kept.
+    : > "$DOCKER_LOG"
+    STUB_FLEET_VOLUME=1 run bash -c "printf 'spfleet1_abc\n' | '$CLI' fleet join"
+    [ "$status" -eq 1 ]
+    if grep -q 'volume rm' "$DOCKER_LOG"; then false; fi
+    # Created by the attempt, but it holds an enrollment: kept.
+    rm -f "$DOCKER_LOG.fleet-stdin"; : > "$DOCKER_LOG"
+    STUB_FLEET_ENROLLED=1 run bash -c "printf 'spfleet1_abc\n' | '$CLI' fleet join"
+    [ "$status" -eq 1 ]
+    if grep -q 'volume rm' "$DOCKER_LOG"; then false; fi
+    # Created by the attempt, but the check could not run: unknown is
+    # kept (it may hold an enrolled node's key), and said.
+    rm -f "$DOCKER_LOG.fleet-stdin"; : > "$DOCKER_LOG"
+    STUB_FLEET_ENROLLED_FAIL=1 run bash -c "printf 'spfleet1_abc\n' | '$CLI' fleet join"
+    [ "$status" -eq 1 ]
+    if grep -q 'volume rm' "$DOCKER_LOG"; then false; fi
+    [[ "$output" == *"pro_fleet-agent-state is kept: whether it holds an enrollment could not be checked"* ]]
+}
+
+@test "disable fleet-lead never ends silently: a refused login or a Grafana that does not answer says what to do" {
+    printf '#!/bin/sh\ncat >/dev/null\necho "GRAFANA call" >> "$DOCKER_LOG"\nprintf "\\n401"\n' > "$BATS_TEST_TMPDIR/bin/curl"
+    chmod +x "$BATS_TEST_TMPDIR/bin/curl"
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nGF_SECURITY_ADMIN_PASSWORD=pw\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" disable fleet-lead
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Could not check Grafana's Fleet folder (Grafana refused the admin login, HTTP 401)"*"delete it in Grafana"* ]]
+    # At once: no waiting on a refusal.
+    if grep -q '^sleep' "$DOCKER_LOG"; then false; fi
+    # Nothing listening: six tries, then said.
+    printf '#!/bin/sh\ncat >/dev/null\nprintf "\\n000"\n' > "$BATS_TEST_TMPDIR/bin/curl"
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nGF_SECURITY_ADMIN_PASSWORD=pw\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" disable fleet-lead
+    [[ "$output" == *"Could not check Grafana's Fleet folder (Grafana did not answer)"* ]]
+    # No admin password in the env file: said too.
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" disable fleet-lead
+    [[ "$output" == *"Could not check Grafana's Fleet folder"* ]]
+}
+
+@test "install --fleet-join that fails keeps nothing of the fleet: the agent volume goes too" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_RESULT='{"joined": false, "code": "token_invalid"}' STUB_FLEET_RC=1
+    run bash -c "printf 'spfleet1_abc\n' | '$CLI' install --yes --database influxdb --fleet-join"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"nothing of the fleet is turned on or kept"* ]]
+    grep -qx 'docker volume rm pro_fleet-agent-state' "$DOCKER_LOG"
+}
+
+@test "openclaw: a removal the gateway did although rm failed is 'removed'; one still listed says OpenClaw's words; duplicates all go" {
+    oc_env
+    stub_openclaw
+    oc_job "Smoking Pi heartbeat" hb-1 "x" telegram:4242 on '{}'
+    oc_job "Smoking Pi heartbeat" hb-2 "x" telegram:4242 on '{}'
+    # rm removes the job from the list, then exits 1 (what purge saw).
+    cat > "$BATS_TEST_TMPDIR/bin/openclaw.rm" <<'STUB'
+#!/bin/sh
+python3 - "$BATS_TEST_TMPDIR/automations.json" "$3" <<'PY'
+import json, sys
+f, jid = sys.argv[1:3]
+d = json.load(open(f))
+d["jobs"] = [j for j in d["jobs"] if j["id"] != jid]
+json.dump(d, open(f, "w"))
+PY
+echo "gateway timeout for telegram:4242" >&2
+exit 1
+STUB
+    chmod +x "$BATS_TEST_TMPDIR/bin/openclaw.rm"
+    sed -i 's|^case "\$1 \$2" in$|case "$1 $2" in\n    "automations rm") echo "openclaw $*" >> "$DOCKER_LOG"; exec "$(dirname "$0")/openclaw.rm" "$@" ;;|' "$BATS_TEST_TMPDIR/bin/openclaw"
+    run "$CLI" purge --yes
+    [ "$status" -eq 0 ]
+    grep -q '^openclaw automations rm hb-1' "$DOCKER_LOG"
+    grep -q '^openclaw automations rm hb-2' "$DOCKER_LOG"
+    [ "$(grep -c 'Smoking Pi heartbeat: removed (no MCP server)' <<<"$output")" -eq 2 ]
+    [[ "$output" != *"could not be removed"* ]]
+    # rm fails and the job stays: OpenClaw's own words, the chat masked.
+    oc_job "Smoking Pi heartbeat" hb-3 "x" telegram:4242 on '{}'
+    printf '#!/bin/sh\necho "gateway refused for telegram:4242" >&2\nexit 1\n' > "$BATS_TEST_TMPDIR/bin/openclaw.rm"
+    oc_env
+    run "$CLI" purge --yes
+    [[ "$output" == *"WARNING: 'Smoking Pi heartbeat' (hb-3) could not be removed. OpenClaw said:"* ]]
+    [[ "$output" == *"gateway refused for <chat>"* ]]
+    [[ "$output" == *"openclaw automations rm hb-3"* ]]
+    [[ "$output" != *"4242"* ]]
+}
+
+@test "openclaw automations never adds a second job of a name that exists" {
+    oc_env
+    stub_openclaw
+    oc_job "Smoking Pi heartbeat" hb-1 "x" telegram:4242 off '{}'
+    run "$CLI" openclaw automations
+    [ "$status" -eq 0 ]
+    grep -q '^openclaw automations edit hb-1 ' "$DOCKER_LOG"
+    if grep -q '^openclaw automations add --name Smoking Pi heartbeat' "$DOCKER_LOG"; then false; fi
+    [[ "$output" == *"Smoking Pi heartbeat: updated"* ]]
+}
+
+@test "restore names 'openclaw automations' when the agent push was set up: they are not in a backup" {
+    make_backup_dir
+    printf 'COMPOSE_PROFILES=influxdb,mcp\nMCP_API_TOKEN=frombackup\nOPENCLAW_PUSH=agent\nOPENCLAW_WEEKLY=agent\n' > "$BATS_TEST_TMPDIR/bk/env"
+    run "$CLI" restore "$BATS_TEST_TMPDIR/bk" --force --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"connect it again: smoking-pi openclaw"* ]]
+    [[ "$output" == *"set them up"*"again once OpenClaw is connected: smoking-pi openclaw automations"* ]]
+    # The same token: no reconnect, but the automations are still gone.
+    run "$CLI" restore "$BATS_TEST_TMPDIR/bk" --force --yes
+    [[ "$output" != *"connect it again"* ]]
+    [[ "$output" == *"smoking-pi openclaw automations"* ]]
+    # No agent push: nothing to set up.
+    printf 'COMPOSE_PROFILES=influxdb,mcp\nMCP_API_TOKEN=frombackup\n' > "$BATS_TEST_TMPDIR/bk/env"
+    run "$CLI" restore "$BATS_TEST_TMPDIR/bk" --force --yes
+    [[ "$output" != *"openclaw automations"* ]]
+}
+
+@test "doctor --live is told this installation's Compose project; the static doctor asks Compose nothing" {
+    mkdir -p "$STUB_HOME/shared/modules/doctor/doctor"
+    printf 'import os, sys\nprint("PROJECT=" + os.environ.get("SMOKING_PI_COMPOSE_PROJECT", "<unset>"))\n' \
+        > "$STUB_HOME/shared/modules/doctor/doctor/__main__.py"
+    : > "$STUB_HOME/shared/modules/doctor/doctor/__init__.py"
+    python3 -c 'import yaml' 2>/dev/null || skip "no PyYAML"
+    run "$CLI" doctor --live
+    [[ "$output" == *"PROJECT=pro"* ]]
+    : > "$DOCKER_LOG"
+    run "$CLI" doctor
+    [[ "$output" == *"PROJECT="* ]]
+    [[ "$output" != *"PROJECT=pro"* ]]
+    if grep -q 'config --format json' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet lead standby and remove name a lead without a name by its short id and first URL" {
+    export STUB_FLEET_LEAD_ID=abc123
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "0ca55c2b-1111-4222-8333-444455556666", "name": null, "role": "retired", "urls": ["https://192.0.2.27:8443", "https://100.64.0.77:8443"], "label": "lead 0ca55c2b", "described": "lead 0ca55c2b at https://192.0.2.27:8443 (also https://100.64.0.77:8443)", "standby": false, "removed": false}\n'
+    run "$CLI" fleet lead standby 0ca55c2b --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"This makes lead 0ca55c2b at https://192.0.2.27:8443 (also https://100.64.0.77:8443) (a retired lead; id 0ca55c2b-1111-4222-8333-444455556666) a standby again"* ]]
+    [[ "$output" == *"'smoking-pi fleet lead list' on lead 0ca55c2b at https://192.0.2.27:8443"* ]]
+    [[ "$output" != *"8443,https"* ]]
+    run "$CLI" fleet lead remove 0ca55c2b --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"This takes lead 0ca55c2b at https://192.0.2.27:8443 (also https://100.64.0.77:8443) (id 0ca55c2b-1111-4222-8333-444455556666) out of the fleet"* ]]
+    [[ "$output" != *"8443,https"* ]]
+}
+
+@test "fleet status: the first line says what the lead is now" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.20:8443\n' > "$SMOKING_PI_ENV_FILE"
+    base='"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001"'
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"active\", \"epoch\": 4}}"
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"role:       active lead, lead mode"* ]]
+    # A lead that stepped down (planned move, or after an unplanned one).
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"retired\", \"epoch\": 5}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"role:       retired lead: the role moved to another Pi"* ]]
+    [[ "$output" != *"role:       lead, lead mode"* ]]
+    [[ "$output" == *"lead:       retired from fleet"* ]]
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"standby\", \"epoch\": 5}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"role:       standby lead: its lead service serves no probe"* ]]
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"unlisted\", \"epoch\": 6, \"removed\": {\"at\": \"2027-01-15T08:00:00Z\", \"by_lead\": \"x\"}}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"role:       removed lead: the active lead removed it from the fleet's leads"* ]]
+    [[ "$output" == *"fleet lead leave"* ]]
+    # A probe that is also a retired lead says both.
+    printf 'COMPOSE_PROFILES=influxdb,fleet,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://192.0.2.20:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"retired\", \"epoch\": 5}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"role:       probe and retired lead: its agent reports and sends its data to the active lead like any probe; the role moved to another Pi"* ]]
+    # A lead of v2.58 or older reports no role: the line is as before.
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_LEAD="{$base, \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"role:       lead, lead mode"* ]]
+}
+
+@test "fleet lead name: names this lead or another, restarting the lead around the write" {
+    export STUB_FLEET_LEAD_ID=abc123
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "0ca55c2b-1111-4222-8333-444455556666", "name": null, "urls": ["https://192.0.2.27:8443"], "label": "lead 0ca55c2b", "described": "lead 0ca55c2b at https://192.0.2.27:8443", "role": "active", "this_lead": true, "new_name": "Production", "renamed": false}\n'
+    # No confirmation word: it is reversible and changes no role.
+    run bash -c "'$CLI' fleet lead name Production < /dev/null"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Renamed: lead 0ca55c2b (no name) -> Production (this lead)."* ]]
+    [[ "$output" == *"This lead's Fleet service restarted"* ]]
+    [[ "$output" == *"Standbys show the new name after their next copy"* ]]
+    # Previewed first (without --ref: this lead), then applied to the lead
+    # the preview named, between the stop and the start.
+    compose_calls | grep -q 'fleet.admin lead-name -- Production'
+    compose_calls | grep -n 'stop fleet-lead\|fleet.admin lead-name --ref 0ca55c2b-1111-4222-8333-444455556666 --apply -- Production\|up -d --no-deps fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
+    grep -c . "$BATS_TEST_TMPDIR/order" | grep -qx 3
+    head -1 "$BATS_TEST_TMPDIR/order" | grep -q 'stop fleet-lead'
+    tail -1 "$BATS_TEST_TMPDIR/order" | grep -q 'up -d --no-deps fleet-lead'
+    # Another lead, by its short id, with a name with spaces: the old name said.
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Staging", "urls": ["https://192.0.2.20:8443"], "label": "Staging", "described": "Staging at https://192.0.2.20:8443", "role": "standby", "this_lead": false, "new_name": "Lab Pi", "renamed": false}\n'
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead name 1d2c3b4a "Lab Pi"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Renamed: Staging -> Lab Pi."* ]]
+    compose_calls | grep -q 'fleet.admin lead-name --ref 1d2c3b4a -- Lab Pi'
+    # Already called that: nothing stopped, nothing written.
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Lab Pi", "described": "Lab Pi at https://192.0.2.20:8443", "unchanged": true}\n'
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead name 1d2c3b4a "Lab Pi"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"is already called Lab Pi: nothing to change"* ]]
+    if grep -q 'stop fleet-lead\|--apply' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet lead name: a refusal changes nothing, and the usage is said" {
+    export STUB_FLEET_LEAD_ID=abc123
+    export STUB_FLEET_ADMIN_OUT='' STUB_FLEET_ADMIN_RC=1
+    export STUB_FLEET_ADMIN_ERR="This is not the fleet's active lead: run this on the active lead; 'smoking-pi fleet lead list' says which it is. Nothing was changed.\n"
+    run "$CLI" fleet lead name Production
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"run this on the active lead"* ]]
+    if grep -q 'stop fleet-lead\|--apply' "$DOCKER_LOG"; then false; fi
+    run "$CLI" fleet lead name
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"fleet lead name [LEAD] NEW_NAME"* ]]
+    run "$CLI" fleet lead name a b c
+    [ "$status" -eq 2 ]
+    run "$CLI" fleet lead name --bogus x
+    [ "$status" -eq 2 ]
+    run "$CLI" fleet --help
+    [[ "$output" == *"fleet lead name [LEAD] NEW_NAME"* ]]
+    run "$CLI" fleet lead bogus
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"standby, name, addresses, list"* ]]
+}
+
+@test "fleet lead name: a failed write still starts the lead again; a failed stop writes nothing" {
+    export STUB_FLEET_LEAD_ID=abc123
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "0ca55c2b-1111-4222-8333-444455556666", "name": null, "urls": ["https://192.0.2.27:8443"], "label": "lead 0ca55c2b", "described": "lead 0ca55c2b at https://192.0.2.27:8443", "role": "active", "this_lead": true, "new_name": "Production", "renamed": false}\n'
+    # The preview passes, the stop works, the write fails: started again, exit 1.
+    export STUB_FLEET_ADMIN_APPLY_RC=1
+    run "$CLI" fleet lead name Production
+    [ "$status" -eq 1 ]
+    [[ "$output" != *"Renamed:"* ]]
+    compose_calls | grep -n 'stop fleet-lead\|lead-name --ref 0ca55c2b-1111-4222-8333-444455556666 --apply\|up -d --no-deps fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
+    grep -c . "$BATS_TEST_TMPDIR/order" | grep -qx 3
+    tail -1 "$BATS_TEST_TMPDIR/order" | grep -q 'up -d --no-deps fleet-lead'
+    # The stop fails: no write, no start, exit 1.
+    unset STUB_FLEET_ADMIN_APPLY_RC
+    export STUB_LEAD_STOP_RC=1
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead name Production
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"did not stop"*"nothing was changed"* ]]
+    if grep -q -- '--apply' "$DOCKER_LOG"; then false; fi
+    if grep -q 'up -d --no-deps fleet-lead' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet lead addresses: a standby's addresses change on the active lead, around a restart" {
+    export STUB_FLEET_LEAD_ID=abc123 STUB_LEAD_VOLUME=1
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Staging", "urls": ["https://192.168.1.20:8443"], "label": "Staging", "described": "Staging at https://192.168.1.20:8443", "role": "standby", "this_lead": false, "new_urls": ["https://192.168.1.20:8443", "https://100.64.0.20:8443"], "dropped": [], "changed": false}\n'
+    # An address added, none dropped: no confirmation word.
+    run bash -c "'$CLI' fleet lead addresses Staging https://192.168.1.20:8443,100.64.0.20 < /dev/null"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Staging at https://192.168.1.20:8443 gets the addresses: https://192.168.1.20:8443, https://100.64.0.20:8443."* ]]
+    [[ "$output" == *"Done: the lead list moved to a new epoch"* ]]
+    [[ "$output" == *"takes it with its next copy of this lead's records (within 10 minutes)"* ]]
+    [[ "$output" != *"Type "* ]]
+    # Checked as join checks them (a bare address gets https and the lead's
+    # port), previewed, then applied between the stop and the start.
+    compose_calls | grep -q 'fleet.admin lead-addresses --ref=Staging https://192.168.1.20:8443,https://100.64.0.20:8443'
+    compose_calls | grep -n 'stop fleet-lead\|fleet.admin lead-addresses --ref 1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a --apply https://192.168.1.20:8443,https://100.64.0.20:8443\|up -d --no-deps fleet-lead' | cut -d: -f2- > "$BATS_TEST_TMPDIR/order"
+    grep -c . "$BATS_TEST_TMPDIR/order" | grep -qx 3
+    head -1 "$BATS_TEST_TMPDIR/order" | grep -q 'stop fleet-lead'
+    tail -1 "$BATS_TEST_TMPDIR/order" | grep -q 'up -d --no-deps fleet-lead'
+    # Another lead's addresses never go into this Pi's env file.
+    if grep -q 'FLEET_LEAD_URLS=https://100.64.0.20' "$SMOKING_PI_ENV_FILE"; then false; fi
+    # The same addresses: nothing stopped, nothing written.
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Staging", "described": "Staging at https://192.168.1.20:8443", "unchanged": true}\n'
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead addresses Staging https://192.168.1.20:8443
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"already has exactly these addresses: nothing to change"* ]]
+    if grep -q 'stop fleet-lead\|--apply' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet lead addresses: this lead's own, with one dropped, asks first and sets FLEET_LEAD_URLS" {
+    export STUB_FLEET_LEAD_ID=abc123 STUB_LEAD_VOLUME=1
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://192.168.1.10:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "0ca55c2b-1111-4222-8333-444455556666", "name": null, "urls": ["https://192.168.1.10:8443"], "label": "lead 0ca55c2b", "described": "lead 0ca55c2b at https://192.168.1.10:8443", "role": "active", "this_lead": true, "new_urls": ["https://100.64.0.10:8443"], "dropped": ["https://192.168.1.10:8443"], "changed": false}\n'
+    # Not on a terminal, without --yes: refused before anything stops.
+    run bash -c "'$CLI' fleet lead addresses https://100.64.0.10:8443 < /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"It drops https://192.168.1.10:8443: a probe or standby that took the new lead list"* ]]
+    [[ "$output" == *"run it again with --yes"* ]]
+    if grep -q 'stop fleet-lead\|--apply' "$DOCKER_LOG"; then false; fi
+    grep -qx 'FLEET_LEAD_URLS=https://192.168.1.10:8443' "$SMOKING_PI_ENV_FILE"
+    # With --yes: applied, and this lead's own setting follows.
+    run "$CLI" fleet lead addresses https://100.64.0.10:8443 --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"(this lead) gets the addresses: https://100.64.0.10:8443."* ]]
+    [[ "$output" == *"Keep a dropped address reachable until every probe and standby holds the new list"* ]]
+    compose_calls | grep -q 'fleet.admin lead-addresses --ref 0ca55c2b-1111-4222-8333-444455556666 --apply https://100.64.0.10:8443'
+    grep -qx 'FLEET_LEAD_URLS=https://100.64.0.10:8443' "$SMOKING_PI_ENV_FILE"
+    # The repair for a setting that named another lead's address too (v2.66.0's
+    # join --self): the roster already has these, so only the setting is
+    # written, and nothing stops or restarts.
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://100.64.0.10:8443,https://192.168.1.11:8443\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_ADMIN_OUT='{"lead_id": "0ca55c2b-1111-4222-8333-444455556666", "name": null, "described": "lead 0ca55c2b at https://100.64.0.10:8443", "role": "active", "this_lead": true, "unchanged": true}\n'
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet lead addresses https://100.64.0.10:8443
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"FLEET_LEAD_URLS on this Pi now names them too (it named others). Nothing restarts"* ]]
+    grep -qx 'FLEET_LEAD_URLS=https://100.64.0.10:8443' "$SMOKING_PI_ENV_FILE"
+    if grep -q 'stop fleet-lead\|--apply\|up -d' "$DOCKER_LOG"; then false; fi
+    # Run again: nothing left to change; nor when the setting differs only in
+    # spelling (compared as the lead compares addresses).
+    run "$CLI" fleet lead addresses https://100.64.0.10:8443
+    [[ "$output" == *"already has exactly these addresses: nothing to change"* ]]
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=HTTPS://100.64.0.10:8443/\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet lead addresses https://100.64.0.10:8443
+    [[ "$output" == *"already has exactly these addresses: nothing to change"* ]]
+    grep -qx 'FLEET_LEAD_URLS=HTTPS://100.64.0.10:8443/' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "fleet lead addresses: refusals change nothing and say where to run it" {
+    # A probe, or a Pi on its own: not a lead.
+    run "$CLI" fleet lead addresses Staging https://192.168.1.20:8443
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"This Pi is not a lead: run it on the fleet's active lead"* ]]
+    if grep -q 'fleet.admin' "$DOCKER_LOG"; then false; fi
+    export STUB_FLEET_LEAD_ID=abc123 STUB_LEAD_VOLUME=1
+    # An address join would refuse: refused here before the lead is asked.
+    run "$CLI" fleet lead addresses Staging https://user:pw@192.168.1.20:8443
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"not an address other probes can use"* ]]
+    if grep -q 'fleet.admin' "$DOCKER_LOG"; then false; fi
+    # A standby: the lead says where the active lead is; nothing stopped.
+    export STUB_FLEET_ADMIN_OUT='' STUB_FLEET_ADMIN_RC=1
+    export STUB_FLEET_ADMIN_ERR="This is not the fleet's active lead: run this on the active lead (the lead this one knows of is at https://192.168.1.10:8443); 'smoking-pi fleet lead list' says which it is. Nothing was changed.\n"
+    run "$CLI" fleet lead addresses https://192.168.1.20:8443
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"run this on the active lead (the lead this one knows of is at https://192.168.1.10:8443)"* ]]
+    if grep -q 'stop fleet-lead\|--apply' "$DOCKER_LOG"; then false; fi
+    # The usage.
+    run "$CLI" fleet lead addresses
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"fleet lead addresses [LEAD] URL[,URL...] [--yes]"* ]]
+    run "$CLI" fleet lead addresses a b c
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"goes after --"* ]]
+    # A LEAD that starts with "-" goes after --; not taken for an option.
+    export STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_ERR="No lead named -lab in this fleet's roster.\n"
+    run "$CLI" fleet lead addresses -- -lab https://192.168.1.20:8443
+    [ "$status" -eq 1 ]
+    compose_calls | grep -q 'fleet.admin lead-addresses --ref=-lab https://192.168.1.20:8443'
+    [[ "$output" != *"unknown option"* ]]
+    run "$CLI" fleet --help
+    [[ "$output" == *"fleet lead addresses [LEAD] URL[,URL...] [--yes]"* ]]
+    run "$CLI" fleet lead bogus
+    [[ "$output" == *"name, addresses, list"* ]]
+}
+
+# ── fleet doc-images: a maintainer command, from a clone only ──
+
+# A clone of the stub tree (a .git, the fleet module the tool imports, and
+# the command itself: the tool runs only on the clone its command is in),
+# run as $CLONE_CLI, and a python3 that records how it was called instead
+# of running the tool.
+doc_images_clone() {
+    mkdir -p "$STUB_HOME/.git" "$STUB_HOME/shared/modules/fleet/fleet" "$STUB_HOME/cli"
+    : > "$STUB_HOME/shared/modules/fleet/fleet/directory.py"
+    cp -r "$REPO/cli/smoking-pi" "$REPO/cli/lib" "$STUB_HOME/cli/"
+    CLONE_CLI="$STUB_HOME/cli/smoking-pi"
+    printf '#!/bin/sh\necho "PYTHON3 $*" >> "%s"\nexit "${STUB_PY_RC:-0}"\n' "$DOCKER_LOG" > "$BATS_TEST_TMPDIR/bin/python3"
+    chmod +x "$BATS_TEST_TMPDIR/bin/python3"
+}
+
+@test "fleet doc-images: refused outside a clone, in one sentence, before anything runs" {
+    # The stub tree has no .git: a package's tree.
+    run "$CLI" fleet doc-images
+    [ "$status" -eq 1 ]
+    [ "${#lines[@]}" -eq 1 ]
+    [[ "$output" == *"runs only from a clone of the repository, not from an installed package"* ]]
+    [ ! -s "$DOCKER_LOG" ]
+    # A clone run as the package (SMOKING_PI_PACKAGED=1): refused the same.
+    doc_images_clone
+    SMOKING_PI_PACKAGED=1 run "$CLI" fleet doc-images --keep
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not from an installed package"* ]]
+    [ ! -s "$DOCKER_LOG" ]
+}
+
+@test "fleet doc-images: on a package the refusal comes first, not a demand for sudo" {
+    [ "$(id -u)" != 0 ] || skip "root reads any env file"
+    chmod 000 "$SMOKING_PI_ENV_FILE"
+    SMOKING_PI_PACKAGED=1 run "$CLI" fleet doc-images
+    chmod 600 "$SMOKING_PI_ENV_FILE"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not from an installed package"* ]]
+    [[ "$output" != *"sudo"* ]]
+}
+
+@test "fleet doc-images: from a clone, the tool gets the clone and the options, whatever the edition" {
+    doc_images_clone
+    mkdir -p "$BATS_TEST_TMPDIR/img"
+    # Basic has no Fleet: this is about the repository, not the install.
+    SMOKING_PI_EDITION=basic run "$CLONE_CLI" fleet doc-images --out "$BATS_TEST_TMPDIR/img" --chromium=/opt/chromium --keep
+    [ "$status" -eq 0 ]
+    grep -qx "PYTHON3 $STUB_HOME/cli/lib/fleet_doc_images.py --root $STUB_HOME --out $BATS_TEST_TMPDIR/img --chromium=/opt/chromium --keep" "$DOCKER_LOG"
+    # The command itself runs no docker: the tool's own project, nothing else.
+    if grep -q '^docker' "$DOCKER_LOG"; then false; fi
+    : > "$DOCKER_LOG"
+    run "$CLONE_CLI" fleet doc-images --down
+    [ "$status" -eq 0 ]
+    grep -qx "PYTHON3 $STUB_HOME/cli/lib/fleet_doc_images.py --root $STUB_HOME --down" "$DOCKER_LOG"
+    : > "$DOCKER_LOG"
+    run "$CLONE_CLI" fleet doc-images --out="$BATS_TEST_TMPDIR/img"
+    [ "$status" -eq 0 ]
+    grep -qx "PYTHON3 $STUB_HOME/cli/lib/fleet_doc_images.py --root $STUB_HOME --out=$BATS_TEST_TMPDIR/img" "$DOCKER_LOG"
+    # The tool's failure is the command's.
+    STUB_PY_RC=1 run "$CLONE_CLI" fleet doc-images
+    [ "$status" -eq 1 ]
+}
+
+@test "fleet doc-images: --out must be a directory it can write into, refused before anything starts" {
+    doc_images_clone
+    run "$CLONE_CLI" fleet doc-images --out "$BATS_TEST_TMPDIR/missing"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"--out $BATS_TEST_TMPDIR/missing is not a directory this user can write into"* ]]
+    : > "$BATS_TEST_TMPDIR/a-file"
+    run "$CLONE_CLI" fleet doc-images --out="$BATS_TEST_TMPDIR/a-file"
+    [ "$status" -eq 2 ]
+    if [ "$(id -u)" != 0 ]; then
+        mkdir -p "$BATS_TEST_TMPDIR/ro" && chmod 555 "$BATS_TEST_TMPDIR/ro"
+        run "$CLONE_CLI" fleet doc-images --out "$BATS_TEST_TMPDIR/ro"
+        chmod 755 "$BATS_TEST_TMPDIR/ro"
+        [ "$status" -eq 2 ]
+    fi
+    if grep -q 'PYTHON3\|^docker' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet doc-images: refused when SMOKING_PI_HOME is another clone than the command's" {
+    # The command of one clone, SMOKING_PI_HOME at another: its code would
+    # write into the other tree. Refused, naming the clone it belongs to.
+    doc_images_clone
+    run "$CLI" fleet doc-images
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"runs on the clone it belongs to ($REPO)"* ]]
+    if grep -q PYTHON3 "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet doc-images: the package leaves its internals out" {
+    grep -q "':(exclude)lib/fleet_doc_images.py'" "$REPO/packaging/deb/build.sh"
+    grep -q 'fleet_doc_images.py' "$REPO/packaging/tests/check-package.sh"
+}
+
+@test "fleet doc-images: options are checked before the tool runs, and --help reads nothing" {
+    doc_images_clone
+    run "$CLONE_CLI" fleet doc-images --bogus
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"unknown option --bogus (--keep, --down, --out DIR, --chromium PATH)"* ]]
+    run "$CLI" fleet doc-images --keep --down
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"--keep and --down do not go together"* ]]
+    run "$CLI" fleet doc-images --out
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"--out needs a value"* ]]
+    run "$CLI" fleet doc-images --chromium ""
+    [ "$status" -eq 2 ]
+    if grep -q PYTHON3 "$DOCKER_LOG"; then false; fi
+    # Its own entry only, and from a package too (help is not refused).
+    rm -rf "$STUB_HOME/.git"
+    run "$CLI" fleet doc-images --help
+    [ "$status" -eq 0 ]
+    [[ "${lines[0]}" == "  fleet doc-images [--keep | --down] [--out DIR] [--chromium PATH]" ]]
+    [[ "$output" != *"fleet lead"* ]]
+    [[ "$output" == *"from a repository clone only"* ]]
+    # And in the fleet reference.
+    run "$CLI" fleet --help
+    [[ "$output" == *"fleet doc-images [--keep | --down]"* ]]
+    run "$CLI" fleet bogus
+    [[ "$output" == *"lead, doc-images)"* ]]
+}
+
+# ── a host without /etc/timezone (Ubuntu 26.04), and an install that fails ──
+
+@test "no compose file bind-mounts /etc/timezone (Docker made it a directory where it was missing)" {
+    for f in "$REPO"/editions/*/docker-compose*.yml; do
+        if grep -n '/etc/timezone' "$f"; then false; fi
+    done
+    # The local time still reaches the containers that had it.
+    grep -q '/etc/localtime:/etc/localtime:ro' "$REPO/editions/pro/docker-compose.yml"
+}
+
+@test "up removes the empty /etc/timezone directory an older mount left, and nothing else there" {
+    mkdir "$SMOKING_PI_HOST_ETC/timezone"
+    run "$CLI" up
+    [ "$status" -eq 0 ]
+    [ ! -e "$SMOKING_PI_HOST_ETC/timezone" ]
+    [[ "$output" == *"Removed $SMOKING_PI_HOST_ETC/timezone"* ]]
+    # A directory with something in it is not Docker's: kept.
+    mkdir "$SMOKING_PI_HOST_ETC/timezone"; touch "$SMOKING_PI_HOST_ETC/timezone/x"
+    run "$CLI" up
+    [ "$status" -eq 0 ]
+    [ -e "$SMOKING_PI_HOST_ETC/timezone/x" ]
+    # The real file is never touched.
+    rm -r "$SMOKING_PI_HOST_ETC/timezone"; printf 'America/Chicago\n' > "$SMOKING_PI_HOST_ETC/timezone"
+    run "$CLI" up
+    [ "$status" -eq 0 ]
+    [ "$(cat "$SMOKING_PI_HOST_ETC/timezone")" = America/Chicago ]
+    [[ "$output" != *"Removed"* ]]
+}
+
+@test "up on a host without /etc/localtime refuses before Docker makes it a directory" {
+    rm "$SMOKING_PI_HOST_ETC/localtime"
+    run "$CLI" up
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"localtime is missing"* ]]
+    [[ "$output" == *"timedatectl set-timezone"* ]]
+    if grep -q ' up -d' "$DOCKER_LOG"; then false; fi
+    # A link to no zone file is refused too, and said as such.
+    ln -s /usr/share/zoneinfo/No/Such_Zone "$SMOKING_PI_HOST_ETC/localtime"
+    run "$CLI" up
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"points to /usr/share/zoneinfo/No/Such_Zone, which does not exist"* ]]
+    [[ "$output" == *"timedatectl set-timezone"* ]]
+    if grep -q ' up -d' "$DOCKER_LOG"; then false; fi
+}
+
+@test "an /etc/timezone directory up cannot remove is not a note at every start without a terminal" {
+    mkdir "$SMOKING_PI_HOST_ETC/timezone"
+    printf '#!/bin/sh\nexit 1\n' > "$BATS_TEST_TMPDIR/bin/rmdir"; chmod +x "$BATS_TEST_TMPDIR/bin/rmdir"
+    run "$CLI" up
+    [ "$status" -eq 0 ]
+    [ -d "$SMOKING_PI_HOST_ETC/timezone" ]
+    [[ "$output" != *"sudo rmdir"* ]]
+}
+
+@test "install whose setup fails exits 1, says the install did not finish, and enables nothing" {
+    rm -f "$SMOKING_PI_ENV_FILE"
+    export SMOKING_PI_DEFAULTS="$BATS_TEST_TMPDIR/defaults"
+    printf 'SMOKING_PI_PACKAGED=1\n' > "$SMOKING_PI_DEFAULTS"
+    printf '#!/bin/sh\necho "systemctl $*" >> "%s"\n' "$DOCKER_LOG" > "$BATS_TEST_TMPDIR/bin/systemctl"
+    printf '#!/bin/sh\nprintf "COMPOSE_PROFILES=influxdb\\n" > "$SMOKING_PI_ENV_FILE"\necho "Error response from daemon: not a directory" >&2\nexit 1\n' \
+        > "$STUB_HOME/editions/pro/setup.sh"
+    run "$CLI" install --yes --edition pro
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"The install did not finish"* ]]
+    [[ "$output" != *"Installed:"* ]]
+    if grep -q 'systemctl enable' "$DOCKER_LOG"; then false; fi
+    # A later `up` does not enable the unit: the message says how.
+    [[ "$output" == *"sudo systemctl enable smoking-pi"* ]]
+}
+
+
+# --- the lead's own InfluxDB credential (fleet/credential.py) -----------------
+
+lead_env() {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nTSDB_TYPE=influxdb\nINFLUX_TOKEN=OPERATOR-SENTINEL-TOKEN\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n%b' "${1:-}" > "$SMOKING_PI_ENV_FILE"
+}
+
+@test "upgrade moves a lead off the operator token: minted, written, recreated, then the old tokens go" {
+    lead_env
+    export STUB_INFLUX_ID=i1 STUB_FLEET_LEAD_ID=l1
+    export STUB_CRED_ENSURE='{"action": "minted", "auth_id": "0aaa000000000001", "token": "LEAD-CRED-SENTINEL", "user_id": "0ccc000000000001", "users_deleted": 0}'
+    export STUB_CRED_SETTLE='{"retired": 0, "adopted": 3}'
+    run "$CLI" upgrade --skip-doctor </dev/null
+    [ "$status" -eq 0 ]
+    grep -qx 'FLEET_LEAD_INFLUX_TOKEN=LEAD-CRED-SENTINEL' "$SMOKING_PI_ENV_FILE"
+    # Its user's id, recorded where the credential cannot change it.
+    grep -qx 'FLEET_LEAD_INFLUX_USER=0ccc000000000001' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"now runs on its own InfluxDB credential"* ]]
+    [[ "$output" == *"3 probe write token(s) made with the operator token were replaced"* ]]
+    # In this order: mint, the lead recreated on it, then settle keeps it.
+    run compose_calls
+    local ensure up settle
+    ensure="$(grep -n 'fleet.credential ensure' <<<"$output" | head -1 | cut -d: -f1)"
+    up="$(grep -n 'up -d --no-deps fleet-lead' <<<"$output" | head -1 | cut -d: -f1)"
+    settle="$(grep -n 'fleet.credential settle --keep 0aaa000000000001' <<<"$output" | head -1 | cut -d: -f1)"
+    [ -n "$ensure" ] && [ -n "$up" ] && [ -n "$settle" ]
+    [ "$ensure" -lt "$up" ] && [ "$up" -lt "$settle" ]
+    # In a one-off container (`run --rm`), never the serving one.
+    grep -q 'run --rm --no-deps -T fleet-lead python -m fleet.credential ensure' "$DOCKER_LOG"
+    if grep -q 'exec .*fleet.credential' "$DOCKER_LOG"; then false; fi
+    # The operator token only on that container's stdin, as JSON; neither
+    # token in any argument or environment.
+    grep -q '"operator": "OPERATOR-SENTINEL-TOKEN"' "$DOCKER_LOG.cred-stdin"
+    # (The stub's own STUB_ variables hold it; nothing else may.)
+    if grep -v '^STUB_' "$DOCKER_LOG.env" | grep -q 'SENTINEL' || grep -q 'SENTINEL' "$DOCKER_LOG"; then false; fi
+}
+
+@test "upgrade keeps a lead credential InfluxDB still accepts, records its user, and settles nothing new" {
+    lead_env 'FLEET_LEAD_INFLUX_TOKEN=KEPT-SENTINEL\nFLEET_LEAD_INFLUX_USER=0ccc000000000001\n'
+    export STUB_INFLUX_ID=i1 STUB_FLEET_LEAD_ID=l1
+    export STUB_CRED_ENSURE='{"action": "kept", "auth_id": "0aaa000000000001", "user_id": "0ccc000000000001", "users_deleted": 0}'
+    run "$CLI" upgrade --skip-doctor </dev/null
+    [ "$status" -eq 0 ]
+    grep -qx 'FLEET_LEAD_INFLUX_TOKEN=KEPT-SENTINEL' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_INFLUX_USER=0ccc000000000001' "$SMOKING_PI_ENV_FILE"
+    # The recorded user went on stdin with the current credential.
+    grep -q '"user_id": "0ccc000000000001"' "$DOCKER_LOG.cred-stdin"
+    [[ "$output" != *"now runs on its own"* ]]
+    grep -q 'fleet.credential settle --keep 0aaa000000000001$' "$DOCKER_LOG"
+    # The current one went on stdin, for InfluxDB to check.
+    grep -q '"current": "KEPT-SENTINEL"' "$DOCKER_LOG.cred-stdin"
+}
+
+@test "an upgrade that cannot mint the lead credential still succeeds, says so, and deletes nothing" {
+    lead_env
+    export STUB_INFLUX_ID=i1 STUB_FLEET_LEAD_ID=l1 STUB_CRED_ENSURE_RC=1
+    run "$CLI" upgrade --skip-doctor </dev/null
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"the lead keeps the operator token until 'smoking-pi fleet lead credential' succeeds"* ]]
+    if grep -q 'fleet.credential settle' "$DOCKER_LOG"; then false; fi
+    if grep -q '^FLEET_LEAD_INFLUX_TOKEN=.' "$SMOKING_PI_ENV_FILE"; then false; fi
+}
+
+@test "no lead credential without the lead, on ClickHouse, or with an answer it does not understand" {
+    export STUB_INFLUX_ID=i1
+    printf 'COMPOSE_PROFILES=influxdb,fleet\nINFLUX_TOKEN=OPERATOR-SENTINEL-TOKEN\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" upgrade --skip-doctor </dev/null
+    [ "$status" -eq 0 ]
+    if grep -q 'fleet.credential' "$DOCKER_LOG"; then false; fi
+    lead_env
+    sed -i 's/^TSDB_TYPE=.*/TSDB_TYPE=clickhouse/' "$SMOKING_PI_ENV_FILE"
+    run "$CLI" upgrade --skip-doctor </dev/null
+    if grep -q 'fleet.credential' "$DOCKER_LOG"; then false; fi
+    lead_env
+    export STUB_CRED_ENSURE='{"action": "minted", "auth_id": "0aaa000000000001", "user_id": "0ccc000000000001"}'
+    run "$CLI" fleet lead credential </dev/null
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"came back empty: nothing changed"* ]]
+    # A user id that is not an InfluxDB id: not understood, nothing written.
+    export STUB_CRED_ENSURE='{"action": "minted", "auth_id": "0aaa000000000001", "token": "T-SENTINEL", "user_id": "x\nINFLUX_TOKEN=y"}'
+    run "$CLI" fleet lead credential </dev/null
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"does not understand; nothing changed"* ]]
+    if grep -q '^FLEET_LEAD_INFLUX' "$SMOKING_PI_ENV_FILE"; then false; fi
+    if grep -q 'fleet.credential settle' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet lead credential --rotate replaces it; refused when the lead is off or InfluxDB is down" {
+    lead_env 'FLEET_LEAD_INFLUX_TOKEN=OLD-SENTINEL\n'
+    run "$CLI" fleet lead credential </dev/null
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"InfluxDB is not running"* ]]
+    export STUB_INFLUX_ID=i1
+    export STUB_CRED_ENSURE='{"action": "minted", "auth_id": "0aaa000000000002", "token": "NEW-SENTINEL", "user_id": "0ccc000000000002", "users_deleted": 1}'
+    export STUB_CRED_SETTLE='{"retired": 0, "adopted": 0, "evicted": 0, "orphans": 0}'
+    run "$CLI" fleet lead credential --rotate </dev/null
+    [ "$status" -eq 0 ]
+    grep -q 'fleet.credential ensure --rotate' "$DOCKER_LOG"
+    # The old user was deleted by ensure, with every token and any login.
+    [[ "$output" == *"former InfluxDB user was deleted, with every token it held"*"any login made with it"* ]]
+    grep -qx 'FLEET_LEAD_INFLUX_TOKEN=NEW-SENTINEL' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_INFLUX_USER=0ccc000000000002' "$SMOKING_PI_ENV_FILE"
+    # The lead service is not running: not started by this command.
+    if grep -q 'up -d --no-deps fleet-lead' "$DOCKER_LOG"; then false; fi
+    grep -q 'fleet.credential settle --keep 0aaa000000000002$' "$DOCKER_LOG"
+    [[ "$output" == *"credential is in place"* ]]
+    printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet lead credential </dev/null
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"enable fleet-lead"* ]]
+}
+
+@test "enable fleet-lead mints the lead credential; disable fleet-lead deletes it and clears the setting" {
+    stub_grafana
+    printf 'COMPOSE_PROFILES=influxdb\nTSDB_TYPE=influxdb\nINFLUX_TOKEN=OPERATOR-SENTINEL-TOKEN\nGF_SECURITY_ADMIN_PASSWORD=pw\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_INFLUX_ID=i1 STUB_FLEET_LEAD_ID=l1
+    export STUB_CRED_ENSURE='{"action": "minted", "auth_id": "0aaa000000000001", "token": "LEAD-CRED-SENTINEL", "user_id": "0ccc000000000001", "users_deleted": 0}'
+    run "$CLI" enable fleet-lead </dev/null
+    [ "$status" -eq 0 ]
+    grep -qx 'FLEET_LEAD_INFLUX_TOKEN=LEAD-CRED-SENTINEL' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_INFLUX_USER=0ccc000000000001' "$SMOKING_PI_ENV_FILE"
+    run "$CLI" disable fleet-lead </dev/null
+    [ "$status" -eq 0 ]
+    grep -q 'fleet.credential remove' "$DOCKER_LOG"
+    # The recorded user went to remove, which deletes it.
+    grep -q '"user_id": "0ccc000000000001"' "$DOCKER_LOG.cred-stdin"
+    grep -qx 'FLEET_LEAD_INFLUX_TOKEN=' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_INFLUX_USER=' "$SMOKING_PI_ENV_FILE"
+    # (The stub's own STUB_ variables hold it; nothing else may.)
+    if grep -v '^STUB_' "$DOCKER_LOG.env" | grep -q 'SENTINEL' || grep -q 'SENTINEL' "$DOCKER_LOG"; then false; fi
+}
+
+@test "disable fleet-lead keeps the lead credential and its user's id when InfluxDB cannot delete them, and says so" {
+    stub_grafana
+    lead_env 'FLEET_LEAD_INFLUX_TOKEN=LEAD-CRED-SENTINEL\nFLEET_LEAD_INFLUX_USER=0ccc000000000001\nGF_SECURITY_ADMIN_PASSWORD=pw\n'
+    export STUB_INFLUX_ID=i1 STUB_CRED_REMOVE_RC=1
+    run "$CLI" disable fleet-lead </dev/null
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"could not be deleted"*"0ccc000000000001 (smoking-pi-fleet-lead)"* ]]
+    # The id is the only way to a user a holder renamed: never dropped
+    # before the user is gone.
+    grep -qx 'FLEET_LEAD_INFLUX_USER=0ccc000000000001' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_INFLUX_TOKEN=LEAD-CRED-SENTINEL' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "fleet status says when the lead still holds the operator token" {
+    lead_env
+    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {"active": 1}, "store": {"state": "ready", "retention_days": 0, "credential": "operator"}}}'
+    run "$CLI" fleet status </dev/null
+    [[ "$output" == *"credential: this lead holds InfluxDB's operator token"*"fleet lead credential"* ]]
+    export STUB_FLEET_LEAD="${STUB_FLEET_LEAD/\"operator\"/\"own\"}"
+    run "$CLI" fleet status </dev/null
+    [[ "$output" != *"credential:"* ]]
+}
+
+@test "an upgrade that finds a stray token of the lead user deletes it and says to rotate" {
+    lead_env 'FLEET_LEAD_INFLUX_TOKEN=KEPT-SENTINEL\n'
+    export STUB_INFLUX_ID=i1 STUB_FLEET_LEAD_ID=l1
+    export STUB_CRED_ENSURE='{"action": "kept", "auth_id": "0aaa000000000001", "user_id": "0ccc000000000001", "users_deleted": 0}'
+    export STUB_CRED_SETTLE='{"retired": 0, "adopted": 0, "evicted": 1}'
+    run "$CLI" upgrade --skip-doctor </dev/null
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"1 token(s) of the lead's InfluxDB user that are neither"*"fleet lead credential --rotate"* ]]
+}
+
+# -- The role (docs/fleet.md, "A dedicated lead") ------------------------------------------
+
+@test "role: the lead role adds its overlay before the Fleet views and packaged mode; all adds nothing" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" up
+    [ "$status" -eq 0 ]
+    run compose_calls
+    [[ "$output" != *"role-lead.yml"* ]]
+    : > "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=all\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" up
+    run compose_calls
+    [[ "$output" != *"role-lead.yml"* ]]
+    : > "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\n' > "$SMOKING_PI_ENV_FILE"
+    SMOKING_PI_PACKAGED=1 run "$CLI" up
+    [ "$status" -eq 0 ]
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.yml -f docker-compose.role-lead.yml -f docker-compose.fleet-lead.yml -f docker-compose.packaged.yml up -d"* ]]
+    # Another edition has no roles: the key is ignored there.
+    : > "$DOCKER_LOG"
+    SMOKING_PI_EDITION=basic run "$CLI" up
+    run compose_calls
+    [[ "$output" != *"role-lead.yml"* ]]
+}
+
+@test "role: shows the role, all by default; a hand-edited value is named, not guessed" {
+    run "$CLI" role
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Role: all: this host measures, stores and shows"* ]]
+    [[ "$output" == *"role lead"* ]]
+    printf 'SMOKING_PI_ROLE=lead\n' >> "$SMOKING_PI_ENV_FILE"
+    run "$CLI" role
+    [[ "$output" == *"Role: lead: this host stores a fleet's data"*"measures nothing"* ]]
+    [[ "$output" == *"Grafana: http://192.0.2.10:3000/"* ]]
+    printf 'SMOKING_PI_ROLE=probe\n' >> "$SMOKING_PI_ENV_FILE"
+    run "$CLI" role
+    [[ "$output" == *"probe: not a role this release knows"* ]]
+    run "$CLI" role banana
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"unknown role: banana"* ]]
+    run "$CLI" role --stop-measuring
+    [ "$status" -eq 2 ]
+}
+
+@test "role lead on a host that has measured: refused, nothing written, until --stop-measuring" {
+    printf 'COMPOSE_PROFILES=influxdb,mcp,alerts,pathmeter\n' > "$SMOKING_PI_ENV_FILE"
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    export STUB_MEASURED=2026-11-02T10:00:00Z
+    run "$CLI" role lead
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"This host has measured: its SmokePing data volume exists (created 2026-11-02T10:00:00Z)"* ]]
+    [[ "$output" == *"What it measured is kept"* ]]
+    [[ "$output" == *"role lead --stop-measuring"* ]]
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    run compose_calls
+    [[ "$output" != *" up "* ]]
+    : > "$DOCKER_LOG"
+    run "$CLI" role lead --stop-measuring
+    [ "$status" -eq 0 ]
+    grep -qx 'SMOKING_PI_ROLE=lead' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_MODE=dedicated' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet-lead' "$SMOKING_PI_ENV_FILE"
+    grep -q '^FLEET_NODE_ID=' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"Turned off (a lead does not run them): mcp alerts pathmeter"* ]]
+    [[ "$output" == *"What it measured before is kept"* ]]
+    [[ "$output" == *"Next, create the fleet: smoking-pi fleet init --url https://192.0.2.10:8443"* ]]
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.yml -f docker-compose.role-lead.yml -f docker-compose.fleet-lead.yml up -d --remove-orphans"* ]]
+    # Nothing is deleted: no volume removed.
+    if grep -q 'volume rm' "$DOCKER_LOG"; then false; fi
+    run "$CLI" role lead
+    [[ "$output" == *"already lead: nothing changed"* ]]
+}
+
+@test "role lead on a host that never measured needs no flag; one Docker cannot answer for is refused" {
+    printf 'COMPOSE_PROFILES=influxdb\nFLEET_LEAD_URLS=https://192.0.2.10:8443\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" role lead
+    [ "$status" -eq 0 ]
+    grep -qx 'SMOKING_PI_ROLE=lead' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" != *"measured before"* ]]
+    [[ "$output" == *"'smoking-pi fleet status' shows the fleet it leads"* ]]
+    printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
+    fail_docker_on "volume ls -q"
+    run "$CLI" role lead
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"could not be checked"* ]]
+    if grep -q SMOKING_PI_ROLE "$SMOKING_PI_ENV_FILE"; then false; fi
+}
+
+@test "role lead refuses ClickHouse (no fleet store) and a running DNS observer (the house's DNS)" {
+    printf 'COMPOSE_PROFILES=clickhouse\nTSDB_TYPE=clickhouse\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" role lead --stop-measuring
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"runs ClickHouse, which has no fleet store"* ]]
+    printf 'COMPOSE_PROFILES=influxdb,dns\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" role lead --stop-measuring
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"smoking-pi dns disable"* ]]
+    if grep -q SMOKING_PI_ROLE "$SMOKING_PI_ENV_FILE"; then false; fi
+    SMOKING_PI_EDITION=basic run "$CLI" role lead
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"Roles are part of the Pro edition"* ]]
+}
+
+@test "role all: measurement comes back over the kept data; a dedicated lead mode is said, not changed" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\nFLEET_LEAD_MODE=dedicated\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" role all
+    [ "$status" -eq 0 ]
+    grep -qx 'SMOKING_PI_ROLE=all' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_MODE=dedicated' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"This host measures again"* ]]
+    [[ "$output" == *"config set FLEET_LEAD_MODE node, then smoking-pi fleet join --self"* ]]
+    run compose_calls
+    [[ "$output" == *"up -d --remove-orphans"* ]]
+    [[ "$output" != *"role-lead.yml"* ]]
+}
+
+@test "role: only the role command writes the role; a lead keeps its dedicated lead mode" {
+    config_setup
+    run "$CLI" config set SMOKING_PI_ROLE lead
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"smoking-pi role all | lead"* ]]
+    if grep -q SMOKING_PI_ROLE "$SMOKING_PI_ENV_FILE"; then false; fi
+    printf 'SMOKING_PI_ROLE=lead\nFLEET_LEAD_MODE=dedicated\n' >> "$SMOKING_PI_ENV_FILE"
+    run "$CLI" config set FLEET_LEAD_MODE node
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"its lead mode is dedicated"* ]]
+    run "$CLI" config unset FLEET_LEAD_MODE
+    [ "$status" -eq 2 ]
+    grep -qx 'FLEET_LEAD_MODE=dedicated' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "role: a lead refuses its measuring services, turning the lead off, and joining as a probe" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\nFLEET_LEAD_MODE=dedicated\n' > "$SMOKING_PI_ENV_FILE"
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    for name in mcp alerts inference pathmeter; do
+        run "$CLI" enable "$name"
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"$name does not run on a dedicated lead"* ]]
+        [[ "$output" == *"smoking-pi role all, then smoking-pi enable $name"* ]]
+    done
+    run "$CLI" enable fleet
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"A dedicated lead is no probe of any fleet"* ]]
+    run "$CLI" enable dns
+    [ "$status" -eq 2 ]
+    run "$CLI" dns enable --yes
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"dns does not run on a dedicated lead"* ]]
+    run "$CLI" disable fleet-lead
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"fleet-lead is what a dedicated lead runs"* ]]
+    run "$CLI" fleet join --yes </dev/null
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"This host is a dedicated lead"* ]]
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    run compose_calls
+    [[ "$output" != *" up "* ]]
+    run "$CLI" enable
+    [[ "$output" == *"pathmeter  off  "*"not on a dedicated lead"* ]]
+    [[ "$output" == *"fleet-lead on   "* ]]
+}
+
+@test "role: status, fleet status and url say a lead is a lead; with the role all they are as before" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" status
+    [[ "$output" != *"Role:"* ]]
+    run "$CLI" fleet status
+    [[ "$output" != *"host role:"* ]]
+    run "$CLI" fleet status --json
+    [[ "$output" == *'"host_role": "all"'* ]]
+    run "$CLI" url
+    [[ "$output" == *"Web admin  http://192.0.2.10:8080/"* ]]
+    printf 'SMOKING_PI_ROLE=lead\nFLEET_LEAD_MODE=dedicated\nGF_SECURITY_ADMIN_USER=grafadmin\n' >> "$SMOKING_PI_ENV_FILE"
+    run "$CLI" status
+    [[ "${lines[0]}" == "Role: lead -- a dedicated lead: stores, leads and shows a fleet, measures nothing (smoking-pi role)" ]]
+    run "$CLI" fleet status
+    [[ "$output" == *"host role:  lead: a dedicated lead, it stores, leads and shows, and measures nothing (smoking-pi role)"* ]]
+    run "$CLI" fleet status --json
+    [[ "$output" == *'"host_role": "lead"'* ]]
+    run "$CLI" url
+    [[ "$output" == *"Grafana    http://192.0.2.10:3000/   (user grafadmin)"* ]]
+    [[ "$output" != *"Web admin"* ]]
+    [[ "$output" != *":8080"* ]]
+    run "$CLI"
+    [[ "$output" == *"Open:     http://192.0.2.10:3000/   (Grafana, on Fleet – Nodes)"* ]]
+}
+
+@test "role --help is its entry in the reference" {
+    run "$CLI" role --help
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"role [all | lead [--stop-measuring]]"* ]]
+    [[ "$output" == *"measures nothing"* ]]
+}
+
+@test "role: on a lead the alerts and openclaw commands, and up naming a measuring service, start nothing" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\nFLEET_LEAD_MODE=dedicated\n' > "$SMOKING_PI_ENV_FILE"
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    run "$CLI" alerts --telegram --yes </dev/null
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"alerts does not run on a dedicated lead"* ]]
+    run "$CLI" openclaw </dev/null
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"mcp does not run on a dedicated lead"* ]]
+    run "$CLI" up alerter
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"alerter does not run on a dedicated lead"* ]]
+    run "$CLI" up -d --no-deps mcp-server
+    [ "$status" -eq 2 ]
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    run compose_calls
+    [[ "$output" != *" up "* ]]
+    # What a lead runs is still started by name.
+    run "$CLI" up grafana
+    [ "$status" -eq 0 ]
+    run compose_calls
+    [[ "$output" == *"up -d grafana"* || "$output" == *"up grafana"* ]]
+}
+
+@test "role: on a lead COMPOSE_PROFILES keeps influxdb and fleet-lead; role all takes no --stop-measuring" {
+    config_setup
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\nFLEET_LEAD_MODE=dedicated\n' > "$SMOKING_PI_ENV_FILE"
+    for v in influxdb fleet-lead clickhouse,fleet-lead,influxdb; do
+        run "$CLI" config set COMPOSE_PROFILES "$v"
+        [ "$status" -eq 2 ]
+    done
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet-lead' "$SMOKING_PI_ENV_FILE"
+    run "$CLI" config set COMPOSE_PROFILES fleet-lead,influxdb --no-apply
+    [ "$status" -eq 0 ]
+    run "$CLI" role all --stop-measuring
+    [ "$status" -eq 2 ]
+    grep -qx 'SMOKING_PI_ROLE=lead' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "role: the services up refuses on a lead are exactly those the overlay leaves out" {
+    want="$(awk '/^  [a-z-]+:$/ { s = $1; sub(":", "", s) } /profiles: !override \[role-lead-excluded\]/ { print s }' "$REPO/editions/pro/docker-compose.role-lead.yml" | sort | paste -sd' ' -)"
+    got="$(bash -c ". '$REPO/cli/lib/role.sh'; echo \"\$ROLE_LEAD_EXCLUDED_SERVICES\"" | tr ' ' '\n' | sort | paste -sd' ' -)"
+    [ -n "$want" ]
+    [ "$want" = "$got" ]
+}
+
+@test "role lead gives the lead its own InfluxDB credential; role all, then disable fleet-lead, deletes it" {
+    stub_grafana
+    printf 'COMPOSE_PROFILES=influxdb\nTSDB_TYPE=influxdb\nINFLUX_TOKEN=OPERATOR-SENTINEL-TOKEN\nGF_SECURITY_ADMIN_PASSWORD=pw\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_INFLUX_ID=i1 STUB_FLEET_LEAD_ID=l1
+    export STUB_CRED_ENSURE='{"action": "minted", "auth_id": "0aaa000000000001", "token": "LEAD-CRED-SENTINEL", "user_id": "0ccc000000000001", "users_deleted": 0}'
+    run "$CLI" role lead
+    [ "$status" -eq 0 ]
+    grep -qx 'SMOKING_PI_ROLE=lead' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_INFLUX_TOKEN=LEAD-CRED-SENTINEL' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_INFLUX_USER=0ccc000000000001' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"now runs on its own InfluxDB credential"* ]]
+    # Minted once the stack runs the role, in a one-off lead container; the
+    # operator token only on its stdin.
+    run compose_calls
+    local up ensure
+    up="$(grep -n 'up -d --remove-orphans' <<<"$output" | head -1 | cut -d: -f1)"
+    ensure="$(grep -n 'fleet.credential ensure' <<<"$output" | head -1 | cut -d: -f1)"
+    [ -n "$up" ] && [ -n "$ensure" ] && [ "$up" -lt "$ensure" ]
+    if grep -v '^STUB_' "$DOCKER_LOG.env" | grep -q 'SENTINEL' || grep -q 'SENTINEL' "$DOCKER_LOG"; then false; fi
+    run "$CLI" role all
+    [ "$status" -eq 0 ]
+    # Still the lead (fleet-lead stays on): the credential stays.
+    grep -qx 'FLEET_LEAD_INFLUX_TOKEN=LEAD-CRED-SENTINEL' "$SMOKING_PI_ENV_FILE"
+    run "$CLI" disable fleet-lead </dev/null
+    [ "$status" -eq 0 ]
+    grep -q 'fleet.credential remove' "$DOCKER_LOG"
+    grep -q '"user_id": "0ccc000000000001"' "$DOCKER_LOG.cred-stdin"
+    grep -qx 'FLEET_LEAD_INFLUX_TOKEN=' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_INFLUX_USER=' "$SMOKING_PI_ENV_FILE"
 }

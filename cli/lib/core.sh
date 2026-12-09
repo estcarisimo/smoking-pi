@@ -28,6 +28,15 @@ profiles() {
     [ -f "$ENV_FILE" ] && sed -n 's/^COMPOSE_PROFILES=//p' "$ENV_FILE" | tail -1 || true
 }
 
+host_role() {
+    # What this installation is for (cli/lib/role.sh): all (the default,
+    # and every edition but Pro) or lead. Any other value is printed as it
+    # is, for `role` to say it is unknown; only `lead` changes the stack.
+    [ "$SMOKING_PI_EDITION" = pro ] || { echo all; return 0; }
+    local r; r="$(env_value SMOKING_PI_ROLE)"
+    echo "${r:-all}"
+}
+
 STACK_LOCKED=0
 
 stack_lock() {
@@ -68,6 +77,23 @@ compose_exec() {
     if [ "$SMOKING_PI_EDITION" = pro ] && [[ "$p" == *clickhouse* ]]; then
         extra+=(-f docker-compose.clickhouse.yml)
     fi
+    # A dedicated lead (SMOKING_PI_ROLE=lead, `smoking-pi role`) measures
+    # nothing: the overlay leaves every measuring service out of this host.
+    # With the role `all` (the default) the file is not read, so the stack
+    # renders exactly as before roles existed. Before the Fleet views'
+    # overlay, which a lead always has on InfluxDB.
+    if [ "$(host_role)" = lead ] && [ -f "$EDITION_DIR/docker-compose.role-lead.yml" ]; then
+        extra+=(-f docker-compose.role-lead.yml)
+    fi
+    # A fleet lead's Grafana shows the Fleet folder (docs/fleet.md, "Seeing
+    # the fleet"); without the fleet-lead profile the file is not read, so a
+    # standalone install or a node renders exactly as before. A ClickHouse
+    # lead has no store, so no folder: no overlay, and Grafana is left alone.
+    if [ "$SMOKING_PI_EDITION" = pro ] && [[ ",$p," == *,fleet-lead,* ]] \
+            && [[ ",$p," != *,clickhouse,* ]] \
+            && [ -f "$EDITION_DIR/docker-compose.fleet-lead.yml" ]; then
+        extra+=(-f docker-compose.fleet-lead.yml)
+    fi
     # Packaged mode: no source bind-mounts (docs/packaging.md, "Packaged
     # mode"). Last, so its !override wins over the ClickHouse overlay.
     if [ "${SMOKING_PI_PACKAGED:-0}" = 1 ] && [ -f "$EDITION_DIR/docker-compose.packaged.yml" ]; then
@@ -77,7 +103,66 @@ compose_exec() {
     ( cd "$EDITION_DIR" && COMPOSE_PROFILES="$p" docker compose "${extra[@]}" "$@" 9<&- )
 }
 
+# The host's /etc, overridable so the tests never touch the real one.
+HOST_ETC="${SMOKING_PI_HOST_ETC:-/etc}"
+
+host_ready() {
+    # What the stack bind-mounts from the host's /etc must be there as a
+    # file: Docker creates a missing bind source as an empty DIRECTORY, and
+    # every container that has the file in its image then fails to start
+    # ("not a directory"). Up to v2.62.0 the Pro compose file mounted
+    # /etc/timezone, which Ubuntu 26.04 no longer ships: the first install
+    # there started three services of fourteen and left /etc/timezone an
+    # empty directory. The mount is gone (TZ and /etc/localtime carry the
+    # zone); that directory is removed here -- only when it is a real,
+    # empty directory, which no package ever puts at that path (Debian's is
+    # a one-line file) and rmdir cannot lose anything from -- so a re-run
+    # works without anyone deleting it by hand, and the host's own tools
+    # that read /etc/timezone stop failing on it.
+    local tzpath="$HOST_ETC/timezone"
+    if [ -d "$tzpath" ] && [ ! -L "$tzpath" ] && [ -z "$(ls -A "$tzpath" 2>/dev/null)" ]; then
+        if rmdir "$tzpath" 2>/dev/null; then
+            echo "Removed $tzpath: an empty directory Docker made for an older Smoking Pi's mount (the zone is in /etc/localtime)."
+        elif [ -t 2 ]; then
+            # Said to a person only: harmless to the stack, so not a line in
+            # the boot unit's journal at every start.
+            echo "note: $tzpath is an empty directory an older Smoking Pi's Docker mount left; it is harmless to the stack. To remove it: sudo rmdir $tzpath" >&2
+        fi
+    fi
+    # /etc/localtime is still mounted: it is how every container keeps the
+    # host's local time. Missing, Docker would make it a directory too.
+    # -e follows the link: a link to no zone file counts as missing, which
+    # is what Docker would see too.
+    if [ ! -e "$HOST_ETC/localtime" ]; then
+        if [ -L "$HOST_ETC/localtime" ]; then
+            echo "$HOST_ETC/localtime points to $(readlink "$HOST_ETC/localtime"), which does not exist: the containers" >&2
+            echo "take the local time from it, and Docker would create it as a directory. Set the time zone" >&2
+            echo "first, then run this again:" >&2
+            echo "  sudo timedatectl set-timezone UTC   (or your zone: timedatectl list-timezones)" >&2
+            return 1
+        fi
+        echo "$HOST_ETC/localtime is missing: the containers take the local time from it, and Docker would" >&2
+        echo "create it as a directory. Set the time zone first, then run this again:" >&2
+        echo "  sudo timedatectl set-timezone UTC   (or your zone: timedatectl list-timezones)" >&2
+        return 1
+    fi
+}
+
 compose_up() {
+    host_ready || return 1
+    # Naming a service on `up` starts it even when its profile is off, and
+    # a dedicated lead's overlay removes measuring services by profile: so
+    # a lead refuses to name one, whichever command asks (cli/lib/role.sh).
+    if [ "$(host_role)" = lead ]; then
+        local arg
+        for arg in "$@"; do
+            case " $ROLE_LEAD_EXCLUDED_SERVICES " in
+                *" $arg "*)
+                    echo "$arg does not run on a dedicated lead: this host measures nothing ($(cli_name) role). Nothing was started." >&2
+                    return 2 ;;
+            esac
+        done
+    fi
     # `compose up`, then put right what an interrupted or raced recreate
     # left behind (repair_temp_names). The lock keeps two smoking-pi
     # commands apart; a `docker compose` typed by hand is not under it. When
@@ -260,7 +345,15 @@ run_doctor() {
         # package's /opt tree, which dpkg does not own and never removes.
         # SMOKING_PI_CLI_DIR: a package install has no cli/ under the home;
         # the doctor reads the watchdog's writes from the command's lib/.
-        ( cd "$SMOKING_PI_HOME" && PYTHONDONTWRITEBYTECODE=1 SMOKING_PI_CLI_DIR="$CLI_DIR" PYTHONPATH="$SMOKING_PI_HOME/shared/modules/doctor${PYTHONPATH:+:$PYTHONPATH}" "$py" -m doctor --repo-root . "$@" )
+        # SMOKING_PI_ROLE: on a dedicated lead the live checks excuse what
+        # is absent by design (no SmokePing, no config API, no PostgreSQL).
+        # SMOKING_PI_COMPOSE_PROJECT: the live checks find this stack's
+        # containers by service AND project, never another project's
+        # service of the same name. Empty when Compose cannot say: then by
+        # service alone.
+        local proj=""
+        [[ " $* " != *" --live "* ]] || proj="$(project 2>/dev/null)" || proj=""
+        ( cd "$SMOKING_PI_HOME" && PYTHONDONTWRITEBYTECODE=1 SMOKING_PI_ROLE="$(host_role)" SMOKING_PI_CLI_DIR="$CLI_DIR" SMOKING_PI_COMPOSE_PROJECT="$proj" PYTHONPATH="$SMOKING_PI_HOME/shared/modules/doctor${PYTHONPATH:+:$PYTHONPATH}" "$py" -m doctor --repo-root . "$@" )
     else
         echo "(doctor skipped: PyYAML not installed -- apt install python3-yaml)"
     fi
@@ -338,6 +431,8 @@ http_answers() {
 # Basic has no web admin, so it is SmokePing's own page.
 ui_port() {
     local port=""
+    # A dedicated lead has no web admin: Grafana is its first page.
+    if [ "$(host_role)" = lead ]; then echo 3000; return 0; fi
     case "$SMOKING_PI_EDITION" in
         basic) port="$(env_value SMOKEPING_PORT)" ;;
         standard) port="$(env_value WEB_ADMIN_PORT)" ;;

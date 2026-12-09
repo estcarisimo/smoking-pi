@@ -309,6 +309,64 @@ IPv4 has the same shape: `ip route add unreachable default` is listed in
 set, and reporting `*` as the interface being measured would be worse than
 reporting nothing.
 
+### `public-address`
+
+Whether the interface that carries the IPv4 default route holds a
+**public** address. At home the router's NAT keeps the published ports in
+the house. On a host whose uplink holds a public address (a server at a
+hosting provider, a network without NAT) nothing stands in front of
+them, and they are open to the Internet. Each port is behind only its own
+login, if it has one. The ports are 3000 (Grafana), 8080 (the web admin)
+and 8086 (InfluxDB) on Pro, and the web pages on Basic and Standard. The
+check **warns**:
+
+```text
+[warn] public-address                 1 problem
+          - enp1s0 carries the default route and holds the public address 203.0.113.7: the published ports, 3000 (Grafana), 8080 (the web admin) and 8086 (InfluxDB) on Pro, the web pages on Basic and Standard (8080, 8081), are open to the Internet, not only to your network. Docker publishes them past ufw and firewalld, so restrict them in the host's DOCKER-USER chain or in the provider's firewall or security group, allowing only your own addresses (docs/doctor.md, "public-address")
+```
+
+What to do: allow only your own addresses to reach those ports. A rule in
+ufw or firewalld alone does not do it. Docker inserts its own rules for
+published ports ahead of them, so the ports stay open whatever ufw says.
+Two places work:
+
+- the provider's firewall or security group, in front of the host;
+- the host's `DOCKER-USER` chain, which Docker consults before its own
+  rules. For example, to allow only `198.51.100.0/24` from outside on the
+  public interface `enp1s0` (persist it with your distribution's
+  iptables or nftables service):
+
+```bash
+sudo iptables -I DOCKER-USER -i enp1s0 ! -s 198.51.100.0/24 -p tcp -m multiport --dports 3000,8080,8086 -j DROP
+```
+
+A fleet probe that reaches its lead over a private overlay network needs
+none of these ports from the Internet. A fleet lead's port
+(8443) is meant to be reached by probes, and is left out of the warning.
+
+Neither the check nor the install changes anything: which ports are
+published stays the compose file's, and the firewall stays yours. A Pro
+`smoking-pi install` prints the same warning once, at its end.
+
+Private (RFC 1918), shared carrier-grade NAT (`100.64.0.0/10`), link-local
+and loopback addresses are not public. IPv6 is not looked at: a global IPv6
+address is the norm behind a home router, whose firewall drops unsolicited
+inbound traffic, so a warning there would fire in most houses. The check
+lists the interface's addresses with `ip -j -4 addr` and skips where there
+is no `ip` command or no IPv4 default route.
+
+### `uplink-counters`
+
+Pro, where the SmokePing container runs the uplink meter: whether the
+uplink interface's byte counters are whole. It reads the meter's state and
+**warns** once the meter has seen a counter wrap at 2^32 on the interface
+it now meters. That happens with a NIC driver that exposes 32-bit
+counters. The meter corrects one wrap per five-minute interval, but more
+than one is lost, so `smoking-pi traffic` and the Overview's traffic
+panels hold a lower bound. The netmeter's Internet figure stays whole
+([32-bit counters](measurement-budget.md#32-bit-counters)). It skips
+without the SmokePing container or before the meter's first reading.
+
 ### `avahi-host-name`
 
 Whether the host's Avahi still answers for `<hostname>.local`. On a name
@@ -426,8 +484,21 @@ It **fails** on a query that errors (a Flux compile or runtime error, an
 SQL error, with Grafana's message), a variable whose query errors or offers
 no value at all (every panel using it opens empty), a `/d/<uid>` link to a
 dashboard this Grafana does not have, and a dashboard of the repository's
-tree (the InfluxDB one, or the ClickHouse one when `TSDB_TYPE=clickhouse`)
-that Grafana does not provision. It **warns** on a query with no answer in
+tree (the InfluxDB one, or the ClickHouse one when `TSDB_TYPE=clickhouse`,
+plus the Fleet one on a fleet lead: [Seeing the fleet](fleet.md#seeing-the-fleet))
+that Grafana does not provision. A variable whose regex names its value
+(`(?<value>…)`, as the Fleet node pickers do) and a custom variable written
+`text : value` are read as Grafana reads them. In the Fleet folder, a picker
+with nothing to offer (no node with data on the lead yet, or the lead's
+first seconds before its `fleet` bucket exists) is one warning, "Fleet: no
+node with data on this lead yet", not a failure; anywhere else it fails.
+On a lead, a node's per-node views that are empty because that node sent
+nothing for 15 minutes are one warning naming it, "Fleet: no recent data
+from Cabin · Lake", once the doctor has checked that the node's bucket on
+the lead really holds nothing recent ([the Fleet guide's doctor
+warnings](fleet.md#the-doctors-fleet-warnings)).
+
+Beyond those, the check **warns** on a query with no answer in
 ten seconds, on running out of the two-minute budget, and with the list of
 panels that returned no rows: many are empty by design, so they are listed,
 not failed; panels inside a collapsed row and panels that set their own
@@ -438,6 +509,29 @@ value, or only under *All*, is not caught. A variable that cannot be
 resolved is one finding, and the panels that use it are not run. If
 Grafana stops answering mid-run, the check warns with how far it got.
 
+A dashboard whose data cannot exist on this host is **not applicable**,
+not failed: when every measurement a variable reads is one nothing writes
+here by design, the variable's emptiness is said in the summary instead.
+Two kinds of writer are absent by design: the Wi-Fi collector on a host
+with no wireless interface (`wifi_link`; the check looks for a `phy80211`
+interface in `/sys/class/net`, as the collector does, **and** asks InfluxDB
+whether the bucket has ever held a `wifi_link` point: a Pi whose radio
+driver dropped has no `phy80211` either, and since nothing expires there,
+its history still says it is a Wi-Fi host, so it keeps failing; a history
+that cannot be read excuses nothing), and a module whose
+Compose profile is off in the env file's `COMPOSE_PROFILES` (`pathmeter`
+and `inference`, both off by default; their measurement names are read
+from the modules' source). Panels that read only such measurements are not
+listed as empty either. The same variable fails as before on a host with a
+wireless interface, or with the profile on: there the data should exist.
+On the first wired install (an x86 server, v2.62.0) those two dashboards
+were the one failure of a healthy stack (`variable $interface offers no
+value`, `variable $focus offers no value`); the summary now ends:
+
+```text
+...; not applicable here: Internet Topology (experimental) (the pathmeter profile is off), Wi-Fi Link (no wireless interface on this host)
+```
+
 On 2026-10-15 a hand-run audit doing the same found the DNS Wizard's *Top
 services by presence* failing on production with `pivot: specified row key
 column does not exist in table: cdn`, and the CPE dashboard opening blank
@@ -446,6 +540,114 @@ other doctor check green: a file cannot show a runtime error. The check
 needs the env file, so run it as `sudo smoking-pi doctor --live`; it
 skips without Docker, where no Grafana runs (Basic and Standard), when
 Grafana does not answer, and without an admin password.
+
+### `fleet-lead-credential`
+
+On a [fleet](fleet.md) lead only (it skips where no `fleet-lead` service
+runs, and on ClickHouse, where a lead has no store): whether the lead
+service runs on its own InfluxDB credential. It reads the lead's status.
+It **warns** when the lead still runs on InfluxDB's operator token (the
+command falls back to it when giving the lead its own credential failed,
+so that the store never stops): whoever took that container over would
+administer InfluxDB. It runs on a dedicated lead too.
+
+```text
+[warn] fleet-lead-credential          1 problem
+          - the fleet lead runs on InfluxDB's operator token, not a credential of its own: whoever takes that container over administers InfluxDB. sudo smoking-pi fleet lead credential gives it its own, and says why when it cannot (docs/fleet-reference.md, "Who holds which credential")
+```
+
+### `fleet-lead-role`
+
+On a [fleet](fleet.md) lead only (it skips where no `fleet-lead` service
+runs): whether this lead is still the fleet's current one. It reads the
+lead's status. It **fails** when a probe proved that another lead of the
+fleet published a newer list of lead addresses (the lead then refuses every
+probe and collects no data, but keeps running), or when the lead is missing
+from its own fleet's lead roster; it **warns** when probes hold a newer list
+than the lead's own, which they can only have from an older copy of this
+lead or from another one, and, for a day after it happened, when a probe
+claimed this lead's own list too far ahead for the lead to act on (the
+line says when, which probe, and which epoch):
+
+```text
+[warn] fleet-lead-role                1 problem
+          - 1 probe(s) hold a lead list newer than this lead's (epoch 3): this lead may have been restored from an older backup, or replaced; smoking-pi fleet nodes --json shows each probe's lead_epoch, and sudo smoking-pi fleet lead catch-up brings a restored lead above them (docs/fleet.md, "The doctor's Fleet warnings")
+```
+
+On a retired lead ([Moving the lead](fleet.md#moving-the-lead)) it says so
+(`retired lead`), and is otherwise satisfied: a retired lead is meant to
+keep running for late probes. On a standby lead ([A second lead](fleet.md#a-second-lead)) it warns
+when its copy of the active lead's registry is more than an hour old (or
+was never taken), and when the active lead refuses it (the standby was
+removed). On a standby whose active lead has not answered for over an
+hour, with six copies in a row failed, the warning names `fleet lead
+promote --old-lead-gone` ([When the lead is lost](fleet.md#when-the-lead-is-lost));
+a restart or an upgrade of the lead stays well under both. After that
+command, the new lead warns until the old lead has said it stepped down (or
+was removed), and lists the probes it adopted; a lead that stepped down
+says so, and what to run on the active lead. When two leads that both
+served resolved by themselves ([Two leads serve](fleet.md#two-leads-serve)),
+the one that stepped down says why, and the one that kept the role warns
+while what the other had and it lacks is not yet applied or dismissed. On any lead it warns when the
+lead's signing certificate has less than 90 days left. A lead of v2.58.0 or older reports no role, and
+the check skips. What to do
+for each result: [The doctor's Fleet warnings](fleet.md#the-doctors-fleet-warnings).
+
+### `fleet-probe-sending`
+
+On a [fleet](fleet.md) probe only (it skips where no `fleet-agent` runs, or
+the probe sends no data): whether its measurements reach the lead. It
+reads the agent's status and **warns** when queued data has not moved for
+ten minutes, with what InfluxDB last answered:
+
+```text
+[warn] fleet-probe-sending            1 problem
+          - nothing has reached the lead since 2026-11-30T21:20:00Z while 712105 bytes wait in the replication queue (InfluxDB's last answer 0: Post "http://fleet-agent:8186/api/v2/write?…": EOF). This node's own data is complete; the lead's copy is behind (docs/fleet.md, "A probe sends nothing")
+```
+
+The line says whether the lead does not answer, or answers while the
+queue does not move. An agent of v2.58.0 or older does not report it, and
+the check skips. On the lead, `fleet-lead-role` warns from the other side,
+for probes of any release: a probe that reports in while nothing new has
+arrived from it for 30 minutes (the lead cannot tell why: its data does
+not move, or it measures nothing).
+
+### `fleet-probe-renewal`
+
+On a [fleet](fleet.md) probe only (it skips where no `fleet-agent` runs,
+or the node is not in a fleet): whether its certificate is renewed in
+time. A probe's certificate lasts 90 days. The agent renews it by itself,
+with a new key, from two thirds of its life on (`renew_after`, 30 days
+before it expires), and retries every 15 minutes while that fails. A
+failing renewal changes nothing at first: the probe measures and sends as
+usual until the certificate expires. Then it sends nothing until it joins
+again. The check reads the agent's status:
+
+- it **warns** when it is more than a day past `renew_after` and the
+  certificate is still the old one;
+- it **fails** when fewer than 7 days are left, or the certificate has
+  expired.
+
+Either line names the last failed attempt (when, what failed, and its
+error id, which the agent's log line carries) and what to look at:
+
+```text
+[warn] fleet-probe-renewal            1 problem
+          - this probe's certificate should have been renewed from 2030-03-02T00:00:00Z and is still the one that expires at 2030-04-01T00:00:00Z (28 days left). The probe measures and sends as usual until then. The last attempt failed at 2030-03-03T01:45:00Z (no lead renewed it (unreachable); error id 3f9c2a1b7d4e6f80: smoking-pi logs fleet-agent | grep 3f9c2a1b7d4e6f80 shows the line). Look at: smoking-pi fleet status (whether a lead answers this node), the agent's log (smoking-pi logs fleet-agent, lines with 'renew'), and the lead's (smoking-pi logs fleet-lead there) (docs/fleet.md, "The doctor's Fleet warnings")
+```
+
+An agent of v2.63.1 or older does not report the failed attempt; the
+dates are checked all the same.
+
+### `fleet-node-certificates`
+
+On the active [fleet](fleet.md) lead only (it skips elsewhere, standbys
+included): whether any active probe's certificate is about to run out. The
+lead's registry knows each probe's newest certificate (`smoking-pi fleet
+nodes`, CERTIFICATE UNTIL); the check reads it through `fleet nodes
+--json` and **warns** for every active probe with fewer than 14 days left.
+A probe renews 30 days before; one with less than 14 days left has failed
+to for over two weeks. `fleet-probe-renewal` on that probe says why.
 
 ### What each live check covers, by edition and backend
 
@@ -460,8 +662,15 @@ Grafana does not answer, and without an admin password.
 | `targets-in-tsdb` | skips (no TSDB) | skips (no TSDB) | yes | skips |
 | `monitor-radio` | skips (no TSDB) | skips (no TSDB) | yes, on a Wi-Fi uplink | skips |
 | `uplink-interface` | yes | yes | yes | yes |
+| `public-address` | yes | yes | yes | yes |
+| `uplink-counters` | skips (no meter) | skips (no meter) | yes | yes |
 | `avahi-host-name` | where Avahi runs | where Avahi runs | where Avahi runs | where Avahi runs |
 | `disk-free` | yes | yes | yes | yes |
+| `fleet-lead-credential` | skips (no Fleet) | skips (no Fleet) | on a fleet lead | skips (no store) |
+| `fleet-lead-role` | skips (no Fleet) | skips (no Fleet) | on a fleet lead | on a fleet lead |
+| `fleet-probe-sending` | skips (no Fleet) | skips (no Fleet) | on a fleet probe | skips (no data sent) |
+| `fleet-probe-renewal` | skips (no Fleet) | skips (no Fleet) | on a fleet probe | on a fleet probe |
+| `fleet-node-certificates` | skips (no Fleet) | skips (no Fleet) | on the active fleet lead | on the active fleet lead |
 | `dashboard-queries-run` | skips (no Grafana) | skips (no Grafana) | yes | yes, the ClickHouse tree |
 
 The three checks that read the TSDB read InfluxDB only: on ClickHouse they
@@ -470,8 +679,9 @@ skip and say so, rather than pass. The ClickHouse column of
 host.
 
 The Docker checks skip cleanly when Docker is absent, so `--live` is safe
-to run anywhere; `uplink-interface` asks the kernel rather than Docker and
-answers on any Linux host, skipping only where `/proc/net` is not there, and
+to run anywhere; `uplink-interface` and `public-address` ask the kernel
+rather than Docker and answer on any Linux host, skipping only where
+`/proc/net` (or, for `public-address`, the `ip` command) is not there, and
 `avahi-host-name` skips where Avahi does not run.
 Without the flag the behavior is exactly as before, and CI is unaffected.
 

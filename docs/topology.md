@@ -18,6 +18,12 @@ Open **Internet Topology (experimental)** in the Grafana folder *Advanced*,
 or from the *SmokePing dashboards* dropdown. Its default range is the last
 7 days; routes change over days, not minutes.
 
+On a [Fleet](fleet.md) lead, this dashboard is the lead's own. A probe's
+topology is **Fleet – Node internet topology**, in the folder *Fleet*
+([One probe's own views](fleet.md#one-probes-own-views-on-the-lead)), and
+only for a probe whose path meter is on: it is turned on on the probe
+itself.
+
 Only the hourly traces count. The extra traces the path meter takes [during
 a loss episode](path.md#during-a-loss-episode) (tagged `trigger=episode`)
 are left out, so an evening of loss does not weigh more than any other
@@ -113,6 +119,12 @@ per hop per cycle.
   axis, with the *Path changed (experimental)* annotation. A latency step
   that lines up with a confirmed change is worth reading together; one that
   does not happened on a path the traces did not see change.
+- **Jitter, as Jitterbug sees it**: the same destination's jitter as the
+  congestion detector's KS test reads it, under the RTT and loss ([what it
+  is, and what it is not](target-detail.md#jitter-as-jitterbug-sees-it)).
+
+![Path evolution on UBA, 2026-11-26/27: RTT, loss and jitter on one time
+axis](img/topology-jitter.png)
 
 ## What it cannot say
 

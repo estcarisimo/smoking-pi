@@ -379,6 +379,10 @@ cmd_upgrade() {
     # Only the services whose image or config changed are recreated.
     compose up -d --remove-orphans
     remove_disabled
+    # A lead upgraded from a release that ran it on the operator token gets
+    # its own InfluxDB credential here, with no step of its own (and keeps
+    # the one it has otherwise): cli/lib/fleet.sh.
+    fleet_lead_credential_ensure || true
     upgrade_mark_end ok
     retire_dashboards
     retire_folders
@@ -566,12 +570,22 @@ cmd_restore() {
     # registered before this restore still sends the old one, and every tool
     # call is refused (seen on the staging Pi, 2026-10-13). A kept env file,
     # or the same token, changes nothing a gateway holds.
-    [ "$token_changed" = 1 ] || return 0
     case ",$(profiles)," in
-        *,mcp,*)
-            echo "If an OpenClaw gateway on this machine was connected before this restore,"
-            echo "connect it again: $(cli_name) openclaw (it still holds the old MCP token)" ;;
+        *,mcp,*) ;;
+        *) return 0 ;;
     esac
+    if [ "$token_changed" = 1 ]; then
+        echo "If an OpenClaw gateway on this machine was connected before this restore,"
+        echo "connect it again: $(cli_name) openclaw (it still holds the old MCP token)"
+    fi
+    # The heartbeat and weekly automations live in the gateway, not in a
+    # backup, and purge removes them: with the agent push they are set up
+    # again by their own command (it updates any that survived, never adds
+    # a second of the same name).
+    if [ "$(env_get OPENCLAW_PUSH)" = agent ] || [ "$(env_get OPENCLAW_WEEKLY)" = agent ]; then
+        echo "The OpenClaw automations (heartbeat, weekly) are not in a backup; set them up"
+        echo "again once OpenClaw is connected: $(cli_name) openclaw automations"
+    fi
 }
 
 cmd_purge() {

@@ -29,6 +29,22 @@ def test_pings_in_milliseconds_and_loss_in_percent():
     assert 'r.target == "Google"' in seen[0]
 
 
+def test_inside_a_cycle_the_pings_keep_the_databases_field_order():
+    """InfluxDB returns one table per field, in lexicographic order (ping1,
+    ping10, ping2 .. ping9), and fetch() keeps that order inside a cycle.
+    Jitterbug's jitter (rtt[i+1] - rtt[i]) depends on it, and the dashboards'
+    jitter chart rebuilds it with sort(columns: ["_time", "_field"]): if this
+    order changes, the chart no longer draws what the detector tests."""
+    fields = sorted(f"ping{k}" for k in range(1, 11))  # the database's order
+    assert fields[:3] == ["ping1", "ping10", "ping2"]
+    rows = [{"_time": _t(epoch), "_field": f, "_value": (epoch + int(f[4:])) / 1000.0}
+            for f in fields for epoch in (300, 600)]
+    pings, _ = series.fetch("UBA", 0, query=lambda q: rows)
+    flux_order = sorted(rows, key=lambda r: (r["_time"], r["_field"]))
+    assert list(pings["values"].round(6)) == [r["_value"] * 1000.0 for r in flux_order]
+    assert list(pings["values"].round(6)[:3]) == [301.0, 310.0, 302.0]
+
+
 def test_a_quote_in_a_target_name_never_reaches_flux():
     with pytest.raises(ValueError):
         series.fetch('x" or true', 0, query=lambda q: [])

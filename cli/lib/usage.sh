@@ -10,11 +10,18 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
 
   install [--edition basic|standard|pro] [--database influxdb|clickhouse]
           [--profiles mcp,alerts,dns] [--yes]
+          [--fleet-init --fleet-url URL [--fleet-name NAME] | --fleet-join
+          | --fleet-join-file FILE] [--fleet-node-name NAME] [--fleet-site SITE]
                      First install only: generate secrets, choose the edition,
                      backend and optional profiles, start the stack, print what
                      to open. Interactive unless --yes. Refuses to run over an
                      existing env file (it would rotate the secrets the data
-                     volumes already hold).
+                     volumes already hold). Pro asks whether this Pi is part
+                     of a fleet (default: no, which changes nothing); the
+                     --fleet-* flags answer it: create one with this Pi as the
+                     lead (fleet init), or join one (fleet join; the join
+                     string on stdin or in FILE, chmod 600, never an argument).
+                     A join or lead that fails leaves a standalone install.
   up | down | restart | status | logs [service]
                      The Compose stack, with the profiles recorded in the env file.
                      'restart' is in place (a changed file needs down + up);
@@ -23,10 +30,172 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      go to docker compose (its own help: docker compose up --help).
   enable | disable [NAME...]
                      The optional services (Pro): mcp, alerts, inference,
-                     pathmeter, dns. No NAME: which are on. Records them in
+                     pathmeter, fleet, fleet-lead, dns. No NAME: which are on. Records them in
                      COMPOSE_PROFILES and starts or removes them -- the one
                      way to change that list, so a later 'up' or 'down'
                      keeps what you chose. dns hands over to 'dns enable'.
+  role [all | lead [--stop-measuring]]
+                     What this installation is for (Pro, docs/fleet.md, "A
+                     dedicated lead"). No argument: the role now. all (the
+                     default): it measures, stores and shows. lead: a
+                     dedicated lead -- it stores a fleet's data, leads the
+                     fleet and shows the Fleet views in Grafana (which opens
+                     on Fleet – Nodes), and measures nothing: no SmokePing,
+                     web admin, config API, PostgreSQL, traffic meter, MCP,
+                     alerts, inference, path meter or fleet agent here. It
+                     turns fleet-lead on and sets FLEET_LEAD_MODE=dedicated.
+                     A host that has measured is refused unless
+                     --stop-measuring says so; the DNS observer must be
+                     turned off first ('dns disable'). Nothing is deleted:
+                     'role all' measures again over the data it kept.
+  fleet status [--json]
+                     This installation's place in a Fleet (Pro, docs/fleet.md):
+                     its node id (the first run creates it and writes it to
+                     the env file, so backup and restore carry it), node and site
+                     names, role (node, lead, both or none), the lead URLs,
+                     whether the fleet agent is enrolled, and once it is: the
+                     lead in use, the last heartbeat, the certificate's end,
+                     and a revoked, stopped or expired state; what leaves the
+                     node (the store, the replication queue, the history
+                     seed); on a lead, what it serves.
+  fleet join [--yes] Join a fleet (Pro, docs/fleet.md): paste the join string
+                     that 'fleet token' printed on the lead, or pipe it in --
+                     never as an argument (it holds a token). Checks the lead's
+                     root against it, makes this node's key here, enrolls,
+                     records FLEET_LEAD_URLS and turns the fleet agent on. On
+                     a terminal it first asks this node's name and site if
+                     unset, and shows what joining shares with the lead for
+                     you to agree to; --yes skips both.
+  fleet join --self  On the fleet's active lead (lead mode node): its own
+                     agent joins the fleet it leads, with a join string made
+                     here and never shown. While it leads, its data stays its
+                     own bucket; if the lead role moves, its measurements
+                     follow it like any probe's. 'fleet init' and 'fleet lead
+                     promote' run it; run it by hand on a lead set up before.
+  fleet leave [--force] [--wait SECONDS]
+                     Leave the fleet: wait (up to --wait, default 900 s) for
+                     what is queued for the fleet store to be sent, tell the
+                     lead, remove the replication, the key and certificate,
+                     turn the agent off. --force: no wait, and leave even
+                     when no lead answers. The measurements and their history
+                     stay.
+  fleet init [--url URL [--url URL...]] [--name NAME] [--yes]
+                     Make this host a fleet's lead (Pro): create the fleet,
+                     its CA (a root and this lead's intermediate) and node
+                     registry, and turn the fleet-lead service on. URL: where
+                     nodes reach this lead (https, port FLEET_LEAD_PORT). On a
+                     terminal it asks what is missing (the URL, this node's
+                     name and site); --yes asks nothing.
+  fleet token [--name NAME] [--site SITE] [--ttl 15m]
+                     On the lead: print a join string for one node, once
+                     (single use; --ttl up to 24h). --name/--site: file the
+                     node under these names whatever it calls itself.
+  fleet nodes [--json]
+                     On the lead: the nodes (this lead too, when it measures),
+                     their state, when each was last heard from, version,
+                     where their data is (bucket, replicating or not) and
+                     certificate expiry. --json adds the last replication and
+                     history-seed state each node reported.
+  fleet label NODE [--name NAME] [--site SITE] [--reset]
+                     On the lead: the name and site shown for a node, which
+                     win over what the node calls itself; --reset gives them
+                     back to the node.
+  fleet revoke NODE  On the lead: cut a node off (its id, 8+ characters of it,
+                     or its name). Its writes are refused at once and its next
+                     heartbeat is told to stop; its data stays. Only a new
+                     join string brings it back.
+  fleet delete-data NODE [--yes]
+                     On the lead: delete everything a revoked or departed
+                     node sent (its bucket). Asks for the node's name first.
+  fleet ca status | offline-root FILE | restore-root FILE|-
+                     On the lead: the fleet CA; move the root key to FILE (0600)
+                     and off the lead once the copy is checked, or put it back
+                     (- reads it on stdin).
+  fleet ca export-root | fleet ca remove-root FILE|-
+                     To a password manager, in two steps: export-root writes
+                     the key to a pipe (refused on the lead's own terminal)
+                     and keeps it on the lead; remove-root takes the stored
+                     copy back on stdin and
+                     deletes the lead's key only if it is exactly that key.
+  fleet lead token [--name NAME] [--ttl MINUTES]
+                     On the active lead: a lead join string for a host that
+                     becomes a standby lead (single use, an hour by default).
+  fleet lead join --url URL [--url URL] [--name NAME] [--wait SECONDS]
+                     On that host: paste the lead join string; it waits until
+                     the request is approved on the active lead.
+  fleet lead approve NAME [--root-key FILE] [--yes]
+  fleet lead approve NAME --root-key - --confirm LEAD_ID:KEY_SHA256
+                     On the active lead: sign the waiting standby's certificate
+                     with the root key (FILE when it is offline: read, used,
+                     never written to the lead; - reads it on stdin, with no
+                     prompt: --confirm says what you compared, as the command
+                     without the key shows it).
+  fleet lead remove NAME [--yes]
+                     On the active lead: take a standby out of the fleet.
+  fleet lead list [--json]
+                     On any lead: the fleet's leads, requests waiting, and how
+                     many probes hold the current lead list.
+  fleet lead leave [--yes]
+                     On a standby: turn its lead service off and delete its
+                     lead state; its measurements and agent are untouched.
+  fleet lead standby NAME [--yes]
+                     On the active lead: make a retired lead a standby again.
+  fleet lead name [LEAD] NEW_NAME
+                     On the active lead: give a lead a name, or another one
+                     (this lead without LEAD; LEAD is a name, a lead id or its
+                     first 8 characters). The lead's Fleet service restarts.
+                     A name that starts with "-" goes after --.
+  fleet lead addresses [LEAD] URL[,URL...] [--yes]
+                     On the active lead: replace a lead's addresses (this
+                     lead without LEAD), checked as 'fleet lead join --url'
+                     checks them; probes and standbys take the new lead list
+                     by themselves. No root key. Asks first when an address
+                     is dropped (probes and standbys that are off keep only
+                     what they held). A LEAD that starts with "-" goes
+                     after --. The lead's Fleet service restarts.
+  fleet lead promote [--yes]
+                     On a standby (or a retired lead moving back): take the
+                     fleet's lead role; the active lead retires, keeping its
+                     data and keys. Safe to run again if it stops half-way.
+  fleet lead promote --old-lead-gone [--fleet-name NAME] [--accept-risk]
+                     The active lead is gone for good: take the role from this
+                     standby's last copy (or a retired lead's own records).
+                     Refused while the old lead answers; says what is lost;
+                     deletes nothing. --yes does not apply: type the fleet's
+                     name (--fleet-name NAME in scripts); records over an hour
+                     old, or an address where something other than the lead
+                     answers or nothing can be told, also need --accept-risk
+                     (or typing it).
+  fleet lead catch-up [--yes]
+                     Probes hold a newer lead list than this lead's (a lead
+                     restored from an older backup), or another lead's at its
+                     epoch: publish one above it (asks first; the lead's Fleet
+                     service restarts). Never while another lead still serves.
+  fleet lead credential [--rotate]
+                     On a lead: give its service its own InfluxDB credential
+                     (buckets and bucket write tokens, nothing else) instead
+                     of the operator token, or check the one it has; --rotate
+                     replaces its InfluxDB user: the old one is deleted with
+                     every token it held and any login made with it (probes
+                     get new tokens at their next heartbeat).
+                     enable fleet-lead and upgrade do this.
+  fleet lead dismiss-differences [LEAD] [--yes]
+                     On the active lead: drop what a lead that stepped down to
+                     it had and it lacks ('fleet status', DIFFERS), once
+                     compared. Nothing of it was or is applied; no measurement
+                     is touched. Asks first.
+  fleet doc-images [--keep | --down] [--out DIR] [--chromium PATH]
+                     For maintainers, from a repository clone only: retake the
+                     Fleet docs' four dashboard images (docs/img/fleet-*.png)
+                     from a week of invented data, on a throwaway InfluxDB and
+                     Grafana (compose project fleet-doc-images, loopback ports
+                     18086 and 13000) that is removed afterwards; never touches
+                     the installed stack. Needs Docker, Chromium (--chromium or
+                     CHROMIUM) and ImageMagick. --keep leaves it up to look at
+                     (http://127.0.0.1:13000); --down removes a kept one; --out
+                     writes the PNGs into another existing directory. No sudo
+                     needed, only access to Docker (under sudo the PNGs are
+                     still the invoking user's).
   tunnel [status | start [--yes] | stop]
                      Cloudflare quick tunnels: public trycloudflare.com URLs
                      for the web pages, no account needed. Anyone with a URL
@@ -178,7 +347,7 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      target's label, 'reset' goes back to the default
                      (both need database mode; a note that starts with '-'
                      is --note=TEXT). docs/taxonomy.md.
-  dns [status [--json] | test [--via ROUTER] [--json] | adopt [--dry-run] [--force] | enable [--yes] | disable [--yes]]
+  dns [status [--json] | test [--via ROUTER] [--json] | adopt [--dry-run] [--force] | config-restore [N] [--yes] | enable [--yes] | disable [--yes]]
                      The DNS observer (Pro): AdGuard Home on port 53, for the
                      router to forward the house's DNS to. 'enable' turns on
                      the dns profile, starts it and says what to set on the
@@ -197,6 +366,12 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      measurement budget; over it, adopting is refused unless
                      --force. --retire-only only deactivates.
                      'disable' asks you to point the router back first.
+                     'config-restore' lists the copies of AdGuard Home's
+                     config kept before a schema migration; with N, stops the
+                     observer, keeps the live file under its own schema and
+                     puts AdGuardHome.yaml.schema-N back, for going back to an
+                     older release. DNS stays down until that release starts
+                     it (docs/upgrades.md).
                      docs/dns-observer.md.
   watchdog [status | enable [--no-reboot] | disable | check [--no-reboot] [--dry-run]]
                      Recover by itself from what used to need a power cycle:
@@ -291,7 +466,12 @@ brief() {
         case "$SMOKING_PI_EDITION" in
             basic) echo "Open:     http://$(host_address):$(env_value SMOKEPING_PORT | grep . || echo 8080)/" ;;
             standard) echo "Open:     http://$(host_address):$(env_value WEB_ADMIN_PORT | grep . || echo 8080)/" ;;
-            *) echo "Open:     http://$(host_address):8080/   (Grafana on :3000)" ;;
+            *) if [ "$(host_role)" = lead ]; then
+                   echo "Role:     lead -- a dedicated lead: stores, leads and shows a fleet, measures nothing"
+                   echo "Open:     http://$(host_address):3000/   (Grafana, on Fleet – Nodes)"
+               else
+                   echo "Open:     http://$(host_address):8080/   (Grafana on :3000)"
+               fi ;;
         esac
     fi
     cat <<'COMMON'

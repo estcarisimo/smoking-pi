@@ -66,7 +66,6 @@ services:
       # dns profile is off, and the exporter then writes nothing.
       - dns-observer-state:/dns-observer:ro
       - /etc/localtime:/etc/localtime:ro
-      - /etc/timezone:/etc/timezone:ro
     environment:
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
@@ -136,7 +135,6 @@ services:
     volumes:
       - influxdb-data:/var/lib/influxdb2
       - /etc/localtime:/etc/localtime:ro
-      - /etc/timezone:/etc/timezone:ro
     # The image declares /etc/influxdb2 a VOLUME too. Left unmounted, every
     # recreate (upgrade, reboot) made a new anonymous volume and orphaned the
     # last: 18 empty ones on the staging Pi in two weeks (#321). A tmpfs
@@ -175,7 +173,6 @@ services:
       - ../../shared/modules/grafana/provisioning/dashboards-clickhouse:/etc/grafana/provisioning/dashboards-clickhouse:ro
       - ../../shared/modules/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
       - /etc/localtime:/etc/localtime:ro
-      - /etc/timezone:/etc/timezone:ro
     environment:
       # Database configuration
       TSDB_TYPE: ${TSDB_TYPE:-influxdb}  # influxdb or clickhouse
@@ -250,7 +247,6 @@ services:
       # (ledger.jsonl beside state.json), read-only as the MCP server does.
       - alerter-state:/var/lib/alerter:ro
       - /etc/localtime:/etc/localtime:ro
-      - /etc/timezone:/etc/timezone:ro
     environment:
       CONFIG_DIR: /app/config
       FLASK_ENV: production
@@ -317,7 +313,6 @@ services:
       - ${SMOKING_PI_OUTPUT_DIR:-./config-manager/output}:/app/output
       - /var/run/docker.sock:/var/run/docker.sock
       - /etc/localtime:/etc/localtime:ro
-      - /etc/timezone:/etc/timezone:ro
     environment:
       CONFIG_DIR: /app/config
       OUTPUT_DIR: /app/output
@@ -357,7 +352,6 @@ services:
       - postgres-data:/var/lib/postgresql/data
       - ../../shared/modules/postgres/init:/docker-entrypoint-initdb.d:ro
       - /etc/localtime:/etc/localtime:ro
-      - /etc/timezone:/etc/timezone:ro
     environment:
       POSTGRES_DB: smokeping_targets
       POSTGRES_USER: smokeping
@@ -752,6 +746,131 @@ services:
         condition: service_started
         required: false
 
+  # Fleet (docs/fleet.md): several Smoking Pi installations reporting to
+  # one lead. One image, two services, both off by default. The lead
+  # serves nodes once `smoking-pi fleet init` created a fleet, and idles
+  # without one. The agent is never in the measurement path: whatever it
+  # does, nothing else here waits on it. `smoking-pi fleet status` shows
+  # where it stands.
+  #
+  # The node agent (opt-in: `smoking-pi fleet join`, which turns it on).
+  # Idle until the node joins; then heartbeats over mutual TLS to the leads
+  # it holds. It always opens the connection (outbound HTTPS), so it works
+  # behind NAT, and it publishes no port (its forwarder listens on the
+  # compose network only). `fleet join` and `fleet leave` run
+  # this same service once (`compose run`) to enroll and to clean up.
+  fleet-agent:
+    build:
+      # Context is `shared/` so the image can copy shared/modules/common.
+      context: ../../shared
+      dockerfile: modules/fleet/Dockerfile
+    image: ${SMOKING_PI_REGISTRY:-ghcr.io/estcarisimo/smoking-pi}/fleet:${SMOKING_PI_VERSION:-dev}
+    pull_policy: missing
+    restart: unless-stopped
+    logging: *default-logging
+    profiles: [fleet]
+    cpus: 0.25
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    environment:
+      # The installation's identity: generated once by the smoking-pi
+      # command, kept in the env file (so backup/restore and upgrades keep
+      # it). Never set it by hand.
+      - FLEET_NODE_ID=${FLEET_NODE_ID:-}
+      - FLEET_NODE_NAME=${FLEET_NODE_NAME:-}
+      - FLEET_SITE_NAME=${FLEET_SITE_NAME:-}
+      - FLEET_LEAD_URLS=${FLEET_LEAD_URLS:-}
+      # What a heartbeat reports: the release (the image tag the command
+      # chose) and the enabled profiles. Read, never set, by the agent.
+      - SMOKING_PI_VERSION=${SMOKING_PI_VERSION:-dev}
+      - COMPOSE_PROFILES=${COMPOSE_PROFILES:-}
+      # The data plane (docs/fleet-reference.md, "Data: what a node sends"): the
+      # agent sets up a replication on this host's InfluxDB, with the
+      # stack's operator token, over the compose network. Nothing changes
+      # on the influxdb service: its replication sends to the forwarder in
+      # this container (http://fleet-agent:8186, never published), which
+      # passes each write to the lead over mutual TLS. A ClickHouse
+      # install has no data plane, and the agent says so.
+      - TSDB_TYPE=${TSDB_TYPE:-influxdb}
+      - INFLUX_URL=http://influxdb:8086
+      - INFLUX_TOKEN=${INFLUX_TOKEN:-}
+      - INFLUX_ORG=${INFLUX_ORG:-smokeping}
+      - INFLUX_BUCKET=${INFLUX_BUCKET:-smokeping}
+      - FLEET_SEED_KIBPS=${FLEET_SEED_KIBPS:-64}
+      - TZ=${TZ:-UTC}
+    volumes:
+      # Its key, certificate chain and enrollment (docs/fleet.md, "Where
+      # the secrets live").
+      - fleet-agent-state:/var/lib/fleet
+
+  # The lead (opt-in: `smoking-pi fleet init` turns it on): the fleet's CA,
+  # its node registry, the HTTPS endpoints nodes enroll and heartbeat at
+  # (mutual TLS) and the store nodes replicate to (through that same
+  # port). FLEET_LEAD_MODE says whether this host also measures as a
+  # node (`node`, the default: enable `fleet` too) or only leads
+  # (`dedicated`). Nodes always connect
+  # to it, never the reverse: the one port is FLEET_LEAD_PORT. Docker
+  # publishes it whenever the service is on; with no fleet initialized the
+  # lead does not listen behind it, so connections there are reset.
+  fleet-lead:
+    build:
+      context: ../../shared
+      dockerfile: modules/fleet/Dockerfile
+    image: ${SMOKING_PI_REGISTRY:-ghcr.io/estcarisimo/smoking-pi}/fleet:${SMOKING_PI_VERSION:-dev}
+    pull_policy: missing
+    command: ["python", "-m", "fleet.lead"]
+    restart: unless-stopped
+    logging: *default-logging
+    profiles: [fleet-lead]
+    cpus: 0.5
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    environment:
+      - FLEET_NODE_ID=${FLEET_NODE_ID:-}
+      - FLEET_NODE_NAME=${FLEET_NODE_NAME:-}
+      - FLEET_LEAD_URLS=${FLEET_LEAD_URLS:-}
+      - FLEET_LEAD_MODE=${FLEET_LEAD_MODE:-node}
+      # What this host is for (`smoking-pi role`): all, or lead (a dedicated
+      # lead: docker-compose.role-lead.yml leaves measurement out).
+      - SMOKING_PI_ROLE=${SMOKING_PI_ROLE:-all}
+      - FLEET_SITE_NAME=${FLEET_SITE_NAME:-}
+      # The release this lead runs, for its own row in `fleet nodes` and the
+      # Fleet – Nodes view (a probe's comes from its heartbeats).
+      - SMOKING_PI_VERSION=${SMOKING_PI_VERSION:-dev}
+      # The store (docs/fleet-reference.md, "Data: what the lead stores"): this
+      # host's own InfluxDB, reached over the compose network; nodes never
+      # reach it themselves: their writes come through the lead's one
+      # HTTPS port.
+      # The lead's own InfluxDB credential, never the operator token: it
+      # may create and delete buckets and write-only bucket tokens in the
+      # org, and nothing else (docs/fleet-reference.md, "Who holds which
+      # credential"). The CLI mints it as the operator, outside this
+      # container (`enable fleet-lead`, `upgrade`, `fleet lead credential`).
+      # Empty -- an install whose upgrade could not mint it yet -- falls
+      # back to the operator token, so the store keeps working; `fleet
+      # status` then says so. On a ClickHouse install the lead has no store
+      # and says so.
+      - TSDB_TYPE=${TSDB_TYPE:-influxdb}
+      - INFLUX_URL=http://influxdb:8086
+      - INFLUX_TOKEN=${FLEET_LEAD_INFLUX_TOKEN:-${INFLUX_TOKEN:-}}
+      # The InfluxDB user that credential was minted for (an id, not a
+      # secret): how `fleet status` tells it from the operator's.
+      - FLEET_LEAD_INFLUX_USER=${FLEET_LEAD_INFLUX_USER:-}
+      - INFLUX_ORG=${INFLUX_ORG:-smokeping}
+      - INFLUX_BUCKET=${INFLUX_BUCKET:-smokeping}
+      - FLEET_STORE_RETENTION_DAYS=${FLEET_STORE_RETENTION_DAYS:-0}
+      - FLEET_STORE_QUEUE_MB=${FLEET_STORE_QUEUE_MB:-256}
+      - FLEET_STORE_SEED_DAYS=${FLEET_STORE_SEED_DAYS:-30}
+      - TZ=${TZ:-UTC}
+    ports:
+      - "0.0.0.0:${FLEET_LEAD_PORT:-8443}:8443"
+    volumes:
+      # The CA (the root key until it is taken offline), the registry and
+      # the server certificate (docs/fleet.md, "Where the secrets live").
+      - fleet-lead-state:/var/lib/fleet
+
   # The Pi's name on the LAN: answers for <MDNS_NAME>.local (default
   # smoking-pi.local) over multicast DNS, whatever the hostname is and
   # whether or not the host runs Avahi. A second Smoking Pi on the same
@@ -887,6 +1006,8 @@ volumes:
   netmeter-state:
   inference-state:
   pathmeter-state:
+  fleet-agent-state:
+  fleet-lead-state:
   clickhouse-data:
     name: smokeping-pro-clickhouse-data
   clickhouse-logs:

@@ -20,6 +20,13 @@ beside the measurements.
 FAIL: a query that errors, a variable whose query errors or offers no value,
 a ``/d/<uid>`` link to a dashboard the installed Grafana does not have, a
 dashboard of the repository's tree that Grafana does not provision.
+Not a failure: a variable that offers no value because every measurement
+it reads is absent from this host by design -- Wi-Fi statistics on a host
+with no wireless interface, a writer whose Compose profile is off (all are
+off by default). Those dashboards are named in the summary as not
+applicable here, and their panels that read only such measurements are not
+listed as empty. The same variable on a host that has the interface, or
+with the profile on, still fails.
 WARN: a query that timed out, the budget running out, and panels that
 returned no rows. Many panels are empty by design (no IPv6 here, no change
 in the range, a target without DNS), so empty is listed, not failed; panels
@@ -52,6 +59,28 @@ TOTAL_BUDGET = 120.0
 MAX_DATA_POINTS = 1000
 ERROR_CHARS = 240
 EMPTY_SHOWN = 12
+
+# Modules that run only when their Compose profile is on (every one is off
+# by default): while it is off, what they write is absent by design. The
+# measurement names are read from each module's source, as the static
+# checks do; the profile is the service's in editions/pro/docker-compose.yml
+# (a test keeps the two in step).
+PROFILE_WRITERS = {
+    "pathmeter": "shared/modules/pathmeter",
+    "inference": "shared/modules/inference",
+}
+# Written only from a wireless interface (smokeping-exporters/wifi_link.py:
+# with none, the collector records the uplink and nothing else). No
+# phy80211 interface right now is not enough to excuse them: a radio whose
+# driver dropped (a brcmfmac reload, a deaf radio) looks the same, and that
+# is the failure this check must keep catching. So they are excused only
+# when the history agrees -- the bucket has never held one of them (nothing
+# expires there) -- and kept when that cannot be read.
+WIRELESS_MEASUREMENTS = frozenset({"wifi_link"})
+_EVER_WRITTEN_FLUX = (
+    'import "influxdata/influxdb/schema"\n'
+    'schema.measurements(bucket: "{bucket}", start: 1970-01-01T00:00:00Z)')
+SYS_NET = pathlib.Path("/sys/class/net")
 
 # Datasource uids that are Grafana itself, not a backend to query.
 _BUILTIN_DATASOURCES = {"-- Grafana --", "grafana", "-- Dashboard --", "-- Mixed --"}
@@ -139,6 +168,19 @@ def read_env_file(path: pathlib.Path) -> dict[str, str]:
     return values
 
 
+#: What this host is for (cli/lib/role.sh): `smoking-pi doctor` passes it in
+#: the environment; run by hand, the env file says it. Unset: ``all``.
+ROLE_ENV = "SMOKING_PI_ROLE"
+
+
+def host_role(env: dict[str, str] | None = None, environ=os.environ) -> str:
+    """``all`` (the default) or ``lead`` (a dedicated lead: measures nothing)."""
+    role = environ.get(ROLE_ENV, "").strip()
+    if not role and env:
+        role = env.get(ROLE_ENV, "").strip()
+    return role or "all"
+
+
 def host_timezone(localtime: pathlib.Path = pathlib.Path("/etc/localtime")) -> str:
     """The host's IANA zone name (what a browser would send), else UTC."""
     tz = os.environ.get("TZ", "").lstrip(":")
@@ -150,6 +192,91 @@ def host_timezone(localtime: pathlib.Path = pathlib.Path("/etc/localtime")) -> s
         return "UTC"
     marker = "zoneinfo/"
     return target.split(marker, 1)[1] if marker in target else "UTC"
+
+
+def wireless_interfaces(sys_net: pathlib.Path = SYS_NET) -> list[str]:
+    """This host's wireless interfaces, as wifi_link.find_interfaces sees them."""
+    try:
+        return sorted(p.name for p in sys_net.iterdir() if (p / "phy80211").exists())
+    except OSError:
+        return []
+
+
+def absent_by_design(repo, env: dict[str, str],
+                     sys_net: pathlib.Path = SYS_NET) -> dict[str, str]:
+    """Measurement -> why nothing writes it on this host, by design.
+
+    Profiles are known only from the env file's COMPOSE_PROFILES: without
+    it, no profile's measurements are excused.
+    """
+    absent: dict[str, str] = {}
+    raw = env.get("COMPOSE_PROFILES")
+    root = getattr(repo, "root", None)
+    if raw is not None and root is not None:
+        on = {p.strip() for p in raw.split(",") if p.strip()}
+        for profile, path in PROFILE_WRITERS.items():
+            if profile in on:
+                continue
+            vocab = sources.exporter_vocabulary(pathlib.Path(root) / path)
+            for measurement in vocab.measurements:
+                absent[measurement] = f"the {profile} profile is off"
+    if not wireless_interfaces(sys_net):
+        for measurement in WIRELESS_MEASUREMENTS:
+            absent[measurement] = "no wireless interface on this host"
+    return absent
+
+
+def _ever_written(run: _Run, bucket: str, now_ms: int) -> set[str] | None:
+    """Every measurement the InfluxDB bucket has ever held, or None when it
+    cannot be read (no InfluxDB datasource, an error, no answer)."""
+    uid = next((u for u, t in run.ds_type.items() if t == "influxdb"), None)
+    if uid is None:
+        return None
+    query = {"refId": "history", "datasource": {"uid": uid}, "format": "table",
+             "query": _EVER_WRITTEN_FLUX.format(bucket=bucket)}
+    outcome, detail = _attempt(run, query, 0, now_ms)
+    if outcome != "ok":
+        return None
+    return set(_first_column(detail))
+
+
+def _confirm_wireless_absent(run: _Run, absent: dict[str, str], bucket: str,
+                             now_ms: int) -> None:
+    """Keep the wireless excuse only for a host that never wrote Wi-Fi data."""
+    excused = WIRELESS_MEASUREMENTS & absent.keys()
+    if not excused:
+        return
+    history = _ever_written(run, bucket, now_ms)
+    if history is None or excused & history:
+        for measurement in excused:
+            del absent[measurement]
+
+
+def _query_text(node) -> str:
+    """The query text of a variable or a panel target, else ""."""
+    raw = node.get("query") if isinstance(node, dict) else None
+    if isinstance(raw, dict):
+        raw = raw.get("query") or raw.get("rawSql")
+    if not isinstance(raw, str) or not raw:
+        raw = node.get("rawSql") if isinstance(node, dict) else None
+    return raw if isinstance(raw, str) else ""
+
+
+def _absent_reason(texts, absent: dict[str, str]) -> str | None:
+    """Why these queries have nothing to read here, when every measurement
+    they name is absent by design; None when any of them should have data
+    (or a query names no measurement this check can read)."""
+    if not absent:
+        return None
+    reasons: list[str] = []
+    for text in texts:
+        measurements = sources.measurements_in(text)
+        if not measurements or not measurements <= absent.keys():
+            return None
+        for measurement in sorted(measurements):
+            if absent[measurement] not in reasons:
+                reasons.append(absent[measurement])
+    return "; ".join(reasons) or None
 
 
 def _epoch_ms(spec, now_ms: int) -> int:
@@ -311,24 +438,40 @@ def _first_column(result: dict) -> list[str]:
 
 def _apply_regex(options: list[str], pattern: str) -> list[str]:
     """A variable's ``regex`` filter, written as /pattern/flags or bare."""
+    return [value for value, _ in _regex_pairs(options, pattern)]
+
+
+def _regex_pairs(options: list[str], pattern: str) -> list[tuple[str, str]]:
+    """(value, text) per option the ``regex`` keeps: the text is what the
+    picker shows (the Fleet views' node name), the value what it sends."""
     if not pattern:
-        return options
+        return [(option, option) for option in options]
     flags = 0
     match = re.match(r"^/(.*)/([a-z]*)$", pattern, re.DOTALL)
     if match:
         pattern, letters = match.groups()
         flags = re.IGNORECASE if "i" in letters else 0
+    # JavaScript's named groups, (?<value>...) and (?<text>...): Grafana
+    # takes the value from ``value`` (the Fleet views' node pickers split
+    # "<bucket>|<name>" so). Python spells them (?P<...>).
+    pattern = re.sub(r"\(\?<([A-Za-z_]\w*)>", r"(?P<\1>", pattern)
     try:
         compiled = re.compile(pattern, flags)
     except re.error:
-        return options
+        return [(option, option) for option in options]
     kept = []
     for option in options:
         found = compiled.search(option)
         if found:
-            value = found.group(1) if compiled.groups else option
+            if "value" in compiled.groupindex:
+                value = found.group("value")
+            elif "text" in compiled.groupindex:
+                value = found.group("text")
+            else:
+                value = found.group(1) if compiled.groups else option
+            text = found.group("text") if "text" in compiled.groupindex else None
             if value is not None:
-                kept.append(value)
+                kept.append((value, text if text is not None else value))
     return kept
 
 
@@ -377,6 +520,12 @@ class _Run:
         self.default_ds: str | None = None
         self.ds_by_name: dict[str, str] = {}
         self.ds_type: dict[str, str] = {}
+        # Fleet dashboards with nothing to show yet: (dashboard, variable).
+        self.fleet_waiting: list[tuple[str, str]] = []
+        # A lead's per-node views on a node with nothing recent: (node, dashboard).
+        self.fleet_silent: set[tuple[str, str]] = set()
+        # Whether a node bucket had recent data: (datasource, bucket) -> bool.
+        self.fleet_recent: dict[tuple[str, str], bool] = {}
 
     def remaining(self) -> float:
         return self.deadline - self.clock()
@@ -499,8 +648,66 @@ def _attempt(run: _Run, query: dict, start_ms: int, end_ms: int):
     return "ok", answer
 
 
+def _custom_options(raw: str) -> list[str]:
+    """A custom variable's values: comma-separated, each either a value or
+    Grafana's ``text : value`` (the Fleet Compare's Layer picker)."""
+    out = []
+    for option in raw.split(","):
+        option = option.strip()
+        if not option:
+            continue
+        out.append(option.split(" : ", 1)[1].strip() if " : " in option else option)
+    return out
+
+
+#: The bucket a fleet lead's node directory lives in (fleet/directory.py).
+_FLEET_BUCKET_MISSING = re.compile(r'could not find bucket \\?"fleet\\?"|bucket "fleet" not found')
+
+
+def _is_fleet(dash: dict) -> bool:
+    return "fleet" in (dash.get("tags") or [])
+
+
+#: Flux's answer when one side of a join has no rows: what the per-node views'
+#: "Most loss first" table says about a node that sent nothing recent.
+_EMPTY_JOIN = re.compile(r"cannot join on an empty table")
+#: How far back a node counts as having recent data: the window of the
+#: Overview's "now" tables (-15m), which is what makes them fail.
+_RECENT = "-15m"
+_LATENCY_LAYERS = ("latency", "dns_latency", "tcp_latency", "http_latency")
+
+
+def _flux_string(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _node_is_silent(run: _Run, ds_uid: str, bucket: str, start_ms: int, end_ms: int):
+    """True when the node's bucket on this lead has no measurement in the
+    last 15 minutes, False when it has, None when that could not be told
+    (then the error stands). "stop" when the run is over."""
+    key = (ds_uid, bucket)
+    if key in run.fleet_recent:
+        return not run.fleet_recent[key]
+    layers = " or ".join(f'r._measurement == "{m}"' for m in _LATENCY_LAYERS)
+    probe = {"refId": "A", "datasource": {"uid": ds_uid},
+             "query": f'from(bucket: "{_flux_string(bucket)}") |> range(start: {_RECENT}) '
+                      f"|> filter(fn: (r) => {layers}) "
+                      '|> limit(n: 1) |> keep(columns: ["_time"])'}
+    outcome, detail = _attempt(run, probe, start_ms, end_ms)
+    if outcome == "stop":
+        return "stop"
+    if outcome != "ok":
+        return None
+    run.fleet_recent[key] = _rows(detail) > 0
+    return not run.fleet_recent[key]
+
+
 def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
-                     fails: list, warns: list, empty: list) -> None:
+                     fails: list, warns: list, empty: list,
+                     absent: dict[str, str] | None = None,
+                     not_here: list | None = None) -> None:
+    absent = absent or {}
+    not_here = not_here if not_here is not None else []
     title = dash.get("title") or dash.get("uid") or "<untitled>"
     uid = dash.get("uid") or ""
     window = dash.get("time") or {}
@@ -509,6 +716,8 @@ def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
     label = f"{window.get('from', 'now-6h')} to {window.get('to', 'now')}"
     values = _builtins(start_ms, end_ms, timezone, uid)
     multi: set[str] = set()
+    # What a picker shows for the value it sends (the Fleet node's name).
+    texts: dict[str, str] = {}
     # Variables with no value: the panels that use them are not run, so one
     # broken variable is one finding, not one per panel.
     unresolved: set[str] = set()
@@ -528,7 +737,7 @@ def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
             if current == "$__all" and variable.get("includeAll") and variable.get("allValue"):
                 values[name] = AllValue(variable["allValue"])
             elif kind == "custom" and isinstance(raw, str):
-                options = [o.strip() for o in raw.split(",") if o.strip()]
+                options = _custom_options(raw)
                 values[name] = str(current) if current in options else (options[0] if options else "")
             elif kind in ("textbox", "constant"):
                 values[name] = str(current) if current not in (None, "") else str(raw or "")
@@ -536,6 +745,10 @@ def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
                 values[name] = str(current or raw.split(",")[0].strip())
             else:
                 values[name] = "" if current is None else str(current)
+            continue
+        if _uses(variable.get("query"), unresolved):
+            # It depends on a variable already reported: one finding is enough.
+            unresolved.add(name)
             continue
         ds_uid = run.datasource_uid(variable.get("datasource"))
         if not ds_uid:
@@ -556,23 +769,40 @@ def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
             if outcome == "timeout":
                 warns.append(Finding(f"variable ${name}: no answer in {detail:.0f} s",
                                      where=title))
+            elif _is_fleet(dash) and _FLEET_BUCKET_MISSING.search(str(detail)):
+                # A lead's first seconds: the directory bucket is not there yet.
+                run.fleet_waiting.append((title, name))
             else:
                 fails.append(Finding(f"variable ${name}: query fails: {detail}", where=title))
             continue
-        options = _sort(_apply_regex(_first_column(detail), variable.get("regex") or ""),
-                        variable.get("sort"))
+        pairs = _regex_pairs(_first_column(detail), variable.get("regex") or "")
+        options = _sort([value for value, _ in pairs], variable.get("sort"))
         # Saved on "All" with a custom all value: Grafana sends that value,
         # whatever the query offers (none, on a fresh install, is fine).
         if current == "$__all" and variable.get("includeAll") and variable.get("allValue"):
             values[name] = AllValue(variable["allValue"])
             continue
+        if not options and _is_fleet(dash):
+            # A lead with no node whose data is here yet (or a node that
+            # just joined): nothing to pick is the truth, not a fault.
+            unresolved.add(name)
+            run.fleet_waiting.append((title, name))
+            continue
         if not options:
             unresolved.add(name)
+            why = _absent_reason([_query_text(variable)], absent)
+            if why:
+                # Nothing writes what it reads here, on purpose: the
+                # dashboard is not applicable, not broken.
+                if (title, why) not in not_here:
+                    not_here.append((title, why))
+                continue
             fails.append(Finding(
                 f"variable ${name} offers no value in {label}: every panel that uses it "
                 "opens empty", where=title))
             continue
         values[name] = str(current) if current in options else options[0]
+        texts[name] = next((t for v, t in pairs if v == values[name]), values[name])
 
     empty_here = []
     for panel, collapsed in _iter_query_panels(dash.get("panels")):
@@ -608,13 +838,31 @@ def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
                 warns.append(Finding(f"{where}: no answer in {detail:.0f} s", where=title))
                 continue
             ran = True
+            if outcome == "error" and _is_fleet(dash) \
+                    and _FLEET_BUCKET_MISSING.search(str(detail)):
+                run.fleet_waiting.append((title, "the fleet bucket"))
+                continue
+            if outcome == "error" and _is_fleet(dash) and values.get("node") \
+                    and _uses(target, {"node"}) and _EMPTY_JOIN.search(str(detail)):
+                # A lead's per-node views of a node that sent nothing for 15
+                # minutes: its "now" tables join nothing. A warning that names
+                # it, once the bucket itself says so; any other error, or one
+                # on a node with recent data, still fails below.
+                silent = _node_is_silent(run, ds_uid, values["node"], start_ms, end_ms)
+                if silent == "stop":
+                    return
+                if silent is True:
+                    errored = True
+                    run.fleet_silent.add((texts.get("node") or values["node"], title))
+                    continue
             if outcome == "error":
                 errored = True
                 fails.append(Finding(f"{where}: query fails: {detail}", where=title))
                 continue
             rows += _rows(detail)
         if ran and not errored and rows == 0 and not collapsed \
-                and not _has_no_value_text(panel):
+                and not _has_no_value_text(panel) \
+                and not _absent_reason([_query_text(t) for t in targets], absent):
             empty_here.append(panel_title)
         # Recorded as it grows, so a run cut short keeps what it saw.
         if empty_here and (not empty or empty[-1][0] != title):
@@ -656,6 +904,7 @@ def check_dashboard_queries_run(
     timezone: str | None = None,
     budget: float = TOTAL_BUDGET,
     timeout: float = QUERY_TIMEOUT,
+    sys_net: pathlib.Path = SYS_NET,
 ) -> CheckResult:
     """Run every provisioned dashboard's queries the way opening it would."""
     started = clock()
@@ -683,14 +932,16 @@ def check_dashboard_queries_run(
 
     run = _Run(grafana, clock, budget, timeout)
     try:
-        return _check_all(run, repo, env, started, now, timezone, budget)
+        return _check_all(run, repo, env, started, now, timezone, budget,
+                          absent_by_design(repo, env, sys_net))
     except Exception as exc:  # noqa: BLE001 -- one check must not abort --live
         return CheckResult(NAME, Status.WARN, "stopped on an unexpected error", [
             Finding(f"{type(exc).__name__} after {run.queries} queries; the other "
                     "checks are unaffected. Please report it with this line")])
 
 
-def _check_all(run: _Run, repo, env, started, now, timezone, budget) -> CheckResult:
+def _check_all(run: _Run, repo, env, started, now, timezone, budget,
+               absent: dict[str, str] | None = None) -> CheckResult:
     clock = run.clock
     try:
         status, listing = run.get("/api/search?type=dash-db&limit=5000")
@@ -707,11 +958,14 @@ def _check_all(run: _Run, repo, env, started, now, timezone, budget) -> CheckRes
     fails: list[Finding] = []
     warns: list[Finding] = []
     empty: list[tuple[str, str, list[str]]] = []
+    not_here: list[tuple[str, str]] = []
     installed = {item.get("uid") for item in listing if isinstance(item, dict)}
     provisioned: dict[str, dict] = {}
     user_dashboards = 0
     now_ms = int(now() * 1000)
     timezone = timezone or host_timezone()
+    absent = dict(absent or {})
+    _confirm_wireless_absent(run, absent, env.get("INFLUX_BUCKET") or "smokeping", now_ms)
     for item in listing:
         if not isinstance(item, dict) or not item.get("uid"):
             continue
@@ -754,7 +1008,8 @@ def _check_all(run: _Run, repo, env, started, now, timezone, budget) -> CheckRes
     for uid, dash in sorted(provisioned.items()):
         if run.stopped:
             break
-        _check_dashboard(run, dash, now_ms, timezone, fails, warns, empty)
+        _check_dashboard(run, dash, now_ms, timezone, fails, warns, empty,
+                         absent, not_here)
 
     elapsed = clock() - started
     unchecked = len(provisioned) - run.checked
@@ -774,6 +1029,19 @@ def _check_all(run: _Run, repo, env, started, now, timezone, budget) -> CheckRes
                              "provisioning failed: `smoking-pi logs grafana`)"))
     elif provisioned and run.queries == 0 and not run.stopped:
         warns.append(Finding("no query was run: nothing was checked"))
+    if run.fleet_waiting:
+        waiting = sorted({f"{t} (${v})" if not v.startswith("the ") else f"{t} ({v})"
+                          for t, v in run.fleet_waiting})
+        warns.append(Finding(
+            "Fleet: no node with data on this lead yet, so these offer nothing to show "
+            "(they fill in within minutes of a node's first data; a dedicated lead with "
+            "no node stays so): " + ", ".join(waiting)))
+    for node in sorted({n for n, _ in run.fleet_silent}):
+        views = ", ".join(sorted(t for n, t in run.fleet_silent if n == node))
+        warns.append(Finding(
+            f"Fleet: no recent data from {node}: nothing in its bucket on this lead for "
+            "15 minutes (the node is off or cannot reach the lead: `smoking-pi fleet "
+            "nodes`), so its \"now\" tables are empty: " + views))
     empty_count = sum(len(panels) for _, _, panels in empty)
     for title, label, panels in empty:
         shown = ", ".join(repr(p) for p in panels[:EMPTY_SHOWN])
@@ -797,11 +1065,14 @@ def _check_all(run: _Run, repo, env, started, now, timezone, budget) -> CheckRes
         status = Status.OK
     if empty_count:
         summary += f"; {empty_count} empty panel(s)"
+    if not_here:
+        summary += "; not applicable here: " + ", ".join(
+            f"{title} ({why})" for title, why in not_here)
     return CheckResult(NAME, status, summary, fails + warns)
 
 
-def _env_path(repo) -> pathlib.Path:
-    configured = os.environ.get("SMOKING_PI_ENV_FILE")
+def _env_path(repo, environ=os.environ) -> pathlib.Path:
+    configured = environ.get("SMOKING_PI_ENV_FILE")
     if configured:
         return pathlib.Path(configured)
     root = pathlib.Path(getattr(repo, "root", "."))
@@ -813,13 +1084,24 @@ def _repo_tree(repo, env: dict[str, str]):
     provisioning = getattr(repo, "provisioning", None)
     if provisioning is None or not pathlib.Path(provisioning).is_dir():
         return None
-    tree = ("dashboards-clickhouse" if env.get("TSDB_TYPE", "influxdb") == "clickhouse"
-            else "dashboards")
-    dashboards, _ = sources.load_dashboards(pathlib.Path(provisioning), tree)
+    clickhouse = env.get("TSDB_TYPE", "influxdb") == "clickhouse"
+    trees = ["dashboards-clickhouse" if clickhouse else "dashboards"]
+    # A fleet lead on InfluxDB also provisions the Fleet tree (its compose
+    # overlay sets FLEET_VIEWS); nothing else does.
+    profiles = {p.strip() for p in env.get("COMPOSE_PROFILES", "").split(",")}
+    if not clickhouse and "fleet-lead" in profiles:
+        trees.append("dashboards-fleet")
+        # A dedicated lead provisions the Fleet tree only: its local
+        # dashboards would read measurements it does not take (the grafana
+        # entrypoint leaves their provider out).
+        if host_role(env) == "lead":
+            trees = ["dashboards-fleet"]
     out = []
-    for dashboard in dashboards:
-        uid = dashboard.data.get("uid")
-        if isinstance(uid, str) and uid:
-            out.append((f"{tree}/{dashboard.path.relative_to(pathlib.Path(provisioning) / tree)}",
-                        uid))
+    for tree in trees:
+        dashboards, _ = sources.load_dashboards(pathlib.Path(provisioning), tree)
+        for dashboard in dashboards:
+            uid = dashboard.data.get("uid")
+            if isinstance(uid, str) and uid:
+                rel = dashboard.path.relative_to(pathlib.Path(provisioning) / tree)
+                out.append((f"{tree}/{rel}", uid))
     return out

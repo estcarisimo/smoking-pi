@@ -134,6 +134,8 @@ AS2ORG = "\n".join(json.dumps(o) for o in [
     {"type": "Organization", "organizationId": "EX-1", "name": "Example, Inc.", "country": "US"},
     {"type": "ASN", "asn": "300", "name": "EXAMPLE-NET", "organizationId": "EX-1"},
     {"type": "ASN", "asn": "64500", "name": "MEMBER", "organizationId": "NONE"},
+    {"type": "ASN", "asn": "64510", "name": "", "organizationId": "EX-1"},
+    {"type": "ASN", "asn": "64511", "name": "", "organizationId": "NONE"},
 ])
 
 
@@ -261,7 +263,13 @@ def test_the_ixp_dataset_of_last_month_when_this_one_is_not_out(tmp_path):
 
 def test_as2org_names_take_the_handle_and_the_organization():
     names = table_mod.as2org_names(AS2ORG.splitlines() + ["junk"])
-    assert names == {300: "EXAMPLE-NET - Example, Inc., US", 64500: "MEMBER"}
+    assert names == {300: "EXAMPLE-NET - Example, Inc., US", 64500: "MEMBER",
+                     64510: "AS64510 - Example, Inc., US"}
+
+
+def test_an_as_with_no_handle_and_no_organization_has_no_name():
+    """Named by its own number, it read "AS64511 AS64511" on every chart."""
+    assert 64511 not in table_mod.as2org_names(AS2ORG.splitlines())
 
 
 def test_origin_comes_from_the_table_only(monkeypatch, tmp_path):
@@ -277,6 +285,18 @@ def test_origin_comes_from_the_table_only(monkeypatch, tmp_path):
     monkeypatch.setattr(table_mod, "_TABLE", None)
     assert table_mod.origin("10.1.2.3") is None                                # no table: none
     assert table_mod.as_name(300) == ""
+
+
+def test_a_name_cached_as_the_number_itself_is_dropped_on_load(tmp_path):
+    """The names file is rewritten only when AS2Org publishes a newer month:
+    one written before the fix keeps "AS64511" for 64511 until then."""
+    (tmp_path / "as2org.json").write_text(json.dumps(
+        {"300": "EXAMPLE-NET - Example, Inc., US", "64511": "AS64511"}))
+    (tmp_path / "as2org.source").write_text("20261001.as-org2info.jsonl.gz")
+    t = table_mod.RoutingTable(tmp_path, fetch=_Net(), clock=lambda: 0, loader=Loader())
+    t.refresh()
+    assert json.loads((tmp_path / "as2org.json").read_text())["64511"] == "AS64511"  # kept
+    assert t.names[300] == "EXAMPLE-NET - Example, Inc., US" and 64511 not in t.names
 
 
 def test_a_cached_table_loaded_offline_is_retried_online_next_time(tmp_path):

@@ -1,0 +1,2897 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      },
+      {
+        "datasource": {
+          "type": "influxdb",
+          "uid": "influxdb"
+        },
+        "enable": true,
+        "iconColor": "purple",
+        "name": "Uplink changed",
+        "target": {
+          "refId": "Anno",
+          "queryType": "flux",
+          "query": "from(bucket: \"${node}\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop) |> filter(fn: (r) => r._measurement == \"host_uplink\" and (r._field == \"previous\" or r._field == \"interface\" or r._field == \"kind\")) |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\") |> filter(fn: (r) => exists r.previous) |> map(fn: (r) => ({_time: r._time, text: \"Uplink \" + r.previous + \" → \" + (if r.interface == \"\" then \"none\" else r.interface + \" (\" + r.kind + \")\"), tags: \"uplink\"}))"
+        }
+      },
+      {
+        "datasource": {
+          "type": "influxdb",
+          "uid": "influxdb"
+        },
+        "enable": true,
+        "iconColor": "orange",
+        "name": "Resolver changed",
+        "target": {
+          "refId": "Anno",
+          "queryType": "flux",
+          "query": "from(bucket: \"${node}\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop) |> filter(fn: (r) => r._measurement == \"dns_resolver\" and (r._field == \"previous\" or r._field == \"owner\")) |> pivot(rowKey: [\"_time\", \"path\"], columnKey: [\"_field\"], valueColumn: \"_value\") |> filter(fn: (r) => exists r.previous) |> map(fn: (r) => ({_time: r._time, text: \"Resolver via \" + r.path + \": \" + r.previous + \" → \" + r.owner, tags: \"resolver\"}))"
+        }
+      },
+      {
+        "datasource": {
+          "type": "influxdb",
+          "uid": "influxdb"
+        },
+        "enable": true,
+        "iconColor": "#FF9830",
+        "name": "Persistent congestion (Jitterbug, experimental)",
+        "target": {
+          "refId": "Anno",
+          "queryType": "flux",
+          "query": "import \"array\"\nimport \"date\"\nimport \"regexp\"\n// Same target matching as the panels: any probe of this base name.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\n// A period is stamped at its start: reach back so one that began before\n// the range but ends inside it is still shaded.\n// coverage: the share of the period's 15-minute bins with an answered ping (a gap of hours,\n// a hang or a reboot, reads below 1); ks_p: the KS test's p-value, the evidence that the\n// latency distribution changed (store.py).\n// A target the exporter tagged as a multi-tenant CDN (target_labels, field kind, its last\n// point: docs/taxonomy.md) answers from whichever edge the CDN's routing (anycast) or DNS\n// picks, and a farther edge raises the floor just as a queue would: say so, keep the shade\n// (docs/inference.md#anycast-destinations). An empty name pads the list, so it is never\n// empty: no target is named \"\".\ncdn = from(bucket: \"${node}\") |> range(start: 0)\n  |> filter(fn: (r) => r._measurement == \"target_labels\" and r.target =~ re and r._field == \"kind\")\n  |> last() |> filter(fn: (r) => r._value == \"cdn\") |> group() |> keep(columns: [\"target\"])\nedge = union(tables: [cdn, array.from(rows: [{target: \"\"}])]) |> group()\n  |> findColumn(fn: (key) => true, column: \"target\")\nfrom(bucket: \"${node}\") |> range(start: date.sub(d: 14d, from: v.timeRangeStart), stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"persistent_congestion\" and r.target =~ re and (r._field == \"end\" or r._field == \"confidence\" or r._field == \"jump_ms\" or r._field == \"coverage\" or r._field == \"ks_p\" or r._field == \"triage\"))\n  |> pivot(rowKey: [\"_time\", \"target\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> filter(fn: (r) => r.end * 1000000000 >= int(v: v.timeRangeStart))\n  |> map(fn: (r) => ({_time: r._time, timeEnd: time(v: r.end * 1000000000), text: \"Persistent congestion (Jitterbug, experimental) on \" + r.target + (if contains(value: r.target, set: edge) then \", edge change likely (anycast/CDN destination): \" + r.target + \" answers from a CDN edge, and a farther edge raises the floor just as a queue would. The minimum RTT rose \" else \": the minimum RTT rose \") + (if exists r.jump_ms then string(v: float(v: int(v: r.jump_ms * 10.0)) / 10.0) else \"?\") + \" ms and stayed; confidence \" + (if exists r.confidence then string(v: float(v: int(v: r.confidence * 100.0)) / 100.0) else \"?\") + (if exists r.coverage then \", coverage \" + string(v: float(v: int(v: r.coverage * 100.0 + 0.5)) / 100.0) else \"\") + (if not exists r.ks_p then \"\" else if r.ks_p < 0.001 then \", KS p < 0.001\" else \", KS p \" + string(v: float(v: int(v: r.ks_p * 1000.0 + 0.5)) / 1000.0)) + (if exists r.triage then \". Layers: \" + r.triage else \"\"), tags: \"experimental\"}))"
+        }
+      },
+      {
+        "datasource": {
+          "type": "influxdb",
+          "uid": "influxdb"
+        },
+        "enable": true,
+        "iconColor": "#F2495C",
+        "name": "Loss degradation (experimental)",
+        "target": {
+          "refId": "Anno",
+          "queryType": "flux",
+          "query": "import \"date\"\nimport \"regexp\"\n// Same target matching as the panels: any probe of this base name.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\n// The peak's clock time, always in UTC and said so: a time zone the query could not resolve would fail the whole annotation.\ntwo = (n) => if n < 10 then \"0\" + string(v: n) else string(v: n)\nclock = (t) => two(n: date.hour(t: t)) + \":\" + two(n: date.minute(t: t)) + \" UTC\"\npct = (x) => string(v: float(v: int(v: x * 10.0 + 0.5)) / 10.0)\nspan = (s) => if s < 7200 then string(v: s / 60) + \" min\" else string(v: float(v: s / 360) / 10.0) + \" h\"\n// A period is stamped at its start: reach back so one that began before\n// the range but ends inside it is still shaded.\nfrom(bucket: \"${node}\") |> range(start: date.sub(d: 14d, from: v.timeRangeStart), stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"loss_degradation\" and r.target =~ re and (r._field == \"end\" or r._field == \"mean_loss_pct\" or r._field == \"class\" or r._field == \"coverage\" or r._field == \"burst\" or r._field == \"peak_pct\" or r._field == \"peak_start\" or r._field == \"triage\"))\n  |> pivot(rowKey: [\"_time\", \"target\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> filter(fn: (r) => r.end * 1000000000 >= int(v: v.timeRangeStart))\n  // Periods written before the class existed have none: they are loss.\n  |> filter(fn: (r) => not exists r.class or r.class != \"monitor_deaf\")\n  // A burst (all of the period's loss in one 15-minute bin) is shaded over that bin, not over BCP's segment:\n  // the segment's mean pools the bin with clean ones (one bin at 31 % in 14 reads as 3.5 h at 2.2 %).\n  // Periods written before the burst fields existed have none: they read as before.\n  |> map(fn: (r) => {\n      burst = exists r.burst and r.burst == 1 and exists r.peak_start and exists r.peak_pct\n      avg = if exists r.mean_loss_pct then pct(x: r.mean_loss_pct) else \"?\"\n      seg = span(s: r.end - int(v: r._time) / 1000000000)\n      // Which other layers moved with the period (triage.py), when the pass that wrote it read them.\n      layers = if exists r.triage then \". Layers: \" + r.triage else \"\"\n      return {_time: if burst then time(v: r.peak_start * 1000000000) else r._time,\n        timeEnd: if burst then time(v: (r.peak_start + 900) * 1000000000) else time(v: r.end * 1000000000),\n        text: if burst then \"Loss burst (experimental) on \" + r.target + \": 15 min at \" + pct(x: r.peak_pct) + \" % (inside a \" + seg + \" segment averaging \" + avg + \" %)\" + layers\n          else (\"Loss degradation (experimental) on \" + r.target + \": \" + avg + \" % mean loss\" + (if exists r.peak_pct and exists r.peak_start then \", peak \" + pct(x: r.peak_pct) + \" % at \" + clock(t: time(v: r.peak_start * 1000000000)) else \"\") + (if exists r.coverage then \", data in \" + string(v: int(v: r.coverage * 100.0)) + \" % of the span\" else \"\")) + layers,\n        tags: \"experimental\"}\n  })"
+        }
+      },
+      {
+        "datasource": {
+          "type": "influxdb",
+          "uid": "influxdb"
+        },
+        "enable": true,
+        "iconColor": "#8e8e8e",
+        "name": "Monitor deaf (experimental)",
+        "target": {
+          "refId": "Anno",
+          "queryType": "flux",
+          "query": "import \"date\"\nimport \"regexp\"\n// Same target matching as the panels: any probe of this base name.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\n// A period is stamped at its start: reach back so one that began before\n// the range but ends inside it is still shaded.\nfrom(bucket: \"${node}\") |> range(start: date.sub(d: 14d, from: v.timeRangeStart), stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"loss_degradation\" and r.target =~ re and (r._field == \"end\" or r._field == \"mean_loss_pct\" or r._field == \"class\" or r._field == \"coverage\"))\n  |> pivot(rowKey: [\"_time\", \"target\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> filter(fn: (r) => r.end * 1000000000 >= int(v: v.timeRangeStart))\n  |> filter(fn: (r) => exists r.class and r.class == \"monitor_deaf\")\n  |> map(fn: (r) => ({_time: r._time, timeEnd: time(v: r.end * 1000000000), text: \"The monitor was deaf (experimental): most of the loss in this span fell while this Pi's radio heard nothing, so the \" + (if exists r.mean_loss_pct then string(v: float(v: int(v: r.mean_loss_pct * 10.0)) / 10.0) else \"?\") + \" % mean loss on \" + r.target + \" is the monitor's, not the destination's\", tags: \"experimental\"}))"
+        }
+      },
+      {
+        "datasource": {
+          "type": "influxdb",
+          "uid": "influxdb"
+        },
+        "enable": true,
+        "iconColor": "#8F1B2A",
+        "name": "Whole connection loss (experimental)",
+        "target": {
+          "refId": "Anno",
+          "queryType": "flux",
+          "query": "import \"date\"\n// The whole connection's loss periods (shared.py): one detector run on every destination's\n// loss together. shared_degradation has no target tag: the period is the house's, drawn on\n// every target so that this target's own loss is read inside it (or outside it).\npct = (x) => string(v: float(v: int(v: x * 10.0 + 0.5)) / 10.0)\n// A period is stamped at its start: reach back so one that began before\n// the range but ends inside it is still shaded.\nfrom(bucket: \"${node}\") |> range(start: date.sub(d: 14d, from: v.timeRangeStart), stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"shared_degradation\" and (r._field == \"end\" or r._field == \"mean_loss_pct\" or r._field == \"voters\" or r._field == \"scope\" or r._field == \"dominant\"))\n  |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> filter(fn: (r) => r.end * 1000000000 >= int(v: v.timeRangeStart))\n  // scope is \"shared\" when a third of the operators behind the targets lost and they are of two\n  // kinds of infrastructure or more; \"dominated\" when one destination (dominant) carried it.\n  |> map(fn: (r) => ({_time: r._time, timeEnd: time(v: r.end * 1000000000), text: \"Whole connection lost \" + (if exists r.mean_loss_pct then pct(x: r.mean_loss_pct) else \"?\") + \" % (\" + (if exists r.voters then string(v: r.voters) else \"?\") + \" voters, scope \" + (if not exists r.scope then \"?\" else if r.scope == \"shared\" then \"shared across operators\" else \"one destination\" + (if exists r.dominant and r.dominant != \"\" then \", \" + r.dominant else \"\")) + \"; experimental): the house's period, every destination's loss together, not this target's. Who lost: Connectivity & Quality, same range (link above).\", tags: \"experimental,whole-connection\"}))"
+        }
+      },
+      {
+        "datasource": {
+          "type": "influxdb",
+          "uid": "influxdb"
+        },
+        "enable": true,
+        "iconColor": "#C4162A",
+        "name": "Loss incidents (diagnosed)",
+        "target": {
+          "refId": "Anno",
+          "queryType": "flux",
+          "query": "import \"date\"\nimport \"regexp\"\n// This target's incidents (any probe of its base name), and the ones about\n// everything: this host's Wi-Fi, the line, upstream.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"(^|,)(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?(,|$)\")\nfrom(bucket: \"${node}\") |> range(start: date.sub(d: 7d, from: v.timeRangeStart), stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"loss_incident\" and (r._field == \"class\" or r._field == \"confidence\" or r._field == \"summary\" or r._field == \"end_epoch\" or r._field == \"targets\" or r._field == \"minutes\"))\n  |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> filter(fn: (r) => r.class == \"local_wifi\" or r.class == \"local_link\" or r.class == \"upstream\" or regexp.matchRegexpString(r: re, v: r.targets))\n  |> filter(fn: (r) => r.class != \"probe_miss\" and r.end_epoch * 1000000000 >= int(v: v.timeRangeStart))\n  |> map(fn: (r) => ({_time: r._time, timeEnd: time(v: r.end_epoch * 1000000000), text: \"Loss incident, \" + r.class + \" (\" + r.confidence + \" confidence, \" + string(v: r.minutes) + \" min): \" + r.summary, tags: \"incident,\" + r.class}))"
+        }
+      },
+      {
+        "datasource": {
+          "type": "influxdb",
+          "uid": "influxdb"
+        },
+        "enable": true,
+        "iconColor": "#8F3BB8",
+        "name": "Path changed (experimental)",
+        "target": {
+          "refId": "Anno",
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// pathmeter stores one path per base name (docs/path.md): match that name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"$\")\nfrom(bucket: \"${node}\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"path_trace\" and r.target =~ re and\n      (r._field == \"changed\" or r._field == \"as_changed\" or r._field == \"as_path\"))\n  |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> filter(fn: (r) => r.changed or r.as_changed)\n  |> map(fn: (r) => ({_time: r._time, text: (if r.as_changed then \"AS path changed (experimental): now \" + r.as_path else \"Path changed (experimental), same AS path \" + r.as_path), tags: \"experimental\"}))"
+        }
+      }
+    ]
+  },
+  "uid": "fleet-node-target-detail-v1",
+  "id": null,
+  "title": "Fleet – Node target detail",
+  "description": "Pick a target and see everything measured for it: ICMP, the TCP handshake, HTTP/1.1, /2 and /3, and DNS when the target is a resolver. Targets pair by name across probes (Google, Google_h2, Google_tcp443; W_<service>_icmp, _tcp, _h1–_h3 for the DNS wizard). A layer the target has no probe for says \"not measured\". For one node of this fleet, from its data on this lead. Generated by shared/scripts/build-fleet-dashboards.py from provisioning/dashboards/Targets/target_detail.json; do not edit: edit the standalone dashboard and run the script.",
+  "schemaVersion": 37,
+  "version": 1,
+  "tags": [
+    "fleet",
+    "target"
+  ],
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "refresh": "5m",
+  "graphTooltip": 1,
+  "links": [
+    {
+      "title": "Fleet – Nodes",
+      "type": "link",
+      "url": "/d/fleet-nodes-v1",
+      "icon": "dashboard",
+      "tooltip": "Every node of this fleet",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false
+    },
+    {
+      "title": "Overview",
+      "type": "link",
+      "url": "/d/fleet-node-overview-v1?var-node=${node}",
+      "icon": "dashboard",
+      "tooltip": "This node's Overview",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false
+    },
+    {
+      "title": "Connectivity & quality",
+      "type": "link",
+      "url": "/d/fleet-node-connectivity-quality-v1?var-node=${node}",
+      "icon": "dashboard",
+      "tooltip": "This node's loss and latency over time, and when it happens",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false
+    },
+    {
+      "title": "Internet topology",
+      "type": "link",
+      "url": "/d/fleet-node-internet-topology-v1?var-node=${node}",
+      "icon": "dashboard",
+      "tooltip": "How this node reaches its destinations, from its traces",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false
+    },
+    {
+      "title": "Fleet dashboards",
+      "type": "dashboards",
+      "tags": [
+        "fleet"
+      ],
+      "asDropdown": true,
+      "includeVars": true,
+      "keepTime": true,
+      "icon": "external link",
+      "targetBlank": false
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "type": "query",
+        "name": "node",
+        "label": "Node",
+        "datasource": {
+          "type": "influxdb",
+          "uid": "influxdb"
+        },
+        "query": "from(bucket: \"fleet\") |> range(start: -10m)\n  |> filter(fn: (r) => r._measurement == \"fleet_node\" and r._field == \"entry\")\n  |> last()\n  |> filter(fn: (r) => r._value != \"\")\n  |> group()\n  |> keep(columns: [\"_value\"])",
+        "regex": "/^(?<value>[^|]+)\\|(?<text>.*)$/",
+        "current": {},
+        "options": [],
+        "includeAll": false,
+        "multi": false,
+        "refresh": 1,
+        "sort": 5,
+        "hide": 0,
+        "description": "A node of this fleet, by the name this lead shows (smoking-pi fleet label sets it). Its data on this lead is its bucket, node-<id>; the lead's own is its local bucket."
+      },
+      {
+        "type": "query",
+        "name": "target",
+        "label": "Target",
+        "datasource": {
+          "type": "influxdb",
+          "uid": "influxdb"
+        },
+        "query": "import \"regexp\"\nimport \"strings\"\nimport \"influxdata/influxdb/schema\"\nschema.tagValues(bucket: \"${node}\", tag: \"target\", start: -24h, predicate: (r) => r._measurement == \"latency\" or r._measurement == \"tcp_latency\" or r._measurement == \"http_latency\" or r._measurement == \"dns_latency\") |> map(fn: (r) => ({ _value: regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: r._value, t: \"\") })) |> map(fn: (r) => ({ r with key: strings.toLower(v: r._value) })) |> group(columns: [\"key\"]) |> sort(columns: [\"_value\"]) |> first() |> group() |> keep(columns: [\"_value\"]) |> sort()",
+        "current": {
+          "text": "Google",
+          "value": "Google"
+        },
+        "options": [],
+        "includeAll": false,
+        "multi": false,
+        "refresh": 1,
+        "regex": "",
+        "sort": 0,
+        "allowCustomValue": true,
+        "description": "Targets with a point in the last 24 hours (SmokePing's step is 5 minutes). A link can still bring a name that is not listed: the first row then says when that target was last measured and, for a retired Netflix appliance name, which slot measures the appliances now."
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "row",
+      "title": "${node:text}: ${target} – what is measured, over the selected range",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": [],
+      "id": 1,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Time since the last measurement",
+      "description": "How long ago any probe of this target (ICMP, TCP, HTTP or DNS) last wrote a point inside the selected range, and when that point is. Relative to now: green within 11 minutes (two steps at the default 5-minute step), orange within a day, red beyond. Red means the tiles beside it describe the past, not the present; a range that ends in the past is always red. \"no data in this range\": nothing from this target in the range at all.",
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 0,
+        "y": 1
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\nimport \"strings\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\n// The newest point any probe of this target wrote inside the range, as its age now;\n// the point's own time travels as the field name, which the tile shows under the age.\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop)\n  |> filter(fn:(r)=> (r._measurement == \"latency\" or r._measurement == \"tcp_latency\" or r._measurement == \"http_latency\" or r._measurement == \"dns_latency\") and r.target =~ re and r._field == \"loss\")\n  |> last() |> keep(columns:[\"_time\"]) |> group() |> sort(columns:[\"_time\"], desc:true) |> limit(n:1)\n  |> map(fn:(r)=> ({_time: r._time, _value: float(v: int(v: now()) - int(v: r._time)) / 1000000000.0, _field: \"newest point \" + strings.replace(v: strings.substring(v: string(v: r._time), start: 0, end: 16), t: \"T\", u: \" \", i: 1) + \" UTC\"}))\n  |> keep(columns:[\"_time\",\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "dtdurations",
+          "decimals": 1,
+          "noValue": "no data in this range",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 660
+              },
+              {
+                "color": "red",
+                "value": 86400
+              }
+            ]
+          },
+          "displayName": "${__field.labels._field}"
+        },
+        "overrides": []
+      },
+      "id": 18,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Is it measured now?",
+      "description": "Whether this target wrote a point in the last 24 hours, whatever the selected range. When it did not: when it stopped, and, for a retired Netflix appliance name, which slot (Netflix_<slot>_<site>) measures the appliances now: the slots keep their names while the appliance behind each changes daily (target_host records which). The newest point is looked for in the range and the 30 days before it. Click the text to open the slot, or the Netflix side-by-side.",
+      "gridPos": {
+        "h": 4,
+        "w": 5,
+        "x": 4,
+        "y": 1
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"array\"\nimport \"date\"\nimport \"regexp\"\nimport \"strings\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\n// The newest point of this target up to now (not the range's end: a past range\n// must not read as \"stopped\"), reaching 30 days back from the range start so a\n// target that stopped before the range still says when.\nnewest = from(bucket: \"${node}\") |> range(start: date.sub(d: 30d, from: v.timeRangeStart), stop: now())\n  |> filter(fn:(r)=> (r._measurement == \"latency\" or r._measurement == \"tcp_latency\" or r._measurement == \"http_latency\" or r._measurement == \"dns_latency\") and r.target =~ re and r._field == \"loss\")\n  |> last() |> keep(columns:[\"_time\",\"category\"]) |> group() |> sort(columns:[\"_time\"], desc:true) |> limit(n:1)\n  |> findRecord(fn: (key) => true, idx: 0)\n// The Netflix slots keep their names while the appliance behind each changes daily\n// (target_host records which). A retired appliance name ends in its slot number:\n// the live slot carrying that number is where its measurements continue.\nslot = regexp.findString(r: /_[0-9]+$/, v: base)\nslotRe = regexp.compile(v: if slot == \"\" then \"^$\" else \"^[A-Za-z]+\" + regexp.quoteMeta(v: slot) + \"_\")\nlive = from(bucket: \"${node}\") |> range(start:-24h)\n  |> filter(fn:(r)=> r._measurement == \"latency\" and r.category == \"netflix\" and r._field == \"loss\" and r.target =~ slotRe)\n  |> last() |> keep(columns:[\"target\"]) |> group() |> limit(n:1)\n  |> findRecord(fn: (key) => true, idx: 0)\nsince = from(bucket: \"${node}\") |> range(start:-1y)\n  |> filter(fn:(r)=> r._measurement == \"target_host\" and r._field == \"host\" and r.category == \"netflix\" and r.target =~ slotRe)\n  |> first() |> keep(columns:[\"_time\",\"target\"]) |> group() |> sort(columns:[\"_time\"]) |> limit(n:1)\n  |> findRecord(fn: (key) => true, idx: 0)\nwhen = if exists newest._time then strings.replace(v: strings.substring(v: string(v: newest._time), start: 0, end: 16), t: \"T\", u: \" \", i: 1) + \" UTC\" else \"\"\ncategory = if exists newest.category then newest.category else \"\"\nslotName = if exists live.target and exists since._time and category == \"netflix\" then live.target else \"\"\nsinceDay = if exists since._time then strings.substring(v: string(v: since._time), start: 0, end: 10) else \"\"\nstale = not exists newest._time or int(v: now()) - int(v: newest._time) >= 86400000000000\narray.from(rows: [{\n  _time: now(),\n  // The data link opens the slot; for a target without one it opens this target again.\n  slot: if slotName != \"\" then slotName else base,\n  _value: if not exists newest._time then \"no data: nothing from this target in the range nor in the 30 days before it\"\n    else if not stale then \"measured in the last 24 h: newest point \" + when\n    else if slotName != \"\" then \"stopped \" + when + \" · retired name: its slot is measured as \" + slotName + \" since \" + sinceDay\n    else if category == \"netflix\" then \"stopped \" + when + \" · retired name: the Netflix appliances are measured as the Netflix_<slot>_<site> targets\"\n    else \"stopped \" + when + \" · nothing measured since (removed from the targets, or its probe stopped)\"}])\n  |> keep(columns:[\"_time\",\"_value\",\"slot\"])"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "/^(_value|Value)$/",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "text": {
+          "valueSize": 16
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "no data",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "mappings": [
+            {
+              "type": "regex",
+              "options": {
+                "pattern": "^stopped.*",
+                "result": {
+                  "color": "orange",
+                  "index": 0
+                }
+              }
+            },
+            {
+              "type": "regex",
+              "options": {
+                "pattern": "^no data.*",
+                "result": {
+                  "color": "red",
+                  "index": 1
+                }
+              }
+            }
+          ],
+          "links": [
+            {
+              "title": "Open the slot in Target Detail",
+              "url": "/d/fleet-node-target-detail-v1?var-node=${node}&var-target=${__data.fields.slot}&${__url_time_range}",
+              "targetBlank": false
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "id": 19,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Monitor deaf in range",
+      "description": "Minutes inside the range in which this Pi's own radio heard nothing: Wi-Fi samples in which the uplink's received-packet counter did not move, or the radio was not associated (the definition the alerter, the doctor and the inference module use). Each deaf sample counts the time since the one before it, 10 s by default. Loss in those minutes is the monitor's, not any destination's: subtract it before reading the loss tiles. \"none\": no deaf sample in the range, or no Wi-Fi uplink (a wired Pi). The \"Monitor deaf\" and \"Loss incidents\" annotations mark the spans on the charts; a Monitor deaf span can be longer than these minutes, since the inference period around a short hang covers the clean bins beside it. It reads every Wi-Fi sample in the range (8 640 a day at the default 10 s), so a range of months takes a while to load.",
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 20,
+        "y": 1
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"internal/debug\"\n// Minutes inside the range in which this Pi's own radio heard nothing, from the Wi-Fi\n// collector's samples: the deaf definition of common/microcuts.uplink_flux (the alerter,\n// the doctor's monitor-radio check and the inference service's deaf.py read the same),\n// restated here because a dashboard cannot import it; a test holds the two equal. A\n// sample counts while its interface carries the default route; it is deaf when the\n// received-packet counter did not move since the sample before, or the radio is not\n// associated. Not the monitor_deaf periods: one of those spans every bin BCP put in it,\n// clean hours included, and the alerter's local_wifi incidents are diagnosed from these\n// same samples (adding their spans would count a deaf minute twice).\nfrom(bucket: \"${node}\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"wifi_link\")\n  |> filter(fn: (r) => r._field == \"rx_packets\" or r._field == \"associated\" or r._field == \"uplink\") |> keep(columns: [\"_time\", \"_field\", \"_value\", \"interface\"]) |> group(columns: [\"interface\"]) |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\") |> sort(columns: [\"_time\"]) |> map(fn: (r) => ({r with uplink: if r.associated == 0 then debug.null(type: \"int\") else r.uplink})) |> fill(column: \"uplink\", usePrevious: true) |> difference(columns: [\"rx_packets\"]) \n  // Each deaf sample speaks for the time since its interface's sample before (10 s at the\n  // collector's default interval), up to a minute: a longer gap is the collector not\n  // sampling (a reboot, a stop), not a minute heard as silent.\n  |> elapsed(unit: 1s)\n  |> filter(fn: (r) => r.uplink == 1 and (r.rx_packets == 0 or r.associated == 0)) \n  |> map(fn: (r) => ({_time: r._time, _value: float(v: if r.elapsed < 60 then r.elapsed else 60) / 60.0}))\n  |> group() |> sum()\n  |> set(key: \"_field\", value: \"deaf\") |> keep(columns: [\"_value\", \"_field\"]) |> group(columns: [\"_field\"])"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "m",
+          "decimals": 1,
+          "noValue": "none",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              }
+            ]
+          },
+          "displayName": "the radio heard nothing for"
+        },
+        "overrides": []
+      },
+      "id": 20,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Service",
+      "description": "What this target measures. Value: its service name (docs/taxonomy.md), the label config-manager resolves from the rules, or the override set for this install; the small text over it: its service categories. Not the probe bucket (topsites, netflix...). \"unknown (no rule yet)\": no rule says yet, not a broken target; the name is then the target's title. As the exporter last recorded it; \"no label yet\": it has not written one (ClickHouse mode, or the first minutes after an upgrade). Who delivers it is the next tile. The stat reduces over every field (/.*/) on purpose: the string frame is named by its _field label, so a pattern on _value or Value matches nothing and the tile shows its noValue text.",
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 9,
+        "y": 1
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\nimport \"strings\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\n// The service label config-manager resolved for this target, and who delivers it (the\n// exporter's AS lookup), as the exporter last wrote them (target_labels, written on change;\n// docs/taxonomy.md). The bare name's label first.\nrow = from(bucket: \"${node}\") |> range(start: 0)\n  |> filter(fn:(r)=> r._measurement == \"target_labels\" and r.target =~ re and (r._field == \"service\" or r._field == \"categories\" or r._field == \"operator\" or r._field == \"kind\"))\n  |> last()\n  |> pivot(rowKey:[\"_time\",\"target\"], columnKey:[\"_field\"], valueColumn:\"_value\")\n  |> group()\n  |> map(fn:(r)=> ({r with rank: if strings.toLower(v: r.target) == strings.toLower(v: base) then 0 else 1}))\n  |> sort(columns:[\"rank\",\"target\"]) |> limit(n:1)\n// The service's name is what a person reads: it is the value; its categories (or\n// \"unknown (no rule yet)\") travel as the field name, the small text over it.\nrow\n  |> map(fn:(r)=> ({_field: if not exists r.categories then \"unknown (no rule yet)\" else if r.categories == \"unknown\" or r.categories == \"\" then \"unknown (no rule yet)\" else strings.replaceAll(v: r.categories, t: \",\", u: \", \"), _value: if exists r.service and r.service != \"\" then r.service else r.target}))\n  |> keep(columns:[\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "/.*/",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "text": {
+          "titleSize": 12,
+          "valueSize": 18
+        },
+        "wideLayout": false
+      },
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "no label yet",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "mappings": [],
+          "displayName": "${__field.labels._field}"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "unknown (no rule yet)"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 25,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Delivered by",
+      "description": "Who delivers this target: the network its host answers from (its origin AS, from the routing table on the Pi; docs/taxonomy.md, Delivery). Value: that network's operator; the small text over it: its kind (CDN, content network, embedded cache, cloud origin, access network, transit, DNS infrastructure, academic network, local network, other network). \"network not identified\": no IPv4 answer or no AS lookup yet, not an error; \"not looked up yet\": a label written before the delivery axis existed. As the exporter last recorded it; \"no label yet\": it has not written one. Reduces over every field (/.*/), as the Service tile.",
+      "gridPos": {
+        "h": 4,
+        "w": 5,
+        "x": 15,
+        "y": 1
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\nimport \"strings\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\n// The service label config-manager resolved for this target, and who delivers it (the\n// exporter's AS lookup), as the exporter last wrote them (target_labels, written on change;\n// docs/taxonomy.md). The bare name's label first.\nrow = from(bucket: \"${node}\") |> range(start: 0)\n  |> filter(fn:(r)=> r._measurement == \"target_labels\" and r.target =~ re and (r._field == \"service\" or r._field == \"categories\" or r._field == \"operator\" or r._field == \"kind\"))\n  |> last()\n  |> pivot(rowKey:[\"_time\",\"target\"], columnKey:[\"_field\"], valueColumn:\"_value\")\n  |> group()\n  |> map(fn:(r)=> ({r with rank: if strings.toLower(v: r.target) == strings.toLower(v: base) then 0 else 1}))\n  |> sort(columns:[\"rank\",\"target\"]) |> limit(n:1)\n// Who delivers it: the operator is the value, its kind in words the field name. A label\n// written before the delivery axis existed has neither yet.\nkindName = (k) => if k == \"cdn\" then \"CDN\" else if k == \"content_network\" then \"content network\" else if k == \"embedded_cache\" then \"embedded cache\" else if k == \"cloud_origin\" then \"cloud origin\" else if k == \"academic\" then \"academic network\" else if k == \"access\" then \"access network\" else if k == \"transit\" then \"transit\" else if k == \"dns_infrastructure\" then \"DNS infrastructure\" else if k == \"local\" then \"local network\" else if k == \"other\" then \"other network\" else if k == \"unknown\" then \"unknown\" else strings.replaceAll(v: k, t: \"_\", u: \" \")\nrow\n  |> map(fn:(r)=> ({_value: if not exists r.operator or not exists r.kind then \"not looked up yet\" else if r.kind == \"unknown\" or r.operator == \"unknown\" or r.operator == \"\" then \"network not identified\" else r.operator, _field: if not exists r.kind then \"unknown\" else kindName(k: r.kind)}))\n  |> keep(columns:[\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "/.*/",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "justifyMode": "center",
+        "orientation": "auto",
+        "text": {
+          "titleSize": 12,
+          "valueSize": 18
+        },
+        "wideLayout": false
+      },
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "no label yet",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "network not identified": {
+                  "color": "orange",
+                  "index": 0
+                },
+                "not looked up yet": {
+                  "color": "orange",
+                  "index": 1
+                }
+              }
+            }
+          ],
+          "displayName": "${__field.labels._field}"
+        },
+        "overrides": []
+      },
+      "id": 26,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "ICMP",
+      "description": "Ping (FPing): the network path, no application. \"not measured\": this target has no such probe (or it wrote nothing in the range). The loss is the mean over the range, this monitor's deaf minutes included: see \"Monitor deaf in range\".",
+      "gridPos": {
+        "h": 5,
+        "w": 5,
+        "x": 0,
+        "y": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"latency\" and r.target =~ re and r._field == \"median\") |> group(columns:[\"_measurement\"]) |> median() |> map(fn:(r)=> ({ r with _value: r._value * 1000.0 })) |> set(key:\"_field\", value:\"median\") |> keep(columns:[\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"latency\" and r.target =~ re and r._field == \"loss\") |> group(columns:[\"_measurement\"]) |> mean() |> map(fn:(r)=> ({ r with _value: r._value * 100.0 })) |> set(key:\"_field\", value:\"loss\") |> keep(columns:[\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 1,
+          "noValue": "not measured",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "displayName": "${__field.labels._field}"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*(loss|failed).*"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 1
+                    },
+                    {
+                      "color": "red",
+                      "value": 10
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 2,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "TCP handshake",
+      "description": "SYN / SYN-ACK to port 443: the transport floor under HTTP. \"not measured\": this target has no such probe (or it wrote nothing in the range). The loss is the mean over the range, this monitor's deaf minutes included: see \"Monitor deaf in range\".",
+      "gridPos": {
+        "h": 5,
+        "w": 5,
+        "x": 5,
+        "y": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"tcp_latency\" and r.target =~ re and r._field == \"median\") |> group(columns:[\"_measurement\"]) |> median() |> map(fn:(r)=> ({ r with _value: r._value * 1000.0 })) |> set(key:\"_field\", value:\"median\") |> keep(columns:[\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"tcp_latency\" and r.target =~ re and r._field == \"loss\") |> group(columns:[\"_measurement\"]) |> mean() |> map(fn:(r)=> ({ r with _value: r._value * 100.0 })) |> set(key:\"_field\", value:\"loss\") |> keep(columns:[\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 1,
+          "noValue": "not measured",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "displayName": "${__field.labels._field}"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*(loss|failed).*"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 1
+                    },
+                    {
+                      "color": "red",
+                      "value": 10
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 3,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "HTTP",
+      "description": "A HEAD request over HTTP/1.1, HTTP/2 and HTTP/3 (connect + TLS + request + response headers, minus DNS). \"not measured\": this target has no such probe (or it wrote nothing in the range). The loss is the mean over the range, this monitor's deaf minutes included: see \"Monitor deaf in range\".",
+      "gridPos": {
+        "h": 5,
+        "w": 9,
+        "x": 10,
+        "y": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"http_latency\" and r.target =~ re and r._field == \"median\") |> group(columns:[\"probe_type\"]) |> median() |> map(fn:(r)=> ({ r with _value: r._value * 1000.0 })) |> map(fn:(r)=> ({ r with _field: \"median \" + r.probe_type }))  |> keep(columns:[\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"http_latency\" and r.target =~ re and r._field == \"loss\") |> group(columns:[\"probe_type\"]) |> mean() |> map(fn:(r)=> ({ r with _value: r._value * 100.0 })) |> map(fn:(r)=> ({ r with _field: \"failed \" + r.probe_type })) |> keep(columns:[\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 1,
+          "noValue": "not measured",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "displayName": "${__field.labels._field}"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*(loss|failed).*"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 1
+                    },
+                    {
+                      "color": "red",
+                      "value": 10
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 4,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "type": "stat",
+      "title": "DNS",
+      "description": "A DNS query answered by this target, when it is a resolver. \"not measured\": this target has no such probe (or it wrote nothing in the range). The loss is the mean over the range, this monitor's deaf minutes included: see \"Monitor deaf in range\".",
+      "gridPos": {
+        "h": 5,
+        "w": 5,
+        "x": 19,
+        "y": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"dns_latency\" and r.target =~ re and r._field == \"median\") |> group(columns:[\"_measurement\"]) |> median() |> map(fn:(r)=> ({ r with _value: r._value * 1000.0 })) |> set(key:\"_field\", value:\"median\") |> keep(columns:[\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"dns_latency\" and r.target =~ re and r._field == \"loss\") |> group(columns:[\"_measurement\"]) |> mean() |> map(fn:(r)=> ({ r with _value: r._value * 100.0 })) |> set(key:\"_field\", value:\"loss\") |> keep(columns:[\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "justifyMode": "auto",
+        "orientation": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 1,
+          "noValue": "not measured",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          },
+          "displayName": "${__field.labels._field}"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*(loss|failed).*"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percent"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 1
+                    },
+                    {
+                      "color": "red",
+                      "value": 10
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "id": 5,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "type": "row",
+      "title": "ICMP",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 10
+      },
+      "panels": [],
+      "id": 6,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "ICMP – ${target} – latency (ms)",
+      "description": "Ping (FPing): the network path, no application. Line: median; shade: 10th–90th percentile; both of every ping in each point's window (one 5-minute cycle on a short range, many on a long one).",
+      "gridPos": {
+        "h": 8,
+        "w": 16,
+        "x": 0,
+        "y": 11
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\n// The window's own percentile: every ping of every cycle in it, pooled. A mean of\n// per-cycle percentiles would bias it once a window spans several 5-minute cycles.\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"latency\" and r.target =~ re and r._field =~ /^ping[0-9]+$/) |> group() |> aggregateWindow(every: v.windowPeriod, fn: (column, tables=<-) => tables |> quantile(q: 0.5, column: column, method: \"exact_mean\"), createEmpty: false) |> map(fn:(r)=> ({ r with _value: r._value * 1000.0 })) |> set(key:\"_field\", value:\"median\") |> keep(columns:[\"_time\",\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\n// The window's own percentile: every ping of every cycle in it, pooled. A mean of\n// per-cycle percentiles would bias it once a window spans several 5-minute cycles.\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"latency\" and r.target =~ re and r._field =~ /^ping[0-9]+$/) |> group() |> aggregateWindow(every: v.windowPeriod, fn: (column, tables=<-) => tables |> quantile(q: 0.1, column: column, method: \"exact_mean\"), createEmpty: false) |> map(fn:(r)=> ({ r with _value: r._value * 1000.0 })) |> set(key:\"_field\", value:\"p10\") |> keep(columns:[\"_time\",\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\n// The window's own percentile: every ping of every cycle in it, pooled. A mean of\n// per-cycle percentiles would bias it once a window spans several 5-minute cycles.\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"latency\" and r.target =~ re and r._field =~ /^ping[0-9]+$/) |> group() |> aggregateWindow(every: v.windowPeriod, fn: (column, tables=<-) => tables |> quantile(q: 0.9, column: column, method: \"exact_mean\"), createEmpty: false) |> map(fn:(r)=> ({ r with _value: r._value * 1000.0 })) |> set(key:\"_field\", value:\"p90\") |> keep(columns:[\"_time\",\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false,
+            "axisWidth": 60
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "median"
+            },
+            "properties": [
+              {
+                "id": "custom.lineWidth",
+                "value": 2
+              },
+              {
+                "id": "displayName",
+                "value": "Median"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "p90"
+            },
+            "properties": [
+              {
+                "id": "custom.fillBelowTo",
+                "value": "p10"
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 25
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 0
+              },
+              {
+                "id": "displayName",
+                "value": "p90"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#8AB8FF"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "p10"
+            },
+            "properties": [
+              {
+                "id": "custom.lineWidth",
+                "value": 0
+              },
+              {
+                "id": "displayName",
+                "value": "p10"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#8AB8FF"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 7,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "ICMP – ${target} – loss (%)",
+      "description": "Share of the cycle's probes that got no answer.",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 11
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"latency\" and r.target =~ re and r._field == \"loss\") |> map(fn:(r)=> ({ r with _value: r._value * 100.0 })) |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false) |> set(key:\"_field\", value:\"loss\") |> keep(columns:[\"_time\",\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 20,
+            "drawStyle": "bars"
+          },
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "red"
+          },
+          "displayName": "loss"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": false
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      },
+      "id": 8,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "id": 29,
+      "type": "timeseries",
+      "title": "ICMP – ${target} – jitter, as Jitterbug sees it (ms)",
+      "description": "The jitter that Jitterbug's KS test compares (the persistent-congestion detector of the experimental inference service, run as published): rtt[i+1] − rtt[i] between consecutive stored pings, in the order Jitterbug reads them. SmokePing stores each 5-minute cycle's pings sorted, and they reach Jitterbug as ping1, ping10, ping2 … ping9, then the next cycle. So this is not the jitter between pings in the order they were sent (that order is not stored): it grows with the spread of the pings inside each cycle, whose range appears once as a positive sample and once as a negative one, and with steps of the floor between cycles. A flat median can hide a wide spread. Shade: 10th–90th percentile of the samples in each point's window (15 minutes, Jitterbug's bin, or longer on a long range); line: mean |jitter|. Computed here from the stored pings, so it is there with the inference service off. It never feeds an alert.",
+      "gridPos": {
+        "h": 8,
+        "w": 16,
+        "x": 0,
+        "y": 19
+      },
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"math\"\nimport \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\n// Only the ICMP probe: Jitterbug reads one target's pings at a time.\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_icmp)?$\")\n// The jitter Jitterbug's KS test compares: rtt[i+1] - rtt[i] between consecutive\n// stored pings, in the order Jitterbug reads them. The inference service reads\n// ping1..pingN one field table at a time, in the database's (lexicographic) order,\n// then sorts by time keeping that order: inside a cycle, ping1, ping10, ping2 .. ping9.\n// sort() on the field name is that same lexicographic order, so difference() gives\n// Jitterbug's samples exactly (checked against jitterbug-inference 2.6.0).\nevery = if int(v: v.windowPeriod) > int(v: 15m) then v.windowPeriod else 15m\nj = from(bucket: \"${node}\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"latency\" and r.target =~ re and r._field =~ /^ping[0-9]+$/ and exists r._value)\n  |> keep(columns: [\"_time\", \"_field\", \"_value\", \"target\"])\n  |> group(columns: [\"target\"])\n  |> sort(columns: [\"_time\", \"_field\"])\n  |> difference()\n  |> map(fn: (r) => ({r with _value: r._value * 1000.0}))\npct = (q, name) => j\n  |> aggregateWindow(every: every, fn: (column, tables=<-) => tables |> quantile(q: q, column: column, method: \"exact_mean\"), createEmpty: false)\n  |> set(key: \"_field\", value: name)\nmeanAbs = j\n  |> map(fn: (r) => ({r with _value: math.abs(x: r._value)}))\n  |> aggregateWindow(every: every, fn: mean, createEmpty: false)\n  |> set(key: \"_field\", value: \"mean_abs\")\nunion(tables: [pct(q: 0.1, name: \"p10\"), pct(q: 0.9, name: \"p90\"), meanAbs])\n  |> keep(columns: [\"_time\", \"_value\", \"_field\"])\n  |> group(columns: [\"_field\"])\n  |> sort(columns: [\"_time\"])"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "noValue": "No ICMP pings of this target in the range.",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false,
+            "showPoints": "never",
+            "axisWidth": 60
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "mean_abs"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "mean |jitter|"
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 2
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "p90"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "p90"
+              },
+              {
+                "id": "custom.fillBelowTo",
+                "value": "p10"
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 35
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 0
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#F2B36D"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "p10"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "p10"
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 0
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#F2B36D"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "type": "row",
+      "title": "TCP handshake",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 27
+      },
+      "panels": [],
+      "id": 9,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "TCP handshake – ${target} – latency (ms)",
+      "description": "SYN / SYN-ACK to port 443: the transport floor under HTTP. Line: median; shade: 10th–90th percentile; both of every ping in each point's window (one 5-minute cycle on a short range, many on a long one).",
+      "gridPos": {
+        "h": 8,
+        "w": 16,
+        "x": 0,
+        "y": 28
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\n// The window's own percentile: every ping of every cycle in it, pooled. A mean of\n// per-cycle percentiles would bias it once a window spans several 5-minute cycles.\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"tcp_latency\" and r.target =~ re and r._field =~ /^ping[0-9]+$/) |> group() |> aggregateWindow(every: v.windowPeriod, fn: (column, tables=<-) => tables |> quantile(q: 0.5, column: column, method: \"exact_mean\"), createEmpty: false) |> map(fn:(r)=> ({ r with _value: r._value * 1000.0 })) |> set(key:\"_field\", value:\"median\") |> keep(columns:[\"_time\",\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\n// The window's own percentile: every ping of every cycle in it, pooled. A mean of\n// per-cycle percentiles would bias it once a window spans several 5-minute cycles.\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"tcp_latency\" and r.target =~ re and r._field =~ /^ping[0-9]+$/) |> group() |> aggregateWindow(every: v.windowPeriod, fn: (column, tables=<-) => tables |> quantile(q: 0.1, column: column, method: \"exact_mean\"), createEmpty: false) |> map(fn:(r)=> ({ r with _value: r._value * 1000.0 })) |> set(key:\"_field\", value:\"p10\") |> keep(columns:[\"_time\",\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\n// The window's own percentile: every ping of every cycle in it, pooled. A mean of\n// per-cycle percentiles would bias it once a window spans several 5-minute cycles.\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"tcp_latency\" and r.target =~ re and r._field =~ /^ping[0-9]+$/) |> group() |> aggregateWindow(every: v.windowPeriod, fn: (column, tables=<-) => tables |> quantile(q: 0.9, column: column, method: \"exact_mean\"), createEmpty: false) |> map(fn:(r)=> ({ r with _value: r._value * 1000.0 })) |> set(key:\"_field\", value:\"p90\") |> keep(columns:[\"_time\",\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "median"
+            },
+            "properties": [
+              {
+                "id": "custom.lineWidth",
+                "value": 2
+              },
+              {
+                "id": "displayName",
+                "value": "Median"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "p90"
+            },
+            "properties": [
+              {
+                "id": "custom.fillBelowTo",
+                "value": "p10"
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 25
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 0
+              },
+              {
+                "id": "displayName",
+                "value": "p90"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#8AB8FF"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "p10"
+            },
+            "properties": [
+              {
+                "id": "custom.lineWidth",
+                "value": 0
+              },
+              {
+                "id": "displayName",
+                "value": "p10"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#8AB8FF"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 10,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "TCP handshake – ${target} – loss (%)",
+      "description": "Share of the cycle's probes that got no answer.",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 28
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"tcp_latency\" and r.target =~ re and r._field == \"loss\") |> map(fn:(r)=> ({ r with _value: r._value * 100.0 })) |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false) |> set(key:\"_field\", value:\"loss\") |> keep(columns:[\"_time\",\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 20,
+            "drawStyle": "bars"
+          },
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "red"
+          },
+          "displayName": "loss"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": false
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      },
+      "id": 11,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "type": "row",
+      "title": "HTTP by version",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 36
+      },
+      "panels": [],
+      "id": 12,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "HTTP – ${target} – fetch time by version, median (ms)",
+      "description": "A HEAD request over HTTP/1.1, HTTP/2 and HTTP/3 (connect + TLS + request + response headers, minus DNS). One line per version; a downgraded fetch counts as a failure, not as the lower version. Each line is the median of every fetch of that version in the point's window.",
+      "gridPos": {
+        "h": 8,
+        "w": 16,
+        "x": 0,
+        "y": 37
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\n// The window's own percentile: every ping of every cycle in it, pooled. A mean of\n// per-cycle percentiles would bias it once a window spans several 5-minute cycles.\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"http_latency\" and r.target =~ re and r._field =~ /^ping[0-9]+$/) |> group(columns:[\"probe_type\"]) |> aggregateWindow(every: v.windowPeriod, fn: (column, tables=<-) => tables |> quantile(q: 0.5, column: column, method: \"exact_mean\"), createEmpty: false) |> map(fn:(r)=> ({ r with _value: r._value * 1000.0 })) |> keep(columns:[\"_time\",\"_value\",\"probe_type\"]) |> group(columns:[\"probe_type\"])"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "http1"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "HTTP/1.1"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "http2"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "HTTP/2"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "http3"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "HTTP/3"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 13,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "HTTP – ${target} – failed fetches (%)",
+      "description": "Fetches that failed or did not use the version they were asked to.",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 37
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"http_latency\" and r.target =~ re and r._field == \"loss\") |> map(fn:(r)=> ({ r with _value: r._value * 100.0 })) |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false) |> keep(columns:[\"_time\",\"_value\",\"probe_type\"]) |> group(columns:[\"probe_type\"])"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 20,
+            "drawStyle": "bars"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "http1"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "HTTP/1.1"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "http2"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "HTTP/2"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "http3"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "HTTP/3"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 14,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "type": "row",
+      "title": "DNS",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 45
+      },
+      "panels": [],
+      "id": 15,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "DNS – ${target} – latency (ms)",
+      "description": "A DNS query answered by this target, when it is a resolver. Line: median; shade: 10th–90th percentile; both of every ping in each point's window (one 5-minute cycle on a short range, many on a long one).",
+      "gridPos": {
+        "h": 8,
+        "w": 16,
+        "x": 0,
+        "y": 46
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\n// The window's own percentile: every ping of every cycle in it, pooled. A mean of\n// per-cycle percentiles would bias it once a window spans several 5-minute cycles.\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"dns_latency\" and r.target =~ re and r._field =~ /^ping[0-9]+$/) |> group() |> aggregateWindow(every: v.windowPeriod, fn: (column, tables=<-) => tables |> quantile(q: 0.5, column: column, method: \"exact_mean\"), createEmpty: false) |> map(fn:(r)=> ({ r with _value: r._value * 1000.0 })) |> set(key:\"_field\", value:\"median\") |> keep(columns:[\"_time\",\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\n// The window's own percentile: every ping of every cycle in it, pooled. A mean of\n// per-cycle percentiles would bias it once a window spans several 5-minute cycles.\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"dns_latency\" and r.target =~ re and r._field =~ /^ping[0-9]+$/) |> group() |> aggregateWindow(every: v.windowPeriod, fn: (column, tables=<-) => tables |> quantile(q: 0.1, column: column, method: \"exact_mean\"), createEmpty: false) |> map(fn:(r)=> ({ r with _value: r._value * 1000.0 })) |> set(key:\"_field\", value:\"p10\") |> keep(columns:[\"_time\",\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\n// The window's own percentile: every ping of every cycle in it, pooled. A mean of\n// per-cycle percentiles would bias it once a window spans several 5-minute cycles.\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"dns_latency\" and r.target =~ re and r._field =~ /^ping[0-9]+$/) |> group() |> aggregateWindow(every: v.windowPeriod, fn: (column, tables=<-) => tables |> quantile(q: 0.9, column: column, method: \"exact_mean\"), createEmpty: false) |> map(fn:(r)=> ({ r with _value: r._value * 1000.0 })) |> set(key:\"_field\", value:\"p90\") |> keep(columns:[\"_time\",\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "spanNulls": false
+          },
+          "noValue": "no DNS data for this target in this range: resolvers are targets of their own (for example GoogleDNS)"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "median"
+            },
+            "properties": [
+              {
+                "id": "custom.lineWidth",
+                "value": 2
+              },
+              {
+                "id": "displayName",
+                "value": "Median"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "p90"
+            },
+            "properties": [
+              {
+                "id": "custom.fillBelowTo",
+                "value": "p10"
+              },
+              {
+                "id": "custom.fillOpacity",
+                "value": 25
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 0
+              },
+              {
+                "id": "displayName",
+                "value": "p90"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#8AB8FF"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "p10"
+            },
+            "properties": [
+              {
+                "id": "custom.lineWidth",
+                "value": 0
+              },
+              {
+                "id": "displayName",
+                "value": "p10"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#8AB8FF"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "id": 16,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "DNS – ${target} – loss (%)",
+      "description": "Share of the cycle's probes that got no answer.",
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 46
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "queryType": "flux",
+          "query": "import \"regexp\"\n// Any name a link brings (Google, Google_h2, cloudflare) selects the whole target:\n// drop the probe suffix, then match every probe of that base name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_h[123]|_tcp(443)?|_icmp)?$\")\nfrom(bucket: \"${node}\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r)=> r._measurement == \"dns_latency\" and r.target =~ re and r._field == \"loss\") |> map(fn:(r)=> ({ r with _value: r._value * 100.0 })) |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false) |> set(key:\"_field\", value:\"loss\") |> keep(columns:[\"_time\",\"_value\",\"_field\"]) |> group(columns:[\"_field\"])"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 20,
+            "drawStyle": "bars"
+          },
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "red"
+          },
+          "displayName": "loss",
+          "noValue": "no DNS data for this target in this range: resolvers are targets of their own (for example GoogleDNS)"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": false
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      },
+      "id": 17,
+      "datasource": {
+        "type": "influxdb",
+        "uid": "influxdb"
+      }
+    },
+    {
+      "type": "row",
+      "id": 21,
+      "title": "Path (experimental)",
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 54
+      },
+      "panels": [
+        {
+          "type": "table",
+          "id": 22,
+          "title": "Path – ${target} – last trace in range (experimental)",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "description": "EXPERIMENTAL. A Paris traceroute (ICMP) once an hour from the path meter. A router's reply time is its slow path's and rate-limited: read it as a description, not as that hop's latency. A change is counted after two traces in a row show it. See docs/path.md. Hops that did not answer are left out of the table; a private hop has no AS. AS from CAIDA's RouteViews prefix-to-AS table; a router on an exchange point's LAN (not announced) is named by its exchange, from PeeringDB. The name (PTR) is the reverse DNS name the operator gave the address: often a hint of where the router is, sometimes stale; it never counts toward a path change. Each row takes its AS's color, so a run of hops in one network reads as one block; the color comes from the AS number (modulo 12), so an AS keeps it on every target, and two networks can share one. Gray: a private, CGNAT, IPv4 loopback, link-local or ULA address, or a hop with no AS (an exchange port without one included).",
+          "gridPos": {
+            "h": 10,
+            "w": 12,
+            "x": 0,
+            "y": 55
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "influxdb",
+                "uid": "influxdb"
+              },
+              "queryType": "flux",
+              "query": "import \"regexp\"\n// pathmeter stores one path per base name (docs/path.md): match that name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"$\")\n// The last trace in the selected range, and its hops (one timestamp per cycle).\nlatest = from(bucket: \"${node}\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"path_trace\" and r._field == \"hops\" and r.target =~ re)\n  |> last() |> group() |> sort(columns: [\"_time\"], desc: true) |> findRecord(fn: (key) => true, idx: 0)\nat = if exists latest._time then latest._time else time(v: 0)\nprivate = /^(10\\.|127\\.|169\\.254\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.|(?i)f[cd]|(?i)fe[89ab])/\nfrom(bucket: \"${node}\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"path_hop\" and r.target =~ re and r._time == at\n    and (r._field == \"addr\" or r._field == \"asn\" or r._field == \"ixp\" or r._field == \"ptr\" or r._field == \"rtt_ms\"))\n  |> pivot(rowKey: [\"_time\", \"ttl\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> group()\n// net: which color the row takes. One per AS, the AS number modulo the 12 colors,\n// so an AS has the same color on every target; \"private\" (gray) when the hop has\n// no AS or a non-public address (RFC 1918, CGNAT 100.64/10, IPv4 loopback, link-local, ULA).\n  |> map(fn: (r) => ({r with net: if not exists r.asn or regexp.matchRegexpString(r: private, v: r.addr) then \"private\" else string(v: r.asn % 12)}))\n  |> keep(columns: [\"ttl\", \"addr\", \"ptr\", \"asn\", \"ixp\", \"rtt_ms\", \"net\"]) |> sort(columns: [\"ttl\"])"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "No path: the path meter is off (smoking-pi enable pathmeter), or it has not traced this target in the selected range."
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "ttl"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "hop"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "addr"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "address"
+                  },
+                  {
+                    "id": "noValue",
+                    "value": "–"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "asn"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "AS"
+                  },
+                  {
+                    "id": "noValue",
+                    "value": "–"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "rtt_ms"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "reply (ms)"
+                  },
+                  {
+                    "id": "decimals",
+                    "value": 1
+                  },
+                  {
+                    "id": "noValue",
+                    "value": "–"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "ixp"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "exchange (IXP)"
+                  },
+                  {
+                    "id": "noValue",
+                    "value": "–"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "ptr"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "name (PTR)"
+                  },
+                  {
+                    "id": "noValue",
+                    "value": "–"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "net"
+                },
+                "properties": [
+                  {
+                    "id": "custom.hidden",
+                    "value": true
+                  },
+                  {
+                    "id": "custom.cellOptions",
+                    "value": {
+                      "type": "color-background",
+                      "mode": "basic",
+                      "applyToRow": true
+                    }
+                  },
+                  {
+                    "id": "mappings",
+                    "value": [
+                      {
+                        "type": "value",
+                        "options": {
+                          "0": {
+                            "index": 0,
+                            "color": "#2F6DB5"
+                          },
+                          "1": {
+                            "index": 1,
+                            "color": "#F2B880"
+                          },
+                          "2": {
+                            "index": 2,
+                            "color": "#2E7D32"
+                          },
+                          "3": {
+                            "index": 3,
+                            "color": "#D7B9E8"
+                          },
+                          "4": {
+                            "index": 4,
+                            "color": "#B85C00"
+                          },
+                          "5": {
+                            "index": 5,
+                            "color": "#9AD0EC"
+                          },
+                          "6": {
+                            "index": 6,
+                            "color": "#C62828"
+                          },
+                          "7": {
+                            "index": 7,
+                            "color": "#A5D6A7"
+                          },
+                          "8": {
+                            "index": 8,
+                            "color": "#7B4FA3"
+                          },
+                          "9": {
+                            "index": 9,
+                            "color": "#F4D35E"
+                          },
+                          "10": {
+                            "index": 10,
+                            "color": "#00838F"
+                          },
+                          "11": {
+                            "index": 11,
+                            "color": "#F7B6C5"
+                          },
+                          "private": {
+                            "index": 12,
+                            "color": "rgba(128, 128, 128, 0.12)"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "showHeader": true,
+            "cellHeight": "sm"
+          },
+          "transformations": [
+            {
+              "id": "organize",
+              "options": {
+                "indexByName": {
+                  "ttl": 0,
+                  "addr": 1,
+                  "ptr": 2,
+                  "asn": 3,
+                  "ixp": 4,
+                  "rtt_ms": 5,
+                  "net": 6
+                },
+                "excludeByName": {},
+                "renameByName": {}
+              }
+            }
+          ]
+        },
+        {
+          "type": "table",
+          "id": 23,
+          "title": "Path changes – ${target} (experimental)",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "description": "Times in the selected range when the path changed: its AS path, its hops, or the address the name resolved to. EXPERIMENTAL. A Paris traceroute (ICMP) once an hour from the path meter. A router's reply time is its slow path's and rate-limited: read it as a description, not as that hop's latency. A change is counted after two traces in a row show it. See docs/path.md.",
+          "gridPos": {
+            "h": 10,
+            "w": 12,
+            "x": 12,
+            "y": 55
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "influxdb",
+                "uid": "influxdb"
+              },
+              "queryType": "flux",
+              "query": "import \"regexp\"\n// pathmeter stores one path per base name (docs/path.md): match that name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"$\")\nfrom(bucket: \"${node}\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"path_trace\" and r.target =~ re and\n      (r._field == \"changed\" or r._field == \"as_changed\" or r._field == \"dst_changed\" or\n       r._field == \"as_path\" or r._field == \"dst\" or r._field == \"hops\"))\n  |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> filter(fn: (r) => r.changed or r.as_changed or r.dst_changed)\n  |> map(fn: (r) => ({_time: r._time, what: if r.as_changed then \"AS path\" else if r.changed then \"hops\" else \"address\",\n      as_path: r.as_path, dst: r.dst, hops: r.hops}))\n  |> group() |> sort(columns: [\"_time\"], desc: true)"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "No path change in the selected range, or no path measured (smoking-pi enable pathmeter)."
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "as_path"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "AS path"
+                  },
+                  {
+                    "id": "noValue",
+                    "value": "–"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "dst"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "address"
+                  },
+                  {
+                    "id": "noValue",
+                    "value": "–"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "hops"
+                },
+                "properties": [
+                  {
+                    "id": "noValue",
+                    "value": "–"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "what"
+                },
+                "properties": [
+                  {
+                    "id": "noValue",
+                    "value": "–"
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "showHeader": true,
+            "cellHeight": "sm",
+            "sortBy": [
+              {
+                "displayName": "_time",
+                "desc": true
+              }
+            ]
+          }
+        },
+        {
+          "type": "timeseries",
+          "id": 24,
+          "title": "Path – ${target} – hops to the destination (experimental)",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "description": "How many hops away the destination answered, per trace; the last hop probed when it did not answer. A step is a path that got longer or shorter. EXPERIMENTAL. A Paris traceroute (ICMP) once an hour from the path meter. A router's reply time is its slow path's and rate-limited: read it as a description, not as that hop's latency. A change is counted after two traces in a row show it. See docs/path.md.",
+          "gridPos": {
+            "h": 7,
+            "w": 24,
+            "x": 0,
+            "y": 65
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "influxdb",
+                "uid": "influxdb"
+              },
+              "queryType": "flux",
+              "query": "import \"regexp\"\n// pathmeter stores one path per base name (docs/path.md): match that name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"$\")\nfrom(bucket: \"${node}\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"path_trace\" and r._field == \"hops\" and r.target =~ re)\n  |> keep(columns: [\"_time\", \"_value\"]) |> map(fn: (r) => ({r with _field: \"hops to the destination\"}))"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "No path: the path meter is off (smoking-pi enable pathmeter), or it has not traced this target in the selected range.",
+              "unit": "none",
+              "decimals": 0,
+              "min": 0,
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "stepAfter",
+                "showPoints": "always",
+                "spanNulls": false,
+                "pointSize": 6
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "showLegend": false
+            },
+            "tooltip": {
+              "mode": "single"
+            }
+          }
+        },
+        {
+          "type": "table",
+          "id": 27,
+          "title": "Path – ${target} – hop reply time, calm vs hot (experimental)",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "description": "Where on the path the end-to-end RTT rose: each hop's reply time when the target was calm and when it was hot, p10/p50/p90 and the number of traces. Step = hot p50 − calm p50. Persists downstream: the hop holds at least half of the end-to-end step and so does every later hop with hot replies; \"starts here\" marks the first such hop. A hop needs three hot and three calm traces to be judged. A second address at a later TTL (a route variant or load balancing) that answered fast in three hot traces also counts, and can turn the hops before it to no: read the rows around. Hot and calm come from this target's own end-to-end ICMP RTT (SmokePing's median) in the step that holds each trace, against its baseline, the median of the selected range: hot at least 1.5 times the baseline and 20 ms above it, calm within 10 % and 5 ms of it; traces in between are left out. Not from the Jitterbug periods (the annotation), which can miss a hump. A router's reply time is its own slow path answering a probe that expired there, rate-limited, plus a return path that may not be the forward one: a rise at one hop says nothing by itself. Only a step that persists at every later hop, through to the destination, locates congestion, and even then the direction (to the destination or back) is unknown. EXPERIMENTAL. From the hourly Paris traceroute (one probe per hop); the rounds a loss episode adds are left out, as they land almost only in hot steps. n is the number of hourly traces the hop answered in. Hops are keyed by address and named by their usual TTL (average, rounded), address and AS or exchange; a route variant is another row with few traces. The shared first hops take the fastest reply of the destinations traced from hop 1 in the same cycle. See docs/path.md.",
+          "gridPos": {
+            "h": 18,
+            "w": 24,
+            "x": 0,
+            "y": 72
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "influxdb",
+                "uid": "influxdb"
+              },
+              "queryType": "flux",
+              "query": "import \"internal/debug\"\nimport \"join\"\nimport \"array\"\nimport \"regexp\"\nimport \"strings\"\nimport \"date\"\nimport \"math\"\n// pathmeter stores one path per base name (docs/path.md): match that name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"$\")\n// Its ICMP probe: the base name, or base_icmp where the target has other probes.\nicmp = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_icmp)?$\")\n// join refuses an empty side (the path meter off, an empty range): each side gets\n// one placeholder row that matches nothing real.\npad = (tables=<-, row) => union(tables: [tables, array.from(rows: [row])])\n// The end-to-end ICMP RTT (ms), one point per SmokePing step. Only one of base and\n// base_icmp exists for a target: an ICMP-only target has no suffix.\ne2e = from(bucket: \"${node}\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"latency\" and r.target =~ icmp and r._field == \"median\")\n  |> group() |> sort(columns: [\"_time\"]) |> map(fn: (r) => ({_time: r._time, e2e: float(v: r._value) * 1000.0}))\n// The probe's step (60 s to an hour, set per probe): the median spacing of its points.\ngap = e2e |> elapsed(unit: 1s) |> map(fn: (r) => ({r with elapsed: float(v: r.elapsed)}))\n  |> median(column: \"elapsed\") |> findRecord(fn: (key) => true, idx: 0)\nstepNs = (if exists gap.elapsed then int(v: gap.elapsed) else 300) * 1000000000\n// Hot and calm, relative to this target's own baseline: the range's median RTT\n// (the calm level as long as the target was congested less than half the range).\n// Hot: at least 1.5 times the baseline and 20 ms above it; calm: within 10 % and\n// 5 ms of it. Steps in between are neither, and their traces are left out.\nmid = e2e |> median(column: \"e2e\") |> findRecord(fn: (key) => true, idx: 0)\nbaseline = if exists mid.e2e then mid.e2e else 0.0\nhotMs = if baseline * 1.5 > baseline + 20.0 then baseline * 1.5 else baseline + 20.0\ncalmMs = if baseline * 1.1 > baseline + 5.0 then baseline * 1.1 else baseline + 5.0\nsteps = e2e\n  |> map(fn: (r) => ({_time: r._time, e2e: r.e2e,\n      state: if r.e2e >= hotMs then \"hot\" else if r.e2e <= calmMs then \"calm\" else \"edge\"}))\n// This target's hops, from the hourly traces only: the rounds a loss episode adds\n// land almost all in hot steps and would weigh one episode many times. The shared\n// first hops (TTLs below first_hop) come with the address only: the prefix is the\n// same routers at the same TTLs for every target of a cycle, so their reply is the\n// fastest of the destinations traced from hop 1 in that cycle at that TTL (the\n// least delayed slow path), read for those TTLs only.\nhops = from(bucket: \"${node}\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"path_hop\" and r.target =~ re\n      and (r._field == \"addr\" or r._field == \"rtt_ms\" or r._field == \"asn\" or r._field == \"as_name\" or r._field == \"ixp\"))\n  |> filter(fn: (r) => not exists r.trigger)\n  |> pivot(rowKey: [\"_time\", \"ttl\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> group()\nfirst = from(bucket: \"${node}\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"path_trace\" and r.target =~ re and r._field == \"first_hop\")\n  |> filter(fn: (r) => not exists r.trigger)\n  |> group() |> max() |> findRecord(fn: (key) => true, idx: 0)\nfh = if exists first._value then (if first._value > 10 then 10 else int(v: first._value)) else 1\nprefix = if fh > 1 then regexp.compile(v: \"^0[1-\" + string(v: fh - 1) + \"]$\") else /^$/\n// One row shape for every union below (a union needs the same columns on each side).\nhopRow = (r, kind) => ({_time: r._time, ttl: r.ttl, addr: r.addr, kind: kind,\n    rtt_ms: if exists r.rtt_ms then float(v: r.rtt_ms) else debug.null(type: \"float\"),\n    asn: if exists r.asn then int(v: r.asn) else debug.null(type: \"int\"),\n    as_name: if exists r.as_name then string(v: r.as_name) else debug.null(type: \"string\"),\n    ixp: if exists r.ixp then string(v: r.ixp) else debug.null(type: \"string\")})\n// Fill instead of join (a join with a predicate compares every pair): one table\n// sorted by key, each row taking the value of the row before it, kept only when\n// that value came from the same key. Donors sort by their reply, slowest first, so\n// the fastest is the one a hop takes.\ndonors = from(bucket: \"${node}\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"path_hop\" and r._field == \"rtt_ms\" and r.ttl =~ prefix)\n  |> filter(fn: (r) => not exists r.trigger)\n  |> group()\n  |> map(fn: (r) => ({_time: r._time, ttl: r.ttl, addr: debug.null(type: \"string\"), kind: 0, rtt_ms: float(v: r._value),\n      ord: -1.0 * float(v: r._value), key: string(v: r._time) + r.ttl, from: string(v: r._time) + r.ttl,\n      asn: debug.null(type: \"int\"), as_name: debug.null(type: \"string\"), ixp: debug.null(type: \"string\")}))\nshared = union(tables: [donors, hops |> filter(fn: (r) => not exists r.rtt_ms)\n    |> map(fn: (r) => hopRow(r: r, kind: 1))\n    |> map(fn: (r) => ({r with ord: 1000000000000.0, key: string(v: r._time) + r.ttl, from: debug.null(type: \"string\")}))])\n  |> sort(columns: [\"_time\", \"ttl\", \"ord\"])\n  |> fill(column: \"rtt_ms\", usePrevious: true) |> fill(column: \"from\", usePrevious: true)\n  |> filter(fn: (r) => r.kind == 1 and exists r.rtt_ms and r.from == r.key)\n  |> drop(columns: [\"key\", \"from\", \"ord\"])\n// Each trace takes the state of the SmokePing step that holds it: the first step\n// stamped at or after the trace (a step's point closes it), within one step.\n// Sorted newest first, so filling from the row before is filling from later.\nholding = (tables=<-) => union(tables: [\n    steps |> map(fn: (r) => ({_time: r._time, kind: 2, ttl: \"\", ttln: 0, addr: debug.null(type: \"string\"),\n        rtt_ms: debug.null(type: \"float\"), asn: debug.null(type: \"int\"), as_name: debug.null(type: \"string\"),\n        ixp: debug.null(type: \"string\"), e2e: r.e2e, state: r.state, from: r._time})),\n    tables])\n  |> sort(columns: [\"_time\", \"kind\"], desc: true)\n  |> fill(column: \"state\", usePrevious: true) |> fill(column: \"e2e\", usePrevious: true) |> fill(column: \"from\", usePrevious: true)\n  |> filter(fn: (r) => r.kind == 1 and exists r.from and int(v: r.from) - int(v: r._time) < stepNs)\nsamples = union(tables: [hops |> filter(fn: (r) => exists r.rtt_ms) |> map(fn: (r) => hopRow(r: r, kind: 1)), shared])\n  |> map(fn: (r) => ({r with ttln: int(v: r.ttl), e2e: debug.null(type: \"float\"), state: debug.null(type: \"string\"),\n      from: debug.null(type: \"time\")}))\n  |> holding()\n  |> filter(fn: (r) => exists r.addr)\n// RFC 1918, CGNAT 100.64/10, IPv4 loopback, link-local, ULA: as in \"Last trace in range\".\nprivate = /^(10\\.|127\\.|169\\.254\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.|(?i)f[cd]|(?i)fe[89ab])/\n// One pass over the samples (Flux reads a stream again for every use). Per address\n// and state, each reply's rank from both ends gives the count n (the hourly traces\n// it answered in) and the p10, p50\n// and p90 replies by nearest rank; one reduce per address then gathers both states\n// and the hop's name: its usual TTL (the average, rounded), address and AS or exchange.\nat = (p, n) => {\n    k = int(v: math.ceil(x: p * float(v: n)))\n    return if k < 1 then 1 else k\n}\nstats = samples |> filter(fn: (r) => r.state == \"hot\" or r.state == \"calm\")\n  |> map(fn: (r) => ({addr: r.addr, state: r.state, rtt_ms: r.rtt_ms, ttln: r.ttln, i: 1, j: 1,\n      who: if exists r.ixp and r.ixp != \"\" then \"IXP \" + r.ixp\n           else if exists r.as_name and r.as_name != \"\" and exists r.asn\n             and strings.split(v: r.as_name, t: \" - \")[0] != \"AS\" + string(v: r.asn)\n             then \"AS\" + string(v: r.asn) + \" \" + strings.split(v: r.as_name, t: \" - \")[0]\n           else if exists r.asn and r.asn != 0 then \"AS\" + string(v: r.asn) else \"\"}))\n  |> group(columns: [\"addr\", \"state\"]) |> sort(columns: [\"rtt_ms\"]) |> cumulativeSum(columns: [\"i\"])\n  |> sort(columns: [\"i\"], desc: true) |> cumulativeSum(columns: [\"j\"])\n  |> map(fn: (r) => ({r with n: r.i + r.j - 1}))\n  |> group(columns: [\"addr\"])\n  |> reduce(identity: {calm_n: 0, calm_p10: -1.0, calm_p50: -1.0, calm_p90: -1.0,\n                       hot_n: 0, hot_p10: -1.0, hot_p50: -1.0, hot_p90: -1.0, seen: 0, ttls: 0, who: \"\"},\n      fn: (r, accumulator) => ({\n        calm_n: if r.state == \"calm\" then r.n else accumulator.calm_n,\n        calm_p10: if r.state == \"calm\" and r.i == at(p: 0.1, n: r.n) then r.rtt_ms else accumulator.calm_p10,\n        calm_p50: if r.state == \"calm\" and r.i == at(p: 0.5, n: r.n) then r.rtt_ms else accumulator.calm_p50,\n        calm_p90: if r.state == \"calm\" and r.i == at(p: 0.9, n: r.n) then r.rtt_ms else accumulator.calm_p90,\n        hot_n: if r.state == \"hot\" then r.n else accumulator.hot_n,\n        hot_p10: if r.state == \"hot\" and r.i == at(p: 0.1, n: r.n) then r.rtt_ms else accumulator.hot_p10,\n        hot_p50: if r.state == \"hot\" and r.i == at(p: 0.5, n: r.n) then r.rtt_ms else accumulator.hot_p50,\n        hot_p90: if r.state == \"hot\" and r.i == at(p: 0.9, n: r.n) then r.rtt_ms else accumulator.hot_p90,\n        seen: accumulator.seen + 1, ttls: accumulator.ttls + r.ttln,\n        who: if accumulator.who != \"\" then accumulator.who else r.who}))\n  |> group()\n  |> map(fn: (r) => ({r with ttl: (r.ttls + r.seen / 2) / r.seen}))\n  |> map(fn: (r) => ({r with hop: (if r.ttl < 10 then \"0\" else \"\") + string(v: r.ttl) + \" · \" + r.addr\n      + (if r.who != \"\" then \" · \" + r.who\n         else if regexp.matchRegexpString(r: private, v: r.addr) then \" · private\" else \" · no AS\")}))\n// The end-to-end step: what a hop has to carry to count (half of it at least).\neHot = steps |> filter(fn: (r) => r.state == \"hot\") |> median(column: \"e2e\") |> findRecord(fn: (key) => true, idx: 0)\neCalm = steps |> filter(fn: (r) => r.state == \"calm\") |> median(column: \"e2e\") |> findRecord(fn: (key) => true, idx: 0)\ne2eStep = if exists eHot.e2e and exists eCalm.e2e then eHot.e2e - eCalm.e2e else 0.0\nstats\n  // Three traces at least on each side before a hop is judged.\n  |> map(fn: (r) => ({r with hasHot: r.hot_n >= 3 and r.calm_n >= 3, step: r.hot_p50 - r.calm_p50}))\n  // A hop carries the step when it holds at least half of the end-to-end step; it\n  // persists when it and every later hop with hot replies carry it.\n  |> map(fn: (r) => ({r with carries: r.hasHot and e2eStep > 0.0 and r.step >= e2eStep / 2.0}))\n  |> map(fn: (r) => ({r with brk: if r.hasHot and not r.carries then 1 else 0}))\n  |> sort(columns: [\"ttl\", \"addr\"], desc: true) |> cumulativeSum(columns: [\"brk\"])\n  |> map(fn: (r) => ({r with persists: if not r.hasHot then (if r.hot_n == 0 then \"no hot traces\"\n      else if r.calm_n == 0 then \"no calm traces\" else \"too few traces (< 3)\")\n      else if r.carries and r.brk == 0 then \"yes\" else \"no\", first: if r.carries and r.brk == 0 then 1 else 0}))\n  |> sort(columns: [\"ttl\", \"addr\"]) |> cumulativeSum(columns: [\"first\"])\n  |> map(fn: (r) => ({hop: r.hop, ttl: r.ttl,\n      calm_n: r.calm_n, calm_p10: if r.calm_n > 0 then r.calm_p10 else debug.null(type: \"float\"),\n      calm_p50: if r.calm_n > 0 then r.calm_p50 else debug.null(type: \"float\"), calm_p90: if r.calm_n > 0 then r.calm_p90 else debug.null(type: \"float\"),\n      hot_n: r.hot_n, hot_p10: if r.hot_n > 0 then r.hot_p10 else debug.null(type: \"float\"),\n      hot_p50: if r.hot_n > 0 then r.hot_p50 else debug.null(type: \"float\"), hot_p90: if r.hot_n > 0 then r.hot_p90 else debug.null(type: \"float\"),\n      step: if r.hot_n > 0 and r.calm_n > 0 then r.step else debug.null(type: \"float\"),\n      persists: if r.persists == \"yes\" and r.first == 1 then \"yes, starts here\" else r.persists}))\n  |> drop(columns: [\"ttl\"])\n"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "No path: the path meter is off (smoking-pi enable pathmeter), it has not traced this target in the selected range, or the target has no ICMP series to tell hot from calm.",
+              "custom": {
+                "align": "auto",
+                "cellOptions": {
+                  "type": "auto"
+                }
+              }
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "hop"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "hop (TTL · address · network)"
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 340
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "calm_n"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "calm n"
+                  },
+                  {
+                    "id": "decimals",
+                    "value": 0
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 70
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "calm_p10"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "calm p10"
+                  },
+                  {
+                    "id": "unit",
+                    "value": "ms"
+                  },
+                  {
+                    "id": "decimals",
+                    "value": 1
+                  },
+                  {
+                    "id": "noValue",
+                    "value": "–"
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 95
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "calm_p50"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "calm p50"
+                  },
+                  {
+                    "id": "unit",
+                    "value": "ms"
+                  },
+                  {
+                    "id": "decimals",
+                    "value": 1
+                  },
+                  {
+                    "id": "noValue",
+                    "value": "–"
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 95
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "calm_p90"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "calm p90"
+                  },
+                  {
+                    "id": "unit",
+                    "value": "ms"
+                  },
+                  {
+                    "id": "decimals",
+                    "value": 1
+                  },
+                  {
+                    "id": "noValue",
+                    "value": "–"
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 95
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "hot_n"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "hot n"
+                  },
+                  {
+                    "id": "decimals",
+                    "value": 0
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 70
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "hot_p10"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "hot p10"
+                  },
+                  {
+                    "id": "unit",
+                    "value": "ms"
+                  },
+                  {
+                    "id": "decimals",
+                    "value": 1
+                  },
+                  {
+                    "id": "noValue",
+                    "value": "–"
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 95
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "hot_p50"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "hot p50"
+                  },
+                  {
+                    "id": "unit",
+                    "value": "ms"
+                  },
+                  {
+                    "id": "decimals",
+                    "value": 1
+                  },
+                  {
+                    "id": "noValue",
+                    "value": "–"
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 95
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "hot_p90"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "hot p90"
+                  },
+                  {
+                    "id": "unit",
+                    "value": "ms"
+                  },
+                  {
+                    "id": "decimals",
+                    "value": 1
+                  },
+                  {
+                    "id": "noValue",
+                    "value": "–"
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 95
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "step"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "step"
+                  },
+                  {
+                    "id": "unit",
+                    "value": "ms"
+                  },
+                  {
+                    "id": "decimals",
+                    "value": 1
+                  },
+                  {
+                    "id": "noValue",
+                    "value": "–"
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 95
+                  },
+                  {
+                    "id": "thresholds",
+                    "value": {
+                      "mode": "absolute",
+                      "steps": [
+                        {
+                          "color": "transparent",
+                          "value": null
+                        },
+                        {
+                          "color": "#fab219",
+                          "value": 20
+                        },
+                        {
+                          "color": "#ec835a",
+                          "value": 50
+                        },
+                        {
+                          "color": "#d03b3b",
+                          "value": 150
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "custom.cellOptions",
+                    "value": {
+                      "type": "color-background",
+                      "mode": "basic"
+                    }
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "persists"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "persists downstream"
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 170
+                  },
+                  {
+                    "id": "custom.cellOptions",
+                    "value": {
+                      "type": "color-text"
+                    }
+                  },
+                  {
+                    "id": "mappings",
+                    "value": [
+                      {
+                        "type": "value",
+                        "options": {
+                          "yes, starts here": {
+                            "index": 0,
+                            "color": "#d03b3b"
+                          },
+                          "yes": {
+                            "index": 1,
+                            "color": "#ec835a"
+                          }
+                        }
+                      },
+                      {
+                        "type": "regex",
+                        "options": {
+                          "pattern": "^(no|too few).*",
+                          "result": {
+                            "index": 2,
+                            "color": "text"
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "showHeader": true,
+            "cellHeight": "sm",
+            "footer": {
+              "show": false
+            }
+          },
+          "transformations": [
+            {
+              "id": "organize",
+              "options": {
+                "indexByName": {
+                  "hop": 0,
+                  "calm_n": 1,
+                  "calm_p10": 2,
+                  "calm_p50": 3,
+                  "calm_p90": 4,
+                  "hot_n": 5,
+                  "hot_p10": 6,
+                  "hot_p50": 7,
+                  "hot_p90": 8,
+                  "step": 9,
+                  "persists": 10
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "status-history",
+          "id": 28,
+          "title": "Path – ${target} – hop reply time minus its calm median, per trace (experimental)",
+          "datasource": {
+            "type": "influxdb",
+            "uid": "influxdb"
+          },
+          "description": "Each trace (column) and hop (row): the hop's reply time minus its own calm median, in ms. The last row is the end-to-end RTT at that trace minus the baseline, so a step that starts at one hop and stays red down to it is where the RTT rose. Blank: the hop did not answer, or that trace took another route. Only addresses that answered in at least a tenth of the range's hourly traces (counting the hot and calm ones; three at least) get a row (the table lists them all). Hot and calm come from this target's own end-to-end ICMP RTT (SmokePing's median) in the step that holds each trace, against its baseline, the median of the selected range: hot at least 1.5 times the baseline and 20 ms above it, calm within 10 % and 5 ms of it; traces in between are left out. Not from the Jitterbug periods (the annotation), which can miss a hump. A router's reply time is its own slow path answering a probe that expired there, rate-limited, plus a return path that may not be the forward one: a rise at one hop says nothing by itself. Only a step that persists at every later hop, through to the destination, locates congestion, and even then the direction (to the destination or back) is unknown. EXPERIMENTAL. From the hourly Paris traceroute (one probe per hop); the rounds a loss episode adds are left out, as they land almost only in hot steps. n is the number of hourly traces the hop answered in. Hops are keyed by address and named by their usual TTL (average, rounded), address and AS or exchange; a route variant is another row with few traces. The shared first hops take the fastest reply of the destinations traced from hop 1 in the same cycle. See docs/path.md.",
+          "gridPos": {
+            "h": 13,
+            "w": 24,
+            "x": 0,
+            "y": 90
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "influxdb",
+                "uid": "influxdb"
+              },
+              "queryType": "flux",
+              "query": "import \"internal/debug\"\nimport \"join\"\nimport \"array\"\nimport \"regexp\"\nimport \"strings\"\nimport \"date\"\nimport \"math\"\n// pathmeter stores one path per base name (docs/path.md): match that name, any case.\nbase = regexp.replaceAllString(r: /(_h[123]|_tcp(443)?|_icmp)$/, v: \"${target}\", t: \"\")\nre = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"$\")\n// Its ICMP probe: the base name, or base_icmp where the target has other probes.\nicmp = regexp.compile(v: \"^(?i)\" + regexp.quoteMeta(v: base) + \"(_icmp)?$\")\n// join refuses an empty side (the path meter off, an empty range): each side gets\n// one placeholder row that matches nothing real.\npad = (tables=<-, row) => union(tables: [tables, array.from(rows: [row])])\n// The end-to-end ICMP RTT (ms), one point per SmokePing step. Only one of base and\n// base_icmp exists for a target: an ICMP-only target has no suffix.\ne2e = from(bucket: \"${node}\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"latency\" and r.target =~ icmp and r._field == \"median\")\n  |> group() |> sort(columns: [\"_time\"]) |> map(fn: (r) => ({_time: r._time, e2e: float(v: r._value) * 1000.0}))\n// The probe's step (60 s to an hour, set per probe): the median spacing of its points.\ngap = e2e |> elapsed(unit: 1s) |> map(fn: (r) => ({r with elapsed: float(v: r.elapsed)}))\n  |> median(column: \"elapsed\") |> findRecord(fn: (key) => true, idx: 0)\nstepNs = (if exists gap.elapsed then int(v: gap.elapsed) else 300) * 1000000000\n// Hot and calm, relative to this target's own baseline: the range's median RTT\n// (the calm level as long as the target was congested less than half the range).\n// Hot: at least 1.5 times the baseline and 20 ms above it; calm: within 10 % and\n// 5 ms of it. Steps in between are neither, and their traces are left out.\nmid = e2e |> median(column: \"e2e\") |> findRecord(fn: (key) => true, idx: 0)\nbaseline = if exists mid.e2e then mid.e2e else 0.0\nhotMs = if baseline * 1.5 > baseline + 20.0 then baseline * 1.5 else baseline + 20.0\ncalmMs = if baseline * 1.1 > baseline + 5.0 then baseline * 1.1 else baseline + 5.0\nsteps = e2e\n  |> map(fn: (r) => ({_time: r._time, e2e: r.e2e,\n      state: if r.e2e >= hotMs then \"hot\" else if r.e2e <= calmMs then \"calm\" else \"edge\"}))\n// This target's hops, from the hourly traces only: the rounds a loss episode adds\n// land almost all in hot steps and would weigh one episode many times. The shared\n// first hops (TTLs below first_hop) come with the address only: the prefix is the\n// same routers at the same TTLs for every target of a cycle, so their reply is the\n// fastest of the destinations traced from hop 1 in that cycle at that TTL (the\n// least delayed slow path), read for those TTLs only.\nhops = from(bucket: \"${node}\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"path_hop\" and r.target =~ re\n      and (r._field == \"addr\" or r._field == \"rtt_ms\" or r._field == \"asn\" or r._field == \"as_name\" or r._field == \"ixp\"))\n  |> filter(fn: (r) => not exists r.trigger)\n  |> pivot(rowKey: [\"_time\", \"ttl\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> group()\nfirst = from(bucket: \"${node}\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"path_trace\" and r.target =~ re and r._field == \"first_hop\")\n  |> filter(fn: (r) => not exists r.trigger)\n  |> group() |> max() |> findRecord(fn: (key) => true, idx: 0)\nfh = if exists first._value then (if first._value > 10 then 10 else int(v: first._value)) else 1\nprefix = if fh > 1 then regexp.compile(v: \"^0[1-\" + string(v: fh - 1) + \"]$\") else /^$/\n// One row shape for every union below (a union needs the same columns on each side).\nhopRow = (r, kind) => ({_time: r._time, ttl: r.ttl, addr: r.addr, kind: kind,\n    rtt_ms: if exists r.rtt_ms then float(v: r.rtt_ms) else debug.null(type: \"float\"),\n    asn: if exists r.asn then int(v: r.asn) else debug.null(type: \"int\"),\n    as_name: if exists r.as_name then string(v: r.as_name) else debug.null(type: \"string\"),\n    ixp: if exists r.ixp then string(v: r.ixp) else debug.null(type: \"string\")})\n// Fill instead of join (a join with a predicate compares every pair): one table\n// sorted by key, each row taking the value of the row before it, kept only when\n// that value came from the same key. Donors sort by their reply, slowest first, so\n// the fastest is the one a hop takes.\ndonors = from(bucket: \"${node}\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"path_hop\" and r._field == \"rtt_ms\" and r.ttl =~ prefix)\n  |> filter(fn: (r) => not exists r.trigger)\n  |> group()\n  |> map(fn: (r) => ({_time: r._time, ttl: r.ttl, addr: debug.null(type: \"string\"), kind: 0, rtt_ms: float(v: r._value),\n      ord: -1.0 * float(v: r._value), key: string(v: r._time) + r.ttl, from: string(v: r._time) + r.ttl,\n      asn: debug.null(type: \"int\"), as_name: debug.null(type: \"string\"), ixp: debug.null(type: \"string\")}))\nshared = union(tables: [donors, hops |> filter(fn: (r) => not exists r.rtt_ms)\n    |> map(fn: (r) => hopRow(r: r, kind: 1))\n    |> map(fn: (r) => ({r with ord: 1000000000000.0, key: string(v: r._time) + r.ttl, from: debug.null(type: \"string\")}))])\n  |> sort(columns: [\"_time\", \"ttl\", \"ord\"])\n  |> fill(column: \"rtt_ms\", usePrevious: true) |> fill(column: \"from\", usePrevious: true)\n  |> filter(fn: (r) => r.kind == 1 and exists r.rtt_ms and r.from == r.key)\n  |> drop(columns: [\"key\", \"from\", \"ord\"])\n// Each trace takes the state of the SmokePing step that holds it: the first step\n// stamped at or after the trace (a step's point closes it), within one step.\n// Sorted newest first, so filling from the row before is filling from later.\nholding = (tables=<-) => union(tables: [\n    steps |> map(fn: (r) => ({_time: r._time, kind: 2, ttl: \"\", ttln: 0, addr: debug.null(type: \"string\"),\n        rtt_ms: debug.null(type: \"float\"), asn: debug.null(type: \"int\"), as_name: debug.null(type: \"string\"),\n        ixp: debug.null(type: \"string\"), e2e: r.e2e, state: r.state, from: r._time})),\n    tables])\n  |> sort(columns: [\"_time\", \"kind\"], desc: true)\n  |> fill(column: \"state\", usePrevious: true) |> fill(column: \"e2e\", usePrevious: true) |> fill(column: \"from\", usePrevious: true)\n  |> filter(fn: (r) => r.kind == 1 and exists r.from and int(v: r.from) - int(v: r._time) < stepNs)\nsamples = union(tables: [hops |> filter(fn: (r) => exists r.rtt_ms) |> map(fn: (r) => hopRow(r: r, kind: 1)), shared])\n  |> map(fn: (r) => ({r with ttln: int(v: r.ttl), e2e: debug.null(type: \"float\"), state: debug.null(type: \"string\"),\n      from: debug.null(type: \"time\")}))\n  |> holding()\n  |> filter(fn: (r) => exists r.addr)\n// RFC 1918, CGNAT 100.64/10, IPv4 loopback, link-local, ULA: as in \"Last trace in range\".\nprivate = /^(10\\.|127\\.|169\\.254\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.|(?i)f[cd]|(?i)fe[89ab])/\n// One pass over the samples (Flux reads a stream again for every use). Per address\n// and state, each reply's rank from both ends gives the count n (the hourly traces\n// it answered in) and the p10, p50\n// and p90 replies by nearest rank; one reduce per address then gathers both states\n// and the hop's name: its usual TTL (the average, rounded), address and AS or exchange.\nat = (p, n) => {\n    k = int(v: math.ceil(x: p * float(v: n)))\n    return if k < 1 then 1 else k\n}\nstats = samples |> filter(fn: (r) => r.state == \"hot\" or r.state == \"calm\")\n  |> map(fn: (r) => ({addr: r.addr, state: r.state, rtt_ms: r.rtt_ms, ttln: r.ttln, i: 1, j: 1,\n      who: if exists r.ixp and r.ixp != \"\" then \"IXP \" + r.ixp\n           else if exists r.as_name and r.as_name != \"\" and exists r.asn\n             and strings.split(v: r.as_name, t: \" - \")[0] != \"AS\" + string(v: r.asn)\n             then \"AS\" + string(v: r.asn) + \" \" + strings.split(v: r.as_name, t: \" - \")[0]\n           else if exists r.asn and r.asn != 0 then \"AS\" + string(v: r.asn) else \"\"}))\n  |> group(columns: [\"addr\", \"state\"]) |> sort(columns: [\"rtt_ms\"]) |> cumulativeSum(columns: [\"i\"])\n  |> sort(columns: [\"i\"], desc: true) |> cumulativeSum(columns: [\"j\"])\n  |> map(fn: (r) => ({r with n: r.i + r.j - 1}))\n  |> group(columns: [\"addr\"])\n  |> reduce(identity: {calm_n: 0, calm_p10: -1.0, calm_p50: -1.0, calm_p90: -1.0,\n                       hot_n: 0, hot_p10: -1.0, hot_p50: -1.0, hot_p90: -1.0, seen: 0, ttls: 0, who: \"\"},\n      fn: (r, accumulator) => ({\n        calm_n: if r.state == \"calm\" then r.n else accumulator.calm_n,\n        calm_p10: if r.state == \"calm\" and r.i == at(p: 0.1, n: r.n) then r.rtt_ms else accumulator.calm_p10,\n        calm_p50: if r.state == \"calm\" and r.i == at(p: 0.5, n: r.n) then r.rtt_ms else accumulator.calm_p50,\n        calm_p90: if r.state == \"calm\" and r.i == at(p: 0.9, n: r.n) then r.rtt_ms else accumulator.calm_p90,\n        hot_n: if r.state == \"hot\" then r.n else accumulator.hot_n,\n        hot_p10: if r.state == \"hot\" and r.i == at(p: 0.1, n: r.n) then r.rtt_ms else accumulator.hot_p10,\n        hot_p50: if r.state == \"hot\" and r.i == at(p: 0.5, n: r.n) then r.rtt_ms else accumulator.hot_p50,\n        hot_p90: if r.state == \"hot\" and r.i == at(p: 0.9, n: r.n) then r.rtt_ms else accumulator.hot_p90,\n        seen: accumulator.seen + 1, ttls: accumulator.ttls + r.ttln,\n        who: if accumulator.who != \"\" then accumulator.who else r.who}))\n  |> group()\n  |> map(fn: (r) => ({r with ttl: (r.ttls + r.seen / 2) / r.seen}))\n  |> map(fn: (r) => ({r with hop: (if r.ttl < 10 then \"0\" else \"\") + string(v: r.ttl) + \" · \" + r.addr\n      + (if r.who != \"\" then \" · \" + r.who\n         else if regexp.matchRegexpString(r: private, v: r.addr) then \" · private\" else \" · no AS\")}))\n// Every reply minus its hop's calm median; the end-to-end RTT at each trace minus\n// the baseline as the last row. Only addresses that answered in at least a tenth of\n// the hourly traces (three at least), counting the hot and calm ones, get a row:\n// a load-balanced network can answer from dozens.\nnTraces = from(bucket: \"${node}\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"path_trace\" and r.target =~ re and r._field == \"hops\")\n  |> filter(fn: (r) => not exists r.trigger)\n  |> group() |> count() |> findRecord(fn: (key) => true, idx: 0)\nminSeen = if exists nTraces._value and nTraces._value / 10 > 3 then nTraces._value / 10 else 3\ndeltas = join.inner(\n    left: samples |> keep(columns: [\"_time\", \"addr\", \"rtt_ms\"]) |> pad(row: {_time: time(v: 0), addr: \"\", rtt_ms: 0.0}),\n    right: stats |> filter(fn: (r) => r.calm_n > 0 and r.seen >= minSeen) |> keep(columns: [\"addr\", \"hop\", \"calm_p50\"])\n      |> pad(row: {addr: \"\", hop: \"\", calm_p50: 0.0}),\n    on: (l, r) => l.addr == r.addr, as: (l, r) => ({_time: l._time, hop: r.hop, _value: l.rtt_ms - r.calm_p50}))\n  |> filter(fn: (r) => r.hop != \"\")\nendToEnd = from(bucket: \"${node}\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop)\n  |> filter(fn: (r) => r._measurement == \"path_trace\" and r.target =~ re and r._field == \"hops\")\n  |> filter(fn: (r) => not exists r.trigger)\n  |> group()\n  |> map(fn: (r) => ({_time: r._time, kind: 1, ttl: \"\", ttln: 0, addr: \"\", rtt_ms: debug.null(type: \"float\"),\n      asn: debug.null(type: \"int\"), as_name: debug.null(type: \"string\"), ixp: debug.null(type: \"string\"),\n      e2e: debug.null(type: \"float\"), state: debug.null(type: \"string\"), from: debug.null(type: \"time\")}))\n  |> holding()\n  |> map(fn: (r) => ({_time: r._time, hop: \"end to end (SmokePing) − baseline\", _value: r.e2e - baseline}))\n// With nothing else to show, a null point at the range's end: the panel still gets\n// a time field (an empty frame is an error to it), and its row says why.\nwhy = if not exists first._value then \"no trace in range (path meter off?)\"\n  else if baseline == 0.0 then \"no ICMP series: no hot or calm\"\n  else \"end to end (SmokePing) − baseline\"\nanchor = array.from(rows: [{_time: v.timeRangeStop, hop: why, _value: 0.0}])\n  |> map(fn: (r) => ({_time: r._time, hop: r.hop, _value: debug.null(type: \"float\")}))\n  |> filter(fn: (r) => r.hop != \"end to end (SmokePing) − baseline\")\nunion(tables: [deltas, endToEnd, anchor])\n  |> group() |> sort(columns: [\"hop\", \"_time\"])\n  |> pivot(rowKey: [\"_time\"], columnKey: [\"hop\"], valueColumn: \"_value\") |> sort(columns: [\"_time\"])\n"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "No path: the path meter is off (smoking-pi enable pathmeter), it has not traced this target in the selected range, or the target has no ICMP series to tell hot from calm.",
+              "unit": "ms",
+              "decimals": 0,
+              "color": {
+                "mode": "thresholds"
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "#6da7ec",
+                    "value": null
+                  },
+                  {
+                    "color": "rgba(128, 128, 128, 0.25)",
+                    "value": -20
+                  },
+                  {
+                    "color": "#fab219",
+                    "value": 20
+                  },
+                  {
+                    "color": "#ec835a",
+                    "value": 50
+                  },
+                  {
+                    "color": "#d03b3b",
+                    "value": 150
+                  },
+                  {
+                    "color": "#7a1414",
+                    "value": 300
+                  }
+                ]
+              },
+              "custom": {
+                "lineWidth": 0,
+                "fillOpacity": 90
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "showValue": "never",
+            "rowHeight": 0.9,
+            "colWidth": 0.95,
+            "legend": {
+              "showLegend": true,
+              "displayMode": "list",
+              "placement": "bottom"
+            },
+            "tooltip": {
+              "mode": "single",
+              "sort": "none"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -185,6 +185,32 @@ def test_exporters_baked_into_the_smokeping_image_are_checked(repo):
     assert not any("cd /exporters/common" in c for c in docker.calls)
 
 
+def test_a_package_module_is_checked_in_every_service_that_runs_its_image(repo):
+    """Fleet: one image, a package (fleet/fleet/), two services. Each running
+    service is compared on its own, the package at /app/fleet and common at
+    /app/common (not /app/fleet/common)."""
+    package = repo.root / "shared/modules/fleet/fleet"
+    package.mkdir(parents=True)
+    (package / "agent.py").write_text("print('agent')\n")
+    (repo.root / "shared/modules/fleet/write_reference.py").write_text("# not deployed\n")
+    responses = _healthy_alerter(repo)
+    links = _hashes_for(repo, [("links.py", "print('links')\n")])
+    responses["ps --filter label=com.docker.compose.service=fleet-agent"] = (0, "pro-fleet-agent-1\n")
+    responses["ps --filter label=com.docker.compose.service=fleet-lead"] = (0, "pro-fleet-lead-1\n")
+    responses["exec pro-fleet-agent-1 sh -c cd /app/fleet "] = (
+        0, _hashes_for(repo, [("agent.py", "print('agent')\n")]))
+    responses["exec pro-fleet-agent-1 sh -c cd /app/common "] = (0, links)
+    responses["exec pro-fleet-lead-1 sh -c cd /app/fleet "] = (
+        0, _hashes_for(repo, [("agent.py", "print('OLD')\n")]))
+    responses["exec pro-fleet-lead-1 sh -c cd /app/common "] = (0, links)
+    docker = FakeDocker(responses)
+    res = live_checks.check_deployed_code_current(repo, docker)
+    assert res.status is Status.FAIL
+    assert [f.where for f in res.findings] == ["pro-fleet-lead-1:/app/fleet/agent.py"]
+    assert "docker compose build fleet-lead" in res.findings[0].message
+    assert not any("cd /app/fleet/common" in c for c in docker.calls)
+
+
 def test_drift_in_the_shared_common_package_is_caught(repo):
     responses = _healthy_alerter(repo)
     responses["exec pro-alerter-1 sh -c cd /app/common "] = (
@@ -301,6 +327,57 @@ def test_a_shell_less_image_is_skipped_not_flagged(repo, host_resolv):
     assert res.status is Status.SKIP
 
 
+# -- a dedicated lead (docs/fleet.md, "A dedicated lead") ----------------------------------
+
+
+@pytest.mark.parametrize("name", sorted(live_checks.LEAD_ABSENT))
+def test_a_dedicated_lead_excuses_what_it_does_not_run(repo, name, monkeypatch):
+    """Each check of a service a lead lacks by design is skipped with the
+    reason, and never run: no SmokePing, config API, PostgreSQL or traffic
+    meter there to fail on."""
+    def must_not_run(*args, **kwargs):
+        raise AssertionError(f"{name} ran on a dedicated lead")
+    function = "check_" + name.replace("-", "_")
+    monkeypatch.setattr(live_checks, function, must_not_run)
+    results = {r.name: r for r in live_checks.run_all(
+        repo, FakeDocker({}, present=False), environ={"SMOKING_PI_ROLE": "lead"})}
+    assert results[name].status is Status.SKIP
+    assert results[name].summary.startswith("absent by design on a dedicated lead (")
+
+
+def test_a_dedicated_lead_keeps_every_other_check(repo, monkeypatch):
+    lead = live_checks.run_all(repo, FakeDocker({}, present=False),
+                               environ={"SMOKING_PI_ROLE": "lead"})
+    every = live_checks.run_all(repo, FakeDocker({}, present=False), environ={})
+    # The same checks, in the same order: only the reasons differ.
+    assert [r.name for r in lead] == [r.name for r in every]
+    for result in lead:
+        if result.name in live_checks.LEAD_ABSENT:
+            continue
+        assert "dedicated lead" not in result.summary, result.name
+    # Every Fleet check still runs on a lead.
+    assert {"fleet-lead-role", "fleet-lead-credential", "fleet-node-certificates",
+            "fleet-probe-sending",
+            "fleet-probe-renewal", "dashboard-queries-run"} <= {r.name for r in lead}
+    assert not any(n.startswith("fleet-") for n in live_checks.LEAD_ABSENT)
+    # With the role `all` nothing is excused.
+    assert not any("dedicated lead" in r.summary for r in every)
+
+
+def test_host_role_from_the_command_or_the_env_file(tmp_path):
+    env = tmp_path / "editions/pro/.env"
+    env.parent.mkdir(parents=True)
+    repo = type("R", (), {"root": tmp_path})()
+    assert live_checks.host_role(repo, environ={}) == "all"
+    env.write_text("SMOKING_PI_ROLE=lead\n")
+    assert live_checks.host_role(repo, environ={}) == "lead"
+    assert live_checks.host_role(repo, environ={"SMOKING_PI_ROLE": "all"}) == "all"
+    other = tmp_path / "elsewhere.env"
+    other.write_text("SMOKING_PI_ROLE='lead'\n")
+    env.write_text("SMOKING_PI_ROLE=all\n")
+    assert live_checks.host_role(repo, environ={"SMOKING_PI_ENV_FILE": str(other)}) == "lead"
+
+
 def test_unreadable_host_resolv_skips(repo, tmp_path):
     docker = _dns_docker({"c1": "nameserver 1.1.1.1\n"})
     missing = tmp_path / "nope.conf"
@@ -320,8 +397,15 @@ def test_run_all_returns_every_check(repo, host_resolv):
         "targets-in-tsdb",
         "monitor-radio",
         "uplink-interface",
+        "public-address",
+        "uplink-counters",
         "avahi-host-name",
         "disk-free",
+        "fleet-lead-role",
+        "fleet-lead-credential",
+        "fleet-probe-sending",
+        "fleet-probe-renewal",
+        "fleet-node-certificates",
         "dashboard-queries-run",
     ]
     # Without a daemon the two Docker checks skip rather than report a broken
@@ -1259,3 +1343,653 @@ def test_an_old_image_or_no_config_manager_skips():
         FakeDocker({PS_CM: (0, "")})).status == Status.SKIP
     assert live_checks.check_targets_labeled(
         FakeDocker({}, present=False)).status == Status.SKIP
+
+
+class _RecordingDocker(live_checks.Docker):
+    """The real lookup, with `docker` answered from a table of containers
+    as (name, service, project), filtered as the daemon would."""
+
+    def __init__(self, containers, **kwargs):
+        super().__init__(**kwargs)
+        self.containers = containers
+        self.calls = []
+
+    def run(self, args):
+        self.calls.append(args)
+        labels = [args[i + 1].removeprefix("label=")
+                  for i, a in enumerate(args) if a == "--filter"]
+        names = []
+        for name, service, project in self.containers:
+            have = {f"{live_checks.COMPOSE_SERVICE_LABEL}={service}",
+                    f"{live_checks.COMPOSE_PROJECT_LABEL}={project}"}
+            if all(label in have for label in labels):
+                names.append(name)
+        return 0, "\n".join(names) + "\n"
+
+
+def test_a_service_is_looked_up_in_this_installation_s_project_only(monkeypatch):
+    """Another Compose project on the host with an `influxdb` service of its
+    own was listed first, and monitor-radio read it (staging, v2.56.0-rc.1)."""
+    containers = [("other-influxdb-1", "influxdb", "other"),
+                  ("pro-influxdb-1", "influxdb", "pro")]
+    monkeypatch.setenv(live_checks.PROJECT_ENV, "pro")
+    docker = _RecordingDocker(containers)
+    assert docker.container_for_service("influxdb") == "pro-influxdb-1"
+    assert f"label={live_checks.COMPOSE_PROJECT_LABEL}=pro" in docker.calls[-1]
+    # This project has no such service running: none, not the other's.
+    assert docker.container_for_service("grafana") is None
+    # The project unknown (the doctor run by hand): the service alone, as before.
+    monkeypatch.delenv(live_checks.PROJECT_ENV)
+    docker = _RecordingDocker(containers)
+    assert docker.container_for_service("influxdb") == "other-influxdb-1"
+    assert not any(live_checks.COMPOSE_PROJECT_LABEL in a for a in docker.calls[-1])
+
+
+# -- fleet-lead-role -----------------------------------------------------------------
+
+PS_LEAD = "ps --filter label=com.docker.compose.service=fleet-lead --format {{.Names}}"
+EXEC_LEAD = "exec pro-fleet-lead-1 cat /var/lib/fleet/status.json"
+
+
+def _lead(lead: dict | None, state: str = "serving", rc: int = 0) -> FakeDocker:
+    report = {"role": "lead", "state": state, "lead": lead}
+    return FakeDocker({PS_LEAD: (0, "pro-fleet-lead-1\n"),
+                       EXEC_LEAD: (rc, json.dumps(report) if rc == 0 else "")})
+
+
+def test_the_current_lead_is_ok():
+    res = live_checks.check_fleet_lead_role(_lead({"role": "active", "epoch": 4,
+                                                   "superseded": None, "nodes_ahead": 0}))
+    assert res.status == Status.OK and "epoch 4" in res.summary
+
+
+def test_a_superseded_lead_that_still_runs_fails():
+    res = live_checks.check_fleet_lead_role(_lead({
+        "role": "active", "epoch": 4, "nodes_ahead": 1,
+        "superseded": {"epoch": 5, "lead_id": "9e8d7c6b-5a49-4382-a716-151413121110",
+                       "at": "2027-01-15T08:00:00Z", "node_id": "n"}}))
+    assert res.status == Status.FAIL
+    assert "replaced" in res.findings[0].message and "epoch 5" in res.findings[0].message
+
+
+def test_an_unsaved_supersede_says_a_restart_would_serve_again():
+    res = live_checks.check_fleet_lead_role(_lead({
+        "role": "active", "epoch": 4,
+        "superseded": {"epoch": 5, "lead_id": "x", "at": "t", "saved": False}}))
+    assert res.status == Status.FAIL and "restart would serve again" in res.findings[0].message
+
+
+def test_a_recent_refused_catch_up_warns_with_when_and_which_probe():
+    lead = {"role": "active", "epoch": 2, "superseded": None, "nodes_ahead": 0,
+            "catch_up_refused": 3,
+            "catch_up_refused_last": {"at": "2027-01-15T08:00:00Z", "node_id": "6f1c2a3b",
+                                      "epoch": 900}}
+    at = live_checks._epoch("2027-01-15T08:00:00Z")
+    res = live_checks.check_fleet_lead_role(_lead(lead), now=lambda: at + 3600)
+    assert res.status == Status.WARN
+    msg = res.findings[0].message
+    assert "2027-01-15T08:00:00Z" in msg and "6f1c2a3b" in msg and "epoch 900" in msg
+    assert "fleet lead catch-up" in msg
+    # A day later it no longer warns: one bad heartbeat is not a standing problem.
+    res = live_checks.check_fleet_lead_role(_lead(lead), now=lambda: at + 25 * 3600)
+    assert res.status == Status.OK
+
+
+def test_a_lead_missing_from_its_roster_fails():
+    res = live_checks.check_fleet_lead_role(_lead({"role": "unlisted", "epoch": 2}))
+    assert res.status == Status.FAIL
+
+
+def test_probes_ahead_of_the_lead_warn():
+    res = live_checks.check_fleet_lead_role(_lead({"role": "active", "epoch": 2,
+                                                   "superseded": None, "nodes_ahead": 2}))
+    assert res.status == Status.WARN and "2 probe(s)" in res.findings[0].message
+
+
+def test_a_refused_move_above_the_replaced_leads_list_is_not_called_a_backup():
+    at = "2027-01-15T08:00:00Z"
+    lead = {"role": "active", "epoch": 9, "superseded": None, "nodes_ahead": 0,
+            "catch_up_refused": 1,
+            "catch_up_refused_last": {"at": at, "node_id": "6f1c2a3b", "epoch": 9, "own": 9,
+                                      "lead_id": "0ca55c2b-0000-4000-8000-000000000001"}}
+    res = live_checks.check_fleet_lead_role(_lead(lead), now=lambda: live_checks._epoch(at))
+    msg = res.findings[0].message
+    assert res.status == Status.WARN and "which this lead took the role from" in msg
+    assert "claimed this lead's own lead list" not in msg and "backup" not in msg
+
+
+def test_a_replaced_lead_still_publishing_fails_and_says_what_to_do():
+    at = "2027-01-15T08:00:00Z"
+    both = {"at": at, "node_id": "6f1c2a3b", "epoch": 12, "own": 11, "moves": 3,
+            "lead_id": "0ca55c2b-0000-4000-8000-000000000001", "nodes": ["6f1c2a3b"]}
+    # The real state: the old lead has not said it stepped down either.
+    lead = {"role": "active", "epoch": 11, "superseded": None, "nodes_ahead": 0,
+            "replaced_publishing": both,
+            "unplanned": {"at": at, "as_of": at, "unconfirmed": [both["lead_id"]]}}
+    res = live_checks.check_fleet_lead_role(_lead(lead), now=lambda: live_checks._epoch(at))
+    msg = res.findings[0].message
+    assert res.status == Status.FAIL and "Two leads serve this fleet" in msg
+    assert "1 probe(s) (6f1c2a3b" in msg and "fleet revoke" in msg
+    assert "sudo smoking-pi disable fleet-lead" in msg and "fleet lead remove" in msg
+    # A day later without another report: the unplanned warning again.
+    day_after = live_checks._epoch(at) + live_checks.FLEET_REFUSAL_RECENT + 1
+    res = live_checks.check_fleet_lead_role(_lead(lead), now=lambda: day_after)
+    assert res.status == Status.WARN and "have not said they stepped down" in \
+        res.findings[0].message
+
+
+def test_once_two_leads_resolved_the_fail_clears_and_differences_warn():
+    """The winner, after the other stepped down by itself: no replaced lead
+    publishing any more (the record went when it confirmed), no lead
+    awaited: no FAIL. What the other had is a WARN with the commands; when
+    nothing differs, OK."""
+    at = "2027-01-15T08:00:00Z"
+    lead = {"role": "active", "epoch": 12, "superseded": None, "nodes_ahead": 0,
+            "replaced_publishing": None,
+            "unplanned": {"at": at, "as_of": at, "unconfirmed": []},
+            "differences": [{
+                "lead_id": "0ca55c2b-0000-4000-8000-000000000001", "at": at,
+                "unknown_here": [{"node_id": "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d",
+                                  "node_name": "Garage Pi", "site_name": None}],
+                "unknown_here_not_listed": 0,
+                "state_there": [{"node_id": "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e",
+                                 "node_name": "Attic Pi", "state": "revoked"}],
+                "state_there_not_listed": 0, "named_there": [], "named_there_not_listed": 1,
+                "malformed": 2, "refused": None}]}
+    res = live_checks.check_fleet_lead_role(_lead(lead), now=lambda: live_checks._epoch(at))
+    msg = res.findings[0].message
+    assert res.status == Status.WARN and "Two leads serve this fleet" not in msg
+    assert "1 probe(s) enrolled there and unknown here" in msg and "must join again" in msg
+    assert "sudo smoking-pi fleet revoke 2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e" in msg
+    assert "1 named differently there" in msg and "2 entries not shown: malformed" in msg
+    assert "fleet lead dismiss-differences" in msg and "nothing of it was applied" in msg
+    res = live_checks.check_fleet_lead_role(_lead(dict(lead, differences=[])),
+                                            now=lambda: live_checks._epoch(at))
+    assert res.status == Status.OK
+
+
+def test_a_lead_that_stepped_down_by_the_rule_says_why():
+    lead = {"role": "retired", "epoch": 12, "superseded": None,
+            "stepped_down": {"at": "2027-01-15T08:00:00Z", "epoch": 12,
+                             "lead_id": "0ca55c2b-0000-4000-8000-000000000001",
+                             "rule": {"own": 4, "theirs": 5},
+                             "term": {"enrolled": [{"node_id": "x", "node_name": "a"}],
+                                      "enrolled_not_listed": 0, "revoked": [],
+                                      "revoked_not_listed": 0}}}
+    res = live_checks.check_fleet_lead_role(_lead(lead))
+    msg = res.findings[0].message
+    assert res.status == Status.WARN and "stepped down by itself" in msg
+    assert "lead list epoch 5, this lead's 4" in msg and "1 probe(s) enrolled" in msg
+    assert "Two leads serve" in msg
+
+
+def test_two_leads_that_do_not_resolve_fail_and_say_why():
+    at = "2027-01-15T08:00:00Z"
+    t0 = live_checks._epoch(at)
+    base = {"role": "active", "epoch": 12, "superseded": None, "nodes_ahead": 0}
+    refused = dict(base, two_leads=[{"lead_id": "0ca55c2b-0000-4000-8000-000000000001",
+                                     "why": "list_far_above", "since": at, "own": 5,
+                                     "theirs": 21}])
+    res = live_checks.check_fleet_lead_role(_lead(refused), now=lambda: t0 + 60)
+    msg = res.findings[0].message
+    assert res.status == Status.FAIL and "does not resolve by itself" in msg
+    assert "more than 8 versions above" in msg and "fleet lead remove" in msg
+    # The lead that keeps the role: nothing for 10 minutes (the other steps
+    # down when it asks), then a failure (it does not).
+    keep = dict(base, two_leads=[{"lead_id": "0ca55c2b-0000-4000-8000-000000000001",
+                                  "why": "keep", "since": at, "own": 6, "theirs": 5}])
+    assert live_checks.check_fleet_lead_role(_lead(keep), now=lambda: t0 + 60).status == \
+        Status.OK
+    res = live_checks.check_fleet_lead_role(
+        _lead(keep), now=lambda: t0 + live_checks.FLEET_TWO_LEADS_KEEP + 1)
+    assert res.status == Status.FAIL and "has not stepped down in 10 minutes" in \
+        res.findings[0].message
+    # Resolved: the line is gone.
+    assert live_checks.check_fleet_lead_role(_lead(dict(base, two_leads=[])),
+                                             now=lambda: t0).status == Status.OK
+
+
+def test_a_lead_that_stepped_down_says_when_its_notice_is_not_delivered():
+    lead = {"role": "retired", "epoch": 12, "superseded": None,
+            "stepped_down": {"at": "2027-01-15T08:00:00Z", "epoch": 12, "notice": "pending",
+                             "lead_id": "0ca55c2b-0000-4000-8000-000000000001",
+                             "rule": {"own": 4, "theirs": 5}}}
+    res = live_checks.check_fleet_lead_role(_lead(lead))
+    assert res.status == Status.WARN and "has not yet been able to tell that lead" in \
+        res.findings[0].message
+
+
+def test_probes_on_another_leads_list_at_this_epoch_warn():
+    res = live_checks.check_fleet_lead_role(_lead({"role": "active", "epoch": 5,
+                                                   "superseded": None, "nodes_ahead": 0,
+                                                   "nodes_other_list": 3}))
+    assert res.status == Status.WARN
+    assert "3 probe(s) hold another lead's lead list at this lead's own epoch (5)" in \
+        res.findings[0].message
+    # A lead of v2.60.0 or older reports no such count: nothing changes.
+    res = live_checks.check_fleet_lead_role(_lead({"role": "active", "epoch": 5,
+                                                   "superseded": None, "nodes_ahead": 0}))
+    assert res.status == Status.OK
+
+
+def test_a_standby_names_old_lead_gone_only_after_an_hour_of_failed_copies():
+    at = live_checks._epoch("2027-01-15T08:00:00Z")
+
+    def standby(failures, age):
+        return live_checks.check_fleet_lead_role(_lead({
+            "role": "standby", "epoch": 3, "superseded": None,
+            "copy": {"state": "failing", "taken_at": "2027-01-15T08:00:00Z",
+                     "failures": failures, "last_error": "https://lead:8443: timed out"}}),
+            now=lambda: at + age)
+    # A blip (a restart, an upgrade): no word of it.
+    assert standby(2, 20 * 60).status == Status.OK
+    # Long but few failures (copies were not even tried): the stale copy only.
+    res = standby(2, 2 * 3600)
+    assert res.status == Status.WARN and "old-lead-gone" not in res.findings[0].message
+    # Over an hour AND six failed copies in a row: the command, with its guard.
+    res = standby(6, 61 * 60)
+    msg = res.findings[0].message
+    assert res.status == Status.WARN and "fleet lead promote --old-lead-gone" in msg
+    assert "refused while the old lead answers" in msg and "timed out" in msg
+
+
+def test_after_an_unplanned_promotion_the_lead_warns_until_the_old_lead_stepped_down():
+    lead = {"role": "active", "epoch": 5, "superseded": None, "nodes_ahead": 0,
+            "unplanned": {"at": "2027-01-15T09:00:00Z", "as_of": "2027-01-15T08:50:00Z",
+                          "from_lead_id": "x", "unconfirmed": ["x-lead"]},
+            "adopted": [{"node_id": "n1", "node_name": "Kitchen Pi"}]}
+    res = live_checks.check_fleet_lead_role(_lead(lead))
+    msg = res.findings[0].message
+    assert res.status == Status.WARN and "x-lead" in msg and "Kitchen Pi" in msg
+    assert "fleet lead remove" in msg
+    lead["unplanned"]["unconfirmed"] = []
+    res = live_checks.check_fleet_lead_role(_lead(lead))
+    assert res.status == Status.OK and "Kitchen Pi" in res.summary
+
+
+def test_a_lead_that_stepped_down_says_what_to_do_with_it():
+    res = live_checks.check_fleet_lead_role(_lead({
+        "role": "retired", "epoch": 5, "superseded": None,
+        "stepped_down": {"at": "2027-01-15T10:00:00Z", "lead_id": "new-lead", "epoch": 5}}))
+    msg = res.findings[0].message
+    assert res.status == Status.WARN and "new-lead" in msg
+    assert "fleet lead standby" in msg and "fleet lead remove" in msg
+
+
+@pytest.mark.parametrize("rule", [None, {"own": 4, "theirs": 5}])
+def test_a_lead_that_took_the_role_back_does_not_say_it_stepped_down(rule):
+    """Seen on a real lead: it stepped down, the role was moved back to it,
+    and the record of the step-down stayed in its state. Either kind of
+    record: to a lead that took the role while it was away, or by the rule."""
+    record = {"at": "2027-01-15T10:00:00Z", "lead_id": "new-lead", "epoch": 13,
+              "notice": "confirmed", **({"rule": rule} if rule else {})}
+    res = live_checks.check_fleet_lead_role(_lead({
+        "role": "active", "epoch": 15, "superseded": None, "stepped_down": record}))
+    assert res.status == Status.OK and not res.findings
+
+
+def test_a_removed_lead_says_so_and_names_leave():
+    res = live_checks.check_fleet_lead_role(_lead({
+        "role": "standby", "epoch": 3, "superseded": None,
+        "removed": {"at": "2027-01-15T10:00:00Z", "by_lead": "x"}}))
+    assert res.status == Status.WARN and "fleet lead leave" in res.findings[0].message
+
+
+def test_revocations_a_returning_old_lead_reports_warn_with_the_commands():
+    lead = {"role": "active", "epoch": 6, "superseded": None, "nodes_ahead": 0,
+            "unplanned": {"at": "t", "as_of": "u", "unconfirmed": []},
+            "revocations_pending": [{"node_id": "4d5e6f7a-8b9c-4d0e-9f1a-2b3c4d5e6f7a",
+                                     "node_name": "Cabin", "revoked_at": "v"}],
+            "adoption": {"state": "open", "until": "w", "why": "1 active probe(s) not yet "
+                         "renewed here"}}
+    res = live_checks.check_fleet_lead_role(_lead(lead))
+    msg = res.findings[0].message
+    assert res.status == Status.WARN and "not applied by themselves" in msg
+    assert "sudo smoking-pi fleet revoke 4d5e6f7a-8b9c-4d0e-9f1a-2b3c4d5e6f7a (Cabin" in msg
+    lead["revocations_pending"] = []  # applied (or no longer active)
+    res = live_checks.check_fleet_lead_role(_lead(lead))
+    assert res.status == Status.OK and "adoption of the old lead's certificates open" in \
+        res.summary
+
+
+def test_no_lead_a_lead_not_serving_or_an_older_lead_skips():
+    assert live_checks.check_fleet_lead_role(FakeDocker({PS_LEAD: (0, "")})).status == Status.SKIP
+    assert live_checks.check_fleet_lead_role(
+        FakeDocker({}, present=False)).status == Status.SKIP
+    assert live_checks.check_fleet_lead_role(_lead(None, state="no_fleet")).status == Status.SKIP
+    # A lead of v2.58 or older reports no role.
+    assert live_checks.check_fleet_lead_role(_lead({"nodes": {}})).status == Status.SKIP
+
+
+def test_an_unreadable_status_warns():
+    assert live_checks.check_fleet_lead_role(_lead(None, rc=1)).status == Status.WARN
+
+
+def _standby(copy, until="2031-01-01T00:00:00Z"):
+    return _lead({"role": "standby", "epoch": 3, "superseded": None,
+                  "intermediate_not_after": until, "copy": copy})
+
+
+def test_a_standby_with_a_fresh_copy_is_ok():
+    at = live_checks._epoch("2027-01-15T08:00:00Z")
+    res = live_checks.check_fleet_lead_role(
+        _standby({"state": "ok", "taken_at": "2027-01-15T08:00:00Z"}), now=lambda: at + 600)
+    assert res.status == Status.OK and "standby lead" in res.summary
+
+
+def test_a_standby_with_a_stale_or_no_copy_warns():
+    at = live_checks._epoch("2027-01-15T08:00:00Z")
+    res = live_checks.check_fleet_lead_role(
+        _standby({"state": "failing", "taken_at": "2027-01-15T08:00:00Z",
+                  "last_error": "https://lead.example: refused"}), now=lambda: at + 7200)
+    assert res.status == Status.WARN and "last taken at" in res.findings[0].message
+    res = live_checks.check_fleet_lead_role(_standby({"state": "starting"}),
+                                            now=lambda: at)
+    assert res.status == Status.WARN and "never taken" in res.findings[0].message
+
+
+def test_a_removed_standby_warns_with_the_way_out():
+    res = live_checks.check_fleet_lead_role(
+        _standby({"state": "refused", "last_error": "not a standby"}))
+    assert res.status == Status.WARN and "fleet lead leave" in res.findings[0].message
+
+
+def test_a_signing_certificate_near_its_end_warns():
+    at = live_checks._epoch("2027-01-15T08:00:00Z")
+    res = live_checks.check_fleet_lead_role(
+        _lead({"role": "active", "epoch": 2, "superseded": None,
+               "intermediate_not_after": "2027-03-01T00:00:00Z"}), now=lambda: at)
+    assert res.status == Status.WARN and "signing certificate expires" in \
+        res.findings[0].message
+
+
+# -- a probe that sends nothing (2026-11-30) ---------------------------------------
+
+PS_AGENT = "ps --filter label=com.docker.compose.service=fleet-agent --format {{.Names}}"
+EXEC_AGENT = "exec pro-fleet-agent-1 cat /var/lib/fleet/status.json"
+
+
+def _agent(rep, state="enrolled", rc=0):
+    report = {"role": "node", "state": state, "data": {"replication": rep}}
+    return FakeDocker({PS_AGENT: (0, "pro-fleet-agent-1\n"),
+                       EXEC_AGENT: (rc, json.dumps(report) if rc == 0 else "")})
+
+
+def test_a_probe_whose_queue_does_not_move_warns():
+    res = live_checks.check_fleet_probe_sending(_agent({
+        "remaining_bytes": 712105, "latest_response_code": 0, "stalled_since":
+        "2026-11-30T21:20:00Z", "latest_error": 'Post "http://fleet-agent:8186/...": EOF'}))
+    assert res.status == Status.WARN
+    msg = res.findings[0].message
+    assert "2026-11-30T21:20:00Z" in msg and "712105" in msg and "EOF" in msg
+    assert msg.startswith("the lead answers this node's reports, but the queue does not move")
+
+
+def test_a_probe_whose_queue_moves_is_ok_and_others_skip():
+    assert live_checks.check_fleet_probe_sending(_agent({
+        "remaining_bytes": 0, "latest_response_code": 204,
+        "stalled_since": None})).status == Status.OK
+    # An older agent: it does not say; not a pass.
+    assert live_checks.check_fleet_probe_sending(_agent({
+        "remaining_bytes": 0, "latest_response_code": 204})).status == Status.SKIP
+    assert live_checks.check_fleet_probe_sending(_agent(None)).status == Status.SKIP
+    assert live_checks.check_fleet_probe_sending(
+        _agent({}, state="not_enrolled")).status == Status.SKIP
+    assert live_checks.check_fleet_probe_sending(FakeDocker({PS_AGENT: (0, "")})).status \
+        == Status.SKIP
+    assert live_checks.check_fleet_probe_sending(_agent({}, rc=1)).status == Status.WARN
+
+
+def test_the_lead_warns_about_probes_that_report_in_and_send_nothing():
+    at = live_checks._epoch("2026-12-01T00:15:00Z")
+    lead = {"role": "active", "epoch": 3, "superseded": None, "nodes_ahead": 0,
+            "store": {"directory": {"no_new_data": [
+                {"node_id": "971408b3", "node_name": "Staging",
+                 "newest_point": int(at) - 3 * 3600}]}}}
+    res = live_checks.check_fleet_lead_role(_lead(lead), now=lambda: at)
+    assert res.status == Status.WARN
+    assert "Staging (newest point 180 min old)" in res.findings[0].message
+    assert "cannot tell why" in res.findings[0].message
+
+
+class _Ip:
+    """A stand-in for subprocess.run answering ``ip -j -4 addr show dev X``."""
+
+    def __init__(self, addresses, returncode=0):
+        self.addresses, self.returncode, self.calls = addresses, returncode, []
+
+    def __call__(self, argv, **kwargs):
+        import subprocess
+        self.calls.append(argv)
+        out = json.dumps([{"ifname": argv[-1],
+                           "addr_info": [{"local": a} for a in self.addresses]}])
+        return subprocess.CompletedProcess(argv, self.returncode, out, "")
+
+
+@pytest.mark.parametrize("address", ["192.168.1.10", "10.0.0.5", "172.20.1.2",
+                                     "100.72.3.4", "169.254.9.9", "0.1.2.3",
+                                     "192.0.0.8", "198.19.4.4", "224.0.0.251",
+                                     "240.0.0.1"])
+def test_a_private_or_cgnat_uplink_is_not_warned(tmp_path, address):
+    ip = _Ip([address])
+    res = live_checks.check_public_address(
+        _route(tmp_path, [("eth0", "00000000", 100)]), run=ip)
+    assert res.status is Status.OK
+    assert ip.calls == [["ip", "-j", "-4", "addr", "show", "dev", "eth0"]]
+    assert address in res.summary
+
+
+def test_a_public_uplink_warns_naming_the_ports_and_the_remedy(tmp_path):
+    """A wired server at a hosting provider, no NAT in front: no NAT in front."""
+    res = live_checks.check_public_address(
+        _route(tmp_path, [("enp1s0", "00000000", 100)]),
+        run=_Ip(["192.168.5.2", "203.0.113.7"]))
+    assert res.status is Status.WARN
+    text = res.findings[0].message
+    assert "enp1s0" in text and "203.0.113.7" in text
+    assert "192.168.5.2" not in text
+    for port in ("3000", "8080", "8086"):
+        assert port in text
+    assert "DOCKER-USER" in text and "ufw" in text
+
+
+def test_only_the_default_route_interface_is_looked_at(tmp_path):
+    ip = _Ip(["198.51.100.20"])
+    live_checks.check_public_address(
+        _route(tmp_path, [("wlan0", "00000000", 600), ("eth0", "00000000", 100)]),
+        run=ip)
+    assert ip.calls[0][-1] == "eth0"
+
+
+def test_public_address_skips_without_a_route_or_an_ip_command(tmp_path):
+    assert live_checks.check_public_address(
+        tmp_path / "missing", run=_Ip([])).status is Status.SKIP
+    assert live_checks.check_public_address(
+        _route(tmp_path, [("eth0", "0002A8C0", 100)]), run=_Ip([])).status is Status.SKIP
+
+    def missing(argv, **kwargs):
+        raise FileNotFoundError("ip")
+    res = live_checks.check_public_address(
+        _route(tmp_path, [("eth0", "00000000", 100)]), run=missing)
+    assert res.status is Status.SKIP and "no ip command" in res.summary
+    assert live_checks.check_public_address(
+        _route(tmp_path, [("eth0", "00000000", 100)]),
+        run=_Ip([], returncode=1)).status is Status.SKIP
+
+
+# -- certificate renewal ---------------------------------------------------------
+
+DAY = 86400
+#: A probe that joined 2030-01-01 00:00 UTC: renews from 2030-03-02 00:00,
+#: expires 2030-04-01 00:00 (90 days, renewal at two thirds).
+JOINED = "2030-01-01T00:00:00Z"
+RENEW_AFTER = "2030-03-02T00:00:00Z"
+NOT_AFTER = "2030-04-01T00:00:00Z"
+
+
+def _probe(state="enrolled", renew_error=None, **extra):
+    report = {"role": "agent", "state": state, "cert_not_after": NOT_AFTER,
+              "renew_after": RENEW_AFTER, "renew_error": renew_error, **extra}
+    return FakeDocker({PS_AGENT: (0, "pro-fleet-agent-1\n"),
+                       EXEC_AGENT: (0, json.dumps(report))})
+
+
+def _at(text, plus=0.0):
+    t = live_checks._epoch(text) + plus
+    return lambda: t
+
+
+def test_a_probe_before_its_renewal_date_is_ok():
+    res = live_checks.check_fleet_probe_renewal(_probe(), now=_at(JOINED, 30 * DAY))
+    assert res.status is Status.OK
+    assert NOT_AFTER in res.summary and RENEW_AFTER in res.summary
+
+
+def test_a_renewal_late_by_less_than_a_day_is_not_overdue():
+    err = {"at": "2030-03-02T10:00:00Z", "error_id": "ab12cd34ef56ab78", "why": "x"}
+    res = live_checks.check_fleet_probe_renewal(
+        _probe(renew_error=err), now=_at(RENEW_AFTER, 23 * 3600))
+    assert res.status is Status.OK
+    assert "retries every 15 minutes" in res.summary
+
+
+def test_a_renewal_overdue_by_a_day_warns_with_the_error_id():
+    err = {"at": "2030-03-03T01:45:00Z", "error_id": "ab12cd34ef56ab78",
+           "why": "no lead renewed it (unreachable)"}
+    res = live_checks.check_fleet_probe_renewal(
+        _probe(renew_error=err), now=_at(RENEW_AFTER, 25 * 3600))
+    assert res.status is Status.WARN
+    msg = res.findings[0].message
+    assert RENEW_AFTER in msg and NOT_AFTER in msg
+    assert "ab12cd34ef56ab78" in msg and "no lead renewed it" in msg
+    assert "smoking-pi logs fleet-agent" in msg and "fleet status" in msg
+
+
+def test_an_overdue_renewal_without_an_error_still_warns():
+    res = live_checks.check_fleet_probe_renewal(_probe(), now=_at(RENEW_AFTER, 2 * DAY))
+    assert res.status is Status.WARN
+    assert "error id" not in res.findings[0].message
+
+
+def test_fewer_than_seven_days_left_fails_and_an_expired_one_says_join_again():
+    res = live_checks.check_fleet_probe_renewal(_probe(), now=_at(NOT_AFTER, -6 * DAY))
+    assert res.status is Status.FAIL
+    assert "6.0 days" in res.findings[0].message
+    res = live_checks.check_fleet_probe_renewal(_probe(), now=_at(NOT_AFTER, -8 * DAY))
+    assert res.status is Status.WARN
+    res = live_checks.check_fleet_probe_renewal(_probe(state="cert_expired"),
+                                                now=_at(NOT_AFTER, DAY))
+    assert res.status is Status.FAIL
+    assert "expired" in res.findings[0].message and "join" in res.findings[0].message
+
+
+def test_probe_renewal_skips_where_there_is_nothing_to_check():
+    assert live_checks.check_fleet_probe_renewal(
+        FakeDocker({}, present=False)).status is Status.SKIP
+    assert live_checks.check_fleet_probe_renewal(
+        FakeDocker({PS_AGENT: (0, "")})).status is Status.SKIP
+    assert live_checks.check_fleet_probe_renewal(
+        _probe(state="not_enrolled"), now=_at(JOINED)).status is Status.SKIP
+    assert live_checks.check_fleet_probe_renewal(
+        _probe(cert_not_after=None), now=_at(JOINED)).status is Status.SKIP
+    assert live_checks.check_fleet_probe_renewal(FakeDocker({
+        PS_AGENT: (0, "pro-fleet-agent-1\n"), EXEC_AGENT: (1, "")})).status is Status.WARN
+
+
+NODES_JSON = "exec pro-fleet-lead-1 python -m fleet.admin nodes --json"
+
+
+def _lead_nodes(nodes, role="active", rc=0):
+    report = {"role": "lead", "state": "serving", "lead": {"role": role}}
+    return FakeDocker({PS_LEAD: (0, "pro-fleet-lead-1\n"),
+                       EXEC_LEAD: (0, json.dumps(report)),
+                       NODES_JSON: (rc, json.dumps(nodes) if rc == 0 else "")})
+
+
+def _node(name, until, state="active"):
+    return {"node_id": name * 4, "node_name": name, "state": state, "cert_not_after": until}
+
+
+def test_the_lead_warns_for_active_probes_with_fewer_than_14_days_left():
+    now = _at("2030-03-20T00:00:00Z")
+    docker = _lead_nodes([
+        _node("lead", "2030-06-01T00:00:00Z"),
+        _node("late", NOT_AFTER),                     # 12 days left
+        _node("gone", "2030-03-10T00:00:00Z"),        # expired
+        _node("revoked", "2030-03-21T00:00:00Z", state="revoked"),
+        _node("fine", "2030-04-03T00:00:00Z"),        # exactly 14 days
+    ])
+    res = live_checks.check_fleet_node_certificates(docker, now=now)
+    assert res.status is Status.WARN
+    msg = res.findings[0].message
+    assert msg.startswith("2 active probe(s)")
+    assert "late (until 2030-04-01T00:00:00Z, 12.0 days left)" in msg
+    assert "gone (until 2030-03-10T00:00:00Z, expired)" in msg
+    assert "revoked" not in msg.split(":")[1].split(".")[0] and "fine" not in msg
+    assert NODES_JSON in docker.calls
+
+
+def test_the_lead_is_ok_when_every_certificate_has_time_and_skips_off_role():
+    now = _at("2030-01-15T00:00:00Z")
+    res = live_checks.check_fleet_node_certificates(
+        _lead_nodes([_node("a", NOT_AFTER)]), now=now)
+    assert res.status is Status.OK and "1 active node(s)" in res.summary
+    assert live_checks.check_fleet_node_certificates(
+        _lead_nodes([], role="standby"), now=now).status is Status.SKIP
+    assert live_checks.check_fleet_node_certificates(
+        FakeDocker({PS_LEAD: (0, "")}), now=now).status is Status.SKIP
+    assert live_checks.check_fleet_node_certificates(
+        _lead_nodes([], rc=1), now=now).status is Status.WARN
+
+
+# -- uplink counters ---------------------------------------------------------------
+
+PS_SMOKEPING = "ps --filter label=com.docker.compose.service=smokeping --format {{.Names}}"
+EXEC_UPLINK = "exec pro-smokeping-1 cat /config/uplink_traffic.json"
+
+
+def _uplink(state, rc=0):
+    return FakeDocker({PS_SMOKEPING: (0, "pro-smokeping-1\n"),
+                       EXEC_UPLINK: (rc, json.dumps(state) if rc == 0 else "")})
+
+
+def test_32_bit_uplink_counters_warn_that_the_totals_are_a_lower_bound():
+    state = {"last": {"interface": "eth0", "rx": 5, "tx": 5},
+             "counters_32bit": {"interface": "eth0", "first": 1_780_000_000, "wraps": 12}}
+    res = live_checks.check_uplink_counters(_uplink(state))
+    assert res.status is Status.WARN
+    msg = res.findings[0].message
+    assert msg.startswith("eth0's byte counters are 32-bit") and "12 wrap(s)" in msg
+    assert "lower bound" in msg and "netmeter" in msg
+
+
+def test_whole_counters_or_another_interface_pass_and_no_state_skips():
+    ok = {"last": {"interface": "eth0", "rx": 5, "tx": 5}}
+    assert live_checks.check_uplink_counters(_uplink(ok)).status is Status.OK
+    moved = dict(ok, last={"interface": "wlan0"},
+                 counters_32bit={"interface": "eth0", "first": 1, "wraps": 1})
+    assert live_checks.check_uplink_counters(_uplink(moved)).status is Status.OK
+    assert live_checks.check_uplink_counters(_uplink({}, rc=1)).status is Status.SKIP
+    assert live_checks.check_uplink_counters(
+        FakeDocker({PS_SMOKEPING: (0, "")})).status is Status.SKIP
+
+
+@pytest.mark.parametrize("store,status,said", [
+    ({"state": "ready", "credential": "operator"}, Status.WARN,
+     "sudo smoking-pi fleet lead credential"),
+    ({"state": "ready", "credential": "own"}, Status.OK, "its own InfluxDB credential"),
+    ({"state": "unreachable", "credential": None}, Status.SKIP, "has not said"),
+    ({"state": "off"}, Status.SKIP, "ClickHouse"),
+    (None, Status.SKIP, "does not report a store"),
+])
+def test_a_lead_on_the_operator_token_is_a_warning(store, status, said):
+    res = live_checks.check_fleet_lead_credential(_lead({"role": "active", "store": store}))
+    assert res.status is status
+    assert said in (res.summary + " ".join(f.message for f in res.findings))
+
+
+def test_a_dedicated_lead_on_the_operator_token_is_warned_too(repo, monkeypatch):
+    docker = _lead({"role": "active", "store": {"state": "ready", "credential": "operator"}})
+    results = {r.name: r for r in live_checks.run_all(repo, docker,
+                                                       environ={"SMOKING_PI_ROLE": "lead"})}
+    assert results["fleet-lead-credential"].status is Status.WARN

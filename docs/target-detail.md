@@ -60,6 +60,43 @@ Open it from the dashboard list (*SmokePing dashboards*), or with the
 per-ping and HTTP-by-version dashboards: those carry the target you are
 looking at.
 
+## Jitter, as Jitterbug sees it
+
+Under the ICMP latency chart, **jitter, as Jitterbug sees it** draws the
+signal that [Jitterbug](inference.md#persistent-congestion-jitterbug)'s
+KS test compares: `rtt[i+1] − rtt[i]` between consecutive stored pings, in
+the order Jitterbug reads them. The line is the mean of the absolute value
+in each point's window; the band, the 10th to 90th percentile of the signed
+samples. The window is at least 15 minutes, Jitterbug's bin, and Grafana's
+own window on a long range.
+
+It is not the jitter between pings in the order they were sent: SmokePing
+stores each cycle's pings sorted, and they reach Jitterbug as `ping1,
+ping10, ping2 … ping9`, then the next cycle. So each cycle contributes its
+range once with each sign (the band widens both ways), the small gaps
+between its sorted pings, and the step to the next cycle's fastest ping.
+What rises is the spread of the pings inside each cycle: a congested path
+whose median looks like a flat plateau can still spread its pings over
+tens of milliseconds, and shows here.
+
+The chart is computed from the stored pings, the same samples the
+inference service hands Jitterbug (checked sample for sample against
+`jitterbug-inference` 2.6.0), so it is there with the inference service
+off, over any range the database keeps. It never feeds an alert. On
+Internet Topology, *Path evolution* draws the same chart under the RTT
+and loss of the destination it follows.
+
+![Target Detail on UBA, 2026-11-26/27: latency, loss and jitter
+stacked](img/target-detail-jitter.png)
+
+Over eleven days the same chart shows all three of UBA's congestion humps
+(2026-11-18, 19 and 26), including the first one, which Jitterbug's
+persistent-congestion verdict did not report: the jitter rose there as
+much as in the other two.
+
+![Target Detail on UBA, 2026-11-17 to 11-27: three humps in latency, loss
+and jitter](img/target-detail-jitter-11d.png)
+
 ## A target that stopped being measured
 
 The first row says whether the page describes the present. **Time since the

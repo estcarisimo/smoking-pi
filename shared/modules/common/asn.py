@@ -155,10 +155,12 @@ def origin(ip: str, resolver=None) -> tuple[int, str] | None:
     table (:func:`use_table`: originet over CAIDA's RouteViews snapshot, the
     exchange members of CAIDA's IXP dataset, the names of CAIDA's AS2Org),
     looked up locally. None without a loaded table and its names, or with
-    no route: a lookup is never asked of anyone else, and an owner without
-    its name is not an answer (callers cache an answer for a week, and
-    :func:`classify` reads the name). ``resolver`` is unused and kept for
-    the callers' signature."""
+    no route: a lookup is never asked of anyone else, and an owner looked up
+    before the names are loaded is not an answer (callers cache an answer
+    for a week, and :func:`classify` reads the name). An AS that AS2Org
+    does not name answers with an empty name: :func:`classify` then falls
+    back to its number. ``resolver`` is unused and kept for the callers'
+    signature."""
     if _TABLE is None or not _TABLE.ready or not _TABLE.names:
         return None
     try:
@@ -240,7 +242,10 @@ def as2org_names(lines) -> dict[int, str]:
     organization's words tell an academic network. An organization with no
     country ends without ", CC", so a reader that cuts the country at the
     last comma also cuts a comma of its name ("Fastly, Inc." -> "Fastly");
-    rare (AS2Org gives nearly every organization a country)."""
+    rare (AS2Org gives nearly every organization a country). An AS with
+    neither a handle nor an organization has no name: it is left out (so
+    :func:`as_name` is empty) rather than named by its own number, which
+    every reader then printed twice ("AS64511 AS64511")."""
     import json
 
     orgs: dict[str, tuple[str, str]] = {}
@@ -257,6 +262,8 @@ def as2org_names(lines) -> dict[int, str]:
     out = {}
     for asn, handle, org_id in ases:
         org, country = orgs.get(org_id, ("", ""))
+        if not handle and not org:
+            continue
         name = handle or f"AS{asn}"
         if org:
             name += f" - {org}" + (f", {country}" if country else "")
@@ -833,8 +840,12 @@ class _Downloads:
 
 
 def _read_names(path: Path) -> dict[int, str]:
+    # A file written before as2org_names stopped naming an AS by its own
+    # number stays until AS2Org publishes a newer one (monthly): such a
+    # name is dropped as it is read.
     try:
-        return {int(k): str(v) for k, v in json.loads(path.read_text()).items()}
+        return {int(k): str(v) for k, v in json.loads(path.read_text()).items()
+                if v != f"AS{k}"}
     except (OSError, ValueError, AttributeError):
         return {}
 

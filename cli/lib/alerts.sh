@@ -320,6 +320,9 @@ cmd_alerts() {
     if [ "${1:-}" = history ]; then
         shift; alerts_history "$@"; return
     fi
+    # A dedicated lead has no measurements of its own to alert on
+    # (cli/lib/role.sh); --help still answers.
+    case "${1:-}" in -h|--help) ;; *) if role_refuses_profile alerts; then return 2; fi ;; esac
     local mode="" to="" url="" test_msg="" yes=0 week_day="" week_at="" digest_tz="" quiet="" deadman=""
     while [ $# -gt 0 ]; do
         case "$1" in

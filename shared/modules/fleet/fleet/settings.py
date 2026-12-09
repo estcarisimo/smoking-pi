@@ -1,0 +1,177 @@
+"""Fleet settings from the environment (editions/pro/.env.template, ## Fleet).
+
+Every problem is a literal reason string: a setting's value never reaches a
+log through here, only its name.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import unicodedata
+from dataclasses import dataclass, field
+from typing import Any
+
+from .protocol import Secret, valid_https_url, valid_name
+
+#: Lead modes v1 implements. The protocol carries the mode as an open token,
+#: so `elected` (a later PR) needs no protocol change, only this list.
+LEAD_MODES = ("dedicated", "node")
+DEFAULT_LEAD_MODE = "node"
+DEFAULT_SITE_NAME = "default"
+#: The port the lead listens on inside its container; the host side is
+#: FLEET_LEAD_PORT (docker-compose.yml publishes one on the other).
+LEAD_LISTEN_PORT = 8443
+
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", re.ASCII)
+
+
+def valid_node_id(value: str) -> bool:
+    """A random (version 4) UUID, lowercase: what `smoking-pi` generates."""
+    return bool(_UUID.fullmatch(value))
+
+
+def default_node_name(node_id: str) -> str:
+    """The name a node has until FLEET_NODE_NAME says otherwise. The command
+    applies the same rule (cli/lib/fleet.sh)."""
+    return f"node-{node_id[:8]}" if node_id else "node"
+
+
+@dataclass(frozen=True)
+class Settings:
+    node_id: str
+    node_name: str
+    site_name: str
+    lead_urls: tuple[str, ...]
+    lead_mode: str
+    problems: tuple[str, ...] = field(default=())
+
+    @property
+    def has_identity(self) -> bool:
+        return valid_node_id(self.node_id)
+
+
+def load(env: dict[str, str] | None = None) -> Settings:
+    env = os.environ if env is None else env
+    problems: list[str] = []
+
+    node_id = (env.get("FLEET_NODE_ID") or "").strip().lower()
+    if not node_id:
+        problems.append("FLEET_NODE_ID is empty: run 'smoking-pi fleet status' on the host once")
+    elif not valid_node_id(node_id):
+        problems.append("FLEET_NODE_ID is not a version 4 UUID")
+        node_id = ""
+
+    # Names are taken in NFC (protocol.valid_name): an editor that wrote "é"
+    # decomposed is not a different, invalid name.
+    node_name = (unicodedata.normalize("NFC", env.get("FLEET_NODE_NAME") or "").strip()
+                 or default_node_name(node_id))
+    if not valid_name(node_name):
+        problems.append("FLEET_NODE_NAME: 1 to 64 letters, digits (any script), spaces "
+                        "and . _ - ' ( )")
+        node_name = default_node_name(node_id)
+
+    site_name = (unicodedata.normalize("NFC", env.get("FLEET_SITE_NAME") or "").strip()
+                 or DEFAULT_SITE_NAME)
+    if not valid_name(site_name):
+        problems.append("FLEET_SITE_NAME: 1 to 64 letters, digits (any script), spaces "
+                        "and . _ - ' ( )")
+        site_name = DEFAULT_SITE_NAME
+
+    urls: list[str] = []
+    bad_url = False
+    for item in (env.get("FLEET_LEAD_URLS") or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if valid_https_url(item):
+            if item not in urls:
+                urls.append(item)
+        else:
+            bad_url = True
+    if bad_url:
+        problems.append("FLEET_LEAD_URLS: every item must be an https:// URL without "
+                        "credentials, query or fragment")
+    if len(urls) > 16:
+        problems.append("FLEET_LEAD_URLS: at most 16")
+        urls = urls[:16]
+
+    mode = (env.get("FLEET_LEAD_MODE") or "").strip() or DEFAULT_LEAD_MODE
+    if mode not in LEAD_MODES:
+        problems.append("FLEET_LEAD_MODE: one of " + ", ".join(LEAD_MODES))
+        mode = DEFAULT_LEAD_MODE
+
+    return Settings(node_id, node_name, site_name, tuple(urls), mode, tuple(problems))
+
+
+# ---------------------------------------------------------------------------
+# The data plane (docs/fleet-reference.md, "Data: what a node sends")
+# ---------------------------------------------------------------------------
+
+#: The replication queue when the lead's store descriptor names no size
+#: (the lead sends its FLEET_STORE_QUEUE_MB): 256 MiB, about two weeks of
+#: a Pi's measurements at today's write shape (one write per target, ~18
+#: MiB a day of queue), longer once the exporters batch. The queue lives in
+#: the node's InfluxDB volume and grows only while the store is unreachable.
+DEFAULT_QUEUE_MB = 256
+#: The node's ceiling on the history seed's pace when FLEET_SEED_KIBPS is
+#: empty, in KiB/s (the lead asks for its own rate; the lower one wins):
+#: half a megabit, so two months of history (~0.3-0.4 GiB) take under two
+#: hours and never crowd out the uplink.
+DEFAULT_SEED_KIBPS = 64
+#: The port the forwarder listens on inside the fleet-agent container, on
+#: the compose network only (nothing publishes it).
+FORWARDER_PORT = 8186
+DEFAULT_INFLUX_URL = "http://influxdb:8086"
+
+
+@dataclass(frozen=True)
+class DataSettings:
+    """What the node's data plane needs: its own InfluxDB (URL, org, bucket,
+    the admin token it is set up with) and the two limits. ``capable`` is
+    False on a node that does not run InfluxDB (ClickHouse-only): v1 has no
+    data plane there, and says so."""
+
+    capable: bool
+    influx_url: str
+    org: str
+    bucket: str
+    token: Any  # protocol.Secret
+    queue_bytes: int
+    seed_bytes_per_second: int
+    why_not: str | None = None
+    problems: tuple[str, ...] = field(default=())
+
+
+def _int_setting(env, name: str, default: int, low: int, high: int,
+                 problems: list[str]) -> int:
+    raw = (env.get(name) or "").strip()
+    if not raw:
+        return default
+    if not raw.isascii() or not raw.isdigit() or not low <= int(raw) <= high:
+        problems.append(f"{name}: a whole number from {low} to {high}")
+        return default
+    return int(raw)
+
+
+def load_data(env: dict[str, str] | None = None) -> DataSettings:
+    env = os.environ if env is None else env
+    problems: list[str] = []
+    seed_kib = _int_setting(env, "FLEET_SEED_KIBPS", DEFAULT_SEED_KIBPS, 8, 1 << 20, problems)
+    url = (env.get("INFLUX_URL") or "").strip() or DEFAULT_INFLUX_URL
+    org = (env.get("INFLUX_ORG") or "").strip()
+    bucket = (env.get("INFLUX_BUCKET") or "").strip()
+    token = (env.get("INFLUX_TOKEN") or "").strip()
+    profiles = {p.strip() for p in (env.get("COMPOSE_PROFILES") or "").split(",")}
+    why_not = None
+    if (env.get("TSDB_TYPE") or "influxdb").strip() != "influxdb" or "influxdb" not in profiles:
+        why_not = ("this node stores its measurements in ClickHouse, not InfluxDB: there is "
+                   "no data plane for it in this release")
+    elif not (org and bucket and token):
+        why_not = "INFLUX_ORG, INFLUX_BUCKET or INFLUX_TOKEN is empty"
+    elif not re.fullmatch(r"https?://[A-Za-z0-9.:\[\]_-]+(/[A-Za-z0-9._/-]*)?", url, re.ASCII):
+        why_not = "INFLUX_URL is not an http(s) URL"
+    return DataSettings(capable=why_not is None, influx_url=url.rstrip("/"), org=org,
+                        bucket=bucket, token=Secret(token), queue_bytes=DEFAULT_QUEUE_MB << 20,
+                        seed_bytes_per_second=seed_kib << 10, why_not=why_not,
+                        problems=tuple(problems))

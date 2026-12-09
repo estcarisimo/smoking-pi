@@ -16,7 +16,7 @@ At the end you will have:
 - optionally, an assistant you can ask *"how's my internet?"* (step 7).
 
 The guide is written for **Raspberry Pi OS (64-bit)**, the reference
-platform. Ubuntu 22.04/24.04 and Debian 12/13 work the same way and are
+platform. Ubuntu 22.04/24.04/26.04 and Debian 12/13 work the same way and are
 checked on every release; the one difference is in step 1. macOS is
 [untested](#macos).
 
@@ -162,11 +162,13 @@ unaffected. If you try it, [say how it went](https://github.com/estcarisimo/smok
 sudo smoking-pi install
 ```
 
-This asks three questions (with `whiptail` menus if it is installed,
-`--edition`/`--database`/`--profiles` flags if you prefer, `--yes` for
-nothing at all), then generates every password and API token, detects your
-timezone and starts the containers. Then it sets up each optional service
-you picked, enables the service that starts Smoking Pi at boot, and prints
+This asks three questions, and a fourth on Pro (with `whiptail` menus if
+it is installed, `--edition`/`--database`/`--profiles` flags if you prefer,
+`--yes` for nothing at all), then generates every password and API token, detects your
+time zone (`timedatectl`, else the zone `/etc/localtime` points to: set it
+first with `sudo timedatectl set-timezone <zone>` if it is wrong) and starts
+the containers. Then it sets up each optional service you picked, enables
+the service that starts Smoking Pi at boot, and prints
 what to open. The passwords are never printed; the end of this step says
 how to read them.
 
@@ -206,6 +208,27 @@ smoking-pi enable                      # which are on
 sudo smoking-pi enable mcp alerts      # records them, starts them
 sudo smoking-pi disable alerts
 ```
+
+**Is this Pi part of a fleet?** (Pro only.) A fleet is several Smoking Pis,
+in one house or in many, shown together on one of them, the *lead*
+([Fleet](fleet.md)). The answer is preselected:
+
+| Answer | What happens |
+|---|---|
+| **No, it runs on its own** (the default) | Nothing else is asked, and nothing is different: the install is exactly what it is without this question. You can create or join a fleet later. |
+| **Create a fleet: this Pi is the lead** | It asks the address the other Pis will reach this one at (this Pi's address on your network is offered), and this Pi's name and site. After the containers start it creates the fleet, and the end of the install says how to add the first Pi to it. The lead keeps measuring like any other Pi. |
+| **Join an existing fleet** | It asks this Pi's name and site, shows what joining shares with the lead (its measurements and their history, and what its Overview shows, its public address and network among them), and asks you to agree. Once the containers run it asks for the join string, which you get on the lead with `smoking-pi fleet token`. If the join does not go through, the install still finishes as a Pi on its own and says how to try again. |
+
+<!-- TODO(image): install-fleet-screen.png — the whiptail screen "Is this Pi
+part of a fleet?" with its three answers, the first one selected, as the
+guided install shows it on a Pro install (staging Pi, 80x24 terminal). No
+capture from a real Pi exists yet; docs/fleet.md has a text rendering. -->
+
+The [Fleet guide](fleet.md) explains each step: what a fleet is and when you
+want one, [the address the other Pis need](fleet.md#reaching-the-lead), the
+same commands after install (`smoking-pi fleet init`, `smoking-pi fleet
+join`), and their flags for an install that asks nothing (`--fleet-init`,
+`--fleet-join`, [An install that asks nothing](fleet.md#an-install-that-asks-nothing)).
 
 Every other setting is changed by name with `config`, which checks the
 value before writing it and recreates just the services that read it:

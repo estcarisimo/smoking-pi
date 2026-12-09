@@ -37,6 +37,98 @@ install_followups() {
     fi
 }
 
+# The Fleet answer, applied once the stack runs (cmd_install's locals:
+# fleet, fleet_urls, fleet_name, node_name, site, fleet_js), by the same
+# functions a person runs later. Run in a subshell: an interruption (Ctrl-C
+# at the join string's prompt) ends it, never the install. Everything goes
+# to stderr. 0: done; 3: created or joined, but its service did not start;
+# anything else: not done (install_fleet_settle puts things back).
+install_fleet() {
+    local u urls=() args=(--yes)
+    echo >&2
+    [ -z "$node_name" ] || env_set FLEET_NODE_NAME "$node_name" || return 1
+    [ -z "$site" ] || env_set FLEET_SITE_NAME "$site" || return 1
+    if [ "$fleet" = lead ]; then
+        echo "Creating the fleet, with this Pi as its lead (it keeps measuring too):" >&2
+        IFS=, read -ra urls <<< "$fleet_urls"
+        for u in "${urls[@]}"; do args+=(--url "$u"); done
+        [ -z "$fleet_name" ] || args+=(--name "$fleet_name")
+        fleet_init "${args[@]}" >&2
+        return
+    fi
+    echo "Joining the fleet:" >&2
+    if [ -n "$fleet_js" ]; then
+        printf '%s\n' "$fleet_js" | fleet_join --yes >&2
+    else
+        # On the terminal: fleet join's own prompt, nothing echoed.
+        fleet_join --yes >&2
+    fi
+}
+
+# After install_fleet with status $1: the line for "Still to do" on stdout,
+# the explanation on stderr. A create or a join that did not complete, an
+# interruption included, leaves the env file exactly as before it ($2, a
+# copy taken then: a standalone's), its profiles applied; what may remain
+# in a volume is named with the command that finishes or clears it.
+install_fleet_settle() {
+    local rc="$1" snap="$2" cli id before first
+    cli="$(cli_name)"
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ]; then
+        rm -f "$snap"
+        if [ "$rc" -eq 3 ]; then
+            echo "The fleet is $([ "$fleet" = lead ] && echo created || echo joined), but its service did not start (see above): $cli up" >&2
+            echo "  fleet: $([ "$fleet" = lead ] && echo created || echo joined), but its service did not start: $cli up"
+        elif [ "$fleet" = lead ]; then
+            echo "  fleet: $cli fleet token --name NAME for each probe, then $cli fleet join on it; port $(fleet_lead_port) must be reachable from them"
+        fi
+        return 0
+    fi
+    id="$(env_get FLEET_NODE_ID)"
+    before="$(profiles)"
+    mv -f "$snap" "$ENV_FILE"
+    [ "$(profiles)" = "$before" ] || config_apply COMPOSE_PROFILES >/dev/null 2>&1 || true
+    first="${fleet_urls%%,*}"
+    if [ "$fleet" = lead ]; then
+        if fleet_admin ca status >/dev/null 2>&1; then
+            # The fleet exists in the lead's volume (`fleet init` would say
+            # "already initialized"): finishing it is two settings away.
+            {
+                echo "The fleet was created, but this Pi was not set up to serve it: it is installed and"
+                echo "measuring on its own, with a standalone's settings. To finish the lead:"
+                echo "  $cli config set FLEET_LEAD_URLS $fleet_urls"
+                echo "  $cli enable fleet-lead"
+            } >&2
+            echo "  fleet: created, not serving. Finish it: $cli config set FLEET_LEAD_URLS $fleet_urls, then $cli enable fleet-lead"
+        else
+            echo "The fleet was not created (see above). Smoking Pi is installed and measuring on its own, as a standalone Pi." >&2
+            echo "  fleet: not created, this Pi runs on its own. Try again: $cli fleet init --url $first"
+        fi
+        return 0
+    fi
+    if [ -n "$id" ] && fleet_enrolled; then
+        # Enrolled before it stopped: the id stays (the enrollment is under
+        # it), the agent stays off, and leaving clears it.
+        env_set FLEET_NODE_ID "$id"
+        {
+            echo "This Pi enrolled with the lead before the join stopped, but nothing of the fleet is"
+            echo "turned on: it is installed and measuring on its own. Clear the enrollment, then join"
+            echo "again with a new join string: $cli fleet leave --force, then $cli fleet join"
+        } >&2
+        echo "  fleet: not joined, an enrollment is left. Clear it: $cli fleet leave --force, then $cli fleet join"
+        return 0
+    fi
+    # The agent's volume the attempt created (its one-off containers make
+    # it): not kept, as the sentence below says. Never one that was there
+    # before, or that holds an enrollment (fleet_drop_agent_volume).
+    [ -n "${fleet_vol_before:-}" ] || fleet_drop_agent_volume
+    {
+        echo "The join did not complete (see above). Smoking Pi is installed and measuring on its"
+        echo "own, as a standalone Pi: nothing of the fleet is turned on or kept. To join later (with"
+        echo "a new join string from the lead if this one was used or has expired): $cli fleet join"
+    } >&2
+    echo "  fleet: not joined, this Pi runs on its own. Try again: $cli fleet join"
+}
+
 # A package install is started at boot by its unit. Enabled here, not left
 # as a step of the guide: nobody wants an install that is gone after a
 # reboot. Started without waiting (--no-block): its ExecStart is
@@ -60,16 +152,159 @@ enable_unit() {
     fi
 }
 
+# The join string an unattended install was given: from the file named by
+# --fleet-join-file, else stdin. Never an argument or a setting (it holds a
+# single-use token: docs/fleet.md, "Joining a fleet"). The file must be the
+# caller's (or root's) and nobody else's to read, as an SSH key.
+install_fleet_join_string() {
+    local file="$1" js=""
+    if [ -n "$file" ]; then
+        # The person's own file: under sudo, the user who ran sudo (or root).
+        local owner="${SUDO_UID:-$(id -u)}" dir
+        dir="$(dirname "$file")"
+        if [ -L "$file" ]; then
+            echo "--fleet-join-file: $file is a symbolic link; give the file itself." >&2; return 2
+        fi
+        if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+            echo "--fleet-join-file: cannot read $file." >&2; return 2
+        fi
+        if [ -z "$(find "$file" -maxdepth 0 \( -user "$owner" -o -user 0 \) 2>/dev/null)" ]; then
+            echo "--fleet-join-file: $file belongs to another user; use your own copy (chmod 600)." >&2
+            return 2
+        fi
+        if [ -n "$(find "$file" -maxdepth 0 -perm /077 2>/dev/null)" ]; then
+            echo "--fleet-join-file: $file can be read by others, and it holds a token: chmod 600 $file" >&2
+            return 2
+        fi
+        # In a directory anyone can write to without the sticky bit (/tmp
+        # has it), anyone could have swapped the file: refused.
+        if [ -n "$(find "$dir" -maxdepth 0 -perm -0002 ! -perm -1000 2>/dev/null)" ]; then
+            echo "--fleet-join-file: $dir can be written by anyone; keep the file in your home directory." >&2
+            return 2
+        fi
+        IFS= read -r js < "$file" || true
+    else
+        IFS= read -r js || true
+    fi
+    js="${js//[[:space:]]/}"
+    case "$js" in
+        spfleet1_*) printf '%s\n' "$js" ;;
+        "") echo "--fleet-join: no join string on stdin; pipe it in, or give --fleet-join-file FILE." >&2; return 2 ;;
+        *) echo "--fleet-join: that is not a join string (it starts with spfleet1_); copy it again from '$(cli_name) fleet token' on the lead." >&2; return 2 ;;
+    esac
+}
+
+# A step of the install that failed: say that the install stopped, and what
+# is already in place, after the step's own error (Docker's last line read
+# as the whole story).
+install_failed() {
+    echo >&2
+    echo "The install did not finish: $1 (the error is above)." >&2
+    echo "Once it is fixed, '$(cli_name) up' starts the stack; the settings and passwords" >&2
+    echo "are already written." >&2
+    # `up` does not enable the unit (a person may have disabled it on
+    # purpose), so an install that stopped here must say how.
+    if [ "${SMOKING_PI_PACKAGED:-0}" = 1 ]; then
+        echo "Nothing was enabled at boot: after that, sudo systemctl enable smoking-pi" >&2
+    fi
+    exit 1
+}
+
+# Once, at the end of a Pro install: the same warning as the doctor's
+# public-address check. At home the router's NAT keeps the published ports
+# in the house; a host whose uplink holds a public IPv4 address (a hosting
+# provider, a network without NAT) publishes them to the Internet. Nothing is
+# changed: which ports are published stays the compose file's, the firewall
+# the operator's. `ip route get` is a lookup in the routing table; it sends
+# nothing. Advisory: it never fails the install (no route, no `ip`: the
+# pipeline fails under pipefail, and the warning is simply not printed).
+public_address_warning() {
+    local a=""
+    a="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1)" || a=""
+    # Not public: private, CGNAT, link-local, loopback, "this network",
+    # IETF protocol assignments, benchmarking, multicast and reserved
+    # (doctor/live_checks.py NOT_PUBLIC_V4, the same list).
+    case "$a" in
+        ""|0.*|10.*|127.*|169.254.*|192.168.*|192.0.0.*|198.1[89].*) return 0 ;;
+        172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
+        100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
+        22[4-9].*|2[3-4][0-9].*|25[0-5].*) return 0 ;;
+    esac
+    echo
+    echo "Warning: this host's uplink holds the public address $a, so ports 3000"
+    echo "(Grafana), 8080 (the web admin) and 8086 (InfluxDB) are open to the Internet,"
+    echo "not only to your network. Docker publishes them past ufw and firewalld:"
+    echo "restrict them in the host's DOCKER-USER chain or in the provider's firewall"
+    echo "or security group, allowing only your own addresses. '$(cli_name) doctor --live'"
+    echo "repeats this (public-address); docs/doctor.md says more."
+}
+
 cmd_install() {
     local edition="$SMOKING_PI_EDITION" database=influxdb profiles="" yes=0
+    # Fleet (docs/fleet.md): "" (standalone, the default), lead or join, and
+    # what each needs. The join string stays in this shell's memory only.
+    local fleet="" fleet_flags=0 fleet_urls="" fleet_name="" node_name="" site="" \
+        join_file="" fleet_js="" fleet_init_flag=0 fleet_join_flag=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --edition) edition="$2"; shift 2 ;;
             --database) database="$2"; shift 2 ;;
             --profiles) profiles="$2"; shift 2 ;;
             --yes|-y) yes=1; shift ;;
+            --fleet-init) fleet_init_flag=1; fleet_flags=1; shift ;;
+            --fleet-join) fleet_join_flag=1; fleet_flags=1; shift ;;
+            --fleet-url|--fleet-name|--fleet-node-name|--fleet-site|--fleet-join-file)
+                [ $# -ge 2 ] && [ -n "$2" ] || { echo "$1 needs a value" >&2; exit 2; }
+                case "$1" in
+                    --fleet-url) fleet_urls="${fleet_urls:+$fleet_urls,}$2" ;;
+                    --fleet-name) fleet_name="$2" ;;
+                    --fleet-node-name) node_name="$2" ;;
+                    --fleet-site) site="$2" ;;
+                    --fleet-join-file) join_file="$2"; fleet_join_flag=1 ;;
+                esac
+                fleet_flags=1; shift 2 ;;
+            spfleet*)
+                echo "Not as an argument: the join string holds a token, and arguments show in 'ps' and the shell's history." >&2
+                echo "Pipe it in with --fleet-join, or give --fleet-join-file FILE." >&2
+                exit 2 ;;
             *) echo "unknown option $1" >&2; exit 2 ;;
         esac
+    done
+    # Contradictions, before anything is asked or changed.
+    if [ "$fleet_init_flag" = 1 ] && [ "$fleet_join_flag" = 1 ]; then
+        echo "--fleet-init and --fleet-join: this Pi either creates a fleet or joins one, not both." >&2; exit 2
+    fi
+    if [ "$fleet_init_flag" = 0 ] && { [ -n "$fleet_urls" ] || [ -n "$fleet_name" ]; }; then
+        echo "--fleet-url and --fleet-name describe a new fleet: they go with --fleet-init." >&2; exit 2
+    fi
+    if [ "$fleet_flags" = 1 ] && [ "$fleet_init_flag" = 0 ] && [ "$fleet_join_flag" = 0 ]; then
+        echo "--fleet-node-name and --fleet-site go with --fleet-init or --fleet-join." >&2; exit 2
+    fi
+    [ "$fleet_init_flag" = 0 ] || fleet=lead
+    [ "$fleet_join_flag" = 0 ] || fleet=join
+    local fleet_ask=0
+    [ "$yes" = 0 ] && [ -t 0 ] && fleet_ask=1
+    if [ "$fleet" = lead ] && [ -z "$fleet_urls" ] && [ "$fleet_ask" = 0 ]; then
+        echo "--fleet-init needs --fleet-url: where the other probes reach this lead (docs/fleet.md, \"Reaching the lead\")." >&2; exit 2
+    fi
+    # A join string piped in leaves no terminal for the guided screens.
+    if [ "$fleet" = join ] && [ -z "$join_file" ] && [ ! -t 0 ] && [ "$yes" = 0 ]; then
+        echo "--fleet-join reads the join string from stdin: with a pipe, add --yes (the guided screens need the terminal), or give --fleet-join-file FILE." >&2; exit 2
+    fi
+    local fleet_u fleet_v fleet_given=() fleet_why
+    IFS=, read -ra fleet_given <<< "$fleet_urls"
+    fleet_urls=""
+    for fleet_u in "${fleet_given[@]}"; do
+        fleet_v="$(fleet_url_from "$fleet_u")"
+        { [ -n "$fleet_v" ] && fleet_valid url "$fleet_v"; } || { echo "--fleet-url $(fleet_url_shown "$fleet_u"): not an address other probes can use (https://HOST:PORT, a name or an IP address, without a path or credentials)." >&2; exit 2; }
+        if fleet_why="$(fleet_lead_url_problem "$fleet_v")"; then
+            echo "--fleet-url $fleet_u: $fleet_why" >&2; exit 2
+        fi
+        fleet_urls="${fleet_urls:+$fleet_urls,}$fleet_v"
+    done
+    for fleet_v in "$fleet_name" "$node_name" "$site"; do
+        [ -z "$fleet_v" ] || fleet_valid name "$fleet_v" \
+            || { echo "Fleet names: 1 to 64 letters, digits, spaces and . _ - ( ), no quotes or other signs." >&2; exit 2; }
     done
     case "$edition" in basic|standard|pro) ;; *) echo "unknown edition: $edition" >&2; exit 2 ;; esac
     case "$database" in influxdb|clickhouse) ;; *) echo "unknown database: $database" >&2; exit 2 ;; esac
@@ -97,6 +332,10 @@ cmd_install() {
             profiles=$(echo "$profiles" | tr -d '"' | tr ' ' ',')
         fi
     fi
+    if [ "$fleet_flags" = 1 ] && [ "$edition" != pro ]; then
+        echo "Fleet is part of the Pro edition; this install is $edition (docs/fleet.md)." >&2
+        exit 2
+    fi
     if [ "$edition" != pro ] && [ -n "$profiles" ]; then
         echo "note: --profiles applies to the pro edition only; ignored for $edition" >&2; profiles=""
     fi
@@ -111,12 +350,84 @@ cmd_install() {
         # hold the old PostgreSQL/InfluxDB credentials that is a broken
         # stack, not a reinstall -- so an existing install is never re-run
         # by accident. (Backlog #4 in docs/packaging.md gives upgrade its
-        # own command.)
+        # own command.) Before any Fleet question, and before a join
+        # string is read: a re-run asks and takes nothing.
         echo "$ENV_FILE exists: this edition is already installed." >&2
         echo "Use '$(cli_name) up' to start it. To start over, '$(cli_name) purge --config'" >&2
         echo "deletes its measurements, settings and env file ('$(cli_name) backup' first);" >&2
         echo "then run install again." >&2
         exit 1
+    fi
+    # Fleet: one question, "no" by default, and then nothing else is asked
+    # or changed (docs/fleet.md, "At install"). Pro only: Basic and
+    # Standard have no fleet agent.
+    if [ "$yes" = 0 ] && [ "$edition" = pro ] && [ "$fleet_flags" = 0 ] && command -v whiptail >/dev/null; then
+        fleet=$(whiptail --title "Smoking Pi" --default-item standalone --menu \
+            "Is this Pi part of a fleet?\n\nA fleet is several Smoking Pis, in one place or many, shown together on one of them, the lead. You can create or join one later just as well." 16 76 3 \
+            standalone "No, it runs on its own" \
+            lead       "Create a fleet: this Pi is the lead" \
+            join       "Join an existing fleet" 3>&1 1>&2 2>&3) || fleet=standalone
+        [ "$fleet" = lead ] || [ "$fleet" = join ] || fleet=""
+    fi
+    # What the answer needs, asked now, before anything is applied. The join
+    # string itself is asked at the end, once the stack runs: it expires 15
+    # minutes after the lead issued it, and an install can take longer.
+    # Ctrl-C at any of these questions means "no fleet": the install goes on.
+    local fleet_later fleet_interrupted=0
+    [ -z "$fleet" ] || trap 'fleet_interrupted=1' INT
+    case "$fleet" in
+        lead)
+            if [ "$fleet_ask" = 1 ]; then
+                echo
+                [ -n "$fleet_urls" ] || fleet_urls="$(fleet_ask_lead_url)" || fleet_urls=""
+                if [ -n "$fleet_urls" ] && [ -z "$node_name" ]; then
+                    node_name="$(fleet_ask_node_name "node-<the first 8 characters of its id>")" || fleet_urls=""
+                fi
+                if [ -n "$fleet_urls" ] && [ -z "$site" ]; then
+                    site="$(fleet_ask_site)" || fleet_urls=""
+                fi
+            elif [ -z "$fleet_urls" ]; then
+                # The guided screen without a terminal: this host's address.
+                fleet_urls="$(fleet_url_from "$(host_address)")"
+                [[ "$fleet_urls" != *//localhost:* ]] || fleet_urls=""
+            fi
+            if [ -z "$fleet_urls" ]; then
+                echo "No address for the lead: no fleet is created, and this Pi runs on its own." >&2
+                echo "Create one later: $(cli_name) fleet init" >&2
+                fleet=""
+            fi ;;
+        join)
+            fleet_later="This Pi will run on its own. Join later: $(cli_name) fleet join"
+            if [ "$fleet_ask" = 1 ]; then
+                echo
+                if [ -z "$node_name" ]; then
+                    node_name="$(fleet_ask_node_name "node-<the first 8 characters of its id>")" || { fleet=""; }
+                fi
+                if [ -n "$fleet" ] && [ -z "$site" ]; then
+                    site="$(fleet_ask_site)" || fleet=""
+                fi
+                if [ -n "$fleet" ] && ! fleet_confirm_join; then
+                    echo "Not joining. $fleet_later" >&2
+                    fleet=""
+                fi
+            elif [ "$fleet_flags" = 0 ]; then
+                # The guided screen without a terminal: nothing to paste into,
+                # and nobody to agree to what is shared.
+                echo "Not on a terminal, so not joining a fleet. $fleet_later" >&2
+                fleet=""
+            fi ;;
+    esac
+    trap - INT
+    if [ "$fleet_interrupted" = 1 ]; then
+        [ ! -t 0 ] || stty echo 2>/dev/null || true
+        echo >&2
+        echo "Interrupted: no fleet. This Pi will run on its own; '$(cli_name) fleet init' or '$(cli_name) fleet join' later." >&2
+        fleet=""
+    fi
+    # Not on a terminal (or from a file), the join string is read now, before
+    # anything changes: stdin is read once, and setup.sh comes later.
+    if [ "$fleet" = join ] && { [ -n "$join_file" ] || [ ! -t 0 ]; }; then
+        fleet_js="$(install_fleet_join_string "$join_file")" || exit 2
     fi
     echo "Installing the $edition edition from $SMOKING_PI_HOME (env file: $ENV_FILE)"
     # Packaged: the unit and every later command take the edition from the
@@ -128,8 +439,12 @@ cmd_install() {
         mkdir -p "$(dirname "$EDITION_FILE")"
         printf '%s\n' "$edition" > "$EDITION_FILE"
     fi
+    # Before setup.sh's own `docker compose up`, which does not go through
+    # compose_up: a host without /etc/localtime stops here, not halfway.
+    host_ready || install_failed "this host is not ready"
     if [ "$edition" = pro ]; then
-        ( cd "$EDITION_DIR" && SMOKING_PI_INSTALL=1 ./setup.sh --database "$database" --env-file "$ENV_FILE" )
+        ( cd "$EDITION_DIR" && SMOKING_PI_INSTALL=1 ./setup.sh --database "$database" --env-file "$ENV_FILE" ) \
+            || install_failed "setting up the $edition edition failed"
         if [ -n "$profiles" ]; then
             # setup.sh records the backend profile; append the optional ones
             # and start them. `alerts` needs settings the env file does not
@@ -138,10 +453,37 @@ cmd_install() {
             # better: the container stays up and healthy while nothing is
             # ever delivered. So install_followups asks below, or lists them.
             sed -i "s/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=$database,$profiles/" "$ENV_FILE"
-            compose up -d
+            compose up -d || install_failed "starting the optional services failed"
         fi
     else
-        ( cd "$EDITION_DIR" && SMOKING_PI_INSTALL=1 ./setup.sh )
+        ( cd "$EDITION_DIR" && SMOKING_PI_INSTALL=1 ./setup.sh ) \
+            || install_failed "setting up the $edition edition failed"
+    fi
+    # Fleet, as answered: the same commands a person runs later (fleet init,
+    # fleet join), in a subshell so that whatever they do, an interruption
+    # included, the install goes on: the stack is measuring either way. A
+    # fleet that could not be created or joined leaves a standalone's env
+    # file (the copy taken here), and says so.
+    local fleet_todo="" fleet_rc=0 fleet_snap fleet_vol_before=""
+    if [ -n "$fleet" ]; then
+        fleet_snap="$(mktemp "$(dirname "$ENV_FILE")/.env.fleet.XXXXXX")"
+        cp -p "$ENV_FILE" "$fleet_snap"
+        # Read by install_fleet_settle: a join that does not complete
+        # removes the agent's volume only when it was not there before.
+        fleet_vol_before=""
+        [ "$fleet" != join ] || fleet_vol_before="$(fleet_agent_volume)"
+        fleet_interrupted=0
+        trap 'fleet_interrupted=1' INT
+        ( install_fleet ) || fleet_rc=$?
+        trap - INT
+        fleet_js=""
+        if [ "$fleet_interrupted" = 1 ]; then
+            [ ! -t 0 ] || stty echo 2>/dev/null || true
+            echo >&2
+            echo "Interrupted." >&2
+            fleet_rc=130
+        fi
+        fleet_todo="$(install_fleet_settle "$fleet_rc" "$fleet_snap")"
     fi
     # The assistant is optional and stays optional: the stack is already
     # measuring by this point, so every branch here ends with a working
@@ -177,6 +519,7 @@ cmd_install() {
     fi
     local todo=""
     [ "$edition" != pro ] || todo="$(install_followups "$profiles" "$yes")"
+    [ -z "$fleet_todo" ] || todo="${todo:+$todo$'\n'}$fleet_todo"
     [ -z "$assistant_todo" ] || todo="${todo:+$todo$'\n'}$assistant_todo"
     enable_unit
     # Short on purpose: the full banner (`passwords`) is a reference, and
@@ -189,6 +532,7 @@ cmd_install() {
         echo "Still to do:"
         printf '%s\n' "$todo"
     fi
+    [ "$edition" != pro ] || public_address_warning || true
     # From a clone, the command those lines name must exist by name
     # (setup.sh links it too; this one is for whoever skipped it).
     link_cli --quiet

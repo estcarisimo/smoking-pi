@@ -1,0 +1,24 @@
+# The Fleet views (docs/fleet.md, "Seeing the fleet"): on a lead only.
+#
+# The smoking-pi command adds this file when the fleet-lead profile is on,
+# on an InfluxDB install (a ClickHouse lead has no store, so no folder)
+# (cli/lib/core.sh), and only then: a standalone install or a node renders
+# the stack without it, so its Grafana service is exactly what it was, and
+# is never recreated for Fleet. Turning the lead on (`smoking-pi fleet init`,
+# `smoking-pi enable fleet-lead`) applies the profiles to the whole stack,
+# which recreates Grafana once with this; turning it off recreates it
+# without.
+#
+# FLEET_VIEWS=on makes the grafana entrypoint add the Fleet dashboard
+# provider (provisioning/dashboards-fleet, baked into the grafana image). The
+# bind mount below is the development overlay of that tree, as for the other
+# dashboards; docker-compose.packaged.yml drops it (it comes after this file)
+# and the image's copy is used.
+#
+# By hand: docker compose -f docker-compose.yml -f docker-compose.fleet-lead.yml up -d
+services:
+  grafana:
+    environment:
+      FLEET_VIEWS: "on"
+    volumes:
+      - ../../shared/modules/grafana/provisioning/dashboards-fleet:/etc/grafana/provisioning/dashboards-fleet:ro

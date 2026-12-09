@@ -26,6 +26,7 @@ Continuous network monitoring for your home or lab, in a box. Smoking Pi wraps [
 - 🌐 **Remote access built in**: temporary Cloudflare tunnels with no account, or permanent ones with yours
 - 🔐 **Secure defaults**: `smoking-pi install` generates every password and API token, the config API and MCP server bind to loopback, Grafana snapshots are off, and error responses never echo internals
 - 🍿 **Netflix CDN monitoring**: discovers the Open Connect Appliances serving your network and tracks them
+- 🛰️ **Several Pis, one view** (Pro, unreleased, off unless you create or join a fleet): Pis in several houses or offices report to one of them, the lead, whose Grafana shows them side by side; each keeps measuring, with its own Grafana and full history, whatever the others do. See [docs/fleet.md](docs/fleet.md)
 - 🔎 **Measure what your house actually uses** (Pro, opt-in): point the router's DNS at the Pi and the DNS observer learns which services the house resolves and scores them (by query volume at first, by how many hours a week they appear once it has three days of data), and `smoking-pi dns adopt` turns the top-scoring ones into targets. It sees only the DNS queries the router forwards to it, never traffic, so browsers or apps with their own encrypted DNS, VPNs and iCloud Private Relay stay out of view. Off until you run `smoking-pi dns enable`; see [docs/dns-observer.md](docs/dns-observer.md)
 
 ## 🚀 Quick Start
@@ -34,7 +35,7 @@ Continuous network monitoring for your home or lab, in a box. Smoking Pi wraps [
 
 You need Docker with the Compose plugin (`docker compose version`). On Raspberry Pi OS and Debian 12 install Docker from [Docker's repository](https://docs.docker.com/engine/install/debian/) first — Debian 12 ships no Compose v2.
 
-**As a package** (Raspberry Pi OS, Debian 12/13, Ubuntu 22.04/24.04 — the hosts each release is checked on, [docs/packaging.md](docs/packaging.md#supported-hosts)):
+**As a package** (Raspberry Pi OS, Debian 12/13, Ubuntu 22.04/24.04/26.04 — the hosts each release is checked on, [docs/packaging.md](docs/packaging.md#supported-hosts)):
 
 ```bash
 sudo install -d -m 0755 /etc/apt/keyrings
@@ -44,7 +45,7 @@ sudo apt update && sudo apt install smoking-pi
 sudo smoking-pi install            # edition, backend, optional services; then the stack, at every boot
 ```
 
-`smoking-pi install` generates every password and API token (and never prints them), detects your timezone, starts the containers, sets up the optional services you picked, enables the boot service, and ends on the address to open. The step-by-step version of all of this — requirements, what each answer means, how to check it is really measuring, and what to do when it is not — is **[Getting started](https://estcarisimo.github.io/smoking-pi/getting-started/)**.
+`smoking-pi install` generates every password and API token (and never prints them), detects your timezone, starts the containers, sets up the optional services you picked, enables the boot service, and ends on the address to open. On Pro it also asks whether this Pi is part of a [fleet](docs/fleet.md) (several Pis shown together on one of them); the default answer, "No, it runs on its own", changes nothing. The step-by-step version of all of this — requirements, what each answer means, how to check it is really measuring, and what to do when it is not — is **[Getting started](https://estcarisimo.github.io/smoking-pi/getting-started/)**.
 
 **Or from a clone** (the development path, and the way to run an unreleased branch):
 
@@ -146,6 +147,25 @@ sudo smoking-pi alerts --telegram --test     # or --openclaw, --webhook; see doc
 
 Rules: target down, high loss, CPE microcut bursts, exporter stale. The rules' findings are folded into one episode per physical fact, classified (*your line*, *your provider, beyond the modem*, *this Pi's radio*) and pushed only when material: the Internet down, a broad lasting degradation, their end, the monitor blind for 15 min. One site's loss, short line cuts and the watchdog's quick fixes are recorded, not sent. A weekly summary, sent only when the week had something worth telling, says what it added up to; a dead man's switch says when the monitor itself goes silent. Muting is done by asking the assistant, capped at 24 h, and read back to you. See [docs/alerting.md](docs/alerting.md).
 
+### Several Pis: Fleet
+
+On Pro, several Smoking Pis (yours or your organization's, in one house or in many) can report to one of them, the *lead*. The lead's Grafana gets a **Fleet** folder: every probe on one page, one destination compared across probes, and each probe's own Overview and Target Detail. Each probe keeps measuring on its own, with its own Grafana and full history; Fleet never touches that, and a Pi that never joins a fleet runs exactly as before.
+
+```bash
+sudo smoking-pi fleet init                    # on the lead: create the fleet
+sudo smoking-pi fleet token --name Cabin      # on the lead: a one-time join string (15 minutes)
+sudo smoking-pi fleet join                    # on the probe: paste it when asked
+sudo smoking-pi fleet nodes                   # on the lead: every probe and where it stands
+```
+
+<div align="center">
+  <img src="docs/img/fleet-nodes.png" alt="Fleet – Nodes on a lead: every probe's state, last report, data, latency and loss" width="720"/>
+</div>
+
+The lead measures too, by default. A **dedicated lead** stores the fleet and shows its views and measures nothing: any Linux machine with Docker (arm64 or amd64, a small server or a VM), installed as Pro and then given the role with `sudo smoking-pi role lead --stop-measuring`, before `fleet init`. See [A dedicated lead](docs/fleet.md#a-dedicated-lead).
+
+The probes connect to the lead on one port (8443), over mutual TLS, and each can write only its own data there. The lead keeps every probe's copy forever unless you set a limit. Fleet is built but **not released yet**, and not yet tried across two physical sites: the [Fleet guide](docs/fleet.md) says what was tested, and covers requirements, joining, the views, leaving, retention and troubleshooting; the [Fleet reference](docs/fleet-reference.md) has the protocol.
+
 ### Remote Access
 
 ```bash
@@ -176,6 +196,7 @@ Everything is Compose, run by `smoking-pi`. Optional services are behind profile
 | `mcp` | MCP server on `127.0.0.1:8090` | `smoking-pi enable mcp`, then `connect` or `openclaw` |
 | `inference` | Experimental congestion and degradation detectors | `smoking-pi enable inference`; see [docs/inference.md](docs/inference.md) |
 | `pathmeter` | Experimental hourly traceroute to every destination, on Target Detail | `smoking-pi enable pathmeter`; see [docs/path.md](docs/path.md) |
+| `fleet`, `fleet-lead` | Unreleased: the Fleet node agent and lead (several Pis reporting to one). The lead's Grafana gets a **Fleet** folder (every node, one destination compared across nodes, each node's Overview and Target Detail) | `smoking-pi fleet init` / `fleet join`, never by hand; see [docs/fleet.md](docs/fleet.md) |
 | `dns` | DNS observer (AdGuard Home) on port 53, for the router to forward the house's DNS to | `smoking-pi dns enable`; see [docs/dns-observer.md](docs/dns-observer.md) |
 
 ```bash
@@ -240,6 +261,7 @@ smoking-pi/
 │   │   ├── netmeter/          # uplink traffic per service: counter-only nftables table (Pro)
 │   │   ├── inference/         # experimental: persistent congestion (Jitterbug) and loss degradation (Pro)
 │   │   ├── pathmeter/         # experimental: Paris traceroute to every destination, hourly (Pro)
+│   │   ├── fleet/             # in progress: Fleet node agent and lead, and their protocol (Pro)
 │   │   ├── doctor/            # Static + live instrumentation checks
 │   │   └── common/            # Flux helpers, chart renderer, deep links, mutes, OpenClaw client, AS lookup
 │   ├── scripts/               # helpers the command and setup.sh run; skill build/install (maintainers)
@@ -269,7 +291,7 @@ uv sync            # or: python -m venv .venv && pip install -e ".[dev]"
 Every module with a `tests/` directory is discovered by CI. Tests mock the network, the database and Docker; none needs a running stack.
 
 ```bash
-for m in alerter mcp-server web-admin config-manager doctor smokeping-exporters dns-observer mdns netmeter inference pathmeter; do
+for m in alerter mcp-server web-admin config-manager doctor smokeping-exporters dns-observer mdns netmeter inference pathmeter fleet; do
   (cd shared/modules/$m && pytest tests/ -q)
 done
 ```
@@ -345,6 +367,7 @@ Everything under `docs/` is published at **[estcarisimo.github.io/smoking-pi](ht
 | [docs/ipv6-gating.md](docs/ipv6-gating.md) | Why IPv6 targets disappear when there is no global IPv6 |
 | [docs/web-assistant.md](docs/web-assistant.md) | The web admin's assistant chat |
 | [docs/upgrades.md](docs/upgrades.md) | Upgrading between versions |
+| [docs/fleet.md](docs/fleet.md) · [docs/fleet-reference.md](docs/fleet-reference.md) | Fleet: several Pis shown together on one, the lead (the guide); and its protocol, data path and internals (the reference) |
 | [docs/packaging.md](docs/packaging.md) | The package: the layout, the published images, the apt repository, the supported hosts, the lifecycle |
 | [docs/release-acceptance.md](docs/release-acceptance.md) | The checklist every release goes through on the reference Raspberry Pi |
 | [docs/quick-tunnels.md](docs/quick-tunnels.md) · [docs/cloudflare-tunnel-setup.md](docs/cloudflare-tunnel-setup.md) | Remote access: temporary tunnels without an account, permanent ones with yours |

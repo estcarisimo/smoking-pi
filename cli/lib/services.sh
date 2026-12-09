@@ -17,6 +17,8 @@ mcp        MCP server: the assistant tools (docs/mcp-server.md)
 alerts     alerting engine (docs/alerting.md; 'smoking-pi alerts' chooses where they go)
 inference  EXPERIMENTAL congestion and degradation detectors (docs/inference.md)
 pathmeter  EXPERIMENTAL traceroute to every destination, hourly (docs/path.md)
+fleet      Fleet node agent: this host reports to a lead (docs/fleet.md)
+fleet-lead Fleet lead: other hosts report here (docs/fleet.md)
 dns        DNS observer on port 53 (docs/dns-observer.md; same as 'smoking-pi dns enable')
 PROFILES
 }
@@ -44,6 +46,10 @@ services_list() {
         edition_has_profile "$name" || continue
         any=1
         if profile_on "$name"; then state=on; else state=off; fi
+        # (A dedicated lead runs none of these whatever the list says.)
+        case " $ROLE_LEAD_EXCLUDED_PROFILES " in
+            *" $name "*) [ "$(host_role)" != lead ] || { state=off; desc="$desc -- not on a dedicated lead"; } ;;
+        esac
         printf '  %-10s %-4s %s\n' "$name" "$state" "$desc"
     done < <(optional_profiles)
     if [ "$any" = 0 ]; then
@@ -90,6 +96,10 @@ cmd_services() {
             echo "$name is not part of the $SMOKING_PI_EDITION edition; Pro has it." >&2
             return 2
         fi
+        # A dedicated lead measures nothing (cli/lib/role.sh): its
+        # measuring services are refused, and so is turning the lead off.
+        if [ "$action" = enable ] && role_refuses_profile "$name"; then return 2; fi
+        if [ "$action" = disable ] && [ "$name" = fleet-lead ] && role_refuses_lead_off; then return 2; fi
         # The DNS observer takes over port 53 and the house's DNS may come
         # to depend on it: its own command checks the port first and says
         # what to change on the router, before and after.
@@ -114,17 +124,46 @@ cmd_services() {
         echo "Nothing to change: $* already ${action}d."
         return 0
     fi
+    # Fleet's services read the installation's node id: it must exist
+    # before they start (cli/lib/fleet.sh).
+    if [ "$action" = enable ] && [[ " ${changed[*]} " == *" fleet"* ]]; then
+        fleet_ensure_node_id || return 1
+    fi
     env_set COMPOSE_PROFILES "$next"
     echo "COMPOSE_PROFILES=$next"
-    config_apply COMPOSE_PROFILES
+    config_apply COMPOSE_PROFILES || return 1
     for name in "${changed[@]}"; do
         [ "$action" = enable ] || continue
         case "$name" in
             alerts) [ -n "$(env_get NOTIFY_MODE)" ] || echo "Alerts are on but go nowhere yet: $(cli_name) alerts --telegram (or --openclaw, --webhook)." ;;
             mcp) echo "Next: $(cli_name) connect (an assistant) or $(cli_name) openclaw (OpenClaw on this machine)." ;;
             pathmeter) echo "The first paths arrive about two minutes after start; what they cost shows in '$(cli_name) budget' after the first cycle." ;;
+            # Not after a join (fleet join turns it on). Otherwise whether
+            # this node is enrolled is not known here (FLEET_LEAD_URLS is
+            # also a former lead's, kept on purpose): said conditionally.
+            fleet) [ -n "${FLEET_JUST_JOINED:-}" ] \
+                       || echo "If this node has not joined a fleet, the agent idles until it does: '$(cli_name) fleet join'. '$(cli_name) fleet status' shows which." ;;
+            fleet-lead) echo "The lead serves nodes once a fleet exists ('$(cli_name) fleet init' creates one); '$(cli_name) fleet status' shows it."
+                        # Its own InfluxDB credential, never the operator token
+                        # (cli/lib/fleet.sh). A failure is said; the lead runs
+                        # on the operator token until it is done.
+                        fleet_lead_credential_ensure || true
+                        profile_on clickhouse || echo "Grafana was restarted once to add the Fleet folder (Fleet – Nodes, Fleet – Compare): docs/fleet.md, \"Seeing the fleet\"." ;;
         esac
     done
+    # The lead off: Grafana was recreated without the Fleet provider, which
+    # took the Fleet dashboards; their folder goes too when nothing else is
+    # in it. The fleet itself (its CA, registry, the probes' buckets) stays,
+    # and so does FLEET_LEAD_URLS, so that enabling the lead resumes it.
+    if [ "$action" = disable ] && [[ " ${changed[*]} " == *" fleet-lead "* ]]; then
+        profile_on clickhouse || fleet_views_folder_cleanup || true
+        # The lead's own InfluxDB credential goes with the service; enabling
+        # it again mints a new one.
+        fleet_lead_credential_remove || true
+        echo "The fleet stays in the lead's volume (its certificates, its probes, their data in InfluxDB),"
+        echo "and FLEET_LEAD_URLS stays set: '$(cli_name) enable fleet-lead' serves it again. The probes keep"
+        echo "measuring on their own meanwhile (docs/fleet.md, \"What remains after disable\")."
+    fi
     # The OpenClaw automations' checks call the MCP server: without it, every
     # one of their runs would be an error.
     if [ "$action" = disable ] && [[ " ${changed[*]} " == *" mcp "* ]]; then

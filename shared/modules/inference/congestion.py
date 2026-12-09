@@ -9,8 +9,12 @@ option stays at the package's default. It detects queues that stay built
 up: a floor that rises and stays. Loss is a different signal (degradation.py)
 and does not feed this one.
 
-The KS test compares RTT distributions and does not depend on the order of
-samples, which matters here: SmokePing stores each cycle's pings sorted.
+The KS test compares the distributions of the jitter, ``rtt[i+1] - rtt[i]``
+over the raw pings, which does depend on their order. SmokePing stores each
+cycle's pings sorted, and series.fetch() hands them over in the database's
+field order (``ping1, ping10, ping2 .. ping9``), so the jitter tested is a
+function of each cycle's spread, not the ping-to-ping jitter of the paper.
+Target Detail draws the same samples (docs/inference.md).
 """
 
 from __future__ import annotations

@@ -288,3 +288,30 @@ def test_traffic_needs_the_token_when_one_is_set(client, monkeypatch):
     _docker(monkeypatch, error=RuntimeError("no docker socket"))
     assert client.get("/traffic").status_code == 401
     assert client.get("/traffic", headers={"X-API-Token": "sekrit"}).status_code == 200
+
+
+def test_a_day_with_32_bit_counters_makes_its_periods_a_lower_bound():
+    """A NIC driver that exposes 32-bit counters: the uplink meter marks the
+    days after its first wrap, and every period holding one says 'at least'."""
+    days = json.loads(UPLINK)["days"]
+    days["2026-10-02"] = dict(days["2026-10-02"], lower_bound=True)
+    body = traffic.report(uplink_state(days), NETMETER, now=NOON)
+    p = by_period(body)
+    assert body["lower_bound"] is True
+    assert p["today"]["uplink"]["lower_bound"] is True
+    assert p["this_month"]["uplink"]["lower_bound"] is True
+    assert p["last_month"]["uplink"]["lower_bound"] is False
+    assert "lower_bound" not in p["today"]["internet"]
+    assert [d["lower_bound"] for d in body["days"]] == [True, False, False]
+    text = traffic.render(body)
+    today = next(line for line in text.splitlines() if line.startswith("today"))
+    assert today.count(">=") == 3
+    last = next(line for line in text.splitlines() if line.startswith("last month"))
+    assert ">=" not in last
+    assert "32-bit" in text and "Internet figure (the netmeter) is 64-bit" in text
+
+
+def test_whole_counters_print_no_lower_bound_note():
+    body = traffic.report(UPLINK, NETMETER, now=NOON)
+    assert body["lower_bound"] is False
+    assert ">=" not in traffic.render(body)

@@ -185,7 +185,7 @@
       "id": 3,
       "type": "stat",
       "title": "Wi-Fi network (SSID)",
-      "description": "The network the Pi is associated to. Empty on a wired Pi.",
+      "description": "The network the Pi is associated to. \"wired / not measured\" when the uplink is wired (host_uplink) and there is no Wi-Fi sample: nothing to measure, not a fault. With no host_uplink point in the last hour (an exporter older than it, or stopped) nothing says the uplink is wired, and the tile reads as it did before.",
       "datasource": {
         "uid": "influxdb"
       },
@@ -211,7 +211,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "noValue": "wired, or not associated",
+          "noValue": "not associated, or no Wi-Fi sample",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -220,7 +220,18 @@
                 "value": null
               }
             ]
-          }
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "wired / not measured": {
+                  "color": "text",
+                  "index": 0
+                }
+              }
+            }
+          ]
         },
         "overrides": []
       },
@@ -230,7 +241,7 @@
           "datasource": {
             "uid": "influxdb"
           },
-          "query": "from(bucket:\"smokeping\") |> range(start:-5m) |> filter(fn:(r) => r._measurement == \"wifi_link\" and r._field == \"associated\") |> group() |> last() |> map(fn:(r) => ({_time: r._time, _value: r.ssid})) |> keep(columns:[\"_time\",\"_value\"])"
+          "query": "import \"array\"\nssid = from(bucket:\"smokeping\") |> range(start:-5m) |> filter(fn:(r) => r._measurement == \"wifi_link\" and r._field == \"associated\") |> group() |> last() |> map(fn:(r) => ({_time: r._time, _value: r.ssid})) |> keep(columns:[\"_time\",\"_value\"])\n// A wired uplink (host_uplink, written on every host, kind \"wired\") and no Wi-Fi sample:\n// no radio to measure, which is not a fault. Shown as \"wired / not measured\", never red. The newest\n// kind across series decides; no host_uplink point in the hour: not \"wired\", the tile reads as before.\nwired = from(bucket:\"smokeping\") |> range(start:-1h) |> filter(fn:(r) => r._measurement == \"host_uplink\" and r._field == \"kind\") |> group() |> last() |> filter(fn:(r) => r._value == \"wired\") |> findColumn(fn:(key) => true, column:\"_value\")\nheard = ssid |> findColumn(fn:(key) => true, column:\"_value\")\nif length(arr: heard) == 0 and length(arr: wired) > 0 then array.from(rows: [{_time: now(), _value: \"wired / not measured\"}]) else ssid"
         }
       ]
     },
@@ -713,7 +724,7 @@
       "id": 20,
       "type": "stat",
       "title": "Wi-Fi signal",
-      "description": "Received signal strength at the Pi (wifi_link). Above -67 dBm is comfortable for real-time traffic, below -75 dBm expect retries. Empty on a wired Pi.",
+      "description": "Received signal strength at the Pi (wifi_link). Above -67 dBm is comfortable for real-time traffic, below -75 dBm expect retries. \"wired / not measured\" (neutral) when the uplink is wired (host_uplink) and there is no Wi-Fi sample; \"no Wi-Fi signal\" (red) when the uplink is not wired and no sample came in 5 minutes. With no host_uplink point in the last hour (an exporter older than it, or stopped) nothing says the uplink is wired, and the tile reads as it did before.",
       "datasource": {
         "uid": "influxdb"
       },
@@ -739,7 +750,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "noValue": "no Wi-Fi",
+          "noValue": "no Wi-Fi signal",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -757,7 +768,19 @@
               }
             ]
           },
-          "unit": "suffix: dBm"
+          "unit": "suffix: dBm",
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "1": {
+                  "text": "wired / not measured",
+                  "color": "text",
+                  "index": 0
+                }
+              }
+            }
+          ]
         },
         "overrides": []
       },
@@ -767,7 +790,7 @@
           "datasource": {
             "uid": "influxdb"
           },
-          "query": "from(bucket:\"smokeping\") |> range(start:-5m) |> filter(fn:(r) => r._measurement == \"wifi_link\" and r._field == \"signal_dbm\") |> group() |> last() |> keep(columns:[\"_time\",\"_value\"])"
+          "query": "import \"array\"\nsignal = from(bucket:\"smokeping\") |> range(start:-5m) |> filter(fn:(r) => r._measurement == \"wifi_link\" and r._field == \"signal_dbm\") |> group() |> last() |> keep(columns:[\"_time\",\"_value\"])\n// A wired uplink (host_uplink, written on every host, kind \"wired\") and no Wi-Fi sample:\n// no radio to measure, which is not a fault. Shown as \"wired / not measured\", never red. The newest\n// kind across series decides; no host_uplink point in the hour: not \"wired\", the tile reads as before.\nwired = from(bucket:\"smokeping\") |> range(start:-1h) |> filter(fn:(r) => r._measurement == \"host_uplink\" and r._field == \"kind\") |> group() |> last() |> filter(fn:(r) => r._value == \"wired\") |> findColumn(fn:(key) => true, column:\"_value\")\nheard = signal |> findColumn(fn:(key) => true, column:\"_value\")\n// 1.0 dBm stands for \"wired\": no radio receives a positive signal level. The mapping shows it as text.\nif length(arr: heard) == 0 and length(arr: wired) > 0 then array.from(rows: [{_time: now(), _value: 1.0}]) else signal"
         }
       ]
     },
@@ -1163,7 +1186,7 @@
       "id": 35,
       "type": "stat",
       "title": "Wi-Fi drops",
-      "description": "Times the Wi-Fi link lost carrier in the selected range (wifi_link carrier_down_count). Each one is a disconnect, however short.",
+      "description": "Times the Wi-Fi link lost carrier in the selected range (wifi_link carrier_down_count). Each one is a disconnect, however short. \"wired / not measured\" when the uplink at the end of the range is wired (host_uplink, its last hour) and there is no Wi-Fi sample in the range; with no host_uplink point then, the tile reads as it did before.",
       "datasource": {
         "uid": "influxdb"
       },
@@ -1189,7 +1212,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "noValue": "no Wi-Fi",
+          "noValue": "no Wi-Fi sample",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -1206,7 +1229,19 @@
                 "value": 5
               }
             ]
-          }
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "-1": {
+                  "text": "wired / not measured",
+                  "color": "text",
+                  "index": 0
+                }
+              }
+            }
+          ]
         },
         "overrides": []
       },
@@ -1216,7 +1251,7 @@
           "datasource": {
             "uid": "influxdb"
           },
-          "query": "from(bucket:\"smokeping\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r) => r._measurement == \"wifi_link\" and r._field == \"carrier_down_count\") |> group(columns:[\"interface\"]) |> increase() |> last() |> group() |> sum() |> keep(columns:[\"_value\"])"
+          "query": "import \"array\"\nimport \"date\"\ndrops = from(bucket:\"smokeping\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r) => r._measurement == \"wifi_link\" and r._field == \"carrier_down_count\") |> group(columns:[\"interface\"]) |> increase() |> last() |> group() |> sum() |> map(fn:(r) => ({_value: float(v: r._value)}))\n// A wired uplink (host_uplink, written on every host, kind \"wired\") and no Wi-Fi sample:\n// no radio to measure, which is not a fault. Shown as \"wired / not measured\", never red. The uplink\n// at the END of the range decides (the newest kind across series in its last hour); none: not \"wired\".\nwired = from(bucket:\"smokeping\") |> range(start: date.sub(d: 1h, from: v.timeRangeStop), stop: v.timeRangeStop) |> filter(fn:(r) => r._measurement == \"host_uplink\" and r._field == \"kind\") |> group() |> last() |> filter(fn:(r) => r._value == \"wired\") |> findColumn(fn:(key) => true, column:\"_value\")\nheard = drops |> findColumn(fn:(key) => true, column:\"_value\")\n// -1 stands for \"wired\": a count is never negative. The mapping shows it as text.\nif length(arr: heard) == 0 and length(arr: wired) > 0 then array.from(rows: [{_value: -1.0}]) else drops"
         }
       ]
     },
@@ -2190,7 +2225,7 @@
       "id": 61,
       "type": "timeseries",
       "title": "Traffic per day, last 30 days",
-      "description": "What the Pi received and sent each day on its uplink interface, stacked (decimal units, as ISPs bill: 1 GB = 10^9 bytes), from the uplink meter's five-minute counters. The line is the Internet-only part (the netmeter: the same interface without traffic to and from the local network), what a data plan counts. Counted, never extrapolated: a day with a reboot or a stopped meter is short, and `sudo smoking-pi traffic` (or the web admin's Traffic card) says how much of each period was measured. Days and months follow this dashboard's time zone; the Traffic card and the CLI use the Pi's TZ, so near midnight the two can split a day differently. docs/measurement-budget.md, \"Traffic accounting\".",
+      "description": "What the Pi received and sent each day on its uplink interface, stacked (decimal units, as ISPs bill: 1 GB = 10^9 bytes), from the uplink meter's five-minute counters. The line is the Internet-only part (the netmeter: the same interface without traffic to and from the local network), what a data plan counts. Counted, never extrapolated: a day with a reboot or a stopped meter is short, and `sudo smoking-pi traffic` (or the web admin's Traffic card) says how much of each period was measured. Days and months follow this dashboard's time zone; the Traffic card and the CLI use the Pi's TZ, so near midnight the two can split a day differently. The two figures come from two meters and are not always nested: the total is the interface the default route leaves through (the uplink meter), the Internet part is counted by the netmeter on every physical interface unless NETMETER_INTERFACES narrows it, and each meter covers the time it ran. On a host with a second physical interface in use, or in a period the uplink meter missed, Internet only can exceed the total; `sudo smoking-pi traffic` shows each meter's coverage. On a host whose NIC driver exposes 32-bit counters, the total is a lower bound: the counters wrap every 4.29 GB, more than one wrap in five minutes is not seen, and the total can read below Internet only; `sudo smoking-pi traffic` marks such figures as at least, and `smoking-pi doctor --live` warns (uplink-counters). docs/measurement-budget.md, \"Traffic accounting\".",
       "datasource": {
         "uid": "influxdb"
       },
@@ -2343,7 +2378,7 @@
       "id": 62,
       "type": "stat",
       "title": "This month so far",
-      "description": "Bytes received plus sent since the first of this month: on the uplink interface (the local network included), and the Internet-only part. Independent of the dashboard's time range. Counted, never extrapolated: a day with a reboot or a stopped meter is short, and `sudo smoking-pi traffic` (or the web admin's Traffic card) says how much of each period was measured. Days and months follow this dashboard's time zone; the Traffic card and the CLI use the Pi's TZ, so near midnight the two can split a day differently.",
+      "description": "Bytes received plus sent since the first of this month: on the uplink interface (the local network included), and the Internet-only part. Independent of the dashboard's time range. Counted, never extrapolated: a day with a reboot or a stopped meter is short, and `sudo smoking-pi traffic` (or the web admin's Traffic card) says how much of each period was measured. Days and months follow this dashboard's time zone; the Traffic card and the CLI use the Pi's TZ, so near midnight the two can split a day differently. The two figures come from two meters and are not always nested: the total is the interface the default route leaves through (the uplink meter), the Internet part is counted by the netmeter on every physical interface unless NETMETER_INTERFACES narrows it, and each meter covers the time it ran. On a host with a second physical interface in use, or in a period the uplink meter missed, Internet only can exceed the total; `sudo smoking-pi traffic` shows each meter's coverage. On a host whose NIC driver exposes 32-bit counters, the total is a lower bound: the counters wrap every 4.29 GB, more than one wrap in five minutes is not seen, and the total can read below Internet only; `sudo smoking-pi traffic` marks such figures as at least, and `smoking-pi doctor --live` warns (uplink-counters).",
       "datasource": {
         "uid": "influxdb"
       },
@@ -2425,7 +2460,7 @@
       "id": 63,
       "type": "stat",
       "title": "Last month",
-      "description": "Bytes received plus sent last calendar month: on the uplink interface (the local network included), and the Internet-only part. Independent of the dashboard's time range. Counted, never extrapolated: a day with a reboot or a stopped meter is short, and `sudo smoking-pi traffic` (or the web admin's Traffic card) says how much of each period was measured. Days and months follow this dashboard's time zone; the Traffic card and the CLI use the Pi's TZ, so near midnight the two can split a day differently.",
+      "description": "Bytes received plus sent last calendar month: on the uplink interface (the local network included), and the Internet-only part. Independent of the dashboard's time range. Counted, never extrapolated: a day with a reboot or a stopped meter is short, and `sudo smoking-pi traffic` (or the web admin's Traffic card) says how much of each period was measured. Days and months follow this dashboard's time zone; the Traffic card and the CLI use the Pi's TZ, so near midnight the two can split a day differently. The two figures come from two meters and are not always nested: the total is the interface the default route leaves through (the uplink meter), the Internet part is counted by the netmeter on every physical interface unless NETMETER_INTERFACES narrows it, and each meter covers the time it ran. On a host with a second physical interface in use, or in a period the uplink meter missed, Internet only can exceed the total; `sudo smoking-pi traffic` shows each meter's coverage. On a host whose NIC driver exposes 32-bit counters, the total is a lower bound: the counters wrap every 4.29 GB, more than one wrap in five minutes is not seen, and the total can read below Internet only; `sudo smoking-pi traffic` marks such figures as at least, and `smoking-pi doctor --live` warns (uplink-counters).",
       "datasource": {
         "uid": "influxdb"
       },

@@ -11,7 +11,9 @@ token on first start, one-way), and **CI cannot validate it** — the Docker bui
 the postgres image at all, and no CI job has an existing volume to start
 against. A green check on such a PR means nothing was tested. Dependabot is
 configured to leave these alone (`.github/dependabot.yml`); do them by hand,
-deliberately, using the procedures below.
+deliberately, using the procedures below. The DNS observer's AdGuard Home
+is a third, smaller case: its config file migrates one way on any release
+([AdGuard Home](#adguard-home)).
 
 ## With the command
 
@@ -40,7 +42,7 @@ sudo smoking-pi openclaw
 ```
 
 `upgrade` also removes the images of the releases this host no longer
-runs. Every upgrade pulls (or builds) a new set of thirteen images, and
+runs. Every upgrade pulls (or builds) a new image for every service it runs, and
 until this change every previous set stayed on disk: on 2026-10-16 the
 reference Pi's upgrade pulled onto a card that already held every release's
 images since 2.13.8 (513 images, 92 GB of 117), and the card filled.
@@ -193,6 +195,129 @@ Then bump `shared/modules/grafana/Dockerfile`, rebuild, and check
 `docker compose logs grafana` for `migrations completed` before assuming it
 worked.
 
+## AdGuard Home
+
+The DNS observer's AdGuard Home owns a config file
+(`AdGuardHome.yaml`, in the `dns-observer-conf` volume) that it migrates
+**one way**, by a `schema_version` it moves forward. Its query log and
+statistics (the `dns-observer-work` volume) are not migrated: AdGuard
+Home v0.107.80 and v1.0.0 read each other's.
+
+The schema moves on more than majors. It went from 29 to 34 across
+v0.107.60–v0.107.75, all patch releases, and from 34 to 35 in v1.0.0,
+whose release notes say v1.0 "keeps the same configuration schema as
+v0.107.x" (its migration to 35 only renumbers the file, unless AdGuard was
+run with `--no-etc-hosts`, which the observer never does). An older
+AdGuard Home refuses a newer schema:
+
+```
+[error] failed to parse configuration file err="unknown current schema version 35"
+```
+
+and the supervisor restarts it, backing off, for as long as the file
+stays. If the router sends the house's DNS to the Pi, every client is
+without DNS until the file is put back. That is why Dependabot leaves
+`adguard/adguardhome` alone (`.github/dependabot.yml`), and why a test
+fails when the `FROM` in `shared/modules/dns-observer/Dockerfile` names a
+version other than `adguard.ADGUARD_VERSION`.
+
+### The copy the supervisor keeps
+
+The supervisor never moves the schema itself: it merges its keys into the
+file and leaves `schema_version` as the file has it, and AdGuard runs its
+own migrations on start (`config_migrator: upgrade yaml from=34 to=35`).
+Only a file that declares no schema (a new one) gets the current number.
+Before that start, when the file is at an older schema than the pinned
+AdGuard writes, the supervisor copies it as it is to
+`AdGuardHome.yaml.schema-<N>` next to it (written to a temporary file,
+synced, then renamed, so a power cut never leaves half a copy). The
+upgrade to v1.0.0 leaves `AdGuardHome.yaml.schema-34`, and the log says so:
+
+```
+AdGuard Home's config is at schema 34, which AdGuard Home v1.0.0 migrates to 35; the file as it is now is kept as /opt/adguardhome/conf/AdGuardHome.yaml.schema-34
+```
+
+If the copy cannot be written (a full or read-only volume), the log says
+`could not keep AdGuard Home's schema-34 config` and AdGuard starts
+anyway: DNS for the house matters more than the way back. Going back then
+means renumbering the file, below. `smoking-pi backup` also copies the
+volume, as it copies every volume of the stack.
+
+### Going back to an AdGuard Home before 1.0
+
+A release older than this one runs v0.107.80, which needs a schema-34
+file. Put the copy back **before** going back, with this release's
+command (an older release's has no `config-restore`):
+
+```bash
+smoking-pi dns config-restore        # the schema now, and the copies kept
+smoking-pi dns config-restore 34     # stops the observer, puts the copy back
+```
+
+It asks first, then stops the observer. It keeps the live file under its
+own schema (`AdGuardHome.yaml.schema-35`) and puts the copy back through
+a temporary file and a rename, so the live file is always either the old
+one or the whole restored one. It refuses a missing or empty copy. If the
+copy fails, it says so; the observer is still stopped and `smoking-pi up`
+starts it again.
+
+**DNS is down from here until the older release starts the observer.**
+If the router forwards DNS to the Pi, point it at its secondary first, as
+for `dns disable`. Install the older release next; its `smoking-pi
+upgrade` starts the observer on the restored file. In between, nothing
+may start this release's stack: no reboot (the systemd unit runs `up`; an
+enabled [watchdog](watchdog.md) reboots on a Wi-Fi hang, so
+`smoking-pi watchdog disable` first), and no `smoking-pi up`, `upgrade`
+or `enable`. Any of those starts AdGuard Home v1.0.0, which migrates the
+restored file to 35 again (and keeps a fresh `.schema-34` copy, so you
+can repeat the restore). Settings changed in AdGuard's own UI since the
+upgrade are lost on the way back.
+
+To give up going back, put the schema-35 file back and start the stack
+as it was:
+
+```bash
+smoking-pi dns config-restore 35 --yes && smoking-pi up
+```
+
+**Interim, when the older release is already running** (its AdGuard
+logs `unknown current schema version 35` and restarts): its command has
+no `config-restore`, so do by hand what it does, with the observer's own
+image (no pull while DNS is down) and the project's exact volume (a
+label filter, not a name match):
+
+```bash
+vol=$(docker volume ls -q --filter label=com.docker.compose.volume=dns-observer-conf)
+img=$(docker inspect -f '{{.Config.Image}}' "$(docker ps -aq --filter label=com.docker.compose.service=dns-observer | head -1)")
+docker run --rm --entrypoint sh -v "$vol":/c "$img" -c \
+  'cp -p /c/AdGuardHome.yaml.schema-34 /c/AdGuardHome.yaml'
+smoking-pi restart dns-observer
+```
+
+With no copy, renumber the current file instead (keeps settings changed
+in the UI). For 35 → 34 the two schemas differ by nothing else, unless
+AdGuard was run with `--no-etc-hosts`, which the observer never does:
+
+```bash
+docker run --rm --entrypoint sh -v "$vol":/c "$img" -c \
+  "sed -i 's/^schema_version: 35\$/schema_version: 34/' /c/AdGuardHome.yaml"
+smoking-pi restart dns-observer
+```
+
+Either way, `smoking-pi dns status` should say the server answers, and
+the query log still holds what v1.0.0 wrote.
+
+### Bumping it
+
+Find the schema the new version writes (`LastSchemaVersion` in
+`internal/configmigrate/configmigrate.go` at its tag), set
+`ADGUARD_VERSION` and `SCHEMA_VERSION` in
+`shared/modules/dns-observer/adguard.py` with the `FROM`, and start the
+new image on a copy of an existing conf and work volume before it reaches
+a Pi: does AdGuard start, does the merged file stay the same across a
+second restart, do `/control/querylog` and `/control/stats` answer, and
+does the previous image start again after the copy is put back.
+
 ## Pulling past v2.11
 
 Since the relocatable-state change (after v2.11.0, `docs/packaging.md`),
@@ -266,6 +391,28 @@ summary's schedule and quiet hours (`smoking-pi alerts --digest-tz ZONE`).
 assistant chat reads them.
 `smoking-pi alerts status` shows which settings are in effect, mapped ones
 included.
+
+## Fleet
+
+In a [fleet](fleet.md), upgrade the lead and the probes one at a time, each
+with `smoking-pi upgrade`, in any order. Every Fleet request says which
+protocol versions it speaks and the lead answers in the highest one both
+speak, so an older probe and a newer lead keep working together
+([Compatibility rules](fleet-reference.md#compatibility-rules)). While the
+lead is being upgraded, each probe keeps its data queued on its own disk
+and sends it once the lead answers again. A probe being upgraded has the
+same short window in its measurements as a Pi on its own
+([above](#the-upgrades-window-in-the-measurements)); its replication queue
+is on its InfluxDB volume, so nothing queued for the lead is lost.
+
+An upgrade never changes a Pi's place in a fleet: its node id
+(`FLEET_NODE_ID`) is in the env file, which upgrades never rewrite, and its
+key and certificate are in the `fleet-agent-state` volume, which upgrades
+keep. `smoking-pi backup` and `restore` carry both, so a probe restored
+onto a new card keeps its place. Restoring the same backup onto a second
+machine while the first still runs does not: the lead sees two copies of
+one probe and refuses both
+([Two installations, one node id](fleet.md#two-installations-one-node-id)).
 
 ## Verifying any upgrade
 

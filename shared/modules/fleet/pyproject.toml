@@ -1,0 +1,40 @@
+[project]
+name = "smoking-pi-fleet"
+version = "1.0.0"
+description = "Fleet: a node agent and a lead, and the protocol between them"
+requires-python = ">=3.11"
+# The protocol stays the standard library only; the node's key, CSR and
+# certificate checks and the lead's CA need cryptography; the lead's HTTPS
+# server, which hands it the client certificate, is gunicorn (gthread).
+# The Dockerfile installs exactly these, at the same pins: keep the two in
+# step (tests/test_image.py).
+dependencies = [
+    "cryptography==50.0.2",
+    "gunicorn==27.0.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4.0",
+    "ruff>=0.1.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["fleet"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82"]
+
+[tool.pytest.ini_options]
+minversion = "7.0"
+addopts = "-ra -q"
+testpaths = ["tests"]
+pythonpath = ["."]

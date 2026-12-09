@@ -1,7 +1,7 @@
 name: CI
 
 # The cheap checks, on every PR and push to main: minutes, no Docker builds.
-# Image builds (all thirteen, arm64+amd64), the docs deploy and, later, the
+# Image builds (all fourteen, arm64+amd64), the docs deploy and, later, the
 # package are release work and run from release.yml / docs.yml on a
 # `vX.Y.Z` tag. Every change is built and deployed on the reference Pi
 # before merge (AGENTS.md, Process), which is where a broken Dockerfile
@@ -151,11 +151,22 @@ jobs:
           # docs/packaging.md "Packaged mode": docker-compose.packaged.yml must
           # remove every bind mount of shared/modules and keep every other
           # volume -- with every profile on, so the gated services count too.
-          COMPOSE_PROFILES=influxdb,mcp,alerts,dns,inference,pathmeter,clickhouse python3 ../../packaging/check-packaged-override.py .
+          COMPOSE_PROFILES=influxdb,mcp,alerts,dns,inference,pathmeter,fleet,fleet-lead,clickhouse python3 ../../packaging/check-packaged-override.py .
           if [ "${{ matrix.edition }}" = pro ]; then
             # The ClickHouse overlay re-adds its init mount; packaged last wins.
             COMPOSE_PROFILES=clickhouse docker compose -f docker-compose.yml -f docker-compose.clickhouse.yml -f docker-compose.packaged.yml config \
               | { ! grep -q 'clickhouse/init'; } || { echo "packaged override must come last"; exit 1; }
+            # A lead's overlay (the Fleet views) adds a dashboards mount: packaged drops it too.
+            COMPOSE_PROFILES=influxdb,fleet,fleet-lead python3 ../../packaging/check-packaged-override.py . \
+              --overlay docker-compose.fleet-lead.yml
+            # ...and only the overlay names the Fleet tree: a non-lead's Grafana is unchanged.
+            ! COMPOSE_PROFILES=influxdb,fleet docker compose config | grep -q 'dashboards-fleet\|FLEET_VIEWS' \
+              || { echo "the Fleet views leak into a non-lead's Grafana"; exit 1; }
+            # A dedicated lead (docs/fleet.md, "A dedicated lead"): its overlay comes
+            # before the Fleet views' and packaged mode's, and packaged mode still
+            # drops every code mount of what is left -- with every profile on.
+            COMPOSE_PROFILES=influxdb,mcp,alerts,dns,inference,pathmeter,fleet,fleet-lead python3 ../../packaging/check-packaged-override.py . \
+              --overlay docker-compose.role-lead.yml --overlay docker-compose.fleet-lead.yml
           fi
       - name: Images agree across compose, Dockerfiles and the release matrix (pro only)
         if: matrix.edition == 'pro'
@@ -184,6 +195,22 @@ jobs:
         if: matrix.edition == 'pro'
         working-directory: editions/pro
         run: COMPOSE_PROFILES=dns docker compose config -q
+      - name: Validate fleet profiles (pro only)
+        if: matrix.edition == 'pro'
+        working-directory: editions/pro
+        run: COMPOSE_PROFILES=influxdb,fleet,fleet-lead docker compose config -q
+      - name: Validate the dedicated lead role (pro only)
+        if: matrix.edition == 'pro'
+        working-directory: editions/pro
+        run: |
+          # Whatever COMPOSE_PROFILES says, a lead runs exactly these four:
+          # every measuring service is left out (docker-compose.role-lead.yml).
+          got=$(COMPOSE_PROFILES=influxdb,mcp,alerts,dns,inference,pathmeter,fleet,fleet-lead docker compose \
+                -f docker-compose.yml -f docker-compose.role-lead.yml -f docker-compose.fleet-lead.yml \
+                config --services | sort | paste -sd' ' -)
+          [ "$got" = "fleet-lead grafana influxdb mdns" ] || { echo "a lead runs: $got"; exit 1; }
+          # The role `all` (the default) renders without the file: nothing changes.
+          [ "$(docker compose config --services | sort | paste -sd' ' -)" != "$got" ]
 
   grafana-provisioning:
     name: Grafana dashboards & provisioning
@@ -287,6 +314,8 @@ jobs:
           # is that apt takes the package from the repository, verified.
           sudo apt-get install -y -qq --no-install-recommends smoking-pi >/dev/null
           smoking-pi version
+          # fleet doc-images runs only from a clone: its internals are not packaged.
+          [ ! -e /usr/lib/smoking-pi/lib/fleet_doc_images.py ] || { echo "fleet_doc_images.py is in the package"; exit 1; }
           sudo apt-get remove -y -qq smoking-pi >/dev/null
 
   module-tests:
@@ -327,7 +356,7 @@ jobs:
   # because what is deferred to the tag becomes a pile of release blockers.
   # Until then no PR built an image, so a broken Dockerfile (a module added
   # without its COPY line, a base image that stopped resolving) surfaced
-  # only when tagging. All thirteen, not only the changed ones: five images
+  # only when tagging. All fourteen, not only the changed ones: eight images
   # build from `shared/` and copy `common/`, so "which images did this
   # change" is not a question a path filter answers, and a required check
   # that a path filter skipped stays pending forever.
@@ -345,6 +374,7 @@ jobs:
           - alerter
           - config-manager
           - dns-observer
+          - fleet
           - grafana
           - inference
           - influxdb

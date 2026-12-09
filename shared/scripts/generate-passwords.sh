@@ -27,15 +27,25 @@ generate_hex_key() {
     openssl rand -hex $length
 }
 
-# Function to detect timezone
+# The host's zone, for TZ: timedatectl, else Debian's /etc/timezone, else
+# the zone /etc/localtime links to -- the one source every systemd host has
+# (Ubuntu 26.04 ships no /etc/timezone). SMOKING_PI_HOST_ETC is the tests'.
 detect_timezone() {
+    local etc="${SMOKING_PI_HOST_ETC:-/etc}" tz=""
     if command -v timedatectl &> /dev/null; then
-        timedatectl show --property=Timezone --value 2>/dev/null || echo "UTC"
-    elif [ -f /etc/timezone ]; then
-        cat /etc/timezone
-    else
-        echo "UTC"
+        tz="$(timedatectl show --property=Timezone --value 2>/dev/null || true)"
     fi
+    if [ -z "$tz" ] && [ -f "$etc/timezone" ]; then
+        tz="$(head -n 1 "$etc/timezone")"
+    fi
+    if [ -z "$tz" ] && [ -L "$etc/localtime" ]; then
+        tz="$(readlink "$etc/localtime")"
+        case "$tz" in
+            */zoneinfo/*) tz="${tz##*/zoneinfo/}" ;;
+            *) tz="" ;;
+        esac
+    fi
+    echo "${tz:-UTC}"
 }
 
 # Function to create .env file
