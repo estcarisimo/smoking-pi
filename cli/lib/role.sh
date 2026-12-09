@@ -322,11 +322,23 @@ lead_grafana_url_check() {
     if [[ "$v" =~ [[:space:]\?\#@] ]]; then
         echo "--lead-grafana: a URL without spaces, credentials, query or fragment." >&2; return 2
     fi
-    case "${v#*://}" in
-        localhost|localhost[:/]*|127.*|\[::1\]*)
-            echo "$v only opens on this machine; the lead's Grafana is on the lead, and a link in an alert is read on a phone." >&2; return 2 ;;
-        ""|:*|/*) echo "--lead-grafana: $v names no host." >&2; return 2 ;;
+    local hostport="${v#*://}" host port=""
+    hostport="${hostport%%/*}"
+    case "$hostport" in
+        \[*\]*) host="${hostport%%]*}]"; port="${hostport#"$host"}"; port="${port#:}" ;;
+        *:*) host="${hostport%%:*}"; port="${hostport#*:}" ;;
+        *) host="$hostport" ;;
     esac
+    if [ -z "$host" ]; then
+        echo "--lead-grafana: $v names no host." >&2; return 2
+    fi
+    if [ -n "$port" ] && ! [[ "$port" =~ ^[0-9]{1,5}$ ]]; then
+        echo "--lead-grafana: $v has a port that is not a number." >&2; return 2
+    fi
+    if [ "$host" = localhost ] || [ "$host" = "[::1]" ] || [ "$host" = 0.0.0.0 ] \
+            || [[ "$host" =~ ^127\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "$v only opens on this machine; the lead's Grafana is on the lead, and a link in an alert is read on a phone." >&2; return 2
+    fi
     echo "$v"
 }
 
@@ -380,7 +392,10 @@ role_to_probe() {
         echo "Switch alerts back to messages first ($cli openclaw --push message), then: $cli role probe" >&2
         return 1
     fi
-    if [ -n "$lead_grafana" ]; then
+    # `off` here is "no link" (as `links --lead-grafana off`): nothing to write.
+    if [ "$lead_grafana" = off ]; then
+        lead_grafana=""
+    elif [ -n "$lead_grafana" ]; then
         lead_grafana="$(lead_grafana_url_check "$lead_grafana")" || return 2
     fi
     verdict="$(role_probe_verdict)"

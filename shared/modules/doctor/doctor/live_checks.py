@@ -1044,7 +1044,6 @@ def check_light_probe(repo, docker: Docker | None = None, environ=os.environ,
         findings.append(Finding("a Grafana container runs on this light probe (started by "
                                 "hand?): smoking-pi up removes it"))
     container, report = _fleet_status(docker, "fleet-agent")
-    last = None
     if not container:
         findings.append(Finding(
             "the fleet agent is not running: nothing reaches the lead, and this host has "
@@ -1064,10 +1063,10 @@ def check_light_probe(repo, docker: Docker | None = None, environ=os.environ,
                 "them -- this host has no dashboard, and the lead's are behind "
                 "(smoking-pi fleet status says why)"))
     if findings:
+        problems = len(findings)
         findings.append(Finding(f"no dashboards here by design; they are {where}"))
         return CheckResult(LIGHT_PROBE, Status.WARN,
-                           f"{len(findings) - 1} problem{'s' if len(findings) > 2 else ''}",
-                           findings)
+                           f"{problems} problem{'s' if problems > 1 else ''}", findings)
     return CheckResult(LIGHT_PROBE, Status.OK,
                        f"no dashboards here by design (a light probe); they are {where}. "
                        f"It last reached its lead at {report.get('last_heartbeat')}")

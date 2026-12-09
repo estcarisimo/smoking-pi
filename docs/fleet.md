@@ -560,7 +560,9 @@ them out. So:
   "does not run on a light probe" and name `smoking-pi role all`.
   So are what would leave its measurements nowhere or need a Grafana:
   `fleet leave` and `disable fleet` (go back to `role all` first), and
-  `fleet init`, `fleet lead join` and `enable fleet-lead`.
+  `fleet init`, `fleet lead join` and `enable fleet-lead`. `config set`
+  refuses `OPENCLAW_PUSH=agent` and `OPENCLAW_WEEKLY=agent`, which call the
+  MCP server.
 - **The doctor excuses what is absent by design.** `doctor --live`
   reports the dashboard checks as "absent by design on a light probe",
   and a check of its own, `light-probe`, says where the dashboards are and

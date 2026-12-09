@@ -272,13 +272,18 @@ volumes() {
     local kept=0
     case "${1:-}" in --kept) kept=1 ;; --kept-all) kept=2 ;; esac
     if [ "$kept" != 0 ] && [ -n "$(role_excluded_services)" ]; then
-        local key name active
+        local key name active err
         active="$(volumes)"
         while read -r key name; do
             [ -n "$key" ] || continue
-            if grep -qx "$key $name" <<<"$active" || [ "$kept" = 2 ] \
-                    || docker volume inspect "$name" >/dev/null 2>&1; then
+            if grep -qx "$key $name" <<<"$active" || [ "$kept" = 2 ]; then
                 echo "$key $name"
+            elif err="$(docker volume inspect "$name" 2>&1 >/dev/null)"; then
+                echo "$key $name"
+            elif ! grep -qi "no such volume" <<<"$err"; then
+                # Not "absent": Docker did not answer. Say so rather than
+                # leave a kept volume out of a backup without a word.
+                echo "Could not tell whether $name exists (Docker: ${err:-no answer}); it is left out." >&2
             fi
         done < <(ROLE_KEPT=1 volumes)
         return 0

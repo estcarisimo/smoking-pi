@@ -357,6 +357,14 @@ cmd_config() {
                     return 2
                 fi
             fi
+            # OpenClaw's automations call this host's MCP server, which a
+            # light probe does not run (as `role probe` and `openclaw --push`
+            # refuse it).
+            if { [ "$key" = OPENCLAW_PUSH ] || [ "$key" = OPENCLAW_WEEKLY ]; } \
+                    && [ "$value" = agent ] && [ "$(host_role)" = probe ]; then
+                echo "$key=agent calls this host's MCP server, which a light probe does not run. $(cli_name) role all first, then $(cli_name) enable mcp." >&2
+                return 2
+            fi
             if [ "$key" = FLEET_LEAD_MODE ] && [ "$(host_role)" = lead ] && [ "$sub" = unset ]; then
                 echo "A dedicated lead (SMOKING_PI_ROLE=lead) keeps FLEET_LEAD_MODE=dedicated. To measure here: $(cli_name) role all first." >&2
                 return 2

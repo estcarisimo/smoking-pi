@@ -263,6 +263,12 @@ fail_docker_on() {
     sed -i "s|^case \"\$\*\" in|case \"\$*\" in\n    *\"$1\"*) exit 1 ;;|" "$BATS_TEST_TMPDIR/bin/docker"
 }
 
+absent_volume() {
+    # `docker volume inspect $1` answers as Docker does for a volume that
+    # does not exist (as opposed to fail_docker_on: Docker not answering).
+    sed -i "s|^case \"\$\*\" in|case \"\$*\" in\n    *\"volume inspect $1\"*) echo 'Error response from daemon: get $1: no such volume' >\&2; exit 1 ;;|" "$BATS_TEST_TMPDIR/bin/docker"
+}
+
 @test "help prints usage, exits 0, and no stray command runs (an unquoted heredoc once ran 'dev')" {
     run "$CLI" help
     [ "$status" -eq 0 ]
@@ -8556,11 +8562,22 @@ probe_set() {
     # A bad address is refused before anything changes.
     probe_ready
     cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
-    for bad in lead.example.net:3000 http://localhost:3000 'http://lead.example.net:3000/?x=1' http://; do
+    for bad in lead.example.net:3000 http://localhost:3000 'http://lead.example.net:3000/?x=1' http:// \
+            http://0.0.0.0:3000 http://127.0.0.2:3000 http://lead.example.net:abc 'http://[::1]:3000'; do
         run "$CLI" role probe --lead-grafana "$bad"
         [ "$status" -eq 2 ]
     done
     cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    # A name that only starts like a loopback address is a name.
+    run "$CLI" role probe --lead-grafana http://127.example.net:3000
+    [ "$status" -eq 0 ]
+    grep -qx 'FLEET_LEAD_GRAFANA_URL=http://127.example.net:3000' "$SMOKING_PI_ENV_FILE"
+    # `off` is "no link", as for `links --lead-grafana off`.
+    probe_ready
+    run "$CLI" role probe --lead-grafana off
+    [ "$status" -eq 0 ]
+    if grep -q '^FLEET_LEAD_GRAFANA_URL=.' "$SMOKING_PI_ENV_FILE"; then false; fi
+    [[ "$output" == *"alerts carry no Grafana link"* ]]
     run "$CLI" role all --lead-grafana http://lead.example.net:3000
     [ "$status" -eq 2 ]
     run "$CLI" role probe --stop-measuring
@@ -8696,6 +8713,14 @@ probe_set() {
     run "$CLI" config set SMOKING_PI_ROLE all
     [ "$status" -eq 2 ]
     [[ "$output" == *"smoking-pi role all | lead | probe"* ]]
+    # OpenClaw's automations need the MCP server a light probe does not run.
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    for k in OPENCLAW_PUSH OPENCLAW_WEEKLY; do
+        run "$CLI" config set "$k" agent --no-apply
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"$k=agent calls this host's MCP server"* ]]
+    done
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
 }
 
 @test "role probe: status, url, the brief, fleet status, links and the Avahi record say there is no Grafana here" {
@@ -8772,11 +8797,22 @@ probe_set() {
     run compose_calls
     [[ "$output" == *"-f docker-compose.role-probe.yml up -d"* ]]
     if compose_calls | grep 'up -d' | grep -qv 'role-probe.yml'; then false; fi
-    # A Grafana volume that was never created is not made by the backup.
+    # A Grafana volume that was never created is not made by the backup,
+    # and that is no news.
     rm -rf "$BATS_TEST_TMPDIR/bk"; : > "$DOCKER_LOG"
+    cp "$BATS_TEST_TMPDIR/bin/docker" "$BATS_TEST_TMPDIR/docker.orig"
+    absent_volume pro_grafana-data
+    run "$CLI" backup "$BATS_TEST_TMPDIR/bk"
+    [ "$status" -eq 0 ]
+    if grep -q grafana "$BATS_TEST_TMPDIR/bk/manifest"; then false; fi
+    [[ "$output" != *"Could not tell"* ]]
+    # Docker not answering is said, never a silent omission.
+    rm -rf "$BATS_TEST_TMPDIR/bk"
+    cp "$BATS_TEST_TMPDIR/docker.orig" "$BATS_TEST_TMPDIR/bin/docker"
     fail_docker_on "volume inspect pro_grafana-data"
     run "$CLI" backup "$BATS_TEST_TMPDIR/bk"
     [ "$status" -eq 0 ]
+    [[ "$output" == *"Could not tell whether pro_grafana-data exists"* ]]
     if grep -q grafana "$BATS_TEST_TMPDIR/bk/manifest"; then false; fi
     grep -qx 'volume=postgres-data=pro_postgres-data' "$BATS_TEST_TMPDIR/bk/manifest"
     run bash -c "echo pro | '$CLI' purge"
