@@ -11,6 +11,32 @@ version gets a matching GitHub release and git tag.
 
 ### Fixed
 
+- **The routing table no longer costs every process that asks about 160 MB.**
+  On the staging Pi 4 (4 GB, swap full, about 575 MiB available on
+  2026-12-08), the `smokeping` container held about 900 MiB, and its
+  `public_ip` and `resolver_identity` exporters about 155 MiB each,
+  five times the other exporters, for the two to ten addresses they look up
+  every fifteen minutes. Measured in one process (x86-64, CAIDA's
+  2026-12-07 snapshot): originet's IPv4 and IPv6 tables about 90 MB, the
+  IXP members and the AS names (`ixp.json`, `as2org.json` as Python dicts)
+  about 55 MB, 165 MiB RSS in all. Every Pro service that labels an address
+  (the RRD exporter, both checks, pathmeter, inference, the DNS wizard)
+  loaded its own copy. Cost: memory a Pi does not have, held permanently in
+  swap, and the first thing to go wrong under pressure.
+
+  The table now answers from an index file: once a day (and when the IXP
+  or names files change) a child process downloads what is due, loads
+  originet, writes `routes.idx` (sorted ranges, about 20 MB) next to the
+  downloads, checks 3,000 addresses against originet (an index that
+  disagrees is never used) and exits; the service maps the file read-only
+  and binary-searches it. The same process measured 25 MiB PSS after its
+  lookups, 28 MiB RSS; the child peaks at about 150 MiB for 20 seconds, one
+  at a time per volume. Answers are unchanged: AS number, prefix, IXP and
+  member, and AS name were compared with the loaded table and originet for
+  252,000 addresses on the real snapshot (and are in a test over a few
+  thousand synthetic ones). A host upgrading builds the index from the
+  files it already has; nothing is downloaded again before it is due.
+
 - **mdns: a responder that stopped hearing the LAN now says so and
   recovers.** After the Wi-Fi driver reloaded on 2026-11-15, the production
   `mdns` container kept running and "healthy" for nine days while nobody
