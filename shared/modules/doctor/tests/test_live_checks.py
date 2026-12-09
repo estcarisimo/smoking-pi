@@ -2072,3 +2072,19 @@ def test_influxdb_query_limits_keep_the_token_in_the_container():
     live_checks.check_influxdb_query_limits(docker)
     curl = next(c for c in docker.calls if c.startswith(_INFLUX_CONFIG))
     assert "$DOCKER_INFLUXDB_INIT_ADMIN_TOKEN" in curl
+
+
+def test_influxdb_env_unreadable_warns_rather_than_blaming_the_container():
+    docker = FakeDocker({
+        _INFLUX_PS: (0, "pro-influxdb-1\n"),
+        _INFLUX_CONFIG: (0, _influx_config(memory=0, total=0)),
+    })
+    res = live_checks.check_influxdb_query_limits(docker)
+    assert res.status is Status.WARN
+    assert "environment" in res.findings[0].message
+
+
+def test_influxdb_with_influxds_own_concurrency_warns():
+    res = live_checks.check_influxdb_query_limits(_limits_docker(_influx_config(concurrency=1024)))
+    assert res.status is Status.WARN
+    assert "1024 queries may run at once" in res.findings[0].message

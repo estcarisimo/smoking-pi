@@ -217,14 +217,15 @@ one query.
 
 **Raising them** is reasonable on a host with the memory to spare: a
 Raspberry Pi 5 with 8 GB, or a server that leads a fleet (its views read
-every node's bucket). For example, on 8 GB:
-
-```bash
-smoking-pi config set INFLUXD_QUERY_MEMORY_BYTES 268435456
-```
+every node's bucket). Raise the total first: a per-query limit above the
+total is accepted but capped by it. For example, on 8 GB:
 
 ```bash
 smoking-pi config set INFLUXD_QUERY_MAX_MEMORY_BYTES 536870912
+```
+
+```bash
+smoking-pi config set INFLUXD_QUERY_MEMORY_BYTES 268435456
 ```
 
 ```bash
@@ -234,8 +235,9 @@ smoking-pi config set INFLUXD_GOMEMLIMIT 2147483648
 Each recreates InfluxDB (a few seconds without queries; the exporters keep
 their points and write them when it is back). Values are bytes. `0` removes
 a memory limit, which is what every release before this one did; the
-concurrency stays between 1 and 16, so no value `config set` accepts can
-stop InfluxDB from starting.
+concurrency stays between 1 and 16, and no value `config set` accepts
+stops InfluxDB from starting (the doctor's `influxdb-query-limits` proves
+that from the template's bounds; a hand-edited env file is not covered).
 
 ## Grafana
 

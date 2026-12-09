@@ -1725,8 +1725,18 @@ def test_defaults_influxd_would_refuse_fail(repo):
     assert any("refuse to start with the defaults" in m for m in messages)
 
 
-def test_schema_bounds_influxd_would_refuse_fail(repo):
+def test_concurrency_ceiling_matches_the_live_check(repo):
     # config set could write 128 at once: 128 x 4 MiB is above 256 MiB.
+    text = repo.env_template.read_text().replace("#: int min=1 max=16\n", "#: int min=1 max=128\n")
+    repo.env_template.write_text(text)
+    messages = [f.message for f in _limits(repo).findings]
+    assert any("max=128 differs" in m for m in messages)
+
+
+def test_schema_bounds_influxd_would_refuse_fail(repo, monkeypatch):
+    from doctor import influx_limits
+
+    monkeypatch.setattr(influx_limits, "MAX_CONCURRENCY", 128)
     text = repo.env_template.read_text().replace("#: int min=1 max=16\n", "#: int min=1 max=128\n")
     repo.env_template.write_text(text)
     messages = [f.message for f in _limits(repo).findings]

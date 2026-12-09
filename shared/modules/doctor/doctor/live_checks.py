@@ -2014,7 +2014,10 @@ def check_influxdb_query_limits(docker: Docker | None = None) -> CheckResult:
     total = values["INFLUXD_QUERY_MAX_MEMORY_BYTES"]
     concurrency = values["INFLUXD_QUERY_CONCURRENCY"]
     queue = values["INFLUXD_QUERY_QUEUE_SIZE"]
-    env = _container_env(docker, container, influx_limits.SETTINGS) or {}
+    env = _container_env(docker, container, influx_limits.SETTINGS)
+    if env is None:
+        return result(name, [Finding("could not read the InfluxDB container's environment "
+                                     "(docker inspect)")], "", status=Status.WARN)
     recreate = _recreate_hint(docker, container)
     if "INFLUXD_QUERY_MEMORY_BYTES" not in env and memory == 0 and total == 0:
         return result(name, [Finding(
@@ -2029,6 +2032,11 @@ def check_influxdb_query_limits(docker: Docker | None = None) -> CheckResult:
         findings.append(Finding(
             f"no query memory limit {' or '.join(unlimited)} (set to 0): a heavy query "
             f"can take the host's memory ({state})"))
+    if concurrency == 0 or concurrency > influx_limits.MAX_CONCURRENCY:
+        findings.append(Finding(
+            f"{concurrency or 'unlimited'} queries may run at once (the setting's maximum is "
+            f"{influx_limits.MAX_CONCURRENCY}): the 2026-12-08 reset was one such query among "
+            f"no limits; recreate InfluxDB: `smoking-pi up` (or {recreate})"))
     if "GOMEMLIMIT" not in env:
         findings.append(Finding(
             f"influxd has no GOMEMLIMIT: its container predates it; recreate it: "

@@ -90,7 +90,8 @@ def query_influx(flux: str) -> list[dict]:
 
 # What InfluxDB's query limits say when they refuse a query (docs/upgrades.md,
 # "InfluxDB query limits"). Both come back as HTTP 400 {"code": "invalid"},
-# like a Flux syntax error, so only the message tells them apart.
+# like a Flux syntax error, so only the message tells them apart. The doctor
+# keeps the same strings (doctor/influx_limits.py REFUSALS): change both.
 QUERY_LIMIT_MEMORY = "memory allocation limit reached"
 QUERY_LIMIT_QUEUE = "queue length exceeded"
 

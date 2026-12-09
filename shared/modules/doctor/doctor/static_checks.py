@@ -1081,6 +1081,10 @@ def check_influxdb_query_limits(repo: Repo) -> CheckResult:
         if most is None or least is None:
             findings.append(Finding("the concurrency needs a max= and the total memory a min= in the template, "
                                     "or `config set` can write values influxd refuses to start with", where=str(rel)))
+        elif most != influx_limits.MAX_CONCURRENCY:
+            findings.append(Finding(f"the concurrency's max={most:g} differs from the live check's "
+                                    f"ceiling (influx_limits.MAX_CONCURRENCY = "
+                                    f"{influx_limits.MAX_CONCURRENCY}): change both", where=str(rel)))
         elif most * initial > least:
             findings.append(Finding(f"concurrency up to {most:g} x initial {initial} exceeds the smallest total "
                                     f"memory the template accepts ({least:g}): influxd would refuse to start", where=str(rel)))

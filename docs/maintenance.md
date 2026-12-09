@@ -132,7 +132,11 @@ means too many queries were waiting at once; reload in a minute.
 (`influxdb-query-limits`) and, for a provisioned dashboard whose default
 range is refused, says so apart from a broken query
 (`dashboard-queries-run`). Raise a limit with `smoking-pi config set` only
-on a host with memory to spare (8 GB or more):
+on a host with memory to spare (8 GB or more), the total first:
+
+```bash
+smoking-pi config set INFLUXD_QUERY_MAX_MEMORY_BYTES 536870912
+```
 
 ```bash
 smoking-pi config set INFLUXD_QUERY_MEMORY_BYTES 268435456

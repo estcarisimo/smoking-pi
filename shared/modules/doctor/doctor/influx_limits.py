@@ -30,8 +30,13 @@ CONFIG_KEYS = {
     "INFLUXD_QUERY_QUEUE_SIZE": "query-queue-size",
 }
 
+# The schema's ceiling on INFLUXD_QUERY_CONCURRENCY (editions/pro/.env.template).
+MAX_CONCURRENCY = 16
+
 # What a refused query says (flux's memory allocator; the query
 # controller's queue). Both come back as HTTP 400 {"code": "invalid"}.
+# The same strings are in common/tsdb.py (QUERY_LIMIT_*), which the doctor
+# cannot import: change both together.
 REFUSALS = ("memory allocation limit reached", "queue length exceeded")
 
 
@@ -47,6 +52,8 @@ def controller_problem(memory: int, max_memory: int, initial: int,
 
     ``memory`` 0 is no per-query limit, ``initial`` 0 is "the per-query
     limit" (influxd's own completion of the two, before it validates).
+    influxd does not compare the per-query limit with the total: one above
+    the total starts, and the total caps it (the pool cannot give more).
     """
     if memory == 0:
         memory = 2**63 - 1
