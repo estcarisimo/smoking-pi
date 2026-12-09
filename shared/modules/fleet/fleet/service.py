@@ -965,6 +965,10 @@ class LeadService:
                           "again, two installations share this node id", _version=version)
         inv = req.inventory
         summary = protocol.redacted(req)
+        if isinstance(summary.get("reconcile"), dict):
+            # The counts go to the reconcile table (store.py), not into the
+            # node's last report: where it stands is enough there.
+            summary["reconcile"].pop("digests", None)
         if not self.registry.heartbeat(
                 req.node_id, node_name=inv.node_name, site_name=inv.site_name,
                 version=inv.version, edition=inv.edition, lead_epoch=req.lead_epoch,

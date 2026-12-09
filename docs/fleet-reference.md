@@ -1695,9 +1695,8 @@ When the queue is full, InfluxDB **keeps the oldest points and drops the
 newest** for the lead (the node's own copy is untouched: the gap is only
 in the lead's copy). InfluxDB says so only in its own log; the agent
 infers it from a queue within 2 % of its limit, and `fleet status` shows
-`QUEUE FULL`. Nothing fills that gap on the lead today: the lead asks for a
-history copy when a node first replicates, and after a rejoin only from the
-time it left (`store.py`).
+`QUEUE FULL`. Verifying the lead's copy finds that gap afterwards and sends
+it again ([Verifying the lead's copy](#verifying-the-leads-copy)).
 
 ### What happens to a write the lead does not take
 
@@ -1788,6 +1787,150 @@ lead asks once for a **history copy** (`start_seed`): by default the last
 | `paused` | the lead or the node's InfluxDB is away; it continues by itself |
 | `done` | the whole range is on the lead |
 | `failed` | the lead or InfluxDB refused something a retry cannot fix; the error id is in the agent's log (`smoking-pi logs fleet-agent`). The lead decides whether to ask again. |
+
+### Verifying the lead's copy
+
+Three ways leave a hole in the lead's copy while the node still holds the
+points: a full queue drops the newest writes, a `400` makes the replication
+drop that write (`dropNonRetryableData`), and nothing written while the
+replication did not exist is ever sent. The node and the lead compare
+counts, hour by hour, and the node sends again what the lead lacks
+(`fleet/reconcile.py` on the node, `fleet/audit.py` and `store.py` on the
+lead).
+
+**Counting.** Both sides run the same Flux on their bucket, **one hour per
+query** (`S` and `E` one hour apart, on the hour):
+
+```flux
+from(bucket: B) |> range(start: S, stop: E) |> count()
+  |> group(columns: ["_measurement"]) |> sum()
+  |> group() |> keep(columns: ["_measurement", "_value"])
+```
+
+A bare `count()` right after `range` is meant to be pushed down to the
+storage engine, which then hands Flux one row per series, never the
+points; only those rows are grouped and summed. `count` answers an integer
+whatever the field's type, so the series' tables merge without a schema
+collision. The count is of field values per measurement. Up to 63
+measurements are sent by name, the largest first; the rest are summed as
+`_other`.
+
+Why one hour, and not a day at once: on a staging Raspberry Pi 4 under its
+usual load, the first design's query (an `aggregateWindow(every: 1h, fn:
+count)` over the whole span, then a `group` by measurement and hour) took
+1.2 s for one hour of a probe's bucket, 21.9 s for six hours, and more than
+did not return for a day: the Pi stopped answering during it and its
+hardware watchdog reset it. The cost grew faster than the span, and a Pi
+short of memory paid for it with its availability. One hour per query (a
+fixed span, not a setting) keeps each query's memory and time to that of
+one hour.
+
+**Paced.** Count queries take at most 5% of the wall time
+(`DUTY`): after a query that began at t and took d seconds, the next starts
+no sooner than t + d / 0.05 (a 1.2-second count: the next 24 seconds after
+it began; never sooner than 5 seconds). On the node, the first pass, the
+recount and the repairs' counts all draw on that one budget; on the lead,
+the `fleet-reconcile` thread paces its own queries the same way and takes
+the nodes in turn, one hour each. A slower Pi makes the work take longer,
+never weigh more. The ledger keeps the number of queries and the seconds
+they took (`queries`, `query_seconds` in `reconcile.json`).
+
+**Never what takes a Pi down.** Three more guards, on the node and on the
+lead alike (`Guard` in `fleet/reconcile.py`):
+
+- **Memory.** No count and no repair while the host has less than 256 MiB
+  available (`MemAvailable` in `/proc/meminfo`, which a container reads
+  from the host). On the node, `fleet status` says `waiting: the host has
+  … MiB of memory available`; the lead logs it once. Counting goes on once
+  memory is back.
+- **A slow hour stops counting.** One hour that took 5 seconds or more
+  means the host is struggling: counting stops for 6 hours (logged; on the
+  node, `fleet status` says `suspended for 6 h`). A host that is always
+  that slow suspends again after each resume, and its copy then stays
+  unverified past the watermark: the doctor's warnings say so, the Pi
+  stays up.
+- **A query that answers nothing in 30 seconds is abandoned** (the
+  client's read timeout on the node's and the lead's InfluxDB). Closing
+  the connection is expected to cancel the query in InfluxDB too.
+
+**Settled hours only.** The node counts an hour once its end is 30 minutes
+(`SETTLE_SECONDS`) before a moment at which it saw its replication queue
+drained (64 KiB or less waiting): every write for that hour has then gone
+through the queue, delivered or dropped. While the queue does not drain
+(the lead away, a stall), nothing is counted, so a delay is never a hole.
+And nothing is counted, recounted or repaired unless the queue was seen
+drained in the last 10 minutes: a point written late with an old timestamp
+(an exporter catching up) sits in the queue like any other, so its hour,
+however old, is in flight until the queue drains.
+While a history seed is pending, running or paused, verification waits
+for it. Every 12 hours the node counts the last 24 hours again, one hour per
+query: points written late into an hour already verified reopen it.
+
+**The exchange.** The lead sends a `reconcile` directive to a node whose
+capabilities hold `reconcile`, with `since` (where its copy is meant to
+start: the history seed's start, else the bucket's creation, rounded up to
+the hour) and its store id. The node then reports in every heartbeat
+(`HeartbeatRequest.reconcile`): where it stands, and at most 48 newly
+counted hours (`digests`), each once (again after 15 minutes without a
+verdict, or after a heartbeat that failed). The lead records them
+(`reconcile_windows` in the registry) and answers at once; its
+`fleet-reconcile` thread counts the same hours in `node-<id>` and writes a
+verdict per hour: `complete` when, for every measurement, it holds at
+least as many values, else `missing`. The lead compares with its own
+counts unfolded, so a measurement the node named is never hidden in the
+lead's `_other`. A count per measurement does not tell which series the
+values belong to; replication loses whole batches, so that is enough for
+the holes it leaves. The next heartbeat's answer carries
+the verdicts (a `reconcile` directive) and the rows are deleted. A verdict
+on a count the node has since changed is ignored.
+
+**The watermark.** `verified_through`: every hour from `since` to it is
+confirmed complete. The node's ledger (`reconcile.json`, no secret) holds
+only the hours not yet confirmed (so a permanent hole does not grow it),
+and the counts of the last 24 confirmed hours for the recheck, which
+recounts those every 12 hours and reopens one that changed (points written
+late, also into an hour that was empty). An hour with nothing on the node
+is complete without asking. A ledger that does not read is logged and
+started over at the lead's next ask.
+
+**Repair.** A `missing` hour is sent again with the seed's own code (one
+hour, gzip batches, the store route), paced like the seed (the lower of
+the directive's `max_bytes_per_second` and `FLEET_SEED_KIBPS`), on the
+seed's thread after the seed, and only while the replication queue was
+seen drained in the last 10 minutes. Then it is counted again and judged
+again. After three tries (a try counts even when the recount after it fails) it
+is `unrepairable` (it stays a hole, the doctor warns) and is tried again
+once a day. A repaired hour stays counted as a hole until the lead's
+verdict on its new count. A point sent twice is still one
+point.
+
+**Authority.** The node decides what is missing, never what the lead may
+keep: "complete" is "at least as much". A node that lost its data sees its
+hours complete (`lead_more`), and the lead keeps its history. Nothing here
+deletes or expires a point anywhere; `verified_through` is only a fact a
+later, opt-in feature could use.
+
+**Not covered: points lost on the lead after the hour was verified.** Only
+the node's counts reopen an hour. If the lead loses points of an hour it
+had confirmed (deleted by hand, a disk restored from an older backup into
+the same store), nothing notices: the node's count did not change, and the
+lead does not recount on its own. A new store (another `store_id`) or a new
+`since` starts the check over from the beginning, so a lead replaced or a
+store set up again is covered; a lead that keeps its store id but not its
+data is not.
+
+**Versions.** Nothing here needs a protocol version: an older lead ignores
+the capability and the field and never sends the directive; an older node
+does not hold the capability, so it is never asked (and would answer an
+unknown directive `ignored`).
+
+| Cost (measured on a loaded staging Pi 4, InfluxDB 2.9.1: one hour, 397 series, 25 k values) | |
+| --- | --- |
+| One count query | 0.6 s (0.85 s through the `influx` CLI, whose own cost is 0.27 s); counted in storage (`ReadWindowAggregate`); 113 KB of Flux memory at most, against 4.2 MB for the first design's query on the same hour; available memory did not move |
+| Count queries on the node | one per hour of the lead's range, once (720 for the default 30 days: about 7 minutes of counting, spread over about 2.5 hours by the pace); then one per new hour, plus the 24-hour recount every 12 hours: about 72 queries a day, under a minute of counting a day |
+| Count queries on the lead | the same, per node, paced on the lead's own budget |
+| Wire | about 30 bytes per measurement and hour each way (~11 KB a day with 15 measurements); the first pass over 30 days ~0.3 MB |
+| Repair | the bytes of the missing hours, gzip-compressed |
 
 ### Reading `fleet status`
 
@@ -2620,6 +2763,7 @@ Where a node replicates (InfluxDB 2 native replication) and with what. The write
 | `inventory` | `Inventory` | yes | What the node is. |
 | `replication` | `ReplicationState` | no | Replication state; null when not replicating. |
 | `seed` | `SeedProgress` | no | History seed; null when none. |
+| `reconcile` | `ReconcileReport` | no | Verifying the lead's copy; null until the lead asked for it. |
 | `directive_results` | list of `DirectiveResult` | no | Outcomes of the previous response's directives. (0..64 items) |
 
 #### Inventory
@@ -2633,7 +2777,7 @@ What the node is, sent with every heartbeat.
 | `version` | string | yes | Smoking Pi version. |
 | `edition` | token | yes | Edition. (known: `basic`, `standard`, `pro`) |
 | `profiles` | list of token | yes | Compose profiles enabled. (0..64 items) |
-| `capabilities` | list of token | yes | What the node can do (open vocabulary). (0..64 items; known: `influxdb`, `clickhouse`, `replication`, `seed`) |
+| `capabilities` | list of token | yes | What the node can do (open vocabulary). (0..64 items; known: `influxdb`, `clickhouse`, `replication`, `seed`, `reconcile`) |
 | `doctor` | `DoctorSummary` | no | Last doctor run. |
 | `measuring` | `Freshness` | no | Measurement freshness. |
 | `uplink` | `Uplink` | no | Uplink interface. |
@@ -2697,6 +2841,40 @@ Copying pre-existing history to the store (replication only carries new writes).
 | `cursor` | time | no | Copied up to here. |
 | `bytes_sent` | integer | yes | Bytes sent so far. (0..9007199254740992) |
 | `error_id` | string | no | Set when state is failed: the node's log id. |
+
+#### ReconcileReport
+
+Where verifying the lead's copy of this node stands, and the hours newly counted, for the lead to compare with its own copy. Sent once the lead asked for it (directive ``reconcile``).
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `store_id` | UUID | yes | The store the copy is verified against. |
+| `since` | time | yes | Where the lead's copy is meant to start (the lead's `since`). |
+| `verified_through` | time | yes | Every hour from `since` to this one is confirmed complete on the lead. |
+| `counted_through` | time | yes | Every hour before this one was counted here. |
+| `holes` | integer | yes | Hours the lead lacks (being repaired, or unrepairable). (0..2147483648) |
+| `unrepairable` | integer | yes | Of those, hours that three repairs did not fill. (0..2147483648) |
+| `oldest_hole` | time | no | The oldest such hour's start. |
+| `hole_found_at` | time | no | When the oldest hole still open was found. |
+| `digests` | list of `WindowDigest` | no | Hours counted since the last report, oldest first. (0..48 items) |
+
+#### WindowDigest
+
+One hour of the node's bucket, counted (docs/fleet-reference.md, "Verifying the lead's copy").
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `start` | time | yes | The hour's start (the hour is [start, start + 1 h)). |
+| `counts` | list of `MeasurementCount` | yes | Per measurement; measurements with nothing are absent. (1..64 items) |
+
+#### MeasurementCount
+
+How many field values one measurement holds in an hour.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `m` | string | yes | Measurement name, or `_other` for the rest. |
+| `n` | integer | yes | Field values in the hour. (0..9007199254740992) |
 
 #### DirectiveResult
 
@@ -2767,6 +2945,30 @@ Copy local history in [since, until) to the store, at most ``max_bytes_per_secon
 | `since` | time | yes | Oldest point. |
 | `until` | time | yes | Newest point. |
 | `max_bytes_per_second` | integer | yes | Rate limit. (1024..1073741824) |
+
+#### Reconcile — directive `reconcile`
+
+Verify this node's copy on the store from ``since`` on, hour by hour (the node sends its counts in ``HeartbeatRequest.reconcile``), and the lead's verdicts on hours counted before. Sent only to a node whose capabilities hold ``reconcile``. Hours the lead lacks are sent again through the store route, at most ``max_bytes_per_second``.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `type` | token | yes | `reconcile` |
+| `id` | string | yes | Directive id. |
+| `store_id` | UUID | yes | The store this is about (the node applies it only to the store it replicates to). |
+| `since` | time | yes | Where the lead's copy is meant to start (an hour's start). |
+| `max_bytes_per_second` | integer | yes | Rate limit for repairs. (1024..1073741824) |
+| `verdicts` | list of `WindowVerdict` | no | Verdicts on hours the node counted. (0..64 items) |
+
+#### WindowVerdict
+
+The lead's answer about one hour a node counted.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `start` | time | yes | The hour's start. |
+| `status` | token | yes | `complete`: the lead holds at least what the node counted, for every measurement; `missing`: it holds less (the node sends the hour again). Any other value: ask again later. (known: `complete`, `missing`) |
+| `probe_total` | integer | yes | The node's total for the hour, as counted (a verdict on an older count is ignored). (0..9007199254740992) |
+| `lead_total` | integer | no | The lead's total for the hour. (0..9007199254740992) |
 
 #### RenewRequest
 

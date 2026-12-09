@@ -263,6 +263,10 @@ class Seeder:
         self._job: Job | None = self._load()
         self._transient = 0
         self._waits = 0  # pauses in a row, for the backoff
+        #: Verifying the lead's copy (fleet/reconcile.py): its work runs on
+        #: this thread whenever no seed is under way, so the two never
+        #: compete for the link. Set by the agent.
+        self.reconciler = None
 
     # -- the job file ------------------------------------------------------------
 
@@ -340,18 +344,26 @@ class Seeder:
         if save and changed:
             self._save(job)
 
+    def wake(self) -> None:
+        """Something to do now (a directive the agent just applied)."""
+        self._wake.set()
+
     def step(self) -> float:
-        """One window (or why not now); seconds until the next step."""
+        """One window (or why not now); seconds until the next step. With
+        no seed under way, the reconciler's step instead."""
         with self._lock:
             job = self._job
         if job is None or job.state in ("done", "failed"):
+            if self.reconciler is not None:
+                return self.reconciler.step()
             return 3600.0
         cursor = protocol.parse_time(job.cursor or job.since)
         until = protocol.parse_time(job.until)
         if cursor >= until:
             self._set(job, "done")
             log.info("history seed done: %d bytes sent", job.bytes_sent)
-            return 3600.0
+            # The reconciler's turn at once (it verifies what the seed sent).
+            return 0.0 if self.reconciler is not None else 3600.0
         route = self.forwarder.route()
         if isinstance(route, Nowhere):
             self._set(job, "pending" if job.state == "pending" else "paused", route.why)
@@ -376,6 +388,24 @@ class Seeder:
             job.state, job.detail = "running", None
         self._save(job)
         return 0.0
+
+    def repair_window(self, start: int, stop: int, rate: int) -> int:
+        """Send the node's points of [start, stop) again (fleet/reconcile.py):
+        the seed's own path, paced at ``rate``. The bytes sent. Raises
+        reconcile.Later (the store or InfluxDB is away: the hour waits) or
+        reconcile.Refused (refused for good)."""
+        from .reconcile import Later, Refused
+        if isinstance(self.forwarder.route(), Nowhere):
+            raise Later("no store can be reached now")
+        job = Job(id="repair", since=_iso_ts(start), until=_iso_ts(stop), rate=rate,
+                  state="running")
+        try:
+            self._window(job, job.since, job.until)
+        except _Later as later:
+            raise Later(later.detail) from None
+        except _Failed as failed:
+            raise Refused(failed.detail) from None
+        return job.bytes_sent
 
     def _fail(self, job: Job, detail: str) -> float:
         error_id = protocol.new_error_id()
@@ -455,6 +485,10 @@ class Seeder:
             job.bytes_sent += len(body)
         if self.sleep(len(body) / job.rate):
             raise _Later("the agent is stopping", paused=True)
+
+
+def _iso_ts(ts: int) -> str:
+    return _iso(datetime.fromtimestamp(ts, timezone.utc))
 
 
 def _retry_after(reply) -> float | None:

@@ -60,6 +60,30 @@ version gets a matching GitHub release and git tag.
 
 ### Added
 
+- **A fleet lead's copy of a probe is now verified, and its holes repaired.**
+  Three things left a hole in the lead's copy that nobody saw: a replication
+  queue that filled up (InfluxDB drops the newest points), a batch the
+  lead's InfluxDB refused (dropped by the replication), and anything written
+  while the replication was being set up again. The probe kept every point;
+  the lead's graphs, comparisons and alerts silently lacked them, for good.
+  The probe and the lead now compare per-hour counts of each measurement
+  (a few hundred bytes an hour over the heartbeat; the lead counts on its
+  own thread). Counting is one hour per query, at most 5% of the time, never
+  while the host has less than 256 MiB available, and stops for 6 hours
+  after one hour slower than 5 s (one hour counts in 0.6 s on a loaded Pi 4), on both sides: a first design's day-long count query
+  hung a loaded staging Pi 4 until its watchdog reset it.
+  The probe sends any hour the lead lacks again through
+  the history copy's path, paced and only once its queue is empty. An hour
+  is checked only once it has settled, so data on its way is never a hole.
+  `fleet status` on the probe says how far the lead's copy is verified
+  complete, `fleet nodes` gains a `VERIFIED TO` column and `N h to repair`,
+  and the doctor's new `fleet-probe-verified` (and `fleet-lead-role` on the
+  lead) warn on a hole that lasts a day. The lead never deletes anything
+  because a probe holds less, and nothing expires: this only records "the
+  lead holds everything up to T". A probe or lead of an older release does
+  not take part and works as before. Not covered: points the lead loses
+  after an hour was verified (only the probe's counts reopen an hour).
+
 - **A dedicated lead: a host that stores, leads and shows a fleet, and
   measures nothing (`smoking-pi role lead`).** Until now every lead was a
   full Pro installation that measured: `FLEET_LEAD_MODE=dedicated` only
@@ -1896,6 +1920,35 @@ resolver, and a triage sentence that could omit what ICMP did.
   ClickHouse tree has no Target Detail. docs/path.md.
 
 ### Fixed
+
+- **The routing table no longer costs every process that asks about 160 MB.**
+  On the staging Pi 4 (4 GB, swap full, about 575 MiB available on
+  2026-12-08), the `smokeping` container held about 900 MiB, and its
+  `public_ip` and `resolver_identity` exporters about 155 MiB each,
+  five times the other exporters, for the two to ten addresses they look up
+  every fifteen minutes. Measured in one process (x86-64, CAIDA's
+  2026-12-07 snapshot): originet's IPv4 and IPv6 tables about 90 MB, the
+  IXP members and the AS names (`ixp.json`, `as2org.json` as Python dicts)
+  about 55 MB, 165 MiB RSS in all. Every Pro service that labels an address
+  (the RRD exporter, both checks, pathmeter, inference, the DNS wizard)
+  loaded its own copy. Cost: memory a Pi does not have, held permanently in
+  swap, and the first thing to go wrong under pressure.
+
+  The table now answers from an index file: once a day (and when the IXP
+  or names files change) a child process downloads what is due, loads
+  originet, writes `routes.idx` (sorted ranges, about 20 MB) next to the
+  downloads, checks 3,000 addresses against originet (an index that
+  disagrees is never used) and exits; the service maps the file read-only
+  and binary-searches it. Measured on x86-64 (not yet on a Pi), the same
+  process holds 25 MiB PSS after its lookups, 28 MiB RSS; the child peaks
+  at about 150 MiB for 20 seconds. Children run one at a time among the
+  services whose routing directories share a parent (the `smokeping`
+  container's three), so on a Pi a service may wait a few minutes a day for
+  another's build; its points keep their cycle's timestamp. Answers are unchanged: AS number, prefix, IXP and
+  member, and AS name were compared with the loaded table and originet for
+  252,000 addresses on the real snapshot (and are in a test over a few
+  thousand synthetic ones). A host upgrading builds the index from the
+  files it already has; nothing is downloaded again before it is due.
 
 - **mdns: a responder that stopped hearing the LAN now says so and
   recovers.** After the Wi-Fi driver reloaded on 2026-11-15, the production

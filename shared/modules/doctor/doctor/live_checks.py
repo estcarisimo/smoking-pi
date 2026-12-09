@@ -1101,6 +1101,7 @@ def run_all(repo, docker: Docker | None = None, environ=os.environ) -> list[Chec
         check_fleet_lead_role(docker),
         check_fleet_lead_credential(docker),
         check_fleet_probe_sending(docker),
+        check_fleet_probe_verified(docker),
         check_fleet_probe_renewal(docker),
         check_fleet_node_certificates(docker),
         check_light_probe(repo, docker, environ),
@@ -1181,6 +1182,59 @@ def check_fleet_probe_sending(docker: Docker | None = None) -> CheckResult:
                              "release)")
     return result(name, [], f"the replication queue moves ({rep.get('remaining_bytes')} "
                             "bytes waiting)")
+
+
+#: An hour the lead lacks that is still not repaired this long after it was
+#: found is a warning (a repair takes minutes once the queue drains).
+FLEET_HOLE_WARN = 24 * 3600
+
+
+def check_fleet_probe_verified(docker: Docker | None = None, now=time.time) -> CheckResult:
+    """The lead's copy of this probe is complete, or being made so.
+
+    InfluxDB's replication can leave a hole in the lead's copy that only
+    the probe still holds (a full queue, a batch the lead answered 400, a
+    replication re-created). The agent counts each hour on both sides and
+    sends the missing ones again (fleet/reconcile.py); this warns when an
+    hour has stayed missing for a day, or could not be repaired at all.
+    """
+    name = "fleet-probe-verified"
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, "docker is not available here")
+    container, report = _fleet_status(docker, "fleet-agent")
+    if not container:
+        return skipped(name, "no fleet agent runs here")
+    if report is None:
+        return result(name, [Finding("could not read the fleet agent's status; see "
+                                     "smoking-pi logs fleet-agent")], "", status=Status.WARN)
+    if report.get("state") != "enrolled":
+        return skipped(name, f"this node is not sending to a fleet ({report.get('state')})")
+    data = report.get("data") or {}
+    if "reconcile" not in data:
+        return skipped(name, "this agent does not verify the lead's copy (an older release)")
+    rec = data.get("reconcile")
+    if not isinstance(rec, dict):
+        return skipped(name, "the lead has not asked to verify its copy (a lead of an older "
+                             "release never does)")
+    look = (" smoking-pi fleet status says where it stands; smoking-pi logs fleet-agent "
+            "names each hour (docs/fleet.md, \"The doctor's Fleet warnings\")")
+    if rec.get("unrepairable"):
+        return result(name, [Finding(
+            f"{rec['unrepairable']} hour(s) of this probe's data are still missing on the lead "
+            f"after three repairs (the oldest from {rec.get('oldest_hole')}): the lead's "
+            "InfluxDB refuses those points, or the copy fails on the way. They stay complete "
+            "here, and the agent tries again once a day." + look)], "", status=Status.WARN)
+    found = _epoch(rec.get("hole_found_at") or "")
+    if rec.get("missing") and found is not None and now() - found > FLEET_HOLE_WARN:
+        return result(name, [Finding(
+            f"{rec['missing']} hour(s) of this probe's data have been missing on the lead since "
+            f"{rec.get('hole_found_at')} (the oldest from {rec.get('oldest_hole')}) and are "
+            "not repaired yet: repairs wait for the replication queue to drain and for the "
+            "lead to answer." + look)], "", status=Status.WARN)
+    pending = (f"; {rec['missing']} hour(s) being repaired" if rec.get("missing") else "")
+    return result(name, [], f"the lead's copy is verified complete up to "
+                            f"{rec.get('verified_through')}{pending}")
 
 
 #: A probe renews its certificate from two thirds of its 90-day life on
@@ -1635,6 +1689,18 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
             f"{', '.join(names)}. This lead cannot tell why (their data does not move, or "
             "they measure nothing); on each, smoking-pi fleet status says which "
             "(docs/fleet.md, \"A probe sends nothing\")")], "", status=Status.WARN)
+    holes = ((lead.get("store") or {}).get("directory") or {}).get("holes") or []
+    late = [h for h in holes if h.get("unrepairable") or (
+        _epoch(h.get("hole_found_at") or "") is not None
+        and now() - _epoch(h.get("hole_found_at") or "") > FLEET_HOLE_WARN)]
+    if role == "active" and late:
+        names = [f"{h.get('node_name') or h.get('node_id')} ({h.get('holes')} h, the oldest "
+                 f"from {h.get('oldest_hole')})" for h in late[:8]]
+        return result(name, [Finding(
+            f"{len(late)} probe(s) report hours of their data missing on this lead for over a "
+            f"day, or that could not be repaired: {', '.join(names)}. Each probe still holds "
+            "them; on each, smoking-pi fleet status says where the repair stands "
+            "(docs/fleet.md, \"The doctor's Fleet warnings\")")], "", status=Status.WARN)
     if role == "active" and ahead:
         return result(name, [Finding(
             f"{ahead} probe(s) hold a lead list newer than this lead's (epoch {epoch}): this "

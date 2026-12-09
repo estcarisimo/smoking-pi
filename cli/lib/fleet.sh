@@ -102,6 +102,36 @@ fleet_status() {
     python3 - <<'PY'
 import json, os, time
 
+
+def fleet_status_verified(data, size):
+    """The 'verified:' line: how far the lead confirmed its copy of this
+    node (shared/modules/fleet/fleet/reconcile.py)."""
+    rec = data.get("reconcile") if isinstance(data.get("reconcile"), dict) else None
+    if rec is None:
+        if data.get("store_id"):
+            print("  verified:   not yet: no lead has asked to verify its copy (a lead of an "
+                  "older release never does)")
+        return
+    text = (f"the lead's copy is complete up to {rec.get('verified_through')} "
+            f"(from {rec.get('since')}; as of {rec.get('as_of') or '?'})")
+    parts = []
+    if rec.get("waiting"):
+        parts.append(f"{rec['waiting']} h counted, waiting for the lead's answer")
+    if rec.get("missing"):
+        parts.append(f"{rec['missing']} h missing on the lead, being sent again (oldest "
+                     f"{rec.get('oldest_hole') or '?'}, found {rec.get('hole_found_at') or '?'})")
+    if rec.get("unrepairable"):
+        parts.append(f"{rec['unrepairable']} h the lead still lacks after 3 tries (tried "
+                     "again daily; smoking-pi logs fleet-agent)")
+    if rec.get("repaired"):
+        parts.append(f"{rec['repaired']} h repaired so far ({size(rec.get('repair_bytes'))})")
+    if rec.get("lead_more"):
+        parts.append(f"{rec['lead_more']} h where the lead holds more than this node (kept)")
+    if rec.get("error"):
+        parts.append(f"counting paused: {rec['error']}")
+    print(f"  verified:   {text}" + ("; " + "; ".join(parts) if parts else ""))
+
+
 e = os.environ
 urls = [u.strip() for u in e["FLEET_URLS"].split(",") if u.strip()]
 role = e["FLEET_ROLE"]
@@ -477,6 +507,7 @@ if enrolled:
             elif state in ("paused", "pending") and seed.get("detail"):
                 text += f" ({seed['detail']})"
             print(f"  seed:       {text}")
+        fleet_status_verified(data, size)
 elif "lead" not in role and agent_state in ("off", "not_running", "not_enrolled"):
     # Only on an installation that is neither a lead nor enrolled: a lead
     # does not join (its own data is local either way).
