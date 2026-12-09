@@ -1791,7 +1791,7 @@ lead alike (`Guard` in `fleet/reconcile.py`):
   from the host). On the node, `fleet status` says `waiting: the host has
   … MiB of memory available`; the lead logs it once. Counting goes on once
   memory is back.
-- **A slow hour stops counting.** One hour that took 20 seconds or more
+- **A slow hour stops counting.** One hour that took 5 seconds or more
   means the host is struggling: counting stops for 6 hours (logged; on the
   node, `fleet status` says `suspended for 6 h`). A host that is always
   that slow suspends again after each resume, and its copy then stays
@@ -1872,9 +1872,10 @@ the capability and the field and never sends the directive; an older node
 does not hold the capability, so it is never asked (and would answer an
 unknown directive `ignored`).
 
-| Cost (the first design's one-hour count took 1.2 s on a loaded Pi 4; the new query's own time is still to be measured) | |
+| Cost (measured on a loaded staging Pi 4, InfluxDB 2.9.1: one hour, 397 series, 25 k values) | |
 | --- | --- |
-| Count queries on the node | one per hour of the lead's range, once (720 for the default 30 days: at 1.2 s each, about 15 minutes of counting spread over about 5 hours); then one per new hour, plus the 24-hour recount every 12 hours: about 72 queries a day, under 2 minutes of counting a day |
+| One count query | 0.6 s (0.85 s through the `influx` CLI, whose own cost is 0.27 s); counted in storage (`ReadWindowAggregate`); 113 KB of Flux memory at most, against 4.2 MB for the first design's query on the same hour; available memory did not move |
+| Count queries on the node | one per hour of the lead's range, once (720 for the default 30 days: about 7 minutes of counting, spread over about 2.5 hours by the pace); then one per new hour, plus the 24-hour recount every 12 hours: about 72 queries a day, under a minute of counting a day |
 | Count queries on the lead | the same, per node, paced on the lead's own budget |
 | Wire | about 30 bytes per measurement and hour each way (~11 KB a day with 15 measurements); the first pass over 30 days ~0.3 MB |
 | Repair | the bytes of the missing hours, gzip-compressed |

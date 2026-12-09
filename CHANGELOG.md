@@ -70,7 +70,7 @@ version gets a matching GitHub release and git tag.
   (a few hundred bytes an hour over the heartbeat; the lead counts on its
   own thread). Counting is one hour per query, at most 5% of the time, never
   while the host has less than 256 MiB available, and stops for 6 hours
-  after one slow hour, on both sides: a first design's day-long count query
+  after one hour slower than 5 s (one hour counts in 0.6 s on a loaded Pi 4), on both sides: a first design's day-long count query
   hung a loaded staging Pi 4 until its watchdog reset it.
   The probe sends any hour the lead lacks again through
   the history copy's path, paced and only once its queue is empty. An hour

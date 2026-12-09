@@ -763,7 +763,7 @@ def test_counting_is_paced_to_a_share_of_the_time(tmp_path):
 
 
 def test_a_slower_count_is_spaced_further(tmp_path):
-    timer = Ticking(15.0)
+    timer = Ticking(4.0)
     w = World(tmp_path, hours(3))
     base_count = w.count
 
@@ -775,8 +775,8 @@ def test_a_slower_count_is_spaced_further(tmp_path):
                                  timer=timer)
     w.rec.configure(w.directive(), STORE)
     w.rec.note_queue(w.now, 0)
-    # 15 s at 5%: 300 s from its start; under the 20 s stop, no suspension.
-    assert w.rec.step() == pytest.approx(285.0)
+    # 4 s at 5%: 80 s from its start; under the 5 s stop, no suspension.
+    assert w.rec.step() == pytest.approx(76.0)
     assert not w.rec.guard.suspended()
 
 

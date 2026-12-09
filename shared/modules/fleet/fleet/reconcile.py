@@ -102,9 +102,11 @@ DUTY = 0.05
 #: that is short of memory over.
 MIN_AVAILABLE_BYTES = 256 << 20
 #: A one-hour count slower than this means the host is struggling: counting
-#: stops for SUSPEND_SECONDS (logged, shown). The client gives up on a
+#: stops for SUSPEND_SECONDS (logged, shown). On a loaded staging Pi 4 one
+#: hour (397 series, 25 k values) took 0.6 s, pushed down, 113 KB of Flux
+#: memory: 5 s is about 8 times that. The client gives up on a
 #: query that answers nothing within 30 s anyway (fleet/nodeinflux.py).
-SLOW_STOP_SECONDS = 20.0
+SLOW_STOP_SECONDS = 5.0
 SUSPEND_SECONDS = 6 * 3600
 #: Measurements per hour sent by name; the rest are summed as ``_other``.
 MAX_NAMED = 63
