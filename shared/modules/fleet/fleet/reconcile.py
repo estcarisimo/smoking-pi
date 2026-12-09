@@ -54,8 +54,9 @@ from __future__ import annotations
 
 import json
 import logging
-import re
+import math
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, fields, replace
@@ -96,8 +97,15 @@ RETRY_SECONDS = 60.0
 BETWEEN_QUERIES_SECONDS = 5.0
 #: The share of wall time count queries may take (:class:`Pace`).
 DUTY = 0.05
-#: A count query slower than this is logged (once an hour at most).
-SLOW_QUERY_SECONDS = 30.0
+#: No count query while the host has less memory available than this
+#: (MemAvailable in /proc/meminfo): verifying must never be what tips a Pi
+#: that is short of memory over.
+MIN_AVAILABLE_BYTES = 256 << 20
+#: A one-hour count slower than this means the host is struggling: counting
+#: stops for SUSPEND_SECONDS (logged, shown). The client gives up on a
+#: query that answers nothing within 30 s anyway (fleet/nodeinflux.py).
+SLOW_STOP_SECONDS = 20.0
+SUSPEND_SECONDS = 6 * 3600
 #: Measurements per hour sent by name; the rest are summed as ``_other``.
 MAX_NAMED = 63
 #: A count answer larger than this is a failure, never a shorter answer.
@@ -121,6 +129,9 @@ class Timings:
     max_repairs: int = MAX_REPAIRS
     unrepairable_retry: float = UNREPAIRABLE_RETRY_SECONDS
     resend: float = RESEND_SECONDS
+    min_available: int = MIN_AVAILABLE_BYTES
+    slow_stop: float = SLOW_STOP_SECONDS
+    suspend: float = SUSPEND_SECONDS
 
 
 DEFAULT_TIMINGS = Timings()
@@ -128,7 +139,8 @@ DEFAULT_TIMINGS = Timings()
 #: case) overrides that field, so a staging acceptance runs in minutes.
 TEST_ENV_PREFIX = "FLEET_TEST_RECONCILE_"
 _TIMING_MIN = {"settle": 0, "recheck_hours": 1, "recheck_seconds": 1, "duty": 0.001,
-               "pause": 0, "max_repairs": 1, "unrepairable_retry": 1, "resend": 1}
+               "pause": 0, "max_repairs": 1, "unrepairable_retry": 1, "resend": 1,
+               "min_available": 0, "slow_stop": 1, "suspend": 1}
 
 
 def load_timings(env: Mapping[str, str] | None = None) -> Timings:
@@ -145,7 +157,8 @@ def load_timings(env: Mapping[str, str] | None = None) -> Timings:
             value = (int if f.type in (int, "int") else float)(raw.strip())
         except ValueError:
             value = None
-        if value is None or value < _TIMING_MIN[f.name] or (f.name == "duty" and value > 1):
+        if (value is None or not math.isfinite(value) or value < _TIMING_MIN[f.name]
+                or (f.name == "duty" and value > 1)):
             log.warning("%s is not a valid value; ignored", name)
             continue
         changes[f.name] = value
@@ -155,6 +168,68 @@ def load_timings(env: Mapping[str, str] | None = None) -> Timings:
                 "(%s): never on a fleet that measures for real",
                 ", ".join(f"{k}={v}" for k, v in sorted(changes.items())))
     return replace(DEFAULT_TIMINGS, **changes)
+
+
+def available_memory() -> int | None:
+    """The host's MemAvailable in bytes (a container sees the host's
+    /proc/meminfo), or None when it cannot be read (no check then)."""
+    return read_meminfo("/proc/meminfo")
+
+
+def read_meminfo(path: str) -> int | None:
+    """MemAvailable from a meminfo file, in bytes, or None."""
+    try:
+        with open(path, encoding="ascii") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+class Guard:
+    """What keeps verifying from ever weighing on a Pi, on the probe and on
+    the lead: the :class:`Pace`, no query while memory is short, and a stop
+    for ``suspend`` seconds after one hour took ``slow_stop`` or more."""
+
+    def __init__(self, t: "Timings", timer: Callable[[], float] = time.monotonic,
+                 memory: Callable[[], int | None] | None = None):
+        self.t = t
+        self.timer = timer
+        # Looked up at each call, so the tests' conftest can stand in for it.
+        self.memory = memory if memory is not None else (lambda: available_memory())
+        self.pace = Pace(t.duty, timer)
+        self.suspended_until = -1e18
+        self.why: str | None = None
+
+    def wait(self) -> float:
+        """Seconds before the next query may start (suspension, pace)."""
+        return max(self.suspended_until - self.timer(), self.pace.wait(), 0.0)
+
+    def short(self) -> str | None:
+        """Why not to query now for lack of memory, or None."""
+        avail = self.memory()
+        if avail is not None and avail < self.t.min_available:
+            return (f"waiting: the host has {avail >> 20} MiB of memory available, under "
+                    f"{self.t.min_available >> 20} MiB")
+        return None
+
+    def measure(self, fn: Callable[[], object]):
+        try:
+            return self.pace.measure(fn)
+        finally:
+            took = self.pace.last or 0.0
+            if took >= self.t.slow_stop:
+                self.suspended_until = self.timer() + self.t.suspend
+                self.why = (f"suspended for {self.t.suspend / 3600:g} h: counting one hour "
+                            f"took {took:.0f} s")
+                log.warning("verifying the lead's copy: counting one hour took %.0f s, the "
+                            "host is struggling; counting stops for %g h", took,
+                            self.t.suspend / 3600)
+
+    def suspended(self) -> bool:
+        return self.timer() < self.suspended_until
 
 
 class Pace:
@@ -559,10 +634,11 @@ class Reconciler:
                  clock: Callable[[], float] = time.time,
                  wake: Callable[[], None] = lambda: None,
                  timings: Timings = DEFAULT_TIMINGS,
-                 timer: Callable[[], float] = time.monotonic):
+                 timer: Callable[[], float] = time.monotonic,
+                 memory: Callable[[], int | None] | None = None):
         self.t = timings
-        self.pace = Pace(timings.duty, timer)
-        self._slow_logged = -1e18
+        self.guard = Guard(timings, timer, memory)
+        self.pace = self.guard.pace
         self.paths = paths
         self.count = count
         self.send = send
@@ -693,23 +769,20 @@ class Reconciler:
         return hour_floor(min(now, drained) - self.t.settle)
 
     def _count(self, led: Ledger, hour: int) -> dict[int, dict[str, int]]:
-        """One hour counted, measured and paced (raises :class:`Later`)."""
-        began = self.clock()
+        """One hour counted, measured, paced and guarded (raises
+        :class:`Later`)."""
+        why = self.guard.short()
+        if why is not None:
+            raise Later(why)
         try:
-            return self.pace.measure(lambda: self.count(hour, hour + WINDOW_SECONDS))
+            return self.guard.measure(lambda: self.count(hour, hour + WINDOW_SECONDS))
         finally:
-            took = self.pace.last or 0.0
             with self._lock:
                 led.queries += 1
-                led.query_seconds += took
-            if took >= SLOW_QUERY_SECONDS and began - self._slow_logged >= 3600:
-                self._slow_logged = began
-                log.warning("counting one hour of this node's data took %.0f s; the next "
-                            "count waits %.0f s (at most %.0f%% of the time is spent "
-                            "counting)", took, self.pace.wait(), self.t.duty * 100)
+                led.query_seconds += self.pace.last or 0.0
 
     def _pause(self) -> float:
-        return max(self.t.pause, self.pace.wait())
+        return max(self.t.pause, self.guard.wait())
 
     def step(self) -> float:
         """One piece of work (at most one count query); seconds until the
@@ -718,7 +791,10 @@ class Reconciler:
             led = self.ledger
         if led is None:
             return 3600.0
-        wait = self.pace.wait()
+        if self.guard.suspended():
+            self.error = self.guard.why
+            return max(min(self.guard.wait(), IDLE_SECONDS), 1.0)
+        wait = self.guard.wait()
         if wait > 0:
             return max(wait, 1.0)
         now = self.clock()
@@ -732,6 +808,9 @@ class Reconciler:
                 return IDLE_SECONDS
             if now - drained > REPAIR_DRAINED_SECONDS:
                 return RETRY_SECONDS
+            why = self.guard.short()
+            if why is not None:
+                raise Later(why)   # no repair's read, no count, while memory is short
             # A repair first: the hour, then its new count, for a verdict.
             with self._lock:
                 start = led.next_repair(now)
@@ -753,6 +832,7 @@ class Reconciler:
                 hour = led.recheck_next(now, settled)
             if hour is not None:
                 counts = self._count(led, hour)
+                reopened: list[int] = []
                 with self._lock:
                     if self.ledger is led:
                         reopened = led.recounted(hour, hour + WINDOW_SECONDS, counts,
@@ -765,8 +845,8 @@ class Reconciler:
                 self.error = None
                 return self._pause()
         except Later as later:
-            self.error = str(later)
-            return max(RETRY_SECONDS, self.pace.wait())
+            self.error = self.guard.why if self.guard.suspended() else str(later)
+            return max(RETRY_SECONDS, self.guard.wait())
         return IDLE_SECONDS
 
     def _repair(self, led: Ledger, start: int, now: float) -> float:

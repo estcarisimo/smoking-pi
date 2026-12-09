@@ -762,8 +762,8 @@ def test_counting_is_paced_to_a_share_of_the_time(tmp_path):
     assert facts["queries"] == 2 and facts["query_seconds"] == pytest.approx(4.0)
 
 
-def test_a_slow_count_is_logged_and_spaced_further(tmp_path, caplog):
-    timer = Ticking(40.0)
+def test_a_slower_count_is_spaced_further(tmp_path):
+    timer = Ticking(15.0)
     w = World(tmp_path, hours(3))
     base_count = w.count
 
@@ -775,8 +775,9 @@ def test_a_slow_count_is_logged_and_spaced_further(tmp_path, caplog):
                                  timer=timer)
     w.rec.configure(w.directive(), STORE)
     w.rec.note_queue(w.now, 0)
-    assert w.rec.step() == pytest.approx(760.0)
-    assert "took 40 s" in caplog.text
+    # 15 s at 5%: 300 s from its start; under the 20 s stop, no suspension.
+    assert w.rec.step() == pytest.approx(285.0)
+    assert not w.rec.guard.suspended()
 
 
 def test_the_recount_goes_hour_by_hour_and_ends_once(tmp_path):
@@ -866,3 +867,135 @@ def test_an_old_hour_is_not_recounted_while_the_queue_holds_data(tmp_path):
     w.lead[T0 + 7 * H]["latency"] += 30           # delivered; the queue drains
     w.run()
     assert w.sent == [] and w.rec.facts()["verified_through"] == end(w)
+
+
+# -- never what takes a Pi down: memory, a slow hour --------------------------------
+
+
+def test_no_count_while_the_host_is_short_of_memory(tmp_path):
+    w = World(tmp_path, hours(3))
+    avail = [100 << 20]
+    w.rec = reconcile.Reconciler(w.paths, w.count, w.send, 1 << 20, clock=lambda: w.now,
+                                 timer=lambda: 0.0, memory=lambda: avail[0])
+    w.rec.configure(w.directive(), STORE)
+    w.rec.note_queue(w.now, 0)
+    assert w.rec.step() == reconcile.RETRY_SECONDS and w.queries == 0
+    assert "100 MiB of memory available, under 256 MiB" in w.rec.facts()["error"]
+    avail[0] = 1 << 30
+    w.run()
+    assert w.rec.facts()["verified_through"] == end(w) and w.rec.facts()["error"] is None
+
+
+def test_one_slow_hour_stops_counting_for_hours(tmp_path, caplog):
+    timer = Ticking(25.0)
+    w = World(tmp_path, hours(3))
+    base_count = w.count
+
+    def slow_count(start, stop):
+        timer.t += timer.took
+        return base_count(start, stop)
+    w.count = slow_count
+    w.rec = reconcile.Reconciler(w.paths, w.count, w.send, 1 << 20, clock=lambda: w.now,
+                                 timer=timer)
+    w.rec.configure(w.directive(), STORE)
+    w.rec.note_queue(w.now, 0)
+    w.rec.step()
+    assert w.queries == 1 and "counting stops for 6 h" in caplog.text
+    timer.t += 3600                       # an hour later: still suspended
+    assert w.rec.step() == reconcile.IDLE_SECONDS and w.queries == 1
+    assert w.rec.facts()["error"].startswith("suspended for 6 h")
+    timer.t += reconcile.SUSPEND_SECONDS
+    timer.took = 0.5
+    w.rec.note_queue(w.now, 0)
+    w.rec.step()
+    assert w.queries == 2
+
+
+def test_available_memory_reads_meminfo(tmp_path):
+    f = tmp_path / "meminfo"
+    f.write_text("MemTotal:  3884000 kB\nMemFree:  100000 kB\nMemAvailable:  262144 kB\n")
+    assert reconcile.read_meminfo(str(f)) == 256 << 20
+    f.write_text("MemTotal: 1 kB\n")
+    assert reconcile.read_meminfo(str(f)) is None
+    assert reconcile.read_meminfo(str(tmp_path / "none")) is None
+
+
+def test_a_ledger_replaced_mid_recount_is_harmless(tmp_path):
+    w = World(tmp_path, hours(10), now=T0 + 12 * H)
+    w.rec.configure(w.directive(), STORE)
+    w.run()
+    w.now += reconcile.RECHECK_SECONDS
+    base_count = w.count
+
+    def count(start, stop):
+        out = base_count(start, stop)
+        w.rec.configure(w.directive(since=T0 + H), STORE)   # a new scope meanwhile
+        return out
+    w.rec.count = count
+    w.rec.note_queue(w.now, 0)
+    assert w.rec.step() == reconcile.BETWEEN_QUERIES_SECONDS
+    assert w.rec.ledger.since == T0 + H
+
+
+def test_test_only_timings_refuse_non_finite_values():
+    t = reconcile.load_timings({"FLEET_TEST_RECONCILE_DUTY": "nan",
+                                "FLEET_TEST_RECONCILE_SETTLE": "inf"})
+    assert t is reconcile.DEFAULT_TIMINGS
+
+
+class _Store:
+    state, configured = "ready", True
+
+    def org_id(self):
+        return "o1"
+
+
+class _Registry:
+    def __init__(self, waiting):
+        self.waiting = waiting
+        self.judged = []
+
+    def reconcile_unjudged(self, limit):
+        return {n: list(h) for n, h in self.waiting.items() if h}
+
+    def node_stores(self):
+        return {n: {"bucket_name": f"node-{n}", "closed_at": None} for n in self.waiting}
+
+    def reconcile_judge(self, node_id, h, counts, verdict, total):
+        self.judged.append(node_id)
+        self.waiting[node_id] = [x for x in self.waiting[node_id] if x[0] != h]
+
+    def reconcile_forget(self, node_id):
+        pass
+
+
+class _Counts:
+    def __init__(self, timer):
+        self.timer = timer
+
+    def query(self, org, flux):
+        self.timer.t += 1.0
+        return [{"_measurement": "latency", "_value": "1"}]
+
+
+def test_the_lead_serves_every_node_in_turn_across_rounds():
+    timer = Ticking(1.0)
+    reg = _Registry({"a": [(T0, {"latency": 1}), (T0 + H, {"latency": 1})],
+                     "b": [(T0, {"latency": 1})]})
+    auditor = audit.Auditor(_Store(), reg, influx=_Counts(timer), timer=timer,
+                            memory=lambda: None)
+    # One query per round (1 s at 5%: 20 s before the next).
+    assert auditor.tick() == 1 and auditor.more
+    timer.t += 20
+    assert auditor.tick() == 1
+    timer.t += 20
+    assert auditor.tick() == 1
+    assert reg.judged == ["a", "b", "a"]
+
+
+def test_the_lead_counts_nothing_while_short_of_memory():
+    timer = Ticking(1.0)
+    reg = _Registry({"a": [(T0, {"latency": 1})]})
+    auditor = audit.Auditor(_Store(), reg, influx=_Counts(timer), timer=timer,
+                            memory=lambda: 64 << 20)
+    assert auditor.tick() == 0 and reg.judged == [] and not auditor.more

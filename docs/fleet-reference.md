@@ -1767,9 +1767,11 @@ Why one hour, and not a day at once: on a staging Raspberry Pi 4 under its
 usual load, the first design's query (an `aggregateWindow(every: 1h, fn:
 count)` over the whole span, then a `group` by measurement and hour) took
 1.2 s for one hour of a probe's bucket, 21.9 s for six hours, and more than
-90 s for a day. The cost grew faster than the span, and a Pi short of
-memory paid it at once. One hour per query keeps each query's memory and
-time to that of one hour.
+never returned for a day: the Pi stopped answering during it and its
+hardware watchdog reset it. The cost grew faster than the span, and a Pi
+short of memory paid for it with its availability. One hour per query (a
+fixed span, not a setting) keeps each query's memory and time to that of
+one hour.
 
 **Paced.** Count queries take at most 5% of the wall time
 (`DUTY`): after a query that began at t and took d seconds, the next starts
@@ -1778,9 +1780,22 @@ it began; never sooner than 5 seconds). On the node, the first pass, the
 recount and the repairs' counts all draw on that one budget; on the lead,
 the `fleet-reconcile` thread paces its own queries the same way and takes
 the nodes in turn, one hour each. A slower Pi makes the work take longer,
-never weigh more. A count slower than 30 seconds is logged (once an hour
-at most); the ledger keeps the number of queries and the seconds they took
-(`queries`, `query_seconds` in `reconcile.json`).
+never weigh more. The ledger keeps the number of queries and the seconds
+they took (`queries`, `query_seconds` in `reconcile.json`).
+
+**Never what takes a Pi down.** Three more guards, on the node and on the
+lead alike (`Guard` in `fleet/reconcile.py`):
+
+- **Memory.** No count and no repair while the host has less than 256 MiB
+  available (`MemAvailable` in `/proc/meminfo`, which a container reads
+  from the host). `fleet status` says `waiting: the host has … MiB of
+  memory available`; it goes on once memory is back.
+- **A slow hour stops counting.** One hour that took 20 seconds or more
+  means the host is struggling: counting stops for 6 hours (logged; `fleet
+  status` says `suspended for 6 h`).
+- **A query that answers nothing in 30 seconds is abandoned** (the
+  client's read timeout on the node's and the lead's InfluxDB). Closing
+  the connection is expected to cancel the query in InfluxDB too.
 
 **Settled hours only.** The node counts an hour once its end is 30 minutes
 (`SETTLE_SECONDS`) before a moment at which it saw its replication queue
@@ -1853,7 +1868,7 @@ the capability and the field and never sends the directive; an older node
 does not hold the capability, so it is never asked (and would answer an
 unknown directive `ignored`).
 
-| Cost (one-hour count measured at 1.2 s on a loaded Pi 4 with the first design's query; the new query's time to be measured on staging) | |
+| Cost (the first design's one-hour count took 1.2 s on a loaded Pi 4; the new query's own time is still to be measured) | |
 | --- | --- |
 | Count queries on the node | one per hour of the lead's range, once (720 for the default 30 days: at 1.2 s each, about 15 minutes of counting spread over about 5 hours); then one per new hour, plus the 24-hour recount every 12 hours: about 72 queries a day, under 2 minutes of counting a day |
 | Count queries on the lead | the same, per node, paced on the lead's own budget |

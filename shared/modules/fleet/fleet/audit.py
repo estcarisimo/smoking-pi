@@ -12,9 +12,11 @@ or absent InfluxDB never delays a heartbeat, and the lead never deletes
 anything: holding more than the probe is complete.
 
 One query per hour (the probe's own query, a bare ``count()``), the nodes
-taken in turn, paced like the probe (fleet/reconcile.py ``Pace``: at most
-``DUTY`` of the wall time counting): a round stops when the pace says
-wait, and the next round, TICK_SECONDS later, goes on. A node whose bucket
+taken in turn (across rounds too: the round starts after the node served
+last), guarded like the probe (fleet/reconcile.py ``Guard``: at most
+``DUTY`` of the wall time counting, no query while the host is short of
+memory, a stop after one slow hour). A round stops when the guard says
+wait; the loop sleeps as long as the pace asks (at most TICK_SECONDS). A node whose bucket
 the query fails for is tried again the next round; an InfluxDB that does
 not answer ends the round.
 """
@@ -47,19 +49,26 @@ class Auditor:
     clock: Callable[[], float] = time.time
     timer: Callable[[], float] = time.monotonic
     timings: reconcile.Timings | None = None
+    memory: Callable[[], int | None] | None = None
     #: node id -> the error id logged when its query began failing.
     _failing: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self):
         if self.timings is None:
             self.timings = reconcile.load_timings()
-        self.pace = reconcile.Pace(self.timings.duty, self.timer)
+        self.guard = reconcile.Guard(self.timings, self.timer, self.memory)
+        self._short_logged = False
+        #: The node served last: the next round starts after it.
+        self._last: str | None = None
+        #: Whether the last round stopped with hours still waiting.
+        self.more = False
         if self.influx is None and self.store.configured:
             self.influx = Influx(http_sender(self.store.cfg.url, self.store.cfg.token,
-                                             max_bytes=reconcile.COUNT_MAX_BYTES, timeout=60))
+                                             max_bytes=reconcile.COUNT_MAX_BYTES, timeout=30))
 
     def tick(self) -> int:
         """Judge what waits; how many hours were judged."""
+        self.more = False
         if self.influx is None or self.store.state != "ready":
             return 0
         waiting = self.registry.reconcile_unjudged(ROUND_LIMIT)
@@ -75,15 +84,30 @@ class Auditor:
             else:
                 queue[node_id] = list(hours)
         judged = 0
-        # The nodes in turn, one hour each, while the pace allows.
+        # The nodes in turn, one hour each, while the guard allows; the
+        # first is the one after the node served last round.
+        order = sorted(queue)
+        if self._last is not None:
+            order = ([n for n in order if n > self._last]
+                     + [n for n in order if n <= self._last])
+        queue = {n: queue[n] for n in order}
         while queue:
             for node_id in list(queue):
-                if self.pace.wait() > 0:
+                if self.guard.wait() > 0:
+                    self.more = True
                     return judged
+                why = self.guard.short()
+                if why is not None:
+                    if not self._short_logged:
+                        log.info("verifying the probes' copies is %s", why)
+                    self._short_logged = True
+                    return judged        # the next tick looks again
+                self._short_logged = False
                 h, counts = queue[node_id].pop(0)
+                self._last = node_id
                 bucket = rows[node_id]["bucket_name"]
                 try:
-                    found = self.pace.measure(lambda: reconcile.parse_counts(
+                    found = self.guard.measure(lambda: reconcile.parse_counts(
                         self.influx.query(org_id, reconcile.count_flux(
                             bucket, h, h + reconcile.WINDOW_SECONDS)), h, folded=False))
                 except InfluxUnreachable:
@@ -131,5 +155,8 @@ def audit_loop(auditor: Auditor, store: Any, stop: threading.Event,
                 auditor.tick()
         except Exception as err:  # it must never stop the lead
             log.warning("verifying the probes' copies failed (%s); retried", type(err).__name__)
-        if stop.wait(tick):
+        # Hours still waiting: back as soon as the guard allows (never
+        # sooner than a second, never later than the tick).
+        delay = max(1.0, min(tick, auditor.guard.wait())) if auditor.more else tick
+        if stop.wait(delay):
             return

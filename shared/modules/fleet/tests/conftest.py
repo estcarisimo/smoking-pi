@@ -41,5 +41,8 @@ def _scrub_env(monkeypatch, tmp_path):
     import os
     for name in [n for n in os.environ if n.startswith("FLEET_TEST_RECONCILE_")]:
         monkeypatch.delenv(name, raising=False)
+    # The host's memory never decides a test (fleet/reconcile.py Guard).
+    from fleet import reconcile
+    monkeypatch.setattr(reconcile, "available_memory", lambda: None)
     # Nothing a test runs may write to the real /var/lib/fleet.
     monkeypatch.setenv("FLEET_STATE_DIR", str(tmp_path / "state"))

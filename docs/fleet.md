@@ -1885,8 +1885,10 @@ Where to see it:
 
 The first check after joining (or after a new lead takes over) covers the
 whole range the lead holds, by default the history copy's 30 days. It
-counts one hour per query and spends at most 5% of the time counting, so
-on a Raspberry Pi the first check takes a few hours, in the background;
+counts one hour per query, spends at most 5% of the time counting, waits
+while the Pi has less than 256 MiB of memory available, and stops for 6
+hours if one hour takes 20 seconds to count, so on a Raspberry Pi the
+first check takes a few hours, in the background;
 after that, each new hour once, and the last 24 hours again every 12
 hours, which catches points written late. A probe or a lead of an
 older release does not take part: the probe's `fleet status` says `not
