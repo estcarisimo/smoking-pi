@@ -1865,9 +1865,12 @@ resolver, and a triage sentence that could omit what ICMP did.
   originet, writes `routes.idx` (sorted ranges, about 20 MB) next to the
   downloads, checks 3,000 addresses against originet (an index that
   disagrees is never used) and exits; the service maps the file read-only
-  and binary-searches it. The same process measured 25 MiB PSS after its
-  lookups, 28 MiB RSS; the child peaks at about 150 MiB for 20 seconds, one
-  at a time per volume. Answers are unchanged: AS number, prefix, IXP and
+  and binary-searches it. Measured on x86-64 (not yet on a Pi), the same
+  process holds 25 MiB PSS after its lookups, 28 MiB RSS; the child peaks
+  at about 150 MiB for 20 seconds. Children run one at a time among the
+  services whose routing directories share a parent (the `smokeping`
+  container's three), so on a Pi a service may wait a few minutes a day for
+  another's build; its points keep their cycle's timestamp. Answers are unchanged: AS number, prefix, IXP and
   member, and AS name were compared with the loaded table and originet for
   252,000 addresses on the real snapshot (and are in a test over a few
   thousand synthetic ones). A host upgrading builds the index from the

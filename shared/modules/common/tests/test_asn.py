@@ -569,6 +569,46 @@ def test_the_real_table_is_refreshed_in_a_child_process(tmp_path, monkeypatch):
     assert t._reached and t.checked_at == 5000.0 and "ixp" in t._failed_at
 
 
+def test_the_child_really_runs_as_a_script(tmp_path):
+    """``python -I asn.py refresh DIR`` with nothing due: no download, the
+    index built from the files there are, one JSON line out."""
+    import subprocess
+    import sys
+
+    (tmp_path / "public_ip").mkdir()
+    (tmp_path / "public_ip" / "as2org.json").write_text(json.dumps({"300": "EXAMPLE-NET"}))
+    done = subprocess.run([sys.executable, "-I", table_mod.__file__, "refresh",
+                           str(tmp_path / "public_ip")], capture_output=True, text=True,
+                          timeout=120, check=False)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout.strip().splitlines()[-1])["built"] is True
+    index = table_mod.Index(tmp_path / "public_ip" / "routes.idx")
+    assert index.names[300] == "EXAMPLE-NET" and not index.routes
+
+
+def test_an_index_with_routes_is_never_replaced_by_one_without(tmp_path):
+    loader = Loader()
+    t = table_mod.RoutingTable(tmp_path, fetch=_Net(), clock=lambda: 1_792_700_000.0,
+                               loader=loader)
+    assert t.refresh()
+    for snap in (tmp_path / "originet").rglob("*.pfx2as.gz"):
+        snap.unlink()
+    loader.online = False
+    (tmp_path / "as2org.json").write_text(json.dumps({"300": "RENAMED"}))
+    out = table_mod.refresh_files(tmp_path, table=True, fetch=_Net(fail=True), loader=loader)
+    assert not out["built"] and table_mod.read_head(tmp_path / "routes.idx")["routes"]
+
+
+def test_a_child_that_crashes_retries_the_due_downloads_an_hour_later(tmp_path, monkeypatch):
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "run", lambda command, **kw: subprocess.CompletedProcess(
+        command, -9, stdout=""))
+    t = table_mod.RoutingTable(tmp_path, clock=lambda: 100.0)
+    t.refresh()
+    assert t._failed_at == {"ixp": 100.0, "as2org": 100.0}
+
+
 def test_a_child_that_fails_keeps_the_caller_running(tmp_path, monkeypatch):
     import subprocess
 

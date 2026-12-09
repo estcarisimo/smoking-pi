@@ -272,7 +272,8 @@ million prefixes) is refused; a failed download is tried again an hour
 later. The first start downloads about 17 MB (the routing snapshot, about
 4 MB, then daily when CAIDA publishes one; the IXP dataset, about 8 MB, and
 the AS names, about 5 MB, monthly) and takes about half a minute on a Pi's
-half core; a restart afterwards, a couple of seconds.
+half core, plus the index's build (below); a restart afterwards, a couple
+of seconds.
 
 None of it is held in the service's memory. Once a day (and when the IXP
 or names files change), a short-lived child process loads the snapshot,
@@ -282,7 +283,9 @@ originet and exits; the service only maps that file and reads the few
 pages each lookup needs. Every service that asks (the exporters, the
 resolver and public-address checks, pathmeter, inference, the DNS
 wizard) holds a few MB for it instead of about 160 MB, and only one
-child builds at a time among the services sharing a volume.
+child builds at a time among the services whose routing directories share
+a parent (the three in the `smokeping` container), so one may wait for
+another's build.
 
 Because the table answers by the exact announced prefix, takes the first
 origin of a prefix several networks announce and the member for an

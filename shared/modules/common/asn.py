@@ -381,7 +381,7 @@ def prune_snapshots(cache_dir: Path, keep: int = SNAPSHOTS_KEPT) -> int:
 # given back. Built per directory, like the downloads it is built from.
 
 INDEX = "routes.idx"
-INDEX_FORMAT = 1
+INDEX_FORMAT = 1           # bump when the build changes: every index is rebuilt
 _MAGIC = b"SPROUTES"
 _GAP = 255                  # the prefix length of a range no prefix covers
 BUILD_TIMEOUT = 1800        # seconds; a Pi waits for another service's build
@@ -891,8 +891,12 @@ def refresh_files(directory, ipv6: bool = False, table: bool = True, ixp: bool =
             if loaded.len_v4 < TABLE_MIN_PREFIXES:
                 log.warning("routing snapshot of %d prefixes refused", loaded.len_v4)
             else:
-                snapshots = downloads.snapshot_files(loaded)
-                prune_snapshots(downloads.cache_dir)
+                try:
+                    snapshots = downloads.snapshot_files(loaded)
+                    prune_snapshots(downloads.cache_dir)
+                except Exception:  # noqa: BLE001 -- as if it had not loaded
+                    log.warning("the loaded snapshot is not in the cache", exc_info=True)
+                    snapshots = None
         del loaded  # the index is built without it, then checked against a fresh one
     for what, due, step in (("ixp", ixp, downloads.ixp), ("as2org", names, downloads.names)):
         if due:
@@ -907,6 +911,11 @@ def refresh_files(directory, ipv6: bool = False, table: bool = True, ixp: bool =
         kept = [(f, str(directory / p)) for f, p, _ in (old or {}).get("inputs", {})
                 .get("snapshots", [])] if old and old.get("routes") else []
         snapshots = kept if all(Path(p).exists() for _, p in kept) else []
+    if old and old.get("routes") and not snapshots:
+        # The index's snapshot is gone and none replaces it: an index
+        # without routes would end the lookups that work now.
+        log.warning("the routing index's snapshot is gone; keeping the index")
+        return out
     inputs = _inputs(directory, snapshots, ipv6)
     if old and old.get("inputs") == inputs:
         return out
@@ -1077,7 +1086,9 @@ class RoutingTable:
                     out = self._run(table, ixp, names)
                 except Exception:  # noqa: BLE001 -- the index there is stays
                     log.warning("routing refresh failed", exc_info=True)
-                    out = {"reached": False, "failed": []}
+                    # Retried in an hour like a failed download, not every cycle.
+                    out = {"reached": False,
+                           "failed": [w for w, due in (("ixp", ixp), ("as2org", names)) if due]}
                 if table:
                     self._reached = bool(out.get("reached"))
                     if self._reached:
