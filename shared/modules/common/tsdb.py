@@ -88,6 +88,41 @@ def query_influx(flux: str) -> list[dict]:
     return rows
 
 
+# What InfluxDB's query limits say when they refuse a query (docs/upgrades.md,
+# "InfluxDB query limits"). Both come back as HTTP 400 {"code": "invalid"},
+# like a Flux syntax error, so only the message tells them apart. The doctor
+# keeps the same strings (doctor/influx_limits.py REFUSALS): change both.
+QUERY_LIMIT_MEMORY = "memory allocation limit reached"
+QUERY_LIMIT_QUEUE = "queue length exceeded"
+
+#: The text a person (or a model) reads instead of a generic failure.
+QUERY_TOO_LARGE = (
+    "InfluxDB refused this query: the range is too large for this machine's "
+    "query limits. Narrow it (fewer hours or days, or one target) and ask again."
+)
+QUERY_BUSY = (
+    "InfluxDB is busy: too many queries are waiting on this machine. "
+    "Ask again in a minute."
+)
+
+
+def query_limit_message(exc: BaseException | None) -> str | None:
+    """A static explanation when ``exc`` is InfluxDB's query limits refusing.
+
+    None for any other error. The answer is one of the two literals above,
+    never the exception's text (which carries the query and the response
+    headers): only the choice between them depends on ``exc``.
+    """
+    if exc is None:
+        return None
+    text = f"{exc} {getattr(exc, 'body', '') or ''}".lower()
+    if QUERY_LIMIT_MEMORY in text:
+        return QUERY_TOO_LARGE
+    if QUERY_LIMIT_QUEUE in text:
+        return QUERY_BUSY
+    return None
+
+
 def flux_str(value: str) -> str:
     """Return ``value`` as a quoted Flux string literal, or raise.
 
@@ -145,3 +180,30 @@ def base_flux(measurements: list[str], range_start: str,
         + (f", stop: {range_stop}" if range_stop else "") + ") "
         f"|> filter(fn: (r) => {predicate}) "
     )
+
+
+# How many targets reported in each probe step, per group. This was
+# ``group(columns: ["_time", ...]) |> distinct(column: "target") |> count()``
+# over every loss point: one Flux table per timestamp, built in memory. On a
+# 4 GB Pi at 7 days (PR #550's staging run) that shape took 60 MiB of Flux
+# memory and grew influxd by 600 MiB, which it kept. Here the storage engine
+# counts each series per step first (the window-aggregate pushdown), then
+# two more windowed counts fold series into targets and targets into the
+# groups: no table per timestamp. The windows are aligned on the epoch and
+# stamped with their start, so a row's ``_time`` floored to ``step_s`` is
+# the step the old shape gave. ``base`` must reach the first aggregate with
+# no map() in between, or the count is not pushed down.
+# The windowed count every stage uses; also how tests recognize this query.
+TARGETS_PER_STEP_COUNT = 'fn: count, timeSrc: "_start"'
+
+
+def targets_per_step_flux(base: str, step_s: int, by: list[str]) -> str:
+    """Rows of ``by`` + ``_time`` (a step's start) + ``_value`` (distinct
+    targets with at least one point in that step)."""
+    window = (f"|> aggregateWindow(every: {int(step_s)}s, "
+              f"{TARGETS_PER_STEP_COUNT}, createEmpty: false) ")
+    def columns(names: list[str]) -> str:
+        return ", ".join(flux_str(c) for c in names)
+    return (base + window
+            + f"|> group(columns: [{columns([*by, 'target'])}]) " + window
+            + f"|> group(columns: [{columns(by)}]) " + window)

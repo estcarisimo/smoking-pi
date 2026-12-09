@@ -511,6 +511,7 @@ def test_run_all_returns_every_check(repo, host_resolv):
         "uplink-counters",
         "avahi-host-name",
         "disk-free",
+        "influxdb-query-limits",
         "fleet-lead-role",
         "fleet-lead-credential",
         "fleet-probe-sending",
@@ -2162,3 +2163,97 @@ def test_a_dedicated_lead_on_the_operator_token_is_warned_too(repo, monkeypatch)
     results = {r.name: r for r in live_checks.run_all(repo, docker,
                                                        environ={"SMOKING_PI_ROLE": "lead"})}
     assert results["fleet-lead-credential"].status is Status.WARN
+
+
+# ---------------------------------------------------------------------------
+# influxdb-query-limits
+# ---------------------------------------------------------------------------
+
+_INFLUX_PS = "ps --filter label=com.docker.compose.service=influxdb"
+_INFLUX_CONFIG = "exec pro-influxdb-1 sh -c curl"
+_INFLUX_ENV = "inspect -f {{range .Config.Env}}"
+
+
+def _influx_config(memory=134217728, total=268435456, concurrency=4, queue=1024):
+    return json.dumps({"config": {
+        "query-memory-bytes": memory, "query-max-memory-bytes": total,
+        "query-initial-memory-bytes": 4194304, "query-concurrency": concurrency,
+        "query-queue-size": queue, "storage-cache-max-memory-size": 1073741824}})
+
+
+_LIMITS_ENV = ("INFLUX_TOKEN_SHOULD_NEVER_SHOW=secret\n"
+               "INFLUXD_QUERY_MEMORY_BYTES=134217728\n"
+               "GOMEMLIMIT=1073741824\n")
+
+
+def _limits_docker(config, env=_LIMITS_ENV):
+    return FakeDocker({
+        _INFLUX_PS: (0, "pro-influxdb-1\n"),
+        _INFLUX_CONFIG: (0, config),
+        _INFLUX_ENV: (0, env),
+        "inspect -f {{index .Config.Labels": (0, "influxdb\n"),
+    })
+
+
+def test_influxdb_query_limits_ok_names_the_values():
+    res = live_checks.check_influxdb_query_limits(_limits_docker(_influx_config()))
+    assert res.status is Status.OK
+    assert res.summary == ("per query 128 MiB, all queries 256 MiB, 4 at once, "
+                           "1024 queued, GOMEMLIMIT 1024 MiB")
+    assert "secret" not in res.summary
+
+
+def test_influxdb_without_limits_fails_and_says_recreate():
+    res = live_checks.check_influxdb_query_limits(_limits_docker(
+        _influx_config(memory=0, total=0, concurrency=1024), env="TZ=UTC\n"))
+    assert res.status is Status.FAIL
+    message = res.findings[0].message
+    assert "created before them" in message and "smoking-pi up" in message
+    assert "docker compose up -d --force-recreate --no-deps influxdb" in message
+
+
+def test_influxdb_limit_set_to_zero_warns():
+    res = live_checks.check_influxdb_query_limits(_limits_docker(_influx_config(memory=0)))
+    assert res.status is Status.WARN
+    assert "no query memory limit per query" in res.findings[0].message
+
+
+def test_influxdb_without_gomemlimit_warns():
+    res = live_checks.check_influxdb_query_limits(_limits_docker(
+        _influx_config(), env="INFLUXD_QUERY_MEMORY_BYTES=134217728\n"))
+    assert res.status is Status.WARN
+    assert "GOMEMLIMIT" in res.findings[0].message
+
+
+def test_influxdb_config_unreadable_warns():
+    res = live_checks.check_influxdb_query_limits(_limits_docker("not json"))
+    assert res.status is Status.WARN
+
+
+def test_influxdb_query_limits_skip_without_influxdb():
+    assert live_checks.check_influxdb_query_limits(FakeDocker({})).status is Status.SKIP
+    assert live_checks.check_influxdb_query_limits(
+        FakeDocker({}, present=False)).status is Status.SKIP
+
+
+def test_influxdb_query_limits_keep_the_token_in_the_container():
+    docker = _limits_docker(_influx_config())
+    live_checks.check_influxdb_query_limits(docker)
+    curl = next(c for c in docker.calls if c.startswith(_INFLUX_CONFIG))
+    assert "$DOCKER_INFLUXDB_INIT_ADMIN_TOKEN" in curl
+
+
+def test_influxdb_env_unreadable_warns_rather_than_blaming_the_container():
+    docker = FakeDocker({
+        _INFLUX_PS: (0, "pro-influxdb-1\n"),
+        _INFLUX_CONFIG: (0, _influx_config(memory=0, total=0)),
+    })
+    res = live_checks.check_influxdb_query_limits(docker)
+    assert res.status is Status.WARN
+    assert "environment" in res.findings[0].message
+
+
+def test_influxdb_with_influxds_own_concurrency_warns():
+    res = live_checks.check_influxdb_query_limits(_limits_docker(_influx_config(concurrency=1024)))
+    assert res.status is Status.WARN
+    assert "1024 queries may run at once" in res.findings[0].message

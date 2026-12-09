@@ -66,6 +66,7 @@ Each one exists because the corresponding failure actually happened here.
 | `overrides-match-a-series` | A field override matched `byName` on a `yield(name:)` value the query does not otherwise produce: Grafana names a Flux series by its field and tags, so the override never applies and the panel draws with the wrong unit, axis or scale. Panels that set `displayName` are skipped | The CPE microcuts' TX failures drawn in dBm on the signal's axis, and six Wi-Fi Link overrides (noise/SNR units, channel busy's 0–100 % scale, link quality's axis) |
 | `links-name-provisioned-dashboards` | A dashboard uid named in `common/links.py` (the deep links in every alert and assistant answer) or the web admin's category map that no dashboard in the InfluxDB tree carries: the link opens Grafana's "not found" page | The alerts' `graph` still pointed at the SmokePing Latency twins retired after the 2026-10-15 audit, and the Overview's index linked one of them |
 | `dashboard-definitions-match` | A dashboard literal that restates a shared definition with another number than `common/`: the loss-event bar (1.5 pings' worth, `EVENT_LOST_PINGS`), the cut-window bar and its drawn line (`MICROCUT_LOSS_PCT`), the weak Wi-Fi step of a signal panel (`WIFI_WEAK_DBM`). A dashboard cannot import Python, so a value retuned in `common/` would leave the panel saying the old thing while every alert and answer says the new one | — (added with the evidence-consistency audit, 2026-10-18: every literal matched, nothing checked it) |
+| `influxdb-query-limits` | An edition that runs InfluxDB without its query limits, a compose default that differs from the template's, a limit the template does not declare, or a schema bound that would let `smoking-pi config set` write values influxd refuses to start with (concurrency x the initial reservation above the total) ([Upgrades](upgrades.md#influxdb-query-limits)) | **2026-12-08**: one wide Flux query on a 4 GB Pi, with no limit, until the watchdog reset the host |
 | `service-taxonomy` | `templates/taxonomy.yaml` that does not validate (a rule category outside the vocabulary, a match with two keys, a missing `source`), or a seed target in `templates/targets.yaml` no rule labels ([Service taxonomy](taxonomy.md)) | — (added with the taxonomy, 2026-10-22) |
 
 ### Where the vocabulary comes from
@@ -412,6 +413,23 @@ images of other releases once the new ones run
 that fills anyway. It skips without Docker, without a daemon, or where the
 data root's filesystem cannot be read.
 
+### `influxdb-query-limits`
+
+The limits the running influxd actually has, from its own configuration
+endpoint (`GET /api/v2/config`, asked inside the container so the token
+never leaves it), and `GOMEMLIMIT` from the container's environment (every
+other variable dropped unread):
+
+```text
+[ok  ] influxdb-query-limits              per query 32 MiB, all queries 64 MiB, 4 at once, 1024 queued, GOMEMLIMIT 768 MiB
+```
+
+Fails when influxd runs with no limits because its container was created
+before them, and names the command that recreates it (`smoking-pi up`).
+Warns when a memory limit was set to `0` (no limit) or `GOMEMLIMIT` is
+missing, and when the endpoint cannot be read. Skips without InfluxDB.
+Runs on a dedicated lead too: it holds every node's data.
+
 ### `targets-in-tsdb`
 
 Every target SmokePing measures has recent points in InfluxDB.
@@ -481,7 +499,9 @@ summary line:
 ```
 
 It **fails** on a query that errors (a Flux compile or runtime error, an
-SQL error, with Grafana's message), a variable whose query errors or offers
+SQL error, with Grafana's message; a query InfluxDB's query limits refused
+says *refused by InfluxDB's query limits* instead, with what to do:
+[Upgrades](upgrades.md#influxdb-query-limits)), a variable whose query errors or offers
 no value at all (every panel using it opens empty), a `/d/<uid>` link to a
 dashboard this Grafana does not have, and a dashboard of the repository's
 tree (the InfluxDB one, or the ClickHouse one when `TSDB_TYPE=clickhouse`,
@@ -677,6 +697,7 @@ to for over two weeks. `fleet-probe-renewal` on that probe says why.
 | `config-manager-database` | skips (no config-manager) | yes | yes | yes |
 | `targets-measured` | yes (SmokePing's own files) | yes | yes | yes |
 | `targets-labeled` | skips (no config-manager) | yes | yes | yes |
+| `influxdb-query-limits` | skips (no InfluxDB) | skips (no InfluxDB) | yes | skips |
 | `silent-series` | skips (no TSDB) | skips (no TSDB) | yes | skips |
 | `targets-in-tsdb` | skips (no TSDB) | skips (no TSDB) | yes | skips |
 | `monitor-radio` | skips (no TSDB) | skips (no TSDB) | yes, on a Wi-Fi uplink | skips |

@@ -27,6 +27,11 @@ off by default). Those dashboards are named in the summary as not
 applicable here, and their panels that read only such measurements are not
 listed as empty. The same variable on a host that has the interface, or
 with the profile on, still fails.
+A query InfluxDB's query limits refused ("memory allocation limit
+reached", "queue length exceeded") fails too, but says so: the dashboard's
+default range asks this host for more memory than the limits give one
+query (docs/upgrades.md, "InfluxDB query limits"), which is a different
+fix from a broken query, and nothing like an empty panel.
 WARN: a query that timed out, the budget running out, and panels that
 returned no rows. Many panels are empty by design (no IPv6 here, no change
 in the range, a target without DNS), so empty is listed, not failed; panels
@@ -49,7 +54,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import sources
+from . import influx_limits, sources
 from .report import CheckResult, Finding, Status, skipped
 
 NAME = "dashboard-queries-run"
@@ -587,6 +592,16 @@ class _Run:
         return None, result if isinstance(result, dict) else {}
 
 
+def _fails(what: str, detail) -> str:
+    """A failed query's finding: a limit refusal named as one."""
+    if influx_limits.is_refusal(str(detail)):
+        return (f"{what}: refused by InfluxDB's query limits ({detail}): its default "
+                "range needs more memory than this host gives one query; raise "
+                "INFLUXD_QUERY_MEMORY_BYTES with `smoking-pi config set` only if "
+                "the host has the memory, or narrow the panel's range")
+    return f"{what}: query fails: {detail}"
+
+
 def _clip(text: str) -> str:
     text = " ".join(text.split())
     return text if len(text) <= ERROR_CHARS else text[: ERROR_CHARS - 1] + "…"
@@ -774,7 +789,7 @@ def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
                 # A lead's first seconds: the directory bucket is not there yet.
                 run.fleet_waiting.append((title, name))
             else:
-                fails.append(Finding(f"variable ${name}: query fails: {detail}", where=title))
+                fails.append(Finding(_fails(f"variable ${name}", detail), where=title))
             continue
         pairs = _regex_pairs(_first_column(detail), variable.get("regex") or "")
         options = _sort([value for value, _ in pairs], variable.get("sort"))
@@ -858,7 +873,7 @@ def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
                     continue
             if outcome == "error":
                 errored = True
-                fails.append(Finding(f"{where}: query fails: {detail}", where=title))
+                fails.append(Finding(_fails(where, detail), where=title))
                 continue
             rows += _rows(detail)
         if ran and not errored and rows == 0 and not collapsed \
@@ -891,7 +906,7 @@ def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
             warns.append(Finding(f"annotation {name!r}: no answer in {detail:.0f} s",
                                  where=title))
         elif outcome == "error":
-            fails.append(Finding(f"annotation {name!r}: query fails: {detail}", where=title))
+            fails.append(Finding(_fails(f"annotation {name!r}", detail), where=title))
     run.checked += 1
 
 
