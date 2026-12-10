@@ -254,10 +254,16 @@ jobs:
       # exactly one datasource is default (v2.5.0 shipped two and Grafana
       # refused to start), every dashboard sits under a scanned path, and no
       # panel filters on a measurement or tag the exporters never write.
+      # A warning fails here because it fails the release: the package's
+      # install test (packaging/tests/check-package.sh) accepts only "0 warn,
+      # 0 fail". v2.67.0-rc.1 carried one warning past this job and lost
+      # every install job of its Release run to it.
       - name: Instrumentation doctor (static checks)
         run: |
           pip -q install pyyaml
-          python -m doctor --repo-root . --verbose
+          python -m doctor --repo-root . --verbose | tee doctor.out
+          grep -q ' ok, 0 warn, 0 fail' doctor.out || {
+            echo "::error::the doctor's static checks must end with 0 warn, 0 fail"; exit 1; }
         env:
           PYTHONPATH: shared/modules/doctor
       # The package runs the doctor on the host's own python3, and the
