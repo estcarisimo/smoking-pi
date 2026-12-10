@@ -411,6 +411,8 @@ def _panel_interval(panel: dict, span_ms: int) -> dict[str, int]:
     out: dict[str, int] = {}
     points = panel.get("maxDataPoints")
     if isinstance(points, int) and not isinstance(points, bool) and points > 0:
+        # Grafana also caps the points at the panel's width in pixels; the
+        # default here stands in for that width, so it is a cap too.
         out["maxDataPoints"] = min(points, MAX_DATA_POINTS)
     floor = 0
     m = _DURATION.match(str(panel.get("interval") or "").strip())
