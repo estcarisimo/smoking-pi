@@ -1077,6 +1077,7 @@ def run_all(repo, docker: Docker | None = None, environ=os.environ) -> list[Chec
     role = host_role(repo, environ)
     lead = role == "lead"
     probe = role == "probe"
+    listen = listen_address(repo, environ)
 
     def unless_lead(name, check, *args):
         return lead_excused(name) if lead else check(*args)
@@ -1094,7 +1095,8 @@ def run_all(repo, docker: Docker | None = None, environ=os.environ) -> list[Chec
         unless_lead("targets-in-tsdb", check_targets_in_tsdb, docker, repo),
         unless_lead("monitor-radio", check_monitor_radio, docker, repo),
         check_uplink_interface(),
-        check_public_address(),
+        check_public_address(listen=listen),
+        check_listen_address(listen, docker),
         unless_lead("uplink-counters", check_uplink_counters, docker),
         check_avahi_host_name(),
         check_disk_free(docker),
@@ -1814,12 +1816,16 @@ NOT_PUBLIC_V4 = tuple(ipaddress.ip_network(n) for n in (
     "198.18.0.0/15", "224.0.0.0/3"))
 #: What each edition publishes on every address of the host
 #: (editions/*/docker-compose.yml), each behind its own login at most.
-PUBLISHED_PORTS = ("3000 (Grafana), 8080 (the web admin) and 8086 (InfluxDB) on Pro, "
-                   "the web pages on Basic and Standard (8080, 8081)")
+PUBLISHED_PORTS = ("3000 (Grafana), 8080 (the web admin), 8086 (InfluxDB) and, on a "
+                   "fleet lead, 8443 on Pro, the web pages on Basic and Standard (8080, 8081)")
 PUBLIC_ADDRESS_REMEDY = (
     "Docker publishes them past ufw and firewalld, so restrict them in the "
     "host's DOCKER-USER chain or in the provider's firewall or security group, "
     "allowing only your own addresses (docs/doctor.md, \"public-address\")")
+#: The one address every port Pro publishes listens on (editions/pro/
+#: .env.template); empty: every address.
+LISTEN_ENV = "SMOKING_PI_LISTEN_ADDRESS"
+LISTEN_COMMAND = "sudo smoking-pi fleet lead listen tailscale"
 
 
 def _ipv4_addresses(iface: str, run=subprocess.run) -> list[str] | str:
@@ -1854,19 +1860,37 @@ def is_public_v4(address: str) -> bool:
     return ip.version == 4 and not any(ip in net for net in NOT_PUBLIC_V4)
 
 
+def listen_address(repo=None, environ=os.environ) -> str:
+    """SMOKING_PI_LISTEN_ADDRESS from the env file; empty: every address."""
+    try:
+        env = dashboard_queries.read_env_file(dashboard_queries._env_path(repo, environ))
+    except (OSError, ValueError):
+        return ""
+    return env.get(LISTEN_ENV, "").strip()
+
+
 def check_public_address(proc_route: pathlib.Path = PROC_ROUTE,
-                         run=subprocess.run) -> CheckResult:
-    """Warn when the uplink holds a public IPv4 address.
+                         run=subprocess.run, listen: str = "") -> CheckResult:
+    """Warn when the published ports listen on a public IPv4 address.
 
     At home the Pi sits behind the router's NAT and the published ports are
     reachable from the house only. A host whose default-route interface has
     a public address (a server at a hosting provider, a network without
-    NAT) publishes them to the Internet. Nothing is changed here: which
-    ports are published stays the compose file's, and the firewall the
-    operator's. IPv6 is not looked at: a global IPv6 address is the norm
-    behind a home router, whose firewall drops unsolicited inbound traffic.
+    NAT) publishes them to the Internet -- unless they listen on one other
+    address only (``listen``, SMOKING_PI_LISTEN_ADDRESS: the tailnet's, set
+    by ``smoking-pi fleet lead listen``), which is fine. Bound to a public
+    address on purpose, they are still open, and said so. Nothing is
+    changed here: the firewall stays the operator's. IPv6 is not looked at:
+    a global IPv6 address is the norm behind a home router, whose firewall
+    drops unsolicited inbound traffic, and the listen address is IPv4.
     """
     name = "public-address"
+    if listen and is_public_v4(listen):
+        return result(name, [Finding(
+            f"every published port listens on the public address {listen} "
+            f"({LISTEN_ENV}): {PUBLISHED_PORTS} are open to the Internet. To publish "
+            f"them on this host's tailnet address only: {LISTEN_COMMAND}. Or "
+            f"{PUBLIC_ADDRESS_REMEDY}")], "", status=Status.WARN)
     if not proc_route.is_file():
         return skipped(name, "no /proc/net/route (not Linux?)")
     iface = sources.default_route_iface(proc_route)
@@ -1876,16 +1900,166 @@ def check_public_address(proc_route: pathlib.Path = PROC_ROUTE,
     if isinstance(addresses, str):
         return skipped(name, addresses)
     public = [a for a in addresses if is_public_v4(a)]
+    if public and listen:
+        return result(name, [], f"{iface} holds the public address {', '.join(public)}, "
+                                f"but every published port listens on {listen} only "
+                                f"({LISTEN_ENV}): nothing is published on it")
     if public:
         return result(name, [Finding(
             f"{iface} carries the default route and holds the public address "
             f"{', '.join(public)}: the published ports, {PUBLISHED_PORTS}, are open to the Internet, "
-            f"not only to your network. {PUBLIC_ADDRESS_REMEDY}")], "",
+            f"not only to your network. To publish them on this host's tailnet address "
+            f"only: {LISTEN_COMMAND}. Or {PUBLIC_ADDRESS_REMEDY}")], "",
             status=Status.WARN)
     shown = ", ".join(addresses) or "no IPv4 address"
+    bound = f"; every published port listens on {listen} only" if listen else ""
     return result(name, [], f"{iface} holds {shown}, not a public address: the "
                             "published ports reach the Internet only if the router forwards "
-                            "them")
+                            f"them{bound}")
+
+
+#: The services that publish ports on SMOKING_PI_LISTEN_ADDRESS
+#: (editions/pro/docker-compose.yml); the others publish on loopback or
+#: run on the host network.
+LISTEN_SERVICES = ("fleet-lead", "grafana", "influxdb", "web-admin", "clickhouse")
+#: The fleet lead's port inside its container.
+FLEET_LEAD_CONTAINER_PORT = "8443/tcp"
+
+
+def _all_ipv4_addresses(run=subprocess.run) -> list[str] | str:
+    """Every IPv4 address of the host (``ip -j -4 addr show``), or why not."""
+    try:
+        done = run(["ip", "-j", "-4", "addr", "show"],
+                   capture_output=True, text=True, timeout=10)
+    except FileNotFoundError:
+        return "no ip command on this host (apt install iproute2)"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"ip did not answer ({type(exc).__name__})"
+    if done.returncode != 0:
+        return f"ip could not list the addresses (exit {done.returncode})"
+    try:
+        links = json.loads(done.stdout or "[]")
+    except ValueError:
+        return "ip printed no JSON (an iproute2 older than 4.13?)"
+    return [a["local"] for link in links if isinstance(link, dict)
+            for a in link.get("addr_info") or []
+            if isinstance(a, dict) and a.get("local")]
+
+
+def _port_bindings(docker: Docker, container: str) -> list[tuple[str, str, str]] | None:
+    """``docker port``: (container port, host address, host port) per binding.
+
+    None when it could not say (the container restarting or gone
+    mid-check, a timeout): not the same as an empty answer, which is a
+    running container with no port published.
+    """
+    code, out = docker.run(["port", container])
+    if code != 0:
+        return None
+    found = []
+    for line in out.splitlines():
+        inner, sep, outer = line.partition(" -> ")
+        if not sep:
+            continue
+        host, _, port = outer.strip().rpartition(":")
+        found.append((inner.strip(), host.strip("[]"), port))
+    return found
+
+
+def _tcp_answers(host: str, port: int, timeout: float = 2.0) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def check_listen_address(listen: str, docker: Docker | None = None,
+                         run=subprocess.run, connect=_tcp_answers,
+                         proc_route: pathlib.Path = PROC_ROUTE) -> CheckResult:
+    """The published ports listen on SMOKING_PI_LISTEN_ADDRESS, and only there.
+
+    Three things a lead outside the home relies on (docs/fleet.md, "A lead
+    outside your home"): the address is still the host's (a tailnet address
+    disappears when Tailscale is logged out); every publishing container was
+    created with it (one created before ``fleet lead listen`` still listens
+    everywhere until recreated); and the fleet lead's port answers there,
+    and not on the uplink's own address.
+    """
+    name = "listen-address"
+    if not listen:
+        return skipped(name, f"{LISTEN_ENV} is unset: the published ports listen on every "
+                             "address (public-address says whether one is public)")
+    held = _all_ipv4_addresses(run)
+    if isinstance(held, str):
+        return skipped(name, held)
+    if listen not in held:
+        return result(name, [Finding(
+            f"{LISTEN_ENV}={listen} is not an address of this host now: nothing published "
+            "on it can start. If it is the tailnet address, is Tailscale up (tailscale "
+            "ip -4)? To listen elsewhere: sudo smoking-pi fleet lead listen tailscale | "
+            "ADDRESS | all")], "")
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, f"{listen} is this host's; docker is not available here to "
+                             "say what listens on it")
+    findings: list[Finding] = []
+    lead_port = None
+    seen = []
+    unread = []
+    for service in LISTEN_SERVICES:
+        container = docker.container_for_service(service)
+        if not container:
+            continue
+        bindings = _port_bindings(docker, container)
+        if bindings is None:
+            unread.append(service)
+            continue
+        seen.append(service)
+        if not bindings:
+            # Every one of these services publishes a port. Running with none
+            # is what Docker leaves when it restored the container before the
+            # address existed and it was then started again: healthy to
+            # Docker, reachable by nobody, until it is recreated.
+            findings.append(Finding(
+                f"{service} runs with none of its ports published: Docker started it "
+                f"before {listen} was on this host, and only a new container publishes "
+                "again: sudo smoking-pi up"))
+        for inner, host, port in bindings:
+            if service == "fleet-lead" and inner == FLEET_LEAD_CONTAINER_PORT and host == listen:
+                lead_port = port
+            if host not in (listen, "127.0.0.1"):
+                findings.append(Finding(
+                    f"{service} publishes {port} on {host or 'every address'}, not only on "
+                    f"{listen}: it was created before {LISTEN_ENV} was; recreate it: "
+                    f"sudo smoking-pi up"))
+    if "fleet-lead" in seen and not lead_port:
+        findings.append(Finding(
+            f"the fleet lead is not published on {listen}: no probe can reach it there "
+            "(sudo smoking-pi up recreates it)"))
+    if "fleet-lead" in seen and lead_port and lead_port.isdigit():
+        if not connect(listen, int(lead_port)):
+            findings.append(Finding(
+                f"nothing answers on {listen}:{lead_port}, where the fleet lead is published: "
+                "see smoking-pi logs fleet-lead"))
+        iface = sources.default_route_iface(proc_route) if proc_route.is_file() else None
+        others = _ipv4_addresses(iface, run) if iface else []
+        for other in others if isinstance(others, list) else []:
+            if other != listen and connect(other, int(lead_port)):
+                findings.append(Finding(
+                    f"the fleet lead answers on {other}:{lead_port} too, the uplink's "
+                    f"address, although {LISTEN_ENV}={listen}: something else forwards "
+                    "that port (a firewall rule, a proxy)"))
+    if findings:
+        return result(name, findings, "")
+    if not seen and unread:
+        return skipped(name, f"docker port did not answer for {', '.join(unread)} (restarting?); "
+                             "run it again")
+    if not seen:
+        return result(name, [], f"{listen} is this host's; no publishing container runs")
+    return result(name, [], f"{', '.join(seen)} listen on {listen} only"
+                            + (f"; the fleet lead answers on {listen}:{lead_port}" if lead_port else "")
+                            + (f"; docker port did not answer for {', '.join(unread)}" if unread else ""))
 
 
 #: The uplink meter's state, in the smokeping container

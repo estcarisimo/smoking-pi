@@ -189,6 +189,18 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      every token it held and any login made with it (probes
                      get new tokens at their next heartbeat).
                      enable fleet-lead and upgrade do this.
+  fleet lead listen [tailscale | ADDRESS | all] [--force] [--no-apply]
+                     Pro: the one address every published port (Grafana,
+                     InfluxDB, the web admin, the fleet lead) listens on --
+                     tailscale: this host's tailnet address (a lead outside
+                     your home; docs/fleet.md); ADDRESS: an IPv4 address this
+                     host holds; all: every address, the default. Alone, says
+                     what they listen on and whether that is public. Refuses
+                     an address none of the lead URLs leads to ('fleet lead
+                     addresses' first; --force: a port forward does).
+                     Recreates what publishes ports (--no-apply: written
+                     only, for a host not started yet); at boot, 'up' waits
+                     for the address (SMOKING_PI_LISTEN_WAIT, 300 s).
   fleet lead dismiss-differences [LEAD] [--yes]
                      On the active lead: drop what a lead that stepped down to
                      it had and it lacks ('fleet status', DIFFERS), once
@@ -421,7 +433,9 @@ Environment: SMOKING_PI_HOME (default: this checkout or /opt/smoking-pi),
              instead of building (packaged: the installed version unless
              set; a clone: the release tag its checkout is on, else `dev`,
              never published, so it builds; `dev` forces a build),
-             SMOKING_PI_REGISTRY to pull a fork's images.
+             SMOKING_PI_REGISTRY to pull a fork's images,
+             SMOKING_PI_LISTEN_WAIT: how long `up` off a terminal (the unit at
+             boot) waits for SMOKING_PI_LISTEN_ADDRESS to appear (default 300 s).
 USAGE
 }
 

@@ -1,0 +1,34 @@
+# Loopback, beside the listen address (docs/fleet.md, "A lead outside your
+# home").
+#
+# With SMOKING_PI_LISTEN_ADDRESS set (`smoking-pi fleet lead listen`), each
+# port docker-compose.yml publishes is bound to that one address, and so no
+# longer answers on 127.0.0.1. Much of the stack reaches those ports there:
+# SmokePing's exporters, the alerter, the MCP server, inference and the path
+# meter run on the host network and write or read InfluxDB (and ClickHouse)
+# at localhost; the command and the doctor reach Grafana at 127.0.0.1:3000.
+# This file publishes each of them on loopback too, which exposes nothing.
+#
+# The smoking-pi command adds it when SMOKING_PI_LISTEN_ADDRESS is set
+# (cli/lib/core.sh), and only then: unset, the stack renders exactly from
+# docker-compose.yml as before. Compose appends these to the service's own
+# ports (two bindings of one port on two addresses).
+#
+# By hand: docker compose -f docker-compose.yml -f docker-compose.listen.yml up -d
+services:
+  influxdb:
+    ports:
+      - "127.0.0.1:8086:8086"
+  grafana:
+    ports:
+      - "127.0.0.1:3000:3000"
+  web-admin:
+    ports:
+      - "127.0.0.1:8080:8080"
+  fleet-lead:
+    ports:
+      - "127.0.0.1:${FLEET_LEAD_PORT:-8443}:8443"
+  clickhouse:
+    ports:
+      - "127.0.0.1:${CLICKHOUSE_HTTP_PORT:-8123}:8123"
+      - "127.0.0.1:${CLICKHOUSE_TCP_PORT:-9000}:9000"

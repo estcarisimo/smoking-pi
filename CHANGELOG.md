@@ -9,6 +9,42 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Security
+
+- **A lead on a host with a public address can listen on its tailnet
+  address only.** Pro publishes the lead's port 8443, Grafana 3000,
+  InfluxDB 8086 and the web admin 8080 on every address of the host, past
+  ufw and firewalld. Behind a home router that is the house; on a rented
+  server, the step this roadmap takes next for a dedicated lead, it is the
+  whole Internet: Grafana's and InfluxDB's login pages, and a TLS
+  certificate saying a Smoking Pi lead runs there, to anyone who scans the
+  address. The one such host in use needed an nftables table written by
+  hand to close them. `smoking-pi fleet lead listen tailscale | ADDRESS |
+  all` now binds every published port to one address
+  (`SMOKING_PI_LISTEN_ADDRESS`): the host's tailnet address, recommended,
+  so that a machine outside the tailnet cannot even find the lead; any
+  address the host holds; or every address, the default. The ports stay
+  on `127.0.0.1` as well (`docker-compose.listen.yml`, added by the
+  command only when the address is set), because the alerter, the MCP
+  server and the command reach the databases there. It refuses an
+  address none of the lead URLs leads to, so a lead cannot be bound away
+  from its probes (`fleet lead addresses` refuses the converse). At boot,
+  Docker starts before Tailscale has its address, and a container bound to
+  it fails and is never retried: the unit is now ordered after
+  `tailscaled` where it exists, and `up` waits for the address (up to
+  `SMOKING_PI_LISTEN_WAIT`, 300 s), then recreates the containers Docker
+  could not bind (starting them again, as a plain `compose up` does,
+  leaves them running with no port and no network, which the doctor's
+  `listen-address` now fails on), so a reboot or a Docker restart brings
+  an off-home lead back by itself. `fleet init` and the install say what is
+  exposed on a public host and name the command; the doctor's
+  `public-address` is `ok` when the ports are bound to a non-public
+  address, and a new live check, `listen-address`, confirms the lead's
+  port answers there and not on the uplink's address. Tailscale stays
+  optional, nothing changes for probes, and unset (every install today)
+  the compose files render byte for byte as before, which CI checks
+  (docs/fleet.md, "A lead outside your home").
+
 ## [2.67.1] — 2026-12-09
 
 One fix for a Pi with many targets: v2.67.0's query limits refused a DNS

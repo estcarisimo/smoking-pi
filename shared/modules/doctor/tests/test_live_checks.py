@@ -508,6 +508,7 @@ def test_run_all_returns_every_check(repo, host_resolv):
         "monitor-radio",
         "uplink-interface",
         "public-address",
+        "listen-address",
         "uplink-counters",
         "avahi-host-name",
         "disk-free",
@@ -1985,6 +1986,219 @@ def test_public_address_skips_without_a_route_or_an_ip_command(tmp_path):
     assert live_checks.check_public_address(
         _route(tmp_path, [("eth0", "00000000", 100)]),
         run=_Ip([], returncode=1)).status is Status.SKIP
+
+
+def test_a_public_uplink_names_the_listen_command(tmp_path):
+    res = live_checks.check_public_address(
+        _route(tmp_path, [("enp1s0", "00000000", 100)]), run=_Ip(["203.0.113.7"]))
+    assert res.status is Status.WARN
+    assert "smoking-pi fleet lead listen tailscale" in res.findings[0].message
+    assert "8443" in res.findings[0].message
+
+
+def test_a_public_uplink_with_the_ports_on_the_tailnet_is_ok(tmp_path):
+    """An off-home lead bound to its tailnet address: nothing is published
+    on the public one."""
+    res = live_checks.check_public_address(
+        _route(tmp_path, [("enp1s0", "00000000", 100)]),
+        run=_Ip(["203.0.113.7", "100.64.0.7"]), listen="100.64.0.7")
+    assert res.status is Status.OK
+    assert "203.0.113.7" in res.summary and "listens on 100.64.0.7 only" in res.summary
+
+
+def test_ports_bound_to_a_public_address_on_purpose_still_warn(tmp_path):
+    ip = _Ip(["192.168.5.2"])
+    res = live_checks.check_public_address(
+        _route(tmp_path, [("enp1s0", "00000000", 100)]), run=ip, listen="198.51.100.20")
+    assert res.status is Status.WARN
+    text = res.findings[0].message
+    assert "public address 198.51.100.20 (SMOKING_PI_LISTEN_ADDRESS)" in text
+    assert "fleet lead listen tailscale" in text and "DOCKER-USER" in text
+    # Said without looking at the route: the setting alone decides.
+    assert ip.calls == []
+
+
+def test_a_private_uplink_says_where_the_ports_listen(tmp_path):
+    res = live_checks.check_public_address(
+        _route(tmp_path, [("eth0", "00000000", 100)]), run=_Ip(["192.168.1.10"]),
+        listen="192.168.1.10")
+    assert res.status is Status.OK
+    assert res.summary.endswith("every published port listens on 192.168.1.10 only")
+
+
+def test_listen_address_is_read_from_the_env_file(tmp_path):
+    env = tmp_path / "env"
+    env.write_text("COMPOSE_PROFILES=influxdb\nSMOKING_PI_LISTEN_ADDRESS='100.64.0.7'\n")
+    assert live_checks.listen_address(environ={"SMOKING_PI_ENV_FILE": str(env)}) == "100.64.0.7"
+    env.write_text("SMOKING_PI_LISTEN_ADDRESS=\n")
+    assert live_checks.listen_address(environ={"SMOKING_PI_ENV_FILE": str(env)}) == ""
+    assert live_checks.listen_address(
+        environ={"SMOKING_PI_ENV_FILE": str(tmp_path / "missing")}) == ""
+
+
+class _AllIp:
+    """``ip -j -4 addr show`` (every interface) and ``... dev X``."""
+
+    def __init__(self, held, uplink=None):
+        self.held, self.uplink, self.calls = held, uplink, []
+
+    def __call__(self, argv, **kwargs):
+        import subprocess
+        self.calls.append(argv)
+        addrs = self.uplink if argv[-2:-1] == ["dev"] else self.held
+        out = json.dumps([{"ifname": "x", "addr_info": [{"local": a} for a in addrs]}])
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+
+class _PortDocker:
+    """Containers per service and what ``docker port`` lists for each."""
+
+    def __init__(self, ports):
+        self.ports = ports
+
+    def available(self):
+        return True
+
+    def container_for_service(self, service):
+        return f"pro-{service}-1" if service in self.ports else None
+
+    def run(self, args):
+        if args[0] == "port":
+            out = self.ports[args[1][4:-2]]
+            # None: `docker port` failed (the container restarting, gone).
+            return (1, "") if out is None else (0, out)
+        return 1, ""
+
+
+BOUND = {
+    "fleet-lead": "8443/tcp -> 100.64.0.7:8443\n",
+    "grafana": "3000/tcp -> 100.64.0.7:3000\n",
+    "influxdb": "8086/tcp -> 100.64.0.7:8086\n",
+}
+
+
+def test_listen_address_skips_when_unset():
+    res = live_checks.check_listen_address("", docker=_PortDocker({}), run=_AllIp([]))
+    assert res.status is Status.SKIP and "every address" in res.summary
+
+
+def test_listen_address_ok_when_every_port_is_there_and_the_lead_answers_only_there(tmp_path):
+    tried = []
+
+    def connect(host, port):
+        tried.append((host, port))
+        return host == "100.64.0.7"
+    res = live_checks.check_listen_address(
+        "100.64.0.7", docker=_PortDocker(BOUND),
+        run=_AllIp(["127.0.0.1", "203.0.113.7", "100.64.0.7"], uplink=["203.0.113.7"]),
+        connect=connect, proc_route=_route(tmp_path, [("enp1s0", "00000000", 100)]))
+    assert res.status is Status.OK, res.findings
+    assert "fleet-lead, grafana, influxdb listen on 100.64.0.7 only" in res.summary
+    assert tried == [("100.64.0.7", 8443), ("203.0.113.7", 8443)]
+
+
+def test_listen_address_fails_when_the_host_no_longer_holds_it():
+    res = live_checks.check_listen_address(
+        "100.64.0.7", docker=_PortDocker(BOUND), run=_AllIp(["127.0.0.1", "203.0.113.7"]))
+    assert res.status is Status.FAIL
+    assert "not an address of this host now" in res.findings[0].message
+    assert "tailscale ip -4" in res.findings[0].message
+
+
+def test_listen_address_fails_for_a_container_published_everywhere(tmp_path):
+    """Created before the setting: still on 0.0.0.0 and [::] until recreated."""
+    ports = dict(BOUND, grafana="3000/tcp -> 0.0.0.0:3000\n3000/tcp -> [::]:3000\n",
+                 influxdb="8086/tcp -> 100.64.0.7:8086\n8086/tcp -> 127.0.0.1:8086\n")
+    res = live_checks.check_listen_address(
+        "100.64.0.7", docker=_PortDocker(ports), run=_AllIp(["100.64.0.7"], uplink=[]),
+        connect=lambda h, p: True, proc_route=_route(tmp_path, [("enp1s0", "00000000", 100)]))
+    assert res.status is Status.FAIL
+    texts = [f.message for f in res.findings]
+    assert len(texts) == 2
+    assert all("grafana publishes 3000 on" in t and "smoking-pi up" in t for t in texts)
+    assert any("on ::" in t for t in texts) and any("on 0.0.0.0" in t for t in texts)
+
+
+def test_listen_address_fails_when_the_lead_does_not_answer_or_answers_elsewhere(tmp_path):
+    route = _route(tmp_path, [("enp1s0", "00000000", 100)])
+    run = _AllIp(["100.64.0.7", "203.0.113.7"], uplink=["203.0.113.7"])
+    res = live_checks.check_listen_address(
+        "100.64.0.7", docker=_PortDocker(BOUND), run=run,
+        connect=lambda h, p: False, proc_route=route)
+    assert res.status is Status.FAIL
+    assert "nothing answers on 100.64.0.7:8443" in res.findings[0].message
+    res = live_checks.check_listen_address(
+        "100.64.0.7", docker=_PortDocker(BOUND), run=run,
+        connect=lambda h, p: True, proc_route=route)
+    assert res.status is Status.FAIL
+    assert "answers on 203.0.113.7:8443 too" in res.findings[0].message
+
+
+def test_listen_address_fails_for_containers_running_without_ports(tmp_path):
+    """After a Docker restart with Tailscale late, then started again: running,
+    healthy to Docker, no port at all, nothing answering. Seen on a real lead,
+    where this check said ok."""
+    tried = []
+
+    def connect(host, port):
+        tried.append((host, port))
+        return False
+    res = live_checks.check_listen_address(
+        "100.64.0.7", docker=_PortDocker({"fleet-lead": "", "grafana": "", "influxdb": ""}),
+        run=_AllIp(["100.64.0.7", "203.0.113.7"], uplink=["203.0.113.7"]),
+        connect=connect, proc_route=_route(tmp_path, [("enp1s0", "00000000", 100)]))
+    assert res.status is Status.FAIL
+    texts = [f.message for f in res.findings]
+    for service in ("fleet-lead", "grafana", "influxdb"):
+        assert any(t.startswith(f"{service} runs with none of its ports published")
+                   and "sudo smoking-pi up" in t for t in texts), texts
+    assert any("the fleet lead is not published on 100.64.0.7" in t for t in texts)
+    assert len(texts) == 4
+    # One service without its ports among bound ones is said alone.
+    res = live_checks.check_listen_address(
+        "100.64.0.7", docker=_PortDocker(dict(BOUND, grafana="")),
+        run=_AllIp(["100.64.0.7"], uplink=[]), connect=lambda h, p: True,
+        proc_route=_route(tmp_path, [("enp1s0", "00000000", 100)]))
+    assert res.status is Status.FAIL
+    assert [f.message.split(" runs")[0] for f in res.findings] == ["grafana"]
+
+
+def test_listen_address_does_not_fail_when_docker_port_itself_fails(tmp_path):
+    """An error is not an empty answer: a container restarting or removed
+    mid-check is not "running with none of its ports"."""
+    route = _route(tmp_path, [("enp1s0", "00000000", 100)])
+    res = live_checks.check_listen_address(
+        "100.64.0.7", docker=_PortDocker(dict(BOUND, grafana=None)),
+        run=_AllIp(["100.64.0.7"], uplink=[]), connect=lambda h, p: h == "100.64.0.7",
+        proc_route=route)
+    assert res.status is Status.OK, res.findings
+    assert "fleet-lead, influxdb listen on 100.64.0.7 only" in res.summary
+    assert "docker port did not answer for grafana" in res.summary
+    # The lead itself unread: nothing said about where it is published.
+    res = live_checks.check_listen_address(
+        "100.64.0.7", docker=_PortDocker(dict(BOUND, **{"fleet-lead": None})),
+        run=_AllIp(["100.64.0.7"], uplink=[]), connect=lambda h, p: False,
+        proc_route=route)
+    assert res.status is Status.OK, res.findings
+    # Nothing readable at all: skipped, not ok.
+    res = live_checks.check_listen_address(
+        "100.64.0.7", docker=_PortDocker({k: None for k in BOUND}),
+        run=_AllIp(["100.64.0.7"], uplink=[]), proc_route=route)
+    assert res.status is Status.SKIP and "did not answer" in res.summary
+
+
+def test_listen_address_without_docker_or_ip_skips():
+    class NoDocker(_PortDocker):
+        def available(self):
+            return False
+    res = live_checks.check_listen_address(
+        "100.64.0.7", docker=NoDocker({}), run=_AllIp(["100.64.0.7"]))
+    assert res.status is Status.SKIP
+
+    def missing(argv, **kwargs):
+        raise FileNotFoundError("ip")
+    res = live_checks.check_listen_address("100.64.0.7", docker=_PortDocker({}), run=missing)
+    assert res.status is Status.SKIP and "no ip command" in res.summary
 
 
 # -- certificate renewal ---------------------------------------------------------

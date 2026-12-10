@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import ipaddress
 import json
 import os
 import pathlib
@@ -899,7 +900,7 @@ def check_mcp_tools_documented(repo: Repo) -> CheckResult:
 
 # The types `smoking-pi config set` knows how to check (validate_setting in
 # cli/lib/config.sh), and the flags it reads.
-SETTING_TYPES = {"int", "float", "bool", "time", "date", "tz", "url", "origin"}
+SETTING_TYPES = {"int", "float", "bool", "time", "date", "tz", "url", "origin", "ipv4"}
 SETTING_FLAGS = {"secret", "install"}
 # The name patterns the command also applies, as a net (is_secret_key,
 # is_install_key): a key they catch must say so in the template too.
@@ -964,6 +965,11 @@ def _value_fits(meta: tuple[str, ...], value: str) -> bool:
             return re.match(r"^https://[^/\s?#]+/?$", value) is not None
         if word == "url":
             return re.match(r"^https?://\S+$", value) is not None
+        if word == "ipv4":
+            try:
+                return ipaddress.IPv4Address(value) is not None
+            except ValueError:
+                return False
         if word == "time":
             return re.match(r"^([01]?[0-9]|2[0-3]):[0-5][0-9]$", value) is not None
     return True

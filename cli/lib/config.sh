@@ -10,7 +10,7 @@ template_keys() { sed -n 's/^\([A-Z][A-Z0-9_]*\)=.*/\1/p' "$(template_file)" | a
 
 # The template is also the settings' schema. `## Name` starts a section;
 # a `#: ...` line describes the key right below it: its type (int, float,
-# bool, enum:a|b, time, date, tz, url, origin), bounds (min=N, gt=N: above
+# bool, enum:a|b, time, date, tz, url, origin, ipv4), bounds (min=N, gt=N: above
 # N, max=N, allow=V: V although out of bounds), and flags
 # (secret: never printed unless asked; install: fixed at install). The plain
 # comment lines above a key, up to a blank line, are its description.
@@ -101,6 +101,10 @@ validate_setting() {
             # https, a host and maybe a port, nothing after: what a remote
             # assistant is given (mcp-server/connector.py refuses the rest).
             [[ "$value" =~ ^https://[^/[:space:]?#]+/?$ ]] || { echo "$key takes https://HOST[:PORT] with no path, not '$value'." >&2; return 2; } ;;
+        ipv4)
+            # A dotted IPv4 address, as Docker takes it before a published
+            # port ("100.64.0.7:8086:8086"); Compose refuses anything else.
+            ipv4_valid "$value" || { echo "$key takes an IPv4 address like 192.168.1.10, not '$value'." >&2; return 2; } ;;
         *)
             # A type this command does not know is the template's mistake
             # (the doctor flags it); refusing every value would be worse.
@@ -328,6 +332,12 @@ cmd_config() {
             # which, and asks on a host that has measured (cli/lib/role.sh).
             if [ "$key" = SMOKING_PI_ROLE ]; then
                 echo "The role decides what this host runs: change it with $(cli_name) role all | lead | probe, which says what starts and stops." >&2
+                return 2
+            fi
+            # Where every port listens: its command checks the address is
+            # this host's and that the lead URLs still reach it.
+            if [ "$key" = SMOKING_PI_LISTEN_ADDRESS ]; then
+                echo "Where the published ports listen is set with $(cli_name) fleet lead listen tailscale | ADDRESS | all, which checks the address is this host's and that the lead URLs still reach it." >&2
                 return 2
             fi
             if [ "$key" = FLEET_LEAD_MODE ] && [ "$(host_role)" = lead ] && [ "$sub" = set ] && [ "${value,,}" != dedicated ]; then

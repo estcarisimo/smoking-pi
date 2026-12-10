@@ -2058,6 +2058,115 @@ problem (a header too large, a timeout) would make nodes drop data. Nodes
 need the lead's port as it is: TCP straight through, TLS ended by the
 lead (mutual TLS needs it anyway).
 
+### Where the lead listens
+
+`SMOKING_PI_LISTEN_ADDRESS` (env file, `## Published ports`; typed `ipv4`)
+is the one host address every port Pro publishes is bound to: InfluxDB
+8086, Grafana 3000, the web admin 8080, the lead's `FLEET_LEAD_PORT` and,
+with ClickHouse, 8123 and 9000. The config API (5000) and PostgreSQL
+(5432) stay on `127.0.0.1` either way. The host-network services (the MCP
+server on loopback, the alerter, mDNS, the DNS observer with its own
+`DNS_BIND`, the meters) publish nothing themselves, but several of them,
+and the `smoking-pi` command, reach InfluxDB, Grafana and ClickHouse on
+`localhost`; so with the setting on, `smoking-pi` adds
+`docker-compose.listen.yml`, which publishes each of those ports on
+`127.0.0.1` too. Someone running `docker compose` by hand on such a host
+adds `-f docker-compose.listen.yml` as well, or those services lose their
+database (prefer `smoking-pi up`, which does it). Basic and
+Standard do not read it: they lead no fleet. The guide is
+[A lead outside your home](fleet.md#a-lead-outside-your-home).
+
+**Rendering.** The compose file interpolates it only where it is set:
+`"${SMOKING_PI_LISTEN_ADDRESS:+${SMOKING_PI_LISTEN_ADDRESS}:}8086:8086"`
+for the ports that named no address (Docker's every address, IPv6
+included), `"${SMOKING_PI_LISTEN_ADDRESS:-0.0.0.0}:8080:8080"` for the two
+that named `0.0.0.0`. Unset or empty, `docker compose config` is byte for
+byte what it was before the setting existed, for every overlay
+(ClickHouse, packaged, the dedicated lead role); CI checks that, and that
+with it set, and the loopback overlay added, every published port is on
+that address and on `127.0.0.1`, and on nothing else.
+
+**Setting it.** `smoking-pi fleet lead listen tailscale | ADDRESS | all`;
+`config set` refuses the key and names the command.
+
+- `tailscale` is `tailscale ip -4`'s first line. Refused: no `tailscale`
+  command; no address (logged out, stopped); an address no interface
+  holds (`tailscaled --tun=userspace-networking`).
+- `ADDRESS` must be a dotted IPv4 address the host holds now (`ip -4 -o
+  addr show`). `0.0.0.0` is refused in favor of `all`; IPv6 is not taken.
+- `all` writes the key empty.
+- With the `fleet-lead` profile on and `FLEET_LEAD_URLS` set, each lead
+  URL's host is compared with the address: an IPv4 literal leads there
+  only if it is that address; an IPv6 literal never does; a name leads
+  there if the host resolves it (`getent ahostsv4`) to that address, does
+  not if it resolves it to others only, and is *unknown* if it does not
+  resolve it. When no URL leads there and none is unknown, the command
+  refuses and names `fleet lead addresses https://<address>:<port>`
+  (`--force` goes on: a port forward in front of the host). Others are
+  listed. On a probe (no `fleet-lead` profile) the URLs are another host's
+  and are not compared.
+- Then it writes the key and recreates the enabled services that read it
+  (the same path as `config set`), and says when the result is public:
+  `all` on an uplink with a public address, or a public address named.
+- `--no-apply` writes it after the same checks and recreates nothing: for
+  a host whose stack has not started yet, so that its first `up` (or `role
+  lead`) already publishes on the address.
+
+`fleet lead addresses` (for this lead, no LEAD given) refuses new
+addresses none of which leads to a set listen address, by the same
+comparison. `fleet init` warns: with no listen address on a public uplink,
+that the ports are open and which command closes them; with one, any
+URL that does not lead to it. `smoking-pi url` and the commands that print
+this host's address print the listen address when it is set.
+
+**Boot.** A port bound to an address the host does not hold makes its
+container fail to start, and the containers Docker restores at its own
+start are not retried. The unit (`packaging/systemd/smoking-pi.service`)
+is ordered `After=tailscaled.service` (ordering only; no `Wants=` or
+`Requires=`, so a host without Tailscale is unaffected). Its `smoking-pi
+up` (`listen_ready`, `cli/lib/core.sh`) checks the address off a terminal
+every 2 seconds for up to `SMOKING_PI_LISTEN_WAIT` seconds (300); on a
+terminal it does not wait. Then `compose_up` recreates, with `up --no-deps
+--force-recreate`, the services `listen_unbound` names, and runs `compose
+up` for the rest. Those are the containers of a service the stack runs
+now, with port bindings, that are either exited with Docker's "cannot
+assign requested address" in `State.Error`, or running with no network;
+never a service the host's role leaves out, and, on an `up` that names
+services, only those (an `up` with any other option, such as `--no-start`,
+recreates nothing). Starting a container that failed that way is not
+enough: on Docker 29 it then runs with `NetworkSettings.Ports` and
+`.Networks` empty while `HostConfig.PortBindings` still lists its
+bindings, and `docker restart` does not repair it (seen on a lead,
+reproduced on 29.1.3); a new container publishes. When the wait runs out,
+nothing is recreated (it could not bind either): `up` says so, starts the
+rest, and the next `smoking-pi up` once the address is back finishes.
+Unset, nothing is inspected. Rejected alternatives:
+`net.ipv4.ip_nonlocal_bind=1` changes how every program on the host binds,
+and turns a mistyped address into ports that bind and never answer, with
+nothing saying why; a container restart loop cannot help, because the
+failure is Docker's port allocation before the container exists.
+
+**Probes need nothing.** A lead URL on a tailnet address is a URL like any
+other: `protocol.valid_https_url` refuses only link-local, unspecified and
+multicast literals (`100.64.0.0/10` passes), the agent tries the lead list
+then `FLEET_LEAD_URLS` in order (`Agent.lead_order`), and the forwarder
+sends the replication to the store under the lead's first URL, failing
+over to the same path under the others in that order
+(`forwarder.store_targets`), over the same mutual TLS. The lead
+roster, the epoch and standbys work on the URLs, never on how the host
+reaches them. The lead's server certificate names every lead URL's host,
+the tailnet address included, as for any address.
+
+**The doctor.** `public-address` is `ok` on a public uplink when the
+listen address is not public, and warns, naming `fleet lead listen
+tailscale`, when the ports are on a public address (by default on a public
+uplink, or by choice). `listen-address` (`--live`, skipped when unset)
+fails when the host does not hold the address, when a publishing
+container has a binding (`docker port`) on another address than it or
+loopback (created before the setting: `smoking-pi up` recreates it), when
+nothing answers on the address at the lead's port, and when the lead's
+port answers on the uplink's own address too.
+
 ### What it costs
 
 From the Fleet spike's measurements (InfluxDB 2.9, a node at the real 300 s

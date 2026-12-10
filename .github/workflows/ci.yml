@@ -124,9 +124,11 @@ jobs:
       - name: Validate docker-compose.yml
         working-directory: editions/${{ matrix.edition }}
         run: |
-          # Fill empty template values with dummies so ${VAR:?} checks pass
+          # Fill empty template values with dummies so ${VAR:?} checks pass.
+          # Not the listen address: empty is its default (every address), and
+          # "dummy" is no IP address to publish a port on.
           cp .env.template .env
-          sed -i 's/^\([A-Z_]*\)=$/\1=dummy/' .env
+          sed -i '/^SMOKING_PI_LISTEN_ADDRESS=$/!s/^\([A-Z_]*\)=$/\1=dummy/' .env
           docker compose config -q
       - name: Relocatable state resolves (standard, pro)
         if: matrix.edition != 'basic'
@@ -239,6 +241,66 @@ jobs:
             case "$svc" in alerter|web-admin) b=$(echo "$b" | jq -S "$drop") ;; esac
             [ "$a" = "$b" ] || { echo "the light probe changes $svc"; diff <(echo "$a") <(echo "$b"); exit 1; }
           done
+      - name: The listen address binds every published port, and unset changes nothing (pro only)
+        if: matrix.edition == 'pro'
+        working-directory: editions/pro
+        run: |
+          # docs/fleet.md, "A lead outside your home": SMOKING_PI_LISTEN_ADDRESS
+          # (`smoking-pi fleet lead listen`). Every published port as
+          # "service host_ip:published", over the base file and each overlay a
+          # host can use, with every profile on.
+          ALL=influxdb,mcp,alerts,dns,inference,pathmeter,fleet,fleet-lead,clickhouse
+          ports() {
+            COMPOSE_PROFILES=$ALL \
+              docker compose "$@" config --format json | python3 -c '
+          import json, sys
+          for name, svc in sorted(json.load(sys.stdin)["services"].items()):
+              for p in svc.get("ports") or []:
+                  print(name, (p.get("host_ip") or "") + ":" + str(p["published"]))'
+          }
+          stacks=("-f docker-compose.yml"
+                  "-f docker-compose.yml -f docker-compose.clickhouse.yml -f docker-compose.packaged.yml"
+                  "-f docker-compose.yml -f docker-compose.role-lead.yml -f docker-compose.fleet-lead.yml -f docker-compose.packaged.yml"
+                  "-f docker-compose.yml -f docker-compose.role-probe.yml -f docker-compose.packaged.yml")
+          # Unset, exactly the ports of every release before the setting:
+          # no host address on InfluxDB, Grafana and ClickHouse (Docker's every
+          # address, IPv6 included), 0.0.0.0 on the web admin and the lead,
+          # loopback on the config API and PostgreSQL.
+          want="clickhouse :8123
+          clickhouse :9000
+          config-manager 127.0.0.1:5000
+          fleet-lead 0.0.0.0:8443
+          grafana :3000
+          influxdb :8086
+          postgres 127.0.0.1:5432
+          web-admin 0.0.0.0:8080"
+          got=$(SMOKING_PI_LISTEN_ADDRESS= ports -f docker-compose.yml)
+          [ "$got" = "$(echo "$want" | sed 's/^ *//')" ] || { echo "unset renders:"; echo "$got"; exit 1; }
+          for stack in "${stacks[@]}"; do
+            # Unset and empty render byte for byte the same, as the line in .env does.
+            grep -v '^SMOKING_PI_LISTEN_ADDRESS=' .env > /tmp/unset.env
+            # shellcheck disable=SC2086
+            a=$(COMPOSE_PROFILES=$ALL docker compose --env-file /tmp/unset.env $stack config)
+            # shellcheck disable=SC2086
+            b=$(COMPOSE_PROFILES=$ALL SMOKING_PI_LISTEN_ADDRESS= docker compose $stack config)
+            [ "$a" = "$b" ] || { echo "empty and unset differ for: $stack"; exit 1; }
+            # Set (the command then adds docker-compose.listen.yml, before
+            # packaged mode's): every published port is on that address or
+            # loopback, and every bound one is on loopback too, where the
+            # host-network services, the command and the doctor reach it.
+            # shellcheck disable=SC2086
+            bound=$(SMOKING_PI_LISTEN_ADDRESS=100.64.0.7 ports ${stack/ -f docker-compose.packaged.yml/} -f docker-compose.listen.yml $([[ $stack == *packaged* ]] && echo -f docker-compose.packaged.yml))
+            [ -n "$bound" ] || { echo "no ports rendered for: $stack"; exit 1; }
+            if echo "$bound" | grep -v ' 100\.64\.0\.7:\| 127\.0\.0\.1:'; then
+              echo "published past the listen address with: $stack"; exit 1
+            fi
+            for svc_port in $(echo "$bound" | sed -n 's/^\([a-z-]*\) 100\.64\.0\.7:\([0-9]*\)$/\1:\2/p'); do
+              echo "$bound" | grep -qx "${svc_port%%:*} 127.0.0.1:${svc_port#*:}" \
+                || { echo "${svc_port} is bound away from loopback with: $stack"; exit 1; }
+            done
+          done
+          # The bound lead serves on its own port there too.
+          SMOKING_PI_LISTEN_ADDRESS=100.64.0.7 FLEET_LEAD_PORT=9443 ports -f docker-compose.yml | grep -qx 'fleet-lead 100.64.0.7:9443'
 
   grafana-provisioning:
     name: Grafana dashboards & provisioning

@@ -323,10 +323,19 @@ check **warns**:
 
 ```text
 [warn] public-address                 1 problem
-          - enp1s0 carries the default route and holds the public address 203.0.113.7: the published ports, 3000 (Grafana), 8080 (the web admin) and 8086 (InfluxDB) on Pro, the web pages on Basic and Standard (8080, 8081), are open to the Internet, not only to your network. Docker publishes them past ufw and firewalld, so restrict them in the host's DOCKER-USER chain or in the provider's firewall or security group, allowing only your own addresses (docs/doctor.md, "public-address")
+          - enp1s0 carries the default route and holds the public address 203.0.113.7: the published ports, 3000 (Grafana), 8080 (the web admin), 8086 (InfluxDB) and, on a fleet lead, 8443 on Pro, the web pages on Basic and Standard (8080, 8081), are open to the Internet, not only to your network. To publish them on this host's tailnet address only: sudo smoking-pi fleet lead listen tailscale. Or Docker publishes them past ufw and firewalld, so restrict them in the host's DOCKER-USER chain or in the provider's firewall or security group, allowing only your own addresses (docs/doctor.md, "public-address")
 ```
 
-What to do: allow only your own addresses to reach those ports. A rule in
+What to do, on Pro: publish them on one address that is not public, the
+host's tailnet address (`sudo smoking-pi fleet lead listen tailscale`, see
+[A lead outside your home](fleet.md#a-lead-outside-your-home)). The check
+is then `ok`: "enp1s0 holds the public address 203.0.113.7, but every
+published port listens on 100.64.0.7 only (SMOKING_PI_LISTEN_ADDRESS):
+nothing is published on it". Ports bound to a public address on purpose
+(`fleet lead listen` with that address) still warn, without looking at
+the route.
+
+Otherwise, allow only your own addresses to reach those ports. A rule in
 ufw or firewalld alone does not do it. Docker inserts its own rules for
 published ports ahead of them, so the ports stay open whatever ufw says.
 Two places work:
@@ -342,11 +351,12 @@ sudo iptables -I DOCKER-USER -i enp1s0 ! -s 198.51.100.0/24 -p tcp -m multiport 
 ```
 
 A fleet probe that reaches its lead over a private overlay network needs
-none of these ports from the Internet. A fleet lead's port
-(8443) is meant to be reached by probes, and is left out of the warning.
+none of these ports from the Internet. A fleet lead's port (8443) is
+built to be reached by probes, but on a public address it also tells
+anyone that a Smoking Pi lead runs there; over Tailscale it does not.
 
-Neither the check nor the install changes anything: which ports are
-published stays the compose file's, and the firewall stays yours. A Pro
+Neither the check nor the install changes anything: where the ports
+listen is `fleet lead listen`'s, and the firewall stays yours. A Pro
 `smoking-pi install` prints the same warning once, at its end.
 
 Private (RFC 1918), shared carrier-grade NAT (`100.64.0.0/10`), link-local
@@ -355,6 +365,36 @@ address is the norm behind a home router, whose firewall drops unsolicited
 inbound traffic, so a warning there would fire in most houses. The check
 lists the interface's addresses with `ip -j -4 addr` and skips where there
 is no `ip` command or no IPv4 default route.
+
+### `listen-address`
+
+Pro, when `SMOKING_PI_LISTEN_ADDRESS` is set (`smoking-pi fleet lead
+listen`; it skips otherwise): whether the published ports really listen on
+that address, and only there. It **fails** when:
+
+- the host does not hold the address now (`ip -j -4 addr`): nothing
+  published on it can start. Usually Tailscale is logged out or stopped
+  (`tailscale ip -4`); once the address is back, `sudo smoking-pi up`;
+- a container that publishes ports (the fleet lead, Grafana, InfluxDB,
+  the web admin, ClickHouse) has a binding (`docker port`) on another
+  address than it or loopback: it was created before the setting, and
+  `sudo smoking-pi up` recreates it;
+- such a container runs with no binding at all. That is what Docker
+  leaves when it restored the container before the address existed (at
+  boot, or on a Docker restart, with Tailscale late) and it was then
+  started again: running, healthy to Docker, reachable by nobody. `sudo
+  smoking-pi up` recreates it;
+- the fleet lead runs but is not published on the address, or nothing
+  answers there at its port;
+- the fleet lead's port answers on the uplink's own address too (a
+  forwarding rule or a proxy of your own).
+
+```text
+[ok  ] listen-address                 fleet-lead, grafana, influxdb listen on 100.64.0.7 only; the fleet lead answers on 100.64.0.7:8443
+```
+
+The two connections are made from the host itself, to its own addresses;
+nothing leaves it.
 
 ### `uplink-counters`
 
@@ -706,6 +746,7 @@ to for over two weeks. `fleet-probe-renewal` on that probe says why.
 | `monitor-radio` | skips (no TSDB) | skips (no TSDB) | yes, on a Wi-Fi uplink | skips |
 | `uplink-interface` | yes | yes | yes | yes |
 | `public-address` | yes | yes | yes | yes |
+| `listen-address` | skips (not read) | skips (not read) | when set | when set |
 | `uplink-counters` | skips (no meter) | skips (no meter) | yes | yes |
 | `avahi-host-name` | where Avahi runs | where Avahi runs | where Avahi runs | where Avahi runs |
 | `disk-free` | yes | yes | yes | yes |

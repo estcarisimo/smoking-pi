@@ -240,6 +240,10 @@ not arrange that for you.
       certificate the fleet issued ([Security in plain words](#security-in-plain-words)).
     - **Join the networks with a VPN** (WireGuard, Tailscale…), and use the
       lead's address on the VPN. Nothing is exposed to the Internet.
+- **A lead on a host with a public address** (a rented server): every
+  port of the stack is open to the Internet until you choose where they
+  listen; [A lead outside your home](#a-lead-outside-your-home) does it
+  with one command, the tailnet way recommended.
 - **From the lead's own containers too.** The lead's own agent is a probe
   of its fleet (`fleet init` joins it), so the lead's address must also
   answer from a container on the lead itself: its heartbeats take that
@@ -454,6 +458,179 @@ new measurements stay out of the Fleet views until you put them in:
 `sudo smoking-pi config set FLEET_LEAD_MODE node`, then `sudo smoking-pi
 fleet join --self`. The optional services `role lead` turned off stay off;
 `smoking-pi enable` lists them.
+
+## A lead outside your home
+
+A lead does not have to sit in a house. A rented server, a machine in an
+office, a virtual machine at a hosting provider: any Linux host with
+Docker can be a [dedicated lead](#a-dedicated-lead). Such a host usually
+has a **public address**, and that changes one thing. Docker publishes
+every port of the stack on every address of the host, and nothing like a
+home router stands in front of it: the lead's port 8443, Grafana 3000,
+InfluxDB 8086 (and the web admin 8080 on a lead that measures) are open to
+the whole Internet. A ufw or firewalld rule does not close them: Docker
+inserts its own rules ahead of those.
+
+One command decides which address all of them listen on:
+
+```bash
+sudo smoking-pi fleet lead listen                # where they listen now, and whether that is public
+sudo smoking-pi fleet lead listen tailscale      # this host's tailnet address only (recommended)
+sudo smoking-pi fleet lead listen 192.0.2.10     # one address this host holds
+sudo smoking-pi fleet lead listen all            # every address, the default
+```
+
+It writes `SMOKING_PI_LISTEN_ADDRESS` and recreates what publishes ports.
+Each port is also published on `127.0.0.1`, because the services on the
+host network (the alerter, the MCP server, the meters) and the
+`smoking-pi` command itself reach InfluxDB, Grafana and ClickHouse there.
+With the setting unset (every install before it, and every Pi at home)
+the stack is exactly what it was.
+
+### Two ways to reach it
+
+| | Over Tailscale (recommended) | On a public port |
+| --- | --- | --- |
+| Command | `fleet lead listen tailscale` | `fleet lead listen all` (or the public address) |
+| Lead URL | `https://<tailnet address>:8443` | `https://<public address or name>:8443` |
+| What a probe needs | Tailscale on its host, signed in to the same tailnet | Nothing: it reaches the address like any website |
+| What a machine outside your tailnet sees | Nothing of Smoking Pi. 8443, 3000, 8086 and 8080 refuse connections on the public address. It cannot tell a lead runs there. | Port 8443 answers TLS with the lead's certificate, which says it is a Smoking Pi fleet lead and names the fleet's and the lead's ids and every lead URL. `/fleet/root` answers anyone (it is the fleet's public root certificate). Nothing else answers without a join string or a certificate the fleet issued. Grafana's and InfluxDB's login pages answer too, unless you close 3000 and 8086 in the provider's firewall. |
+| What a machine on your tailnet sees | The lead's port, Grafana and InfluxDB, as on a home network. Tailscale's access rules can narrow that further. | The same as anyone. |
+
+**Tailscale is the recommended way**, and it stays optional: Smoking Pi
+never installs it, never requires it, and a fleet at home never needs it.
+Tailscale gives every machine you sign in an address in `100.64.0.0/10`,
+reachable only from your other machines. A lead that listens there only
+cannot be found from the Internet at all. The probes do not change: a lead
+URL on a tailnet address is an address like any other, which they already
+reach today wherever Tailscale runs on their host (the probe's agent runs
+in a container, and the host routes the tailnet for it).
+
+**A public port is an explicit choice.** Leave `all` (and say yes to the
+warning `fleet init` and the doctor give), or name the public address.
+The lead's port is built to be exposed: it accepts nothing without a join
+string or a fleet certificate ([Security in plain words](#security-in-plain-words)).
+Grafana and InfluxDB are not: each is behind its own login only. On a
+public port, allow only your own addresses to 3000 and 8086 in the
+provider's firewall (or the host's `DOCKER-USER` chain,
+[docs/doctor.md](doctor.md#public-address)).
+
+### Setting one up, step by step
+
+On the server, with Tailscale installed and signed in first (`sudo
+tailscale up`; `tailscale ip -4` prints its address, `100.64.0.7` below):
+
+```bash
+sudo smoking-pi install --edition pro --yes
+sudo smoking-pi fleet lead listen tailscale
+sudo smoking-pi role lead --stop-measuring
+sudo smoking-pi fleet init --url https://100.64.0.7:8443
+sudo smoking-pi fleet token --name Cabin
+```
+
+- `install` ends with a warning that the uplink holds a public address,
+  naming `fleet lead listen`. Run it straight away: between the two, the
+  install's ports are on the public address too. If that matters for
+  those minutes, close them in the provider's firewall before installing.
+- `fleet lead listen tailscale` asks Tailscale for this host's tailnet
+  IPv4 address, checks that an interface of this host holds it, writes it
+  and recreates Grafana, InfluxDB and the web admin on it. It refuses, and
+  changes nothing, when Tailscale is not installed, is logged out or
+  stopped, or runs without a network interface of its own (userspace
+  networking, where Docker cannot publish on its address).
+- `role lead` and `fleet init` run as for any [dedicated
+  lead](#making-one). The lead's port is published on the tailnet address
+  from the start. `fleet init` on a host with a public address and no
+  listen address says so, and names `fleet lead listen tailscale`.
+- On each probe: install Tailscale and sign in to the same tailnet, then
+  `sudo smoking-pi fleet join` with the join string, as for any lead
+  ([Joining a fleet](#joining-a-fleet)). Before joining, from the probe:
+  `curl -sk -o /dev/null -w '%{http_code}\n' https://100.64.0.7:8443/fleet/root`
+  answers `200`.
+
+The order of `listen` and `fleet init` does not matter as long as the lead
+URL is the tailnet address. `fleet lead listen` checks the lead URLs
+(`FLEET_LEAD_URLS`) against the address it is given and **refuses** when
+none of them leads there: a lead listening on its tailnet address while
+its probes hold its LAN address is a lead no probe can reach. A URL whose
+name this host cannot resolve is not held against it (a probe's DNS may
+answer it), and `--force` goes on anyway, for a lead whose URLs reach it
+through a port forward. `fleet lead addresses` refuses the converse: new
+addresses none of which leads to the listen address.
+
+To see Grafana: `http://100.64.0.7:3000/` from a laptop or phone signed in
+to the same tailnet. It opens on Fleet – Nodes.
+
+### Moving an existing lead onto the tailnet
+
+A lead that probes already reach at its LAN address moves in three steps,
+so that no probe is left without a way in:
+
+```bash
+sudo smoking-pi fleet lead addresses https://192.168.1.10:8443,https://100.64.0.7:8443
+sudo smoking-pi fleet lead list                  # wait until every probe holds the new list
+sudo smoking-pi fleet lead listen tailscale      # says the LAN URL no longer leads here
+sudo smoking-pi fleet lead addresses https://100.64.0.7:8443 --yes
+```
+
+Each probe needs Tailscale before the third step. To go back, the other
+way round: `fleet lead listen all` first, then `fleet lead addresses`.
+
+### After a reboot
+
+A port published on an address the host does not hold cannot start, and
+at boot Docker comes up before Tailscale has its address: the containers
+Docker restores by itself fail ("cannot assign requested address" in its
+journal, expected), and Docker never tries them again. The `smoking-pi`
+unit of a package install takes over:
+
+- it is ordered after `tailscaled` where Tailscale is installed (ordering
+  only: without Tailscale it changes nothing);
+- its `smoking-pi up` waits for the listen address to appear on the host,
+  up to 300 seconds (`SMOKING_PI_LISTEN_WAIT` in `/etc/default/smoking-pi`),
+  then recreates those containers and starts everything else. Recreates,
+  not restarts: a container Docker failed to bind, once started again
+  (by `docker start`, `docker restart` or a plain `docker compose up`),
+  runs with no port and no network at all, healthy to Docker and
+  reachable by nobody, and only a new container publishes again;
+- if the address never comes (Tailscale logged out), it says so in the
+  unit's journal and starts the rest; the doctor's `listen-address` check
+  fails until the address is back, and `sudo smoking-pi up` then finishes.
+
+If you started the stack by hand after such a restart and the lead does
+not answer, `smoking-pi doctor --live` says which containers run without
+their ports, and `sudo smoking-pi up` recreates them.
+
+So a reboot, or `systemctl restart docker`, brings an off-home lead back
+by itself. While it is away, the probes queue their data (up to
+`FLEET_STORE_QUEUE_MB`, about two weeks) and send it when it answers again
+([When a probe or the lead is offline](#when-a-probe-or-the-lead-is-offline)).
+An install from a clone has no unit: there, run `smoking-pi up` after each
+boot, which `fleet lead listen` reminds you of.
+
+A host's tailnet address stays the same as long as the host stays in the
+tailnet. If it is removed and signed in again, it can get another one, and
+the probes, which hold only the old one, lose the lead. Give it its old
+address back in Tailscale's admin console (a machine's address can be
+edited there). Otherwise, on the lead, `fleet lead addresses` and `fleet
+lead listen tailscale` with the new one, and on each probe `sudo
+smoking-pi config set FLEET_LEAD_URLS https://<new address>:8443`, which
+the agent tries when no lead it knows answers.
+
+### Checking it
+
+```bash
+sudo smoking-pi fleet lead listen      # They listen on 100.64.0.7, this host's tailnet address only.
+sudo smoking-pi doctor --live
+```
+
+In the doctor, `public-address` is `ok` ("holds the public address ..., but
+every published port listens on 100.64.0.7 only"), and `listen-address`
+checks that the host holds the address, that every publishing container
+was created with it, and that the lead's port answers there and not on the
+uplink's own address ([docs/doctor.md](doctor.md#listen-address)). From a
+machine outside the tailnet, `curl -m 5 https://<public address>:8443/`
+fails to connect.
 
 ## A light probe
 
@@ -2765,6 +2942,7 @@ In the env file's `## Fleet` section, changed with `smoking-pi config set`;
 | `FLEET_LEAD_URLS` | empty | both | On a probe: written by `fleet join`, cleared by `fleet leave`; on a Pi that runs a lead (or has one turned off, its state kept), both keep it. On the lead: where probes reach it (`fleet init --url`); a change re-issues its certificate and is sent to every probe. On a standby lead: its own addresses (`fleet lead join --url`), also on a Pi that is a probe too; `fleet lead leave` puts the active lead's back. Kept by `disable fleet-lead`, so `enable fleet-lead` resumes ([What remains after disable](#what-remains-after-disable)). |
 | `SMOKING_PI_ROLE` | `all` | every Pi | In the `## Role` section. `all`: the host measures, stores and shows. `lead`: a [dedicated lead](#a-dedicated-lead), which measures nothing. Changed only by `smoking-pi role` (`config set` refuses it). |
 | `FLEET_LEAD_MODE` | `node` | lead | `node`: the lead measures too and shows itself in the Fleet views; its own agent is a probe of its fleet (`fleet init` and `fleet lead promote` join it), so its data follows the lead role when it moves. `dedicated`: its own data stays out of the Fleet views, and `fleet join --self` refuses; a dedicated lead (`SMOKING_PI_ROLE=lead`) has this mode, and keeps it. Switching a lead whose agent already joined to `dedicated` is safe: in either mode a lead gives this Pi's own node no store, so its data is never copied into a bucket of its own InfluxDB; there `fleet nodes` lists that node with no data (DATA `-`), and its measurements no longer reach the Fleet views. If the role moves, its agent still follows to the new lead, which stores its data like any probe's; to keep it out of the fleet altogether, `sudo smoking-pi fleet leave` on it first. |
+| `SMOKING_PI_LISTEN_ADDRESS` | empty (every address) | lead | In the `## Published ports` section. The one IPv4 address every published port listens on: Grafana, InfluxDB, the web admin and the lead's port ([A lead outside your home](#a-lead-outside-your-home)). Changed only by `smoking-pi fleet lead listen` (`config set` refuses it). |
 | `FLEET_LEAD_PORT` | `8443` | lead | The port probes connect to. It must be the port in `FLEET_LEAD_URLS`, unless something in front of the lead forwards another one to it; nothing checks that they match. |
 | `FLEET_STORE_RETENTION_DAYS` | `0` (keep forever) | lead | Days each probe's copy is kept. **Setting or lowering it deletes older data on the lead** (never on a probe) ([Retention](#retention-what-the-lead-keeps)). |
 | `FLEET_STORE_QUEUE_MB` | `256` | lead | The queue, in MiB, each probe keeps for the lead while it is unreachable. |
