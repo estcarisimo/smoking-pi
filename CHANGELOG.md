@@ -49,15 +49,14 @@ version gets a matching GitHub release and git tag.
 
 - **CI installs bats from its own repository, at a pinned commit.** The
   `smoking-pi command (bats)` job installed `bats` with `apt-get`. GitHub's
-  runner image of 2026-12-07 no longer finds that package, so the job
+  runner image `ubuntu-26.04` 20261207.23 no longer finds that package, so the job
   failed on whichever run landed on a new runner: a push to `main` and
   then a pull request went red on changes that had nothing to do with it.
-  The first fix added `apt-get update` to the three install steps that
-  lacked it, on the belief that the runner's package index was missing;
+  The first fix added `apt-get update` before that install and before
+  two others, on the belief that the runner's package index was missing;
   the job failed again with the index refreshed. The job now fetches
   bats-core v1.13.0 by commit, the version apt had been installing, and
-  runs its installer. The `apt-get update` lines stay on the other two
-  steps.
+  runs its installer. The other two installs keep their `apt-get update`.
 
 ## [2.67.1] — 2026-12-09
 
