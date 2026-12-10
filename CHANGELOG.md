@@ -45,6 +45,34 @@ version gets a matching GitHub release and git tag.
   the compose files render byte for byte as before, which CI checks
   (docs/fleet.md, "A lead outside your home").
 
+### Fixed
+
+- **The DNS Wizard's median panel is no longer refused on a Pi with many
+  targets.** After v2.67.0 gave InfluxDB query limits, the upgrade's
+  `doctor --live` failed on a 247-target Pi: *Median latency by protocol,
+  across adopted services* asked for more than the 32 MiB one query may
+  hold at its default week. It took the median of every raw point of every
+  adopted service in each window, so its cost grew with the range, and a
+  month would have been refused on far smaller hosts. The Overview's *ICMP
+  latency by category, median across targets* and Connectivity & Quality's
+  panel of the same name (and their Fleet copies) had the same shape over
+  every ICMP target: they passed at their default ranges and a month would
+  have been refused. All three now average each series per window in the
+  storage engine first and take the median across those, and draw at most
+  300 (DNS Wizard) or 500 points, so a long range is drawn in wider
+  windows: their cost stops growing once a window spans more than one
+  probe step. On a 4 GB staging Pi the DNS Wizard panel holds 3.8 MiB at 7
+  and at 30 days, the Overview panel 4.0 MiB and the Connectivity &
+  Quality one 3.0 MiB; the old shape grew with every day. What they show
+  is the median of the series' window averages instead of the median of
+  every point: identical where a window holds one point per series (a day
+  or less), and within a few percent at wider windows (2 % typical, 7 % at
+  the 95th percentile on synthetic data at 30-minute windows). The two DNS
+  resolution-time panels convert to milliseconds after averaging instead of
+  before (the same numbers). The doctor's `dashboard-queries-run` now sends
+  a panel's own `maxDataPoints` and minimum `interval` as a browser does,
+  so it measures the query a viewer runs.
+
 ## [2.67.0] — 2026-12-09
 
 A fleet's hosts can now each do one job. `smoking-pi role lead` makes a
