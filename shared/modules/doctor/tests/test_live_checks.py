@@ -2132,6 +2132,35 @@ def test_listen_address_fails_when_the_lead_does_not_answer_or_answers_elsewhere
     assert "answers on 203.0.113.7:8443 too" in res.findings[0].message
 
 
+def test_listen_address_fails_for_containers_running_without_ports(tmp_path):
+    """After a Docker restart with Tailscale late, then started again: running,
+    healthy to Docker, no port at all, nothing answering. Seen on a real lead,
+    where this check said ok."""
+    tried = []
+
+    def connect(host, port):
+        tried.append((host, port))
+        return False
+    res = live_checks.check_listen_address(
+        "100.64.0.7", docker=_PortDocker({"fleet-lead": "", "grafana": "", "influxdb": ""}),
+        run=_AllIp(["100.64.0.7", "203.0.113.7"], uplink=["203.0.113.7"]),
+        connect=connect, proc_route=_route(tmp_path, [("enp1s0", "00000000", 100)]))
+    assert res.status is Status.FAIL
+    texts = [f.message for f in res.findings]
+    for service in ("fleet-lead", "grafana", "influxdb"):
+        assert any(t.startswith(f"{service} runs with none of its ports published")
+                   and "sudo smoking-pi up" in t for t in texts), texts
+    assert any("the fleet lead is not published on 100.64.0.7" in t for t in texts)
+    assert len(texts) == 4
+    # One service without its ports among bound ones is said alone.
+    res = live_checks.check_listen_address(
+        "100.64.0.7", docker=_PortDocker(dict(BOUND, grafana="")),
+        run=_AllIp(["100.64.0.7"], uplink=[]), connect=lambda h, p: True,
+        proc_route=_route(tmp_path, [("enp1s0", "00000000", 100)]))
+    assert res.status is Status.FAIL
+    assert [f.message.split(" runs")[0] for f in res.findings] == ["grafana"]
+
+
 def test_listen_address_without_docker_or_ip_skips():
     class NoDocker(_PortDocker):
         def available(self):

@@ -588,10 +588,18 @@ unit of a package install takes over:
   only: without Tailscale it changes nothing);
 - its `smoking-pi up` waits for the listen address to appear on the host,
   up to 300 seconds (`SMOKING_PI_LISTEN_WAIT` in `/etc/default/smoking-pi`),
-  then starts everything, those containers included;
+  then recreates those containers and starts everything else. Recreates,
+  not restarts: a container Docker failed to bind, once started again
+  (by `docker start`, `docker restart` or a plain `docker compose up`),
+  runs with no port and no network at all, healthy to Docker and
+  reachable by nobody, and only a new container publishes again;
 - if the address never comes (Tailscale logged out), it says so in the
   unit's journal and starts the rest; the doctor's `listen-address` check
   fails until the address is back, and `sudo smoking-pi up` then finishes.
+
+If you started the stack by hand after such a restart and the lead does
+not answer, `smoking-pi doctor --live` says which containers run without
+their ports, and `sudo smoking-pi up` recreates them.
 
 So a reboot, or `systemctl restart docker`, brings an off-home lead back
 by itself. While it is away, the probes queue their data (up to

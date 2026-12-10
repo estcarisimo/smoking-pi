@@ -2125,10 +2125,18 @@ start are not retried. The unit (`packaging/systemd/smoking-pi.service`)
 is ordered `After=tailscaled.service` (ordering only; no `Wants=` or
 `Requires=`, so a host without Tailscale is unaffected). Its `smoking-pi
 up` (`listen_ready`, `cli/lib/core.sh`) checks the address off a terminal
-every 2 seconds for up to `SMOKING_PI_LISTEN_WAIT` seconds (300), then
-runs `compose up`, which starts the containers that failed. When the time
-runs out it says so and starts the rest anyway; on a terminal it does not
-wait. Rejected alternatives: `net.ipv4.ip_nonlocal_bind=1` changes how
+every 2 seconds for up to `SMOKING_PI_LISTEN_WAIT` seconds (300). Then
+`compose_up` recreates, with `up --no-deps --force-recreate`, the services
+`listen_unbound` names, and runs `compose up` for the rest. Those are the
+containers with port bindings that are either exited with Docker's
+"cannot assign requested address" in `State.Error`, or running with no
+network. Starting a container that failed that way is not enough: on
+Docker 29 it then runs with `NetworkSettings.Ports` and `.Networks` empty
+while `HostConfig.PortBindings` still lists its bindings, and `docker
+restart` does not repair it (seen on a lead, reproduced on 29.1.3); a new
+container publishes. Unset, nothing is inspected; a service the host's
+role leaves out is never named. When the time runs out it says so and
+starts the rest anyway; on a terminal it does not wait. Rejected alternatives: `net.ipv4.ip_nonlocal_bind=1` changes how
 every program on the host binds, and turns a mistyped address into ports
 that bind and never answer, with nothing saying why; a container restart
 loop cannot help, because the failure is Docker's port allocation before

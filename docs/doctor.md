@@ -379,7 +379,13 @@ that address, and only there. It **fails** when:
   the web admin, ClickHouse) has a binding (`docker port`) on another
   address than it or loopback: it was created before the setting, and
   `sudo smoking-pi up` recreates it;
-- nothing answers on the address at the fleet lead's port;
+- such a container runs with no binding at all. That is what Docker
+  leaves when it restored the container before the address existed (at
+  boot, or on a Docker restart, with Tailscale late) and it was then
+  started again: running, healthy to Docker, reachable by nobody. `sudo
+  smoking-pi up` recreates it;
+- the fleet lead runs but is not published on the address, or nothing
+  answers there at its port;
 - the fleet lead's port answers on the uplink's own address too (a
   forwarding rule or a proxy of your own).
 

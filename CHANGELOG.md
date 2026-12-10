@@ -32,8 +32,11 @@ version gets a matching GitHub release and git tag.
   Docker starts before Tailscale has its address, and a container bound to
   it fails and is never retried: the unit is now ordered after
   `tailscaled` where it exists, and `up` waits for the address (up to
-  `SMOKING_PI_LISTEN_WAIT`, 300 s) before starting, so a reboot brings an
-  off-home lead back by itself. `fleet init` and the install say what is
+  `SMOKING_PI_LISTEN_WAIT`, 300 s), then recreates the containers Docker
+  could not bind (starting them again, as a plain `compose up` does,
+  leaves them running with no port and no network, which the doctor's
+  `listen-address` now fails on), so a reboot or a Docker restart brings
+  an off-home lead back by itself. `fleet init` and the install say what is
   exposed on a public host and name the command; the doctor's
   `public-address` is `ok` when the ports are bound to a non-public
   address, and a new live check, `listen-address`, confirms the lead's

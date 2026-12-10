@@ -84,6 +84,10 @@ case "$*" in
     # The project's containers, "service name" per line (STUB_CONTAINERS,
     # \n-separated; unset = none).
     *"ps -a --filter label=com.docker.compose.project=pro "*) printf '%b' "${STUB_CONTAINERS:-}" ;;
+    # Every container id of the project (STUB_ALL_IDS), and per container
+    # "service|running|port bindings|networks|error" (STUB_INSPECT).
+    *"ps -aq --filter label=com.docker.compose.project=pro"*) printf '%b' "${STUB_ALL_IDS:-}" ;;
+    *"inspect --format {{index .Config.Labels"*) printf '%b' "${STUB_INSPECT:-}" ;;
     *"ps --status running --services"*) printf 'postgres\n' ;;
     # The mdns service's status (STUB_MDNS; unset = not running).
     *"exec -T mdns python status.py --json"*) [ -n "${STUB_MDNS:-}" ] || exit 1; printf '%b' "$STUB_MDNS" ;;
@@ -8118,6 +8122,39 @@ STUB
     grep -qx 'SMOKING_PI_LISTEN_ADDRESS=100.64.0.7' "$SMOKING_PI_ENV_FILE"
     [[ "$output" == *"Not applied (--no-apply)"* ]]
     if compose_calls | grep -q ' up '; then false; fi
+}
+
+@test "up recreates what Docker could not bind before the listen address appeared, and only that" {
+    listen_setup
+    echo SMOKING_PI_LISTEN_ADDRESS=100.64.0.7 >> "$SMOKING_PI_ENV_FILE"
+    # After a Docker restart with Tailscale late: fleet-lead and influxdb
+    # failed to bind, grafana was started anyway and runs without a network,
+    # smokeping (no ports) and postgres (bound and fine) are untouched, and
+    # web-admin, which the role leaves out on a lead, is never named.
+    export STUB_ALL_IDS='a\nb\nc\nd\ne\nf\n'
+    export STUB_INSPECT='fleet-lead|false|1|1|failed to set up container networking: driver failed programming external connectivity on endpoint x: failed to bind host port 100.64.0.7:8443/tcp: cannot assign requested address\ninfluxdb|false|1|1|failed to bind host port 100.64.0.7:8086/tcp: cannot assign requested address\ngrafana|true|1|0|\nsmokeping|true|0|1|\npostgres|true|1|1|\nweb-admin|false|1|1|cannot assign requested address\n'
+    printf 'SMOKING_PI_ROLE=lead\n' >> "$SMOKING_PI_ENV_FILE"
+    run bash -c "'$CLI' up < /dev/null"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Recreating fleet-lead grafana influxdb: Docker started them before 100.64.0.7 was on this host"* ]]
+    compose_calls | grep -q ' up -d --no-deps --force-recreate fleet-lead grafana influxdb$'
+    # Before the stack's own `up`.
+    rec=$(grep -n 'force-recreate' "$DOCKER_LOG" | head -1 | cut -d: -f1)
+    last=$(grep -n 'compose.* up -d' "$DOCKER_LOG" | tail -1 | cut -d: -f1)
+    [ "$rec" -lt "$last" ]
+    if compose_calls | grep -- '--force-recreate' | grep -q 'web-admin\|postgres\|smokeping'; then false; fi
+    # A healthy stack: nothing recreated.
+    : > "$DOCKER_LOG"
+    export STUB_INSPECT='fleet-lead|true|1|1|\ngrafana|true|1|1|\n'
+    run bash -c "'$CLI' up < /dev/null"
+    [ "$status" -eq 0 ]
+    if grep -q 'force-recreate' "$DOCKER_LOG"; then false; fi
+    # Unset: Docker is not even asked.
+    : > "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
+    run bash -c "'$CLI' up < /dev/null"
+    [ "$status" -eq 0 ]
+    if grep -q 'ps -aq --filter\|inspect --format' "$DOCKER_LOG"; then false; fi
 }
 
 @test "up waits off a terminal for the listen address to appear, then starts (the boot-order trap)" {

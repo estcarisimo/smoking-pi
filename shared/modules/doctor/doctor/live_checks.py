@@ -2006,7 +2006,17 @@ def check_listen_address(listen: str, docker: Docker | None = None,
         if not container:
             continue
         seen.append(service)
-        for inner, host, port in _port_bindings(docker, container):
+        bindings = _port_bindings(docker, container)
+        if not bindings:
+            # Every one of these services publishes a port. Running with none
+            # is what Docker leaves when it restored the container before the
+            # address existed and it was then started again: healthy to
+            # Docker, reachable by nobody, until it is recreated.
+            findings.append(Finding(
+                f"{service} runs with none of its ports published: Docker started it "
+                f"before {listen} was on this host, and only a new container publishes "
+                "again: sudo smoking-pi up"))
+        for inner, host, port in bindings:
             if service == "fleet-lead" and inner == FLEET_LEAD_CONTAINER_PORT and host == listen:
                 lead_port = port
             if host not in (listen, "127.0.0.1"):
@@ -2014,6 +2024,10 @@ def check_listen_address(listen: str, docker: Docker | None = None,
                     f"{service} publishes {port} on {host or 'every address'}, not only on "
                     f"{listen}: it was created before {LISTEN_ENV} was; recreate it: "
                     f"sudo smoking-pi up"))
+    if "fleet-lead" in seen and not lead_port:
+        findings.append(Finding(
+            f"the fleet lead is not published on {listen}: no probe can reach it there "
+            "(sudo smoking-pi up recreates it)"))
     if "fleet-lead" in seen and lead_port and lead_port.isdigit():
         if not connect(listen, int(lead_port)):
             findings.append(Finding(
