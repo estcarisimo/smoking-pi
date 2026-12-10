@@ -1145,7 +1145,6 @@ def main(argv: list[str] | None = None) -> int:
     one JSON line."""
     import argparse
     import logging
-    import os
 
     parser = argparse.ArgumentParser(prog="asn.py")
     parser.add_argument("command", choices=["refresh"])
@@ -1153,7 +1152,9 @@ def main(argv: list[str] | None = None) -> int:
     for flag in ("--ipv6", "--table", "--ixp", "--names"):
         parser.add_argument(flag, action="store_true")
     args = parser.parse_args(argv)
-    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+    # A fixed level: an environment read here would be a setting of every
+    # service that imports this module, declared by none of them.
+    logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     args.directory.mkdir(parents=True, exist_ok=True)
     with _Lock(args.directory):
