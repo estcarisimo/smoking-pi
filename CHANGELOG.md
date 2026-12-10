@@ -12,15 +12,21 @@ version gets a matching GitHub release and git tag.
 ## [2.67.0] — 2026-12-09
 
 A fleet's hosts can now each do one job. `smoking-pi role lead` makes a
-host that stores, leads and shows a fleet and measures nothing; `smoking-pi
-role probe` makes a probe that measures and sends and leaves its dashboards
-to the lead. The lead answers probes on a credential of its own, not
-InfluxDB's administrator token, and its copy of each probe is now verified
-hour by hour, with holes repaired. Two fixes for small Pis come with it:
-InfluxDB starts with query memory limits (the queries that needed more were
-rewritten first), and the exporters answer route lookups from an index on
-disk instead of a table in memory. A host that sets no role runs exactly
-as before.
+host that stores, leads and shows a fleet and measures nothing;
+`smoking-pi role probe` makes a probe that measures and sends and leaves
+its dashboards to the lead. The lead answers probes on a credential of its
+own, not InfluxDB's administrator token (an existing lead moves at
+`smoking-pi upgrade`, with no step of its own), and its copy of each probe
+is now verified hour by hour, with holes repaired.
+
+Two changes reach every host. InfluxDB starts with query memory limits, so
+a query over them is now refused instead of taking the Pi down: a wide
+range answers "narrow it", and docs/upgrades.md, "InfluxDB query limits",
+says how to raise them on a larger machine. The count that needed more
+than the limits was rewritten first. And every Pro service that labels an
+address reads the routing table from an index on disk instead of holding
+it in memory. A host that sets no role keeps the services and dashboards
+it had.
 
 ### Security
 
