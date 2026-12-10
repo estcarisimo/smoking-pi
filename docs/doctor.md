@@ -489,7 +489,10 @@ from the env file, read-only): each template variable is resolved by
 running its query (the saved value when the variable still offers it, as
 Grafana does on open, otherwise the first one), and every panel and
 annotation query is then run through `/api/ds/query` with the dashboard's
-default time range, against the datasource the panel names. Sequential,
+default time range, against the datasource the panel names, with the
+interval a browser would send (the range over 1000 points, or over the
+panel's own `maxDataPoints`, never under the panel's minimum `interval`).
+Sequential,
 ten seconds per query and two minutes in all, with the elapsed time in the
 summary line:
 

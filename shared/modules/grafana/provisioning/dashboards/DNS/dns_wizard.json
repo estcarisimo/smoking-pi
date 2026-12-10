@@ -993,7 +993,7 @@
       "type": "influxdb",
       "uid": "influxdb"
      },
-     "query": "from(bucket: \"smokeping\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop) |> filter(fn: (r) => r._measurement == \"dns_resolution\" and r.path == \"upstreams\" and (r._field == \"p10\" or r._field == \"p50\" or r._field == \"p90\" or r._field == \"p99\")) |> map(fn: (r) => ({ r with _value: r._value * 1000.0 })) |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false) |> keep(columns: [\"_time\", \"_value\", \"_field\"]) |> group(columns: [\"_field\"])"
+     "query": "from(bucket: \"smokeping\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop) |> filter(fn: (r) => r._measurement == \"dns_resolution\" and r.path == \"upstreams\" and (r._field == \"p10\" or r._field == \"p50\" or r._field == \"p90\" or r._field == \"p99\")) |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false) |> map(fn: (r) => ({ r with _value: r._value * 1000.0 })) |> keep(columns: [\"_time\", \"_value\", \"_field\"]) |> group(columns: [\"_field\"])"
     }
    ],
    "fieldConfig": {
@@ -1199,7 +1199,7 @@
       "type": "influxdb",
       "uid": "influxdb"
      },
-     "query": "from(bucket: \"smokeping\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop) |> filter(fn: (r) => r._measurement == \"dns_resolution\" and r._field == \"p50\" and r.path != \"cache\" and r.path != \"local\" and r.path != \"upstreams\") |> map(fn: (r) => ({ r with _value: r._value * 1000.0 })) |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false) |> keep(columns: [\"_time\", \"_value\", \"path\"]) |> group(columns: [\"path\"])"
+     "query": "from(bucket: \"smokeping\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop) |> filter(fn: (r) => r._measurement == \"dns_resolution\" and r._field == \"p50\" and r.path != \"cache\" and r.path != \"local\" and r.path != \"upstreams\") |> aggregateWindow(every: v.windowPeriod, fn: mean, createEmpty: false) |> map(fn: (r) => ({ r with _value: r._value * 1000.0 })) |> keep(columns: [\"_time\", \"_value\", \"path\"]) |> group(columns: [\"path\"])"
     }
    ],
    "fieldConfig": {
@@ -1243,7 +1243,8 @@
    "id": 19,
    "type": "timeseries",
    "title": "Median latency by protocol, across adopted services",
-   "description": "The median over all adopted services of each protocol's median, per window. ICMP and TCP are network round trips; HTTP includes TLS and the server's answer. Empty until services are adopted (smoking-pi dns adopt). Logarithmic scale, so ICMP's and TCP's few milliseconds stay readable under HTTP's hundred or more.",
+   "description": "The median over all adopted services of each service's average median in the window, per protocol. ICMP and TCP are network round trips; HTTP includes TLS and the server's answer. Empty until services are adopted (smoking-pi dns adopt). Logarithmic scale, so ICMP's and TCP's few milliseconds stay readable under HTTP's hundred or more. At most 300 points: a long range is drawn in wider windows, which keeps the query small enough for a Raspberry Pi.",
+   "maxDataPoints": 300,
    "datasource": {
     "type": "influxdb",
     "uid": "influxdb"
@@ -1285,7 +1286,7 @@
       "type": "influxdb",
       "uid": "influxdb"
      },
-     "query": "from(bucket: \"smokeping\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop) |> filter(fn: (r) => (r._measurement == \"latency\" or r._measurement == \"http_latency\" or r._measurement == \"tcp_latency\") and r.category == \"dns_wizard\" and r._field == \"median\") |> map(fn: (r) => ({r with _field: if r.probe_type == \"fping\" or r.probe_type == \"fping6\" then \"ICMP\" else if r.probe_type == \"tcpping\" then \"TCP\" else if r.probe_type == \"http1\" then \"HTTP/1.1\" else if r.probe_type == \"http2\" then \"HTTP/2\" else if r.probe_type == \"http3\" then \"HTTP/3\" else r.probe_type})) |> map(fn: (r) => ({r with _value: float(v: r._value) * 1000.0})) |> group(columns: [\"_field\"]) |> aggregateWindow(every: v.windowPeriod, fn: median, createEmpty: false) |> keep(columns: [\"_time\", \"_value\", \"_field\"])"
+     "query": "from(bucket: \"smokeping\") |> range(start: v.timeRangeStart, stop: v.timeRangeStop) |> filter(fn: (r) => (r._measurement == \"latency\" or r._measurement == \"http_latency\" or r._measurement == \"tcp_latency\") and r.category == \"dns_wizard\" and r._field == \"median\") |> aggregateWindow(every: v.windowPeriod, fn: mean, timeSrc: \"_start\", createEmpty: false) |> map(fn: (r) => ({r with _field: if r.probe_type == \"fping\" or r.probe_type == \"fping6\" then \"ICMP\" else if r.probe_type == \"tcpping\" then \"TCP\" else if r.probe_type == \"http1\" then \"HTTP/1.1\" else if r.probe_type == \"http2\" then \"HTTP/2\" else if r.probe_type == \"http3\" then \"HTTP/3\" else r.probe_type})) |> group(columns: [\"_field\"]) |> aggregateWindow(every: v.windowPeriod, fn: median, createEmpty: false) |> map(fn: (r) => ({r with _value: float(v: r._value) * 1000.0})) |> keep(columns: [\"_time\", \"_value\", \"_field\"])"
     }
    ]
   },

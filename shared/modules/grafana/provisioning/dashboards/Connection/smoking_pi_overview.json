@@ -927,7 +927,8 @@
       "id": 31,
       "type": "timeseries",
       "title": "ICMP latency by category, median across targets",
-      "description": "The median of every target's median ping in each window, per category (latency, seconds). One line per kind of destination: a jump in one line is that kind of destination; a jump in all of them is the house or the ISP. The DNS wizard's targets are left out.",
+      "description": "The median, across a category's targets, of each target's average median ping in the window (latency, seconds). One line per kind of destination: a jump in one line is that kind of destination; a jump in all of them is the house or the ISP. The DNS wizard's targets are left out. At most 500 points: a long range is drawn in wider windows, which keeps the query small enough for a Raspberry Pi.",
+      "maxDataPoints": 500,
       "datasource": {
         "uid": "influxdb"
       },
@@ -969,7 +970,7 @@
           "datasource": {
             "uid": "influxdb"
           },
-          "query": "from(bucket:\"smokeping\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r) => r._measurement == \"latency\" and r._field == \"median\" and r.category != \"dns_wizard\") |> map(fn:(r) => ({r with category: if r.category == \"topsites\" then \"Top sites\" else if r.category == \"netflix\" then \"Netflix OCA\" else if r.category == \"dns\" then \"DNS resolvers\" else if r.category == \"custom\" then \"Custom\" else if r.category == \"cpe\" then \"ISP gateway\" else if r.category == \"unknown\" then \"Uncategorized\" else r.category})) |> group(columns:[\"category\"]) |> aggregateWindow(every: v.windowPeriod, fn: median, createEmpty: false)"
+          "query": "from(bucket:\"smokeping\") |> range(start:v.timeRangeStart, stop:v.timeRangeStop) |> filter(fn:(r) => r._measurement == \"latency\" and r._field == \"median\" and r.category != \"dns_wizard\") |> aggregateWindow(every: v.windowPeriod, fn: mean, timeSrc: \"_start\", createEmpty: false) |> map(fn:(r) => ({r with category: if r.category == \"topsites\" then \"Top sites\" else if r.category == \"netflix\" then \"Netflix OCA\" else if r.category == \"dns\" then \"DNS resolvers\" else if r.category == \"custom\" then \"Custom\" else if r.category == \"cpe\" then \"ISP gateway\" else if r.category == \"unknown\" then \"Uncategorized\" else r.category})) |> group(columns:[\"category\"]) |> aggregateWindow(every: v.windowPeriod, fn: median, createEmpty: false)"
         }
       ]
     },
