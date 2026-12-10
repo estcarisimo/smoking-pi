@@ -9,6 +9,25 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.67.0] — 2026-12-09
+
+A fleet's hosts can now each do one job. `smoking-pi role lead` makes a
+host that stores, leads and shows a fleet and measures nothing;
+`smoking-pi role probe` makes a probe that measures and sends and leaves
+its dashboards to the lead. The lead answers probes on a credential of its
+own, not InfluxDB's administrator token (an existing lead moves at
+`smoking-pi upgrade`, with no step of its own), and its copy of each probe
+is now verified hour by hour, with holes repaired.
+
+Two changes reach every host. InfluxDB starts with query memory limits, so
+a query over them is now refused instead of taking the Pi down: a wide
+range answers "narrow it", and docs/upgrades.md, "InfluxDB query limits",
+says how to raise them on a larger machine. The count that needed more
+than the limits was rewritten first. And every Pro service that labels an
+address reads the routing table from an index on disk instead of holding
+it in memory. A host that sets no role keeps the services and dashboards
+it had.
+
 ### Security
 
 - **The Fleet lead no longer runs on InfluxDB's administrator token.** The
@@ -175,6 +194,36 @@ version gets a matching GitHub release and git tag.
   refused like on any package.
 
 ### Fixed
+
+- **The routing table no longer costs every process that asks about 160 MB.**
+  On the staging Pi 4 (4 GB, swap full, about 575 MiB available on
+  2026-12-08), the `smokeping` container held about 900 MiB, and its
+  `public_ip` and `resolver_identity` exporters about 155 MiB each,
+  five times the other exporters, for the two to ten addresses they look up
+  every fifteen minutes. Measured in one process (x86-64, CAIDA's
+  2026-12-07 snapshot): originet's IPv4 and IPv6 tables about 90 MB, the
+  IXP members and the AS names (`ixp.json`, `as2org.json` as Python dicts)
+  about 55 MB, 165 MiB RSS in all. Every Pro service that labels an address
+  (the RRD exporter, both checks, pathmeter, inference, the DNS wizard)
+  loaded its own copy. Cost: memory a Pi does not have, held permanently in
+  swap, and the first thing to go wrong under pressure.
+
+  The table now answers from an index file: once a day (and when the IXP
+  or names files change) a child process downloads what is due, loads
+  originet, writes `routes.idx` (sorted ranges, about 20 MB) next to the
+  downloads, checks 3,000 addresses against originet (an index that
+  disagrees is never used) and exits; the service maps the file read-only
+  and binary-searches it. Measured on x86-64, the same
+  process holds 25 MiB PSS after its lookups, 28 MiB RSS; the child peaks
+  at about 150 MiB for 20 seconds. On the staging Pi 4 the `smokeping`
+  container's exporters went from 444 MiB to 134 MiB. Children run one at a time among the
+  services whose routing directories share a parent (the `smokeping`
+  container's three), so on a Pi a service may wait a few minutes a day for
+  another's build; its points keep their cycle's timestamp. Answers are unchanged: AS number, prefix, IXP and
+  member, and AS name were compared with the loaded table and originet for
+  252,000 addresses on the real snapshot (and are in a test over a few
+  thousand synthetic ones). A host upgrading builds the index from the
+  files it already has; nothing is downloaded again before it is due.
 
 - **A corrected InfluxDB token is applied through the host's own compose
   files, and actually applied.** On a whole-stack `smoking-pi restart`,
@@ -1960,35 +2009,6 @@ resolver, and a triage sentence that could omit what ICMP did.
   ClickHouse tree has no Target Detail. docs/path.md.
 
 ### Fixed
-
-- **The routing table no longer costs every process that asks about 160 MB.**
-  On the staging Pi 4 (4 GB, swap full, about 575 MiB available on
-  2026-12-08), the `smokeping` container held about 900 MiB, and its
-  `public_ip` and `resolver_identity` exporters about 155 MiB each,
-  five times the other exporters, for the two to ten addresses they look up
-  every fifteen minutes. Measured in one process (x86-64, CAIDA's
-  2026-12-07 snapshot): originet's IPv4 and IPv6 tables about 90 MB, the
-  IXP members and the AS names (`ixp.json`, `as2org.json` as Python dicts)
-  about 55 MB, 165 MiB RSS in all. Every Pro service that labels an address
-  (the RRD exporter, both checks, pathmeter, inference, the DNS wizard)
-  loaded its own copy. Cost: memory a Pi does not have, held permanently in
-  swap, and the first thing to go wrong under pressure.
-
-  The table now answers from an index file: once a day (and when the IXP
-  or names files change) a child process downloads what is due, loads
-  originet, writes `routes.idx` (sorted ranges, about 20 MB) next to the
-  downloads, checks 3,000 addresses against originet (an index that
-  disagrees is never used) and exits; the service maps the file read-only
-  and binary-searches it. Measured on x86-64 (not yet on a Pi), the same
-  process holds 25 MiB PSS after its lookups, 28 MiB RSS; the child peaks
-  at about 150 MiB for 20 seconds. Children run one at a time among the
-  services whose routing directories share a parent (the `smokeping`
-  container's three), so on a Pi a service may wait a few minutes a day for
-  another's build; its points keep their cycle's timestamp. Answers are unchanged: AS number, prefix, IXP and
-  member, and AS name were compared with the loaded table and originet for
-  252,000 addresses on the real snapshot (and are in a test over a few
-  thousand synthetic ones). A host upgrading builds the index from the
-  files it already has; nothing is downloaded again before it is due.
 
 - **mdns: a responder that stopped hearing the LAN now says so and
   recovers.** After the Wi-Fi driver reloaded on 2026-11-15, the production
