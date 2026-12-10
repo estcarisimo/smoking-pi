@@ -260,6 +260,7 @@ jobs:
       # every install job of its Release run to it.
       - name: Instrumentation doctor (static checks)
         run: |
+          set -o pipefail
           pip -q install pyyaml
           python -m doctor --repo-root . --verbose | tee doctor.out
           grep -q ' ok, 0 warn, 0 fail' doctor.out || {
@@ -275,8 +276,11 @@ jobs:
           python-version: "3.10"
       - name: Instrumentation doctor on the oldest host python (3.10)
         run: |
+          set -o pipefail
           pip -q install pyyaml
-          python -m doctor --repo-root .
+          python -m doctor --repo-root . | tee doctor-310.out
+          grep -q ' ok, 0 warn, 0 fail' doctor-310.out || {
+            echo "::error::the doctor's static checks must end with 0 warn, 0 fail"; exit 1; }
         env:
           PYTHONPATH: shared/modules/doctor
 

@@ -193,6 +193,14 @@ it had.
   out; Homebrew installs the release tree whole, so it is there too, and
   refused like on any package.
 
+- **A doctor warning now fails the pull request, not the release.** The
+  package's install test accepts only "0 warn, 0 fail" from the doctor's
+  static checks, while the pull request's job accepted a warning: this
+  release's first candidate carried one (the routing index builder read
+  `LOG_LEVEL`, which no service declares) and lost every install job of
+  its Release run to it. The builder now logs at a fixed level, and the
+  pull request's doctor steps apply the package's test.
+
 ### Fixed
 
 - **The routing table no longer costs every process that asks about 160 MB.**
