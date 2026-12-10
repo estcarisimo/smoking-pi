@@ -61,12 +61,16 @@ version gets a matching GitHub release and git tag.
   the old single `up` left 51 s without DNS; the observer alone left 6.5, 8,
   23 and 36 s (the spread is not explained), and recreating the other
   fourteen containers afterwards caused no second gap.
-- **CI refreshes the package index before it installs a package.** Three
-  workflow steps ran `apt-get install` on the runner's image without
-  `apt-get update`, so they worked only while the image shipped a package
-  index. On 2026-12-10 (UTC) a runner came without one, `bats` could not be
-  located, and the push to `main` showed red on a change that touched no
-  code. Each of those steps now updates the index first.
+- **CI installs bats from its own repository, at a pinned commit.** The
+  `smoking-pi command (bats)` job installed `bats` with `apt-get`. GitHub's
+  runner image `ubuntu-26.04` 20261207.23 no longer finds that package, so the job
+  failed on whichever run landed on a new runner: a push to `main` and
+  then a pull request went red on changes that had nothing to do with it.
+  The first fix added `apt-get update` before that install and before
+  two others, on the belief that the runner's package index was missing;
+  the job failed again with the index refreshed. The job now fetches
+  bats-core v1.13.0 by commit, the version apt had been installing, and
+  runs its installer. The other two installs keep their `apt-get update`.
 
 ## [2.67.1] — 2026-12-09
 
