@@ -352,9 +352,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install bats
+        # From bats-core at a pinned commit (v1.13.0, the version apt
+        # installed until then): the runner image of 2026-12-07 no longer
+        # finds a `bats` package, with or without `apt-get update`.
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends bats
+          git init -q "$RUNNER_TEMP/bats-core"
+          git -C "$RUNNER_TEMP/bats-core" fetch -q --depth 1 https://github.com/bats-core/bats-core 3bca150ec86275d6d9d5a4fd7d48ab8b6c6f3d87
+          git -C "$RUNNER_TEMP/bats-core" checkout -q FETCH_HEAD
+          sudo "$RUNNER_TEMP/bats-core/install.sh" /usr/local
+          bats --version
       # Against a stubbed docker: which compose files, in which order, with
       # which env file; what backup/restore/purge/upgrade run and refuse.
       # The real-daemon proof is the deploy on the reference Pi.
