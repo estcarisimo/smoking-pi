@@ -13,9 +13,12 @@ version gets a matching GitHub release and git tag.
 
 One fix for a Pi with many targets: v2.67.0's query limits refused a DNS
 Wizard panel at its default week on a 247-target Pi, and the upgrade's
-doctor failed on it. That panel and the two others of the same shape now
-cost the same whatever the range. Nothing else changes; an upgrade needs
-no step of its own.
+doctor failed on it. That panel and the two others of the same shape no
+longer cost more as the range grows. What they draw changes with it: the
+median across the series' averages per window, not across every point,
+which is the same at a day or less and within a few percent on longer
+ranges. The doctor now checks each panel with the query a viewer's
+browser sends. An upgrade needs no step of its own.
 
 ### Fixed
 
