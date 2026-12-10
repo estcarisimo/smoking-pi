@@ -50,10 +50,9 @@ version gets a matching GitHub release and git tag.
 - **CI refreshes the package index before it installs a package.** Three
   workflow steps ran `apt-get install` on the runner's image without
   `apt-get update`, so they worked only while the image shipped a package
-  index. On 2026-12-10 a runner came without one, `bats` could not be
+  index. On 2026-12-10 (UTC) a runner came without one, `bats` could not be
   located, and the push to `main` showed red on a change that touched no
   code. Each of those steps now updates the index first.
-
 
 ## [2.67.1] — 2026-12-09
 
