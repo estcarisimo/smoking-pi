@@ -74,6 +74,11 @@ class NodePaths:
         """The history seed's job and progress (fleet/seed.py); no secret."""
         return self.root / "node" / "seed.json"
 
+    @property
+    def reconcile(self) -> Path:
+        """Verifying the lead's copy (fleet/reconcile.py): the ledger; no secret."""
+        return self.root / "node" / "reconcile.json"
+
 
 @dataclass(frozen=True)
 class LeadPaths:

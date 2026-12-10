@@ -3,8 +3,8 @@
 One Smoking Pi measures one network from one place. **Fleet** is for
 several: Pis in different houses, offices or cities, all yours (or your
 organization's), shown together on one of them. Each Pi keeps measuring on
-its own, with its own Grafana and its own full history, whatever happens to
-the others.
+its own, with its own full history (and its own Grafana, unless it is a
+[light probe](#a-light-probe)), whatever happens to the others.
 
 !!! note "Status: released, still young"
     Fleet has been in every release since v2.56.0 (the current one is
@@ -410,10 +410,10 @@ leaves them out. So:
   every Fleet check as on any lead. Its dashboard check runs the Fleet
   dashboards only.
 - **`backup` covers what the lead runs**: InfluxDB (every probe's copy),
-  Grafana and the lead's state, its CA included. The volumes a converted
-  host kept from when it measured are not in it; `role all`, then
-  `backup`, if you want them saved too. `purge` does not reach them
-  either, for the same reason.
+  Grafana and the lead's state, its CA included, and the volumes a
+  converted host kept from when it measured, so `role all` after a
+  `restore` finds them. `purge` deletes those too, after its typed
+  confirmation.
 - **The watchdog** has no SmokePing to restart; its network check works as
   on any host.
 - **The lead's own address only has to answer from the probes.** A
@@ -624,6 +624,139 @@ uplink's own address ([docs/doctor.md](doctor.md#listen-address)). From a
 machine outside the tailnet, `curl -m 5 https://<public address>:8443/`
 fails to connect.
 
+## A light probe
+
+A probe is, by default, a whole Smoking Pi: it measures, and it also shows
+its measurements in its own Grafana. Once it sends everything to a lead,
+the lead already shows it ([One probe's own views, on the
+lead](#one-probes-own-views-on-the-lead)), so a small Pi can give up its
+own dashboards and keep only the measuring. That is the role `probe`:
+
+```bash
+sudo smoking-pi role probe
+```
+
+It stops three services, and only those: `grafana`, `mcp-server` and
+`inference`. Everything that measures, stores and sends keeps running,
+and every volume is kept as it is.
+
+### What it saves
+
+Measured on one Raspberry Pi 4 that measures a home network (the
+services' memory as `docker stats` shows it):
+
+| Service | Memory | Also |
+| --- | --- | --- |
+| `grafana` | about 183 MiB | an image of about 1.5 GB that `upgrade` no longer pulls |
+| `inference` | about 460 MiB, when it is on | it is experimental and off by default |
+| `mcp-server` | about 57 MiB | |
+
+About 240 MiB on a probe without inference, about 700 MiB with it. Your
+figures will differ with the targets and the dashboards opened; the
+order of magnitude is what the role is for.
+
+### What you lose on the probe, and what you keep
+
+| Gone from the probe | Still on the probe |
+| --- | --- |
+| Every Grafana dashboard: Overview, Connectivity & Quality, Target Detail, Internet Topology, the DNS and the diagnostics ones | SmokePing's own graphs, on port 80 |
+| The MCP server, so an assistant (`smoking-pi connect`, OpenClaw) has nothing to ask on this probe | The web admin, on port 8080: targets, probes, settings |
+| The inference module (detected episodes) | `smoking-pi status`, `fleet status`, the doctor |
+| | The alerts, by message or webhook, as before |
+| | Its own full history, in its own InfluxDB, and sending to the lead |
+
+The dashboards of this probe are on the lead: **Fleet – Node overview**,
+**Node connectivity & quality**, **Node target detail** and **Node
+internet topology**, with this probe picked under **Node**. `smoking-pi
+url`, the brief `smoking-pi` prints, `smoking-pi status` and the web
+admin's menu say so instead of offering a Grafana that is not there.
+
+**When the lead is somewhere else and the probe's internet is cut**, there
+is no dashboard of this probe anywhere you can reach during the cut: the
+lead is on the other side of it. The probe keeps measuring and keeping
+everything, and sends what it queued once the cut is over ([When a probe
+or the lead is offline](#when-a-probe-or-the-lead-is-offline)); the
+lead's views show the cut afterwards, complete. SmokePing's graphs on port
+80 still show it live from inside the house. If seeing a cut as it
+happens, from the house, matters more than the memory, keep the default
+role.
+
+### Links in alerts
+
+An alert carries a link to the chart of what it is about. A light probe
+has no Grafana, so its alerts link to its view on the lead, if it knows
+where the lead's Grafana is. That is one setting, written by a command:
+
+```bash
+sudo smoking-pi links --lead-grafana http://192.0.2.20:3000
+```
+
+(or `sudo smoking-pi role probe --lead-grafana http://192.0.2.20:3000` in
+one step). Use the address you open the lead's Grafana at from where you
+read the alerts: a LAN address, a DNS name, or the URL of a proxy in front
+of it. Without it, the alerts carry no Grafana link at all, rather than a
+guessed one that does not open: the address a probe uses for the fleet
+(port 8443) is not always one where the lead's Grafana answers. `role
+probe` prints the command with the lead's address filled in as a hint,
+and writes nothing it guessed. The web admin's **Grafana (lead)** menu
+item follows the same setting. `smoking-pi links --lead-grafana off`
+removes it.
+
+### What it needs
+
+`role probe` changes nothing and says why unless:
+
+- this host is **enrolled in a fleet as a probe** (`fleet join` done),
+  and its **data plane sends**: `fleet status` says so. A probe whose
+  data does not reach the lead would leave its measurements visible
+  nowhere;
+- it stores in **InfluxDB**: the Fleet store is InfluxDB, and a probe on
+  ClickHouse sends nothing;
+- it **leads no fleet**, neither as the lead nor as a standby: a standby
+  takes the role with the lead's Grafana views, which need Grafana;
+- the weekly summary or the alerts are not pushed through the **OpenClaw
+  agent** (`OPENCLAW_PUSH=agent`), which needs the MCP server: `smoking-pi
+  openclaw --push message` first.
+
+### On a light probe
+
+Whatever `COMPOSE_PROFILES` says, the three services never start: the
+role adds a compose file (`docker-compose.role-probe.yml`) that leaves
+them out. So:
+
+- **What it does not run is refused by name**, with the way back:
+  `enable mcp`, `enable inference`, `connect`, and `up grafana` say
+  "does not run on a light probe" and name `smoking-pi role all`.
+  So are what would leave its measurements nowhere or need a Grafana:
+  `fleet leave` and `disable fleet` (go back to `role all` first), and
+  `fleet init`, `fleet lead join` and `enable fleet-lead`. `config set`
+  refuses `OPENCLAW_PUSH=agent` and `OPENCLAW_WEEKLY=agent`, which call the
+  MCP server.
+- **The doctor excuses what is absent by design.** `doctor --live`
+  reports the dashboard checks as "absent by design on a light probe",
+  and a check of its own, `light-probe`, says where the dashboards are and
+  warns when the probe has not reached its lead for six hours, or when a
+  Grafana is running here after all.
+- **`upgrade`, `down`/`up`, `restart` and the watchdog keep the role**:
+  it lives in the env file, and every command reads it. An upgrade pulls
+  no Grafana image and starts no Grafana.
+- **`backup` covers Grafana's kept volume too**, while it exists, so a
+  backup taken on a light probe restores a whole host; `restore` puts it
+  back, and `purge` removes it with the rest.
+
+### Going back
+
+```bash
+sudo smoking-pi role all
+```
+
+Grafana comes back over the volume it kept, with every dashboard, and the
+host is a probe like any other. The MCP server and inference stay off
+until you turn them on (`smoking-pi enable mcp`, `smoking-pi enable
+inference`). A light probe does not become a lead in one step: `role
+all` first, and `fleet leave` if it should stop being a probe, then
+`role lead`.
+
 ## Joining a fleet
 
 Adding a probe takes two steps: the lead prints a join string, and you
@@ -819,12 +952,13 @@ install finishes as a Pi on its own, as above.
 ## Seeing the fleet
 
 The lead's Grafana has a **Fleet** folder. Each probe keeps its own Grafana,
-unchanged.
+unchanged, unless you make it a [light probe](#a-light-probe), which has
+none: its dashboards are only the lead's.
 
 | Where you look | What you see |
 | --- | --- |
 | The lead's Grafana (`http://192.168.1.10:3000`), folder **Fleet** | **Fleet – Nodes**, **Fleet – Compare**, **Fleet – Node overview**, **Fleet – Node connectivity & quality**, **Fleet – Node target detail**, **Fleet – Node internet topology** |
-| Each probe's own Grafana (`http://<probe>:3000`) | exactly what it showed before it joined: its own dashboards over its own full history |
+| Each probe's own Grafana (`http://<probe>:3000`) | exactly what it showed before it joined: its own dashboards over its own full history (a [light probe](#a-light-probe) has none) |
 | A Pi on its own, or a probe that is not the lead | no Fleet folder, no new datasource, no change to any dashboard |
 
 The folder appears on the lead only, and only when the lead runs InfluxDB.
@@ -2003,6 +2137,66 @@ measured **before** it joined, the lead asks it once for a **history copy**
 
 After a probe rejoins, the lead asks for a copy of the gap since it left.
 
+## Verifying the lead's copy
+
+Replication can leave a hole in the lead's copy that only the probe still
+holds: when the probe's queue fills (the lead away for weeks), when the
+lead's InfluxDB refuses a batch of points, or when the replication was
+removed and set up again. The probe and the lead now **check each other's
+counts, hour by hour, and the probe sends again any hour the lead lacks**.
+There is nothing to set up: a lead and a probe of this release do it by
+themselves.
+
+- **How.** Once an hour has settled (half an hour after it ended, and once
+  the probe's queue has emptied since, so data still on its way is never
+  taken for a hole), the probe counts that hour's measurements and sends
+  the counts with its next report (a few hundred bytes). The lead counts
+  the same hour in its copy and answers `complete` (it holds at least as
+  many values of every measurement) or `missing`.
+- **Repair.** A missing hour goes again through the same path as the
+  history copy, at the same pace (at most 64 KiB/s), only while the
+  replication has nothing waiting and after any history copy: it never
+  slows down new data. A point sent twice is still one point. An hour the
+  lead still lacks after three tries is marked **unrepairable** and tried
+  again once a day.
+- **The probe's data is the reference for what is missing, never for what
+  the lead may keep.** "Complete" means the lead holds *at least* what the
+  probe holds. A probe that lost its data (a new SD card, the same node id)
+  never makes the lead delete anything; `fleet status` counts those hours
+  as "the lead holds more".
+- **Up to when.** The result is one time: the lead's copy is **verified
+  complete up to** it. Nothing is deleted because of it, on the probe or on
+  the lead.
+- **What a count cannot see.** The check compares how many values each
+  measurement holds in an hour, not which: a lead that lacks one target's
+  points but holds as many extra of another's in the same measurement and
+  hour would pass. Replication loses whole batches, not a target's points
+  swapped for another's, so this does not happen in the holes above.
+- **What it does not see.** Only the probe's counts reopen an hour. Points
+  the lead loses after an hour was verified (deleted by hand, or a lead
+  disk restored from an older backup) go unnoticed. A new lead or a store
+  set up again starts the check over from the beginning.
+
+Where to see it:
+
+| Where | What it says |
+| --- | --- |
+| `smoking-pi fleet status` on the probe | `verified:   the lead's copy is complete up to 2026-12-08T09:00:00Z (from 2026-11-08T11:00:00Z; …)`, then hours waiting for the lead's answer, hours missing and being sent again (the oldest, when found), unrepairable ones, how many were repaired |
+| `smoking-pi fleet nodes` on the lead | the `VERIFIED TO` column, and `3 h to repair` after the DATA phrase |
+| **Fleet – Nodes** | the same phrase in the DATA column |
+| `smoking-pi doctor --live` | on the probe, `fleet-probe-verified` warns when an hour stays missing for a day, or is unrepairable; on the lead, `fleet-lead-role` lists such probes |
+
+The first check after joining (or after a new lead takes over) covers the
+whole range the lead holds, by default the history copy's 30 days. It
+counts one hour per query, spends at most 5% of the time counting, waits
+while the Pi has less than 256 MiB of memory available, and stops for 6
+hours if one hour takes 5 seconds to count, so on a Raspberry Pi the
+first check takes a few hours, in the background;
+after that, each new hour once, and the last 24 hours again every 12
+hours, which catches points written late. A probe or a lead of an
+older release does not take part: the probe's `fleet status` says `not
+yet: no lead has asked to verify its copy`, and nothing else changes.
+
 ## Retention: what the lead keeps
 
 **Nothing in a fleet deletes measurements by default.** Each probe keeps
@@ -2061,10 +2255,10 @@ every 30 seconds up to every 30 minutes, for as long as it takes.
 lasts), the probe keeps the oldest queued points and drops the newest ones
 **for the lead**. Its own copy is untouched: the gap is only in the lead's
 copy. `fleet status` shows `QUEUE FULL`, and **Fleet – Nodes** shows `queue
-full`. There is no way yet to copy that gap to the lead afterwards: the
-lead asks for a history copy only when a probe first sends, and after a
-rejoin only from the time it left. The data stays complete in the probe's
-own Grafana.
+full`. Once the lead is back and the queue has emptied, the probe finds the
+hours the lead lacks and sends them again
+([Verifying the lead's copy](#verifying-the-leads-copy)); **Fleet – Nodes**
+shows `N h to repair` until they are all there.
 
 **A probe is away.** The lead shows it `silent` after 5 minutes, its line
 stops, and the doctor on the lead warns after 15 minutes. When it comes
@@ -2385,6 +2579,15 @@ The doctor also checks that the lead is the fleet's current one
 | warning: `the active lead said this lead was removed from the fleet` | `fleet lead remove` took this standby (or retired lead) out; it learned so when it next reached the active lead, and refuses every promotion | `sudo smoking-pi fleet lead leave` here turns it off and deletes its lead state |
 | warning (on a standby): `the active lead has not answered this standby for over 60 minutes` | an hour without the active lead, and six copies in a row failed | if the active lead is gone for good: [When the lead is lost](#when-the-lead-is-lost). If it is only down, bring it back |
 | failure: `this lead is missing from its own fleet's lead roster` | its `fleet.json` was edited or restored from another lead | restore this lead's own backup |
+
+Two checks watch the lead's copy of each probe
+([Verifying the lead's copy](#verifying-the-leads-copy)):
+
+| Result | Means | What to do |
+| --- | --- | --- |
+| warning (on a probe, `fleet-probe-verified`): `2 hour(s) of this probe's data have been missing on the lead since …` | hours found missing a day ago are still not repaired: repairs wait for the replication queue to empty and for the lead to answer | `smoking-pi fleet status` on the probe: a queue that does not move or a lead that does not answer comes first ([A probe sends nothing](#a-probe-sends-nothing)). It clears by itself once they are sent |
+| warning (on a probe, `fleet-probe-verified`): `… still missing on the lead after three repairs` | the lead's InfluxDB refuses those points, or each copy fails on the way. The probe keeps them, and tries again daily | `smoking-pi logs fleet-agent` names each hour; on the lead, `smoking-pi logs fleet-lead` (lines with `missing`) and InfluxDB's own log say why |
+| warning (on the lead, `fleet-lead-role`): `2 probe(s) report hours of their data missing on this lead for over a day` | the same, seen from the lead | the probe's own check says more |
 
 Two checks watch the probes' certificates, which last 90 days and renew by
 themselves from 30 days before they expire

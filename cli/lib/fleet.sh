@@ -102,6 +102,36 @@ fleet_status() {
     python3 - <<'PY'
 import json, os, time
 
+
+def fleet_status_verified(data, size):
+    """The 'verified:' line: how far the lead confirmed its copy of this
+    node (shared/modules/fleet/fleet/reconcile.py)."""
+    rec = data.get("reconcile") if isinstance(data.get("reconcile"), dict) else None
+    if rec is None:
+        if data.get("store_id"):
+            print("  verified:   not yet: no lead has asked to verify its copy (a lead of an "
+                  "older release never does)")
+        return
+    text = (f"the lead's copy is complete up to {rec.get('verified_through')} "
+            f"(from {rec.get('since')}; as of {rec.get('as_of') or '?'})")
+    parts = []
+    if rec.get("waiting"):
+        parts.append(f"{rec['waiting']} h counted, waiting for the lead's answer")
+    if rec.get("missing"):
+        parts.append(f"{rec['missing']} h missing on the lead, being sent again (oldest "
+                     f"{rec.get('oldest_hole') or '?'}, found {rec.get('hole_found_at') or '?'})")
+    if rec.get("unrepairable"):
+        parts.append(f"{rec['unrepairable']} h the lead still lacks after 3 tries (tried "
+                     "again daily; smoking-pi logs fleet-agent)")
+    if rec.get("repaired"):
+        parts.append(f"{rec['repaired']} h repaired so far ({size(rec.get('repair_bytes'))})")
+    if rec.get("lead_more"):
+        parts.append(f"{rec['lead_more']} h where the lead holds more than this node (kept)")
+    if rec.get("error"):
+        parts.append(f"counting paused: {rec['error']}")
+    print(f"  verified:   {text}" + ("; " + "; ".join(parts) if parts else ""))
+
+
 e = os.environ
 urls = [u.strip() for u in e["FLEET_URLS"].split(",") if u.strip()]
 role = e["FLEET_ROLE"]
@@ -133,8 +163,8 @@ out = {
     "node_name": e["FLEET_NAME"],
     "site_name": e["FLEET_SITE"],
     "role": role,
-    # What this host is for (`smoking-pi role`): all, or lead (a dedicated
-    # lead, which measures nothing).
+    # What this host is for (`smoking-pi role`): all, lead (a dedicated
+    # lead, which measures nothing) or probe (a light probe, no Grafana).
     "host_role": e["FLEET_HOST_ROLE"],
     "lead_mode": e["FLEET_MODE"] if "lead" in role else None,
     "lead_urls": urls,
@@ -297,6 +327,9 @@ print(f"  role:       {roles[role]}")
 if e["FLEET_HOST_ROLE"] == "lead":
     print(f"  host role:  lead: a dedicated lead, it stores, leads and shows, and measures nothing"
           f" ({cli} role)")
+elif e["FLEET_HOST_ROLE"] == "probe":
+    print(f"  host role:  probe: a light probe, it measures and sends, and shows nothing of its own:"
+          f" its dashboards are the lead's ({cli} role)")
 if not urls:
     print("  leads:      none set")
 elif role == "none":
@@ -474,6 +507,7 @@ if enrolled:
             elif state in ("paused", "pending") and seed.get("detail"):
                 text += f" ({seed['detail']})"
             print(f"  seed:       {text}")
+        fleet_status_verified(data, size)
 elif "lead" not in role and agent_state in ("off", "not_running", "not_enrolled"):
     # Only on an installation that is neither a lead nor enrolled: a lead
     # does not join (its own data is local either way).
@@ -1348,6 +1382,8 @@ fleet_leave() {
             *) echo "unknown option $1" >&2; return 2 ;;
         esac
     done
+    # A light probe's data is seen only on its lead (cli/lib/role.sh).
+    if role_refuses_probe_off "$(cli_name) fleet leave"; then return 1; fi
     if profile_on fleet; then
         was_on=1
         # Removing the replication drops its queue, and only the running
@@ -1488,6 +1524,8 @@ fleet_init() {
             *) echo "unknown option $1" >&2; return 2 ;;
         esac
     done
+    # A lead shows its fleet in Grafana, which a light probe does not run.
+    if role_refuses_lead_here; then return 1; fi
     local url_from=--url
     [ -n "$urls" ] || url_from="FLEET_LEAD_URLS (the env file):"
     urls="${urls:-$(env_get FLEET_LEAD_URLS)}"
@@ -2251,6 +2289,8 @@ fleet_lead_promote() {
             *) echo "unknown option $1" >&2; return 2 ;;
         esac
     done
+    # A lead shows its fleet in Grafana, which a light probe does not run.
+    if role_refuses_lead_here; then return 1; fi
     self="$(fleet_admin lead-self </dev/null 2>/dev/null)" || self=""
     state="$(fleet_json_get "$self" state)"
     role="$(fleet_json_get "$self" role)"
@@ -2508,6 +2548,8 @@ fleet_lead_join() {
             *) echo "unknown option $1" >&2; return 2 ;;
         esac
     done
+    # A lead shows its fleet in Grafana, which a light probe does not run.
+    if role_refuses_lead_here; then return 1; fi
     if [ "$(env_get TSDB_TYPE)" = clickhouse ]; then
         echo "This Pi runs ClickHouse; a lead keeps the fleet's data in InfluxDB, so it cannot be a standby lead (docs/fleet.md, \"Known limits\")." >&2
         return 2

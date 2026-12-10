@@ -41,6 +41,7 @@ from common import (
     loss_events,
     microcuts,
     notification_ledger,
+    tsdb,
 )
 
 logger = logging.getLogger(__name__)
@@ -833,9 +834,14 @@ def execute_tool(name: str, tool_input: dict | None) -> dict:
         return {"error": f"Unknown tool '{name}'."}
     try:
         return handler(tool_input or {})
-    except Exception:  # backend/network errors become tool errors
+    except Exception as exc:  # backend/network errors become tool errors
         # The result is shown to the model AND echoed to the browser in the
         # chat transcript, so the exception text (which can carry a URL or a
         # token) stays in the log.
         logger.error("AI tool %s failed", name, exc_info=True)
+        # InfluxDB's query limits refusing: say so, and what to do -- a
+        # static text chosen by the kind of refusal (common/tsdb.py).
+        refusal = tsdb.query_limit_message(exc)
+        if refusal:
+            return {"error": refusal, "reason": "query_limit"}
         return {"error": f"Tool '{name}' failed; see web-admin log."}

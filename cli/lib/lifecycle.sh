@@ -9,7 +9,8 @@ cmd_restart() {
     # accepts (sync-influx-token.sh: a no-op when it is, and it only ever
     # writes a token InfluxDB has proven it takes). Their divergence shows
     # as empty InfluxDB panels while the data keeps arriving. Before this
-    # command, only shared/scripts/manage-containers.sh did it.
+    # command, only shared/scripts/manage-containers.sh did it. A corrected
+    # token is applied here, never by the script (see below).
     compose restart "$@"
     if [ $# -eq 0 ] && [ -x "$EDITION_DIR/sync-influx-token.sh" ] && profile_on influxdb; then
         # `restart` returns once the containers run, not once influxd
@@ -22,7 +23,20 @@ cmd_restart() {
         if ! compose exec -T influxdb influx ping >/dev/null 2>&1; then
             echo "warning: InfluxDB did not answer within 90 s; its token was not checked ($(cli_name) logs influxdb)" >&2
         else
-            "$EDITION_DIR/sync-influx-token.sh" || echo "warning: the InfluxDB token check failed; Grafana's InfluxDB panels may be empty (see above)" >&2
+            local rc=0
+            "$EDITION_DIR/sync-influx-token.sh" --no-restart || rc=$?
+            case "$rc" in
+                0) ;;
+                3)
+                    # The env file now holds the token InfluxDB accepts. A
+                    # container reads it when it is created, so `up`
+                    # recreates every service that reads it -- through this
+                    # host's compose files, a role's overlays included: a
+                    # light probe (no Grafana) gets none back from here.
+                    echo "Applying the token: recreating the services that read it."
+                    compose up -d || echo "warning: the corrected token is in the env file, but the stack did not apply it: $(cli_name) up" >&2 ;;
+                *) echo "warning: the InfluxDB token check failed; Grafana's InfluxDB panels may be empty (see above)" >&2 ;;
+            esac
         fi
     fi
 }
@@ -428,7 +442,10 @@ cmd_backup() {
         compose exec -T postgres pg_dumpall -U "${pguser:-smokeping}" > "$dir/postgres.sql"
         echo "  postgres.sql ($(wc -c < "$dir/postgres.sql") bytes)"
     fi
-    local pairs; pairs="$(volumes)"
+    # --kept: with what this host's role leaves out (a light probe's
+    # Grafana, a dedicated lead's SmokePing), so `role all` after a restore
+    # finds it.
+    local pairs; pairs="$(volumes --kept)"
     echo "Volumes to copy:"; volume_sizes $(echo "$pairs" | cut -d" " -f2)
     if [ "$online" = 0 ]; then
         # InfluxDB and PostgreSQL write continuously; a tarball of a live
@@ -516,7 +533,7 @@ cmd_restore() {
     # Which tarball goes into which volume is decided by THIS project's
     # rendered config: the backup's key (postgres-data) resolves to the name
     # this stack mounts, whatever the backup's project or edition named it.
-    local pairs; pairs="$(volumes)"
+    local pairs; pairs="$(volumes --kept-all)"
     local plan="" skipped="" key name tgz
     for tgz in "$dir"/volumes/*.tgz; do
         [ -e "$tgz" ] || continue
@@ -600,7 +617,9 @@ cmd_purge() {
     need_edition
     local proj; proj="$(project)"
     [ -n "$proj" ] || { echo "cannot resolve the Compose project (is the env file there?)" >&2; exit 1; }
-    local vols; vols="$(volume_names)"
+    # --kept: a role's left-out services' volumes go too (a light probe's
+    # Grafana), or `install` would find them and their old passwords.
+    local vols; vols="$(volume_names --kept)"
     echo "This deletes the Docker volumes the $proj stack uses:"
     if [ -n "$vols" ]; then volume_sizes $vols; else echo "  (none)"; fi
     if [ "$config" = 1 ]; then echo "and the env file $ENV_FILE, $(config_dir), $(output_dir)."; fi

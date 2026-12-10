@@ -474,6 +474,10 @@ def start_workers(service, paths: LeadPaths, cfg: settings.Settings, fleet, ca: 
             registry, cfg, store, serving=service.lead.serving))
         run("fleet-directory", directory_loop, (directory, store, threading.Event()),
             {"serving": lambda: service.lead.serving})
+        # Verifying the probes' copies (fleet/audit.py): beside it, on its own.
+        from .audit import Auditor, audit_loop
+        run("fleet-reconcile", audit_loop, (Auditor(store, registry), store, threading.Event()),
+            {"serving": lambda: service.lead.serving})
     return started
 
 

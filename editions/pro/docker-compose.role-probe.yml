@@ -1,0 +1,56 @@
+# The light probe role (docs/fleet.md, "A light probe"): a probe of a fleet
+# that measures, stores and sends, and shows nothing of its own. Its
+# dashboards are its lead's Fleet views.
+#
+# The smoking-pi command adds this file when SMOKING_PI_ROLE=probe is in
+# the env file (cli/lib/core.sh), and only then: with the role `all` (the
+# default) the stack renders exactly from docker-compose.yml, as before.
+# `smoking-pi role probe` is the one way to set it; it refuses unless this
+# host is an enrolled probe whose data plane sends, on InfluxDB, and leads
+# no fleet.
+#
+# Each service below is given a profile nothing ever enables, so Compose
+# leaves it out of this host altogether: no container, whatever
+# COMPOSE_PROFILES says (`!override`, as in docker-compose.role-lead.yml).
+# Their volumes are not touched: Grafana's keeps its settings and any
+# dashboard of yours, and `smoking-pi role all` brings each service back
+# over it.
+#
+# Removed, for memory (measured on one Pi 4: Grafana ~183 MiB, inference
+# ~460 MiB, the MCP server ~57 MiB):
+#   grafana    -- this node's dashboards are the lead's Fleet views;
+#   mcp-server -- the assistants' tools read this host's dashboards' data
+#                 and link to its Grafana;
+#   inference  -- the experimental detector, shaded on Grafana's Target
+#                 Detail, which is not here.
+# Kept: everything on the data path (smokeping and its exporters, influxdb,
+# fleet-agent, config-manager, postgres, web-admin, netmeter, mdns) and,
+# when their profiles are on, the alerter, the path meter and the DNS
+# observer.
+#
+# By hand: docker compose -f docker-compose.yml -f docker-compose.role-probe.yml up -d
+services:
+  grafana:
+    profiles: !override [role-probe-excluded]
+  mcp-server:
+    profiles: !override [role-probe-excluded]
+  inference:
+    profiles: !override [role-probe-excluded]
+
+  # Alerts keep going out from a light probe. Their Grafana links point at
+  # the lead's Fleet views for this node (shared/modules/common/links.py),
+  # at the address the person gave (`smoking-pi links --lead-grafana`), and
+  # there are none without one: a guessed address would be a dead link.
+  alerter:
+    environment:
+      SMOKING_PI_ROLE: probe
+      FLEET_NODE_ID: ${FLEET_NODE_ID:-}
+      FLEET_LEAD_GRAFANA_URL: ${FLEET_LEAD_GRAFANA_URL:-}
+
+  # The web admin's Grafana links (the menu, each category) go the same way,
+  # or are hidden: none points at a Grafana this host does not run.
+  web-admin:
+    environment:
+      SMOKING_PI_ROLE: probe
+      FLEET_NODE_ID: ${FLEET_NODE_ID:-}
+      FLEET_LEAD_GRAFANA_URL: ${FLEET_LEAD_GRAFANA_URL:-}

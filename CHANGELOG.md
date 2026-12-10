@@ -42,6 +42,27 @@ version gets a matching GitHub release and git tag.
   the compose files render byte for byte as before, which CI checks
   (docs/fleet.md, "A lead outside your home").
 
+## [2.67.0] — 2026-12-09
+
+A fleet's hosts can now each do one job. `smoking-pi role lead` makes a
+host that stores, leads and shows a fleet and measures nothing;
+`smoking-pi role probe` makes a probe that measures and sends and leaves
+its dashboards to the lead. The lead answers probes on a credential of its
+own, not InfluxDB's administrator token (an existing lead moves at
+`smoking-pi upgrade`, with no step of its own), and its copy of each probe
+is now verified hour by hour, with holes repaired.
+
+Two changes reach every host. InfluxDB starts with query memory limits, so
+a query over them is now refused instead of taking the Pi down: a wide
+range answers "narrow it", and docs/upgrades.md, "InfluxDB query limits",
+says how to raise them on a larger machine. The count that needed more
+than the limits was rewritten first. And every Pro service that labels an
+address reads the routing table from an index on disk instead of holding
+it in memory. A host that sets no role keeps the services and dashboards
+it had.
+
+### Security
+
 - **The Fleet lead no longer runs on InfluxDB's administrator token.** The
   `fleet-lead` container is the one service the probes reach, and it held
   the host's operator token: whoever took it over (one bug in the code
@@ -91,6 +112,30 @@ version gets a matching GitHub release and git tag.
 
 ### Added
 
+- **A fleet lead's copy of a probe is now verified, and its holes repaired.**
+  Three things left a hole in the lead's copy that nobody saw: a replication
+  queue that filled up (InfluxDB drops the newest points), a batch the
+  lead's InfluxDB refused (dropped by the replication), and anything written
+  while the replication was being set up again. The probe kept every point;
+  the lead's graphs, comparisons and alerts silently lacked them, for good.
+  The probe and the lead now compare per-hour counts of each measurement
+  (a few hundred bytes an hour over the heartbeat; the lead counts on its
+  own thread). Counting is one hour per query, at most 5% of the time, never
+  while the host has less than 256 MiB available, and stops for 6 hours
+  after one hour slower than 5 s (one hour counts in 0.6 s on a loaded Pi 4), on both sides: a first design's day-long count query
+  hung a loaded staging Pi 4 until its watchdog reset it.
+  The probe sends any hour the lead lacks again through
+  the history copy's path, paced and only once its queue is empty. An hour
+  is checked only once it has settled, so data on its way is never a hole.
+  `fleet status` on the probe says how far the lead's copy is verified
+  complete, `fleet nodes` gains a `VERIFIED TO` column and `N h to repair`,
+  and the doctor's new `fleet-probe-verified` (and `fleet-lead-role` on the
+  lead) warn on a hole that lasts a day. The lead never deletes anything
+  because a probe holds less, and nothing expires: this only records "the
+  lead holds everything up to T". A probe or lead of an older release does
+  not take part and works as before. Not covered: points the lead loses
+  after an hour was verified (only the probe's counts reopen an hour).
+
 - **A dedicated lead: a host that stores, leads and shows a fleet, and
   measures nothing (`smoking-pi role lead`).** Until now every lead was a
   full Pro installation that measured: `FLEET_LEAD_MODE=dedicated` only
@@ -122,6 +167,40 @@ version gets a matching GitHub release and git tag.
   with the reason, and runs every Fleet check. With the role `all` the
   stack renders exactly as before. Guide: docs/fleet.md, "A dedicated
   lead"; internals: docs/fleet-reference.md, "The lead role".
+- **A light probe: a probe that measures and sends, and leaves its
+  dashboards to the lead (`smoking-pi role probe`).** Every probe ran its
+  own Grafana, MCP server and, when on, inference, although once it sends
+  to a lead the lead's Fleet views already show it: on one Raspberry Pi 4
+  that is about 183 MiB for Grafana (plus a 1.5 GB image every upgrade
+  pulls), 57 MiB for the MCP server and 460 MiB for inference, memory a
+  small Pi needs for measuring. `role probe` adds one compose file
+  (`docker-compose.role-probe.yml`) that leaves those three services out
+  and nothing else; volumes are kept, and `role all` brings Grafana back
+  over its own. It refuses, changing nothing, unless the host is an
+  enrolled probe whose data reaches the lead, on InfluxDB, leading no
+  fleet (neither lead nor standby) and not pushing through the OpenClaw
+  agent, since a probe whose data goes nowhere would be measuring for
+  nobody. On a light probe `url`, the brief, `status`, `fleet status`, the
+  Avahi record, the quick tunnels and the web admin's menu say the
+  dashboards are on the lead instead of offering a Grafana that is not
+  there; `enable mcp`, `enable inference`, `connect`, `up grafana`,
+  `fleet leave` and `disable fleet` are refused with the way back; alert
+  links open this node's Fleet view on the lead when `smoking-pi links
+  --lead-grafana URL` says where that Grafana is, and are left out when
+  nothing does, rather than guessed. The doctor reports the dashboard
+  checks as absent by design and gains `light-probe`, which warns when the
+  probe has not reached its lead for six hours. Standalone hosts and the
+  role `all` render exactly as before (CI checks it, and that the probe
+  overlay removes exactly the three services). Guide: docs/fleet.md, "A
+  light probe"; internals: docs/fleet-reference.md, "The light probe role".
+- **`backup`, `restore` and `purge` include what a role leaves out.** On a
+  dedicated lead they skipped the SmokePing, PostgreSQL and other volumes
+  the host kept from when it measured, so a backup restored elsewhere and
+  then `role all` came back empty; a light probe's kept Grafana volume
+  would have been lost the same way. They now take those volumes when
+  Docker has them (`restore` puts back whatever the backup holds). On a
+  lead that kept its measuring volumes, `purge` now deletes them too,
+  after the same typed confirmation.
 
 ### Changed
 
@@ -146,6 +225,92 @@ version gets a matching GitHub release and git tag.
   (`cli/lib/`), run only by it; the script is gone. The `.deb` leaves it
   out; Homebrew installs the release tree whole, so it is there too, and
   refused like on any package.
+
+### Fixed
+
+- **The routing table no longer costs every process that asks about 160 MB.**
+  On the staging Pi 4 (4 GB, swap full, about 575 MiB available on
+  2026-12-08), the `smokeping` container held about 900 MiB, and its
+  `public_ip` and `resolver_identity` exporters about 155 MiB each,
+  five times the other exporters, for the two to ten addresses they look up
+  every fifteen minutes. Measured in one process (x86-64, CAIDA's
+  2026-12-07 snapshot): originet's IPv4 and IPv6 tables about 90 MB, the
+  IXP members and the AS names (`ixp.json`, `as2org.json` as Python dicts)
+  about 55 MB, 165 MiB RSS in all. Every Pro service that labels an address
+  (the RRD exporter, both checks, pathmeter, inference, the DNS wizard)
+  loaded its own copy. Cost: memory a Pi does not have, held permanently in
+  swap, and the first thing to go wrong under pressure.
+
+  The table now answers from an index file: once a day (and when the IXP
+  or names files change) a child process downloads what is due, loads
+  originet, writes `routes.idx` (sorted ranges, about 20 MB) next to the
+  downloads, checks 3,000 addresses against originet (an index that
+  disagrees is never used) and exits; the service maps the file read-only
+  and binary-searches it. Measured on x86-64, the same
+  process holds 25 MiB PSS after its lookups, 28 MiB RSS; the child peaks
+  at about 150 MiB for 20 seconds. On the staging Pi 4 the `smokeping`
+  container's exporters went from 444 MiB to 134 MiB. Children run one at a time among the
+  services whose routing directories share a parent (the `smokeping`
+  container's three), so on a Pi a service may wait a few minutes a day for
+  another's build; its points keep their cycle's timestamp. Answers are unchanged: AS number, prefix, IXP and
+  member, and AS name were compared with the loaded table and originet for
+  252,000 addresses on the real snapshot (and are in a test over a few
+  thousand synthetic ones). A host upgrading builds the index from the
+  files it already has; nothing is downloaded again before it is due.
+
+- **A corrected InfluxDB token is applied through the host's own compose
+  files, and actually applied.** On a whole-stack `smoking-pi restart`,
+  `sync-influx-token.sh` replaced a token InfluxDB refused and then ran a
+  bare `docker compose restart grafana`, on `docker-compose.yml` alone:
+  on a host whose role leaves Grafana out it fails, and on any host it
+  changed nothing, because a container reads its environment when it is
+  created, not when it restarts, so Grafana (and every exporter) kept the
+  refused token until the next `up`. The script now only says the env
+  file changed (`--no-restart`, exit 3), and the command recreates what
+  reads the token with `up`, through the role's overlays: a dedicated
+  lead's Grafana is recreated as before, and a role without Grafana never
+  gets one back from here. Run by `setup.sh` at install, the script
+  restarts Grafana only when the project already has its container.
+- **One heavy query can no longer take a Raspberry Pi down unopposed.**
+  InfluxDB ran every Flux query with no memory limit and up to 1024 at
+  once. On 2026-12-08 a single read-only query on a 4 GB Pi (a day of every
+  series, counted per hour) left the host unanswering within two minutes
+  and the hardware watchdog reset it: any wide Grafana range, assistant
+  question or background read could do the same on a production Pi, and a
+  reset costs the measurements of the minutes it takes. InfluxDB now starts
+  with query limits, each a setting typed in the schema: 32 MiB per query
+  and 64 MiB for all running queries (`INFLUXD_QUERY_MEMORY_BYTES`,
+  `INFLUXD_QUERY_MAX_MEMORY_BYTES`), 4 at once with 1024 waiting
+  (`INFLUXD_QUERY_CONCURRENCY`, `INFLUXD_QUERY_QUEUE_SIZE`), and a soft Go
+  memory limit of 768 MiB (`INFLUXD_GOMEMLIMIT`). A query over them is
+  refused with an error instead: the MCP tools and the web admin's chat
+  answer "the range is too large for this machine's query limits: narrow
+  it" (with `reason: query_limit`, and the answering guide tells
+  assistants to retry narrower), and the doctor's `dashboard-queries-run`
+  names a refusal apart from a broken query. New doctor checks: the static
+  `influxdb-query-limits` (compose and template agree, and no value
+  `config set` accepts can stop influxd from starting) and its live twin
+  (the running influxd has them). The limits count what Flux holds, not
+  the storage engine's reads, and Flux undercounts (8 to 30 times, measured
+  locally; 10 times on a 4 GB Pi), so they reduce the risk without removing
+  it. Raising them on an 8 GB Pi or a server that leads a fleet:
+  docs/upgrades.md, "InfluxDB query limits".
+- **Counting the targets that reported in each probe step no longer costs
+  hundreds of megabytes.** `get_loss_events` and every diagnosis (the
+  alerter's on each alert, `diagnose_loss`, the web admin's chat) counted
+  them by grouping every loss point by its timestamp, one Flux table per
+  step. On a 4 GB Pi a week of it took 60 MiB of Flux memory and grew
+  InfluxDB by 600 MiB, which it kept, with the host's swap full after: the
+  alerter's diagnosis reads a week by default, so every alert risked the
+  host it was reporting on, and no query limit low enough to protect the
+  Pi would have let it run. The count now happens per series and step in
+  the storage engine, then folds series into targets: the same counts step
+  for step on a local test over three days with a paused target, a
+  probe-type change and a 60 s target (a target that stops part-way
+  through a step now counts in it, where the old count could miss it),
+  with 70 times less Flux
+  memory and 100 times faster at three days, which is what lets the
+  limits above be 32 and 64 MiB.
 
 ## [2.66.1] — 2026-12-07
 

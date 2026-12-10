@@ -336,6 +336,38 @@ class Influx:
             raise InfluxError(_status_reason(resp.status), resp.status)
         return resp
 
+    def query_rows(self, flux: str, max_bytes: int) -> list[dict[str, str]]:
+        """A small Flux query's rows (no annotations; fleet.influx.parse_csv).
+        An answer over ``max_bytes``, or one that fails while streaming (an
+        error table), raises InfluxError: never a shorter answer."""
+        from .influx import parse_csv
+        resp = self.open("POST", "/api/v2/query", {"orgID": self.org_id()},
+                         body=json.dumps({"query": flux, "type": "flux", "dialect": {
+                             "header": True, "annotations": []}}).encode(),
+                         headers={"Content-Type": "application/json",
+                                  "Accept": "application/csv"})
+        try:
+            if not 200 <= resp.status < 300:
+                raise InfluxError(_status_reason(resp.status), resp.status)
+            parts, size = [], 0
+            while size <= max_bytes:
+                piece = resp.read(min(64 << 10, max_bytes + 1 - size))
+                if not piece:
+                    break
+                parts.append(piece)
+                size += len(piece)
+            body = b"".join(parts)
+        except OSError:
+            raise InfluxError("the node's InfluxDB answer was cut") from None
+        finally:
+            resp.close()
+        if len(body) > max_bytes:
+            raise InfluxError("the node's InfluxDB answer was too large")
+        rows = parse_csv(body)
+        if any("error" in r and "reference" in r and "_value" not in r for r in rows):
+            raise InfluxError("the node's InfluxDB failed the query", 200)
+        return rows
+
 
 def _status_reason(status: int) -> str:
     return {

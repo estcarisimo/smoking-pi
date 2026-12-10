@@ -23,6 +23,7 @@ setup() {
     mkdir -p "$STUB_HOME/editions/pro" "$STUB_HOME/editions/basic" "$STUB_HOME/shared/modules/doctor"
     cp "$REPO/editions/pro/docker-compose.yml" "$REPO/editions/pro/docker-compose.clickhouse.yml" \
        "$REPO/editions/pro/docker-compose.fleet-lead.yml" "$REPO/editions/pro/docker-compose.role-lead.yml" \
+       "$REPO/editions/pro/docker-compose.role-probe.yml" \
        "$REPO/editions/pro/docker-compose.packaged.yml" \
        "$REPO/editions/pro/docker-compose.listen.yml" "$STUB_HOME/editions/pro/"
     printf '#!/bin/sh\necho SETUP "$@" >> "%s"\necho SETUP_INSTALL=$SMOKING_PI_INSTALL >> "%s"\nenv >> "%s.env"\nprintf "COMPOSE_PROFILES=%%s\\n" "${2:-influxdb}" > "$SMOKING_PI_ENV_FILE"\n' "$DOCKER_LOG" "$DOCKER_LOG" "$DOCKER_LOG" > "$STUB_HOME/editions/pro/setup.sh"
@@ -67,7 +68,18 @@ case "$*" in
         # (smokeping-config -> smokeping-pro-config, the Basic/Standard
         # pattern), and one with a fixed name mounted by NO active
         # service (clickhouse-data), which must never be touched.
-        echo '{"name":"pro","services":{"postgres":{"volumes":[{"type":"volume","source":"postgres-data"}]},"grafana":{"volumes":[{"type":"volume","source":"grafana-data"},{"type":"bind","source":"/etc/localtime"}]},"smokeping":{"volumes":[{"type":"volume","source":"smokeping-config"}]},"web-admin":{"volumes":null}},"volumes":{"postgres-data":{},"grafana-data":{},"smokeping-config":{"name":"smokeping-pro-config"},"clickhouse-data":{"name":"smokeping-pro-clickhouse-data"}}}' ;;
+        # A light probe's overlay leaves Grafana out, unless its kept
+        # services are asked for (ROLE_KEPT: COMPOSE_PROFILES names them).
+        graf=1
+        case "$*" in
+            *role-probe.yml*) case ",$COMPOSE_PROFILES," in *,role-probe-excluded,*) ;; *) graf=0 ;; esac ;;
+        esac
+        if [ "$graf" = 1 ]; then
+            echo '{"name":"pro","services":{"postgres":{"volumes":[{"type":"volume","source":"postgres-data"}]},"grafana":{"volumes":[{"type":"volume","source":"grafana-data"},{"type":"bind","source":"/etc/localtime"}]},"smokeping":{"volumes":[{"type":"volume","source":"smokeping-config"}]},"web-admin":{"volumes":null}},"volumes":{"postgres-data":{},"grafana-data":{},"smokeping-config":{"name":"smokeping-pro-config"},"clickhouse-data":{"name":"smokeping-pro-clickhouse-data"}}}'
+        else
+            echo '{"name":"pro","services":{"postgres":{"volumes":[{"type":"volume","source":"postgres-data"}]},"smokeping":{"volumes":[{"type":"volume","source":"smokeping-config"}]},"web-admin":{"volumes":null}},"volumes":{"postgres-data":{},"smokeping-config":{"name":"smokeping-pro-config"},"clickhouse-data":{"name":"smokeping-pro-clickhouse-data"}}}'
+        fi ;;
+    *"config --services"*"role-probe.yml"*|*"role-probe.yml"*"config --services"*) printf 'postgres\nsmokeping\nweb-admin\nalerter\n' ;;
     *"config --services"*) printf 'postgres\ngrafana\nsmokeping\n' ;;
     # The project's containers, "service name" per line (STUB_CONTAINERS,
     # \n-separated; unset = none).
@@ -263,6 +275,12 @@ compose_calls() { grep '^docker compose' "$DOCKER_LOG"; }
 fail_docker_on() {
     # Make the stub exit 1 for any invocation whose arguments contain $1.
     sed -i "s|^case \"\$\*\" in|case \"\$*\" in\n    *\"$1\"*) exit 1 ;;|" "$BATS_TEST_TMPDIR/bin/docker"
+}
+
+absent_volume() {
+    # `docker volume inspect $1` answers as Docker does for a volume that
+    # does not exist (as opposed to fail_docker_on: Docker not answering).
+    sed -i "s|^case \"\$\*\" in|case \"\$*\" in\n    *\"volume inspect $1\"*) echo 'Error response from daemon: get $1: no such volume' >\&2; exit 1 ;;|" "$BATS_TEST_TMPDIR/bin/docker"
 }
 
 @test "help prints usage, exits 0, and no stray command runs (an unquoted heredoc once ran 'dev')" {
@@ -3625,6 +3643,79 @@ stub_clone() {
     if grep -q '^SYNC' "$DOCKER_LOG"; then false; fi
 }
 
+@test "restart: a corrected InfluxDB token is applied through this host's compose files, a role's overlays included" {
+    # The script only says the env file changed (exit 3); the command
+    # recreates what reads the token, with `up`, never `restart grafana`
+    # on the bare compose file.
+    printf '#!/bin/sh\necho SYNC "$@" >> "%s"\nexit 3\n' "$DOCKER_LOG" > "$STUB_HOME/editions/pro/sync-influx-token.sh"
+    chmod +x "$STUB_HOME/editions/pro/sync-influx-token.sh"
+    run "$CLI" restart
+    [ "$status" -eq 0 ]
+    grep -qx 'SYNC --no-restart' "$DOCKER_LOG"
+    [[ "$output" == *"recreating the services that read it"* ]]
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.yml up -d"* ]]
+    [[ "$output" != *"restart grafana"* ]]
+    # A dedicated lead: the same, with its overlay (Grafana is one of its services).
+    : > "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" restart
+    [ "$status" -eq 0 ]
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.yml -f docker-compose.role-lead.yml -f docker-compose.fleet-lead.yml up -d"* ]]
+    [[ "$output" != *"restart grafana"* ]]    # A light probe: its overlay leaves Grafana out of that `up`.
+    : > "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=influxdb,fleet\nSMOKING_PI_ROLE=probe\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" restart
+    [ "$status" -eq 0 ]
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.yml -f docker-compose.role-probe.yml up -d"* ]]
+    [[ "$output" != *"grafana"* ]]
+}
+
+@test "sync-influx-token.sh: a replaced token restarts only a Grafana the project has; --no-restart starts nothing" {
+    # The real script, against a docker of its own: InfluxDB refuses the
+    # env file's token and accepts the one `auth list` shows.
+    cp "$REPO/editions/pro/sync-influx-token.sh" "$STUB_HOME/editions/pro/"
+    mkdir -p "$BATS_TEST_TMPDIR/tokbin"
+    cat > "$BATS_TEST_TMPDIR/tokbin/docker" <<'STUB'
+#!/bin/sh
+echo "docker $*" >> "$DOCKER_LOG"
+case "$*" in
+    *"ps -q --status running influxdb"*) echo influx1 ;;
+    *"ps -a -q grafana"*) printf '%b' "${STUB_GRAFANA_ID:-}" ;;
+    *"org list --token GOODTOKEN"*) exit 0 ;;
+    *"org list"*) exit 1 ;;
+    *"auth list"*) echo "0a1b admin's Token GOODTOKEN admin" ;;
+esac
+exit 0
+STUB
+    chmod +x "$BATS_TEST_TMPDIR/tokbin/docker"
+    printf 'INFLUX_TOKEN=OLDTOKEN\nCOMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
+    PATH="$BATS_TEST_TMPDIR/tokbin:$PATH" run "$STUB_HOME/editions/pro/sync-influx-token.sh" --no-restart
+    [ "$status" -eq 3 ]
+    grep -qx 'INFLUX_TOKEN=GOODTOKEN' "$SMOKING_PI_ENV_FILE"
+    if grep -q 'restart\|up -d' "$DOCKER_LOG"; then false; fi
+    # setup.sh's call: no Grafana container in this project, nothing restarted.
+    : > "$DOCKER_LOG"
+    printf 'INFLUX_TOKEN=OLDTOKEN\nCOMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
+    PATH="$BATS_TEST_TMPDIR/tokbin:$PATH" run "$STUB_HOME/editions/pro/sync-influx-token.sh"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"no Grafana on this host"* ]]
+    if grep -q 'restart\|up -d' "$DOCKER_LOG"; then false; fi
+    # ...and with one, that container by its id.
+    : > "$DOCKER_LOG"
+    printf 'INFLUX_TOKEN=OLDTOKEN\n' > "$SMOKING_PI_ENV_FILE"
+    STUB_GRAFANA_ID=graf1 PATH="$BATS_TEST_TMPDIR/tokbin:$PATH" run "$STUB_HOME/editions/pro/sync-influx-token.sh"
+    [ "$status" -eq 0 ]
+    grep -qx 'docker restart graf1' "$DOCKER_LOG"
+    if grep -q 'compose.* restart\|up -d' "$DOCKER_LOG"; then false; fi
+    # A token InfluxDB accepts: nothing to do, whichever way it is called.
+    printf 'INFLUX_TOKEN=GOODTOKEN\n' > "$SMOKING_PI_ENV_FILE"
+    PATH="$BATS_TEST_TMPDIR/tokbin:$PATH" run "$STUB_HOME/editions/pro/sync-influx-token.sh" --no-restart
+    [ "$status" -eq 0 ]
+}
+
 @test "restart: a failing token check or an InfluxDB that never answers warns, and the restart still succeeds" {
     printf '#!/bin/sh\necho SYNC >> "%s"\nexit 1\n' "$DOCKER_LOG" > "$STUB_HOME/editions/pro/sync-influx-token.sh"
     chmod +x "$STUB_HOME/editions/pro/sync-influx-token.sh"
@@ -5539,6 +5630,28 @@ assert d["fleet_id"] == "0b1e2f3a-0000-4000-8000-000000000001", d
     [[ "$output" != *"address of the lead"* ]]
     [[ "$output" != *"NOT REACHING"* ]]
     [[ "$output" != *"did not get through"* ]]
+}
+
+@test "fleet status: how far the lead's copy is verified, and what waits for repair" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://a.example\n' > "$SMOKING_PI_ENV_FILE"
+    base='"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok"'
+    store='"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-12-05T10:00:00Z", "local": false'
+    # A lead that never asked (an older release): said, nothing invented.
+    export STUB_FLEET_AGENT="{$base, \"data\": {$store, \"reconcile\": null}}"
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"verified:   not yet: no lead has asked to verify its copy (a lead of an older release never does)"* ]]
+    # Holes: how many, the oldest, what was repaired, the lead holding more.
+    export STUB_FLEET_AGENT="{$base, \"data\": {$store, \"reconcile\": {\"store_id\": \"a5e1e000-0000-4000-8000-0000000000b1\", \"since\": \"2026-11-05T11:00:00Z\", \"verified_through\": \"2026-12-07T03:00:00Z\", \"counted_through\": \"2026-12-08T09:00:00Z\", \"waiting\": 2, \"missing\": 3, \"unrepairable\": 1, \"oldest_hole\": \"2026-12-07T03:00:00Z\", \"hole_found_at\": \"2026-12-08T07:10:00Z\", \"repaired\": 4, \"lead_more\": 5, \"repair_bytes\": 2097152, \"error\": null, \"as_of\": \"2026-12-08T10:00:00Z\"}}}"
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"verified:   the lead's copy is complete up to 2026-12-07T03:00:00Z (from 2026-11-05T11:00:00Z; as of 2026-12-08T10:00:00Z); 2 h counted, waiting for the lead's answer; 3 h missing on the lead, being sent again (oldest 2026-12-07T03:00:00Z, found 2026-12-08T07:10:00Z); 1 h the lead still lacks after 3 tries"* ]]
+    [[ "$output" == *"4 h repaired so far (2.0 MiB); 5 h where the lead holds more than this node (kept)"* ]]
+    # All verified: one plain line.
+    export STUB_FLEET_AGENT="{$base, \"data\": {$store, \"reconcile\": {\"store_id\": \"a5e1e000-0000-4000-8000-0000000000b1\", \"since\": \"2026-11-05T11:00:00Z\", \"verified_through\": \"2026-12-08T09:00:00Z\", \"counted_through\": \"2026-12-08T09:00:00Z\", \"waiting\": 0, \"missing\": 0, \"unrepairable\": 0, \"repaired\": 0, \"lead_more\": 0, \"repair_bytes\": 0, \"as_of\": \"2026-12-08T10:00:00Z\"}}}"
+    run "$CLI" fleet status
+    [[ "$output" == *"verified:   the lead's copy is complete up to 2026-12-08T09:00:00Z (from 2026-11-05T11:00:00Z; as of 2026-12-08T10:00:00Z)"* ]]
+    [[ "$output" != *"missing on the lead"* ]]
 }
 
 @test "fleet status: what leaves the node, the queue and the seed" {
@@ -8483,9 +8596,9 @@ lead_env() {
     run "$CLI" role
     [[ "$output" == *"Role: lead: this host stores a fleet's data"*"measures nothing"* ]]
     [[ "$output" == *"Grafana: http://192.0.2.10:3000/"* ]]
-    printf 'SMOKING_PI_ROLE=probe\n' >> "$SMOKING_PI_ENV_FILE"
+    printf 'SMOKING_PI_ROLE=edge\n' >> "$SMOKING_PI_ENV_FILE"
     run "$CLI" role
-    [[ "$output" == *"probe: not a role this release knows"* ]]
+    [[ "$output" == *"edge: not a role this release knows"* ]]
     run "$CLI" role banana
     [ "$status" -eq 2 ]
     [[ "$output" == *"unknown role: banana"* ]]
@@ -8640,7 +8753,7 @@ lead_env() {
 @test "role --help is its entry in the reference" {
     run "$CLI" role --help
     [ "$status" -eq 0 ]
-    [[ "$output" == *"role [all | lead [--stop-measuring]]"* ]]
+    [[ "$output" == *"role [all | lead [--stop-measuring] | probe [--lead-grafana URL]]"* ]]
     [[ "$output" == *"measures nothing"* ]]
 }
 
@@ -8719,4 +8832,398 @@ lead_env() {
     grep -q '"user_id": "0ccc000000000001"' "$DOCKER_LOG.cred-stdin"
     grep -qx 'FLEET_LEAD_INFLUX_TOKEN=' "$SMOKING_PI_ENV_FILE"
     grep -qx 'FLEET_LEAD_INFLUX_USER=' "$SMOKING_PI_ENV_FILE"
+}
+
+# -- The light probe (docs/fleet.md, "A light probe") ---------------------------------------
+
+PROBE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b
+PROBE_AGENT_OK='{"state":"enrolled","enrolled":true,"data":{"capable":true,"route":null}}'
+
+# An enrolled probe whose data plane sends, with mcp and inference on.
+probe_ready() {
+    printf 'COMPOSE_PROFILES=influxdb,mcp,alerts,inference,fleet\nFLEET_NODE_ID=%s\nFLEET_LEAD_URLS=https://192.0.2.50:8443\n' "$PROBE_ID" > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_AGENT="$PROBE_AGENT_OK"
+}
+
+# A light probe, set.
+probe_set() {
+    printf 'COMPOSE_PROFILES=influxdb,alerts,fleet\nSMOKING_PI_ROLE=probe\nFLEET_NODE_ID=%s\nFLEET_LEAD_URLS=https://192.0.2.50:8443\n' "$PROBE_ID" > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_AGENT="$PROBE_AGENT_OK"
+}
+
+@test "role probe: its overlay comes after the base and before packaged mode; all and lead never read it" {
+    probe_set
+    SMOKING_PI_PACKAGED=1 run "$CLI" up
+    [ "$status" -eq 0 ]
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.yml -f docker-compose.role-probe.yml -f docker-compose.packaged.yml up -d"* ]]
+    [[ "$output" != *"role-lead.yml"* ]]
+    : > "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=influxdb,fleet\nSMOKING_PI_ROLE=all\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" up
+    run compose_calls
+    [[ "$output" != *"role-probe.yml"* ]]
+    : > "$DOCKER_LOG"
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" up
+    run compose_calls
+    [[ "$output" != *"role-probe.yml"* ]]
+}
+
+@test "role probe: an enrolled probe that sends loses Grafana, the MCP server and inference, and nothing else" {
+    probe_ready
+    run "$CLI" role probe
+    [ "$status" -eq 0 ]
+    grep -qx 'SMOKING_PI_ROLE=probe' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'COMPOSE_PROFILES=influxdb,alerts,fleet' "$SMOKING_PI_ENV_FILE"
+    grep -qx "FLEET_NODE_ID=$PROBE_ID" "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"Turned off (a light probe does not run them): mcp inference"* ]]
+    [[ "$output" == *"Assistants connected to this host's MCP server"* ]]
+    [[ "$output" == *"SmokePing's own graphs on port 80"* ]]
+    # No lead Grafana given: no link is guessed, the command to give it is said.
+    if grep -q FLEET_LEAD_GRAFANA_URL "$SMOKING_PI_ENV_FILE"; then false; fi
+    [[ "$output" == *"alerts carry no Grafana link"* ]]
+    [[ "$output" == *"smoking-pi links --lead-grafana http://192.0.2.50:3000"* ]]
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.yml -f docker-compose.role-probe.yml up -d --remove-orphans"* ]]
+    # Nothing is deleted: no volume removed.
+    if grep -q 'volume rm' "$DOCKER_LOG"; then false; fi
+    run "$CLI" role probe
+    [[ "$output" == *"already probe: nothing changed"* ]]
+}
+
+@test "role probe --lead-grafana writes where the lead's Grafana is, and names this node's view there" {
+    probe_ready
+    run "$CLI" role probe --lead-grafana http://lead.example.net:3000/
+    [ "$status" -eq 0 ]
+    grep -qx 'FLEET_LEAD_GRAFANA_URL=http://lead.example.net:3000' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"Dashboards: on its lead: http://lead.example.net:3000/d/fleet-node-overview-v1?var-node=node-$PROBE_ID"* ]]
+    [[ "$output" != *"alerts carry no Grafana link"* ]]
+    # A bad address is refused before anything changes.
+    probe_ready
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    for bad in lead.example.net:3000 http://localhost:3000 'http://lead.example.net:3000/?x=1' http:// \
+            http://0.0.0.0:3000 http://127.0.0.2:3000 http://lead.example.net:abc 'http://[::1]:3000'; do
+        run "$CLI" role probe --lead-grafana "$bad"
+        [ "$status" -eq 2 ]
+    done
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    # A name that only starts like a loopback address is a name.
+    run "$CLI" role probe --lead-grafana http://127.example.net:3000
+    [ "$status" -eq 0 ]
+    grep -qx 'FLEET_LEAD_GRAFANA_URL=http://127.example.net:3000' "$SMOKING_PI_ENV_FILE"
+    # `off` is "no link", as for `links --lead-grafana off`.
+    probe_ready
+    run "$CLI" role probe --lead-grafana off
+    [ "$status" -eq 0 ]
+    if grep -q '^FLEET_LEAD_GRAFANA_URL=.' "$SMOKING_PI_ENV_FILE"; then false; fi
+    [[ "$output" == *"alerts carry no Grafana link"* ]]
+    run "$CLI" role all --lead-grafana http://lead.example.net:3000
+    [ "$status" -eq 2 ]
+    run "$CLI" role probe --stop-measuring
+    [ "$status" -eq 2 ]
+}
+
+@test "role probe refuses, changing nothing, unless an enrolled probe whose data plane sends, on InfluxDB, leading no fleet" {
+    refused() {
+        cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+        : > "$DOCKER_LOG"
+        run "$CLI" role probe
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"$1"* ]]
+        [[ "$output" == *"Nothing was changed"* ]]
+        cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+        if compose_calls | grep -q ' up '; then false; fi
+    }
+    probe_ready
+    sed -i 's/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=influxdb,mcp/' "$SMOKING_PI_ENV_FILE"
+    refused "its fleet agent is off"
+    probe_ready
+    sed -i 's/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=influxdb,fleet,fleet-lead/' "$SMOKING_PI_ENV_FILE"
+    refused "This host leads a fleet"
+    [[ "$output" == *"the active lead, or a standby"* ]]
+    probe_ready
+    sed -i 's/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=clickhouse,fleet/' "$SMOKING_PI_ENV_FILE"
+    refused "runs ClickHouse, which has no data plane"
+    probe_ready
+    unset STUB_FLEET_AGENT
+    refused "could not be checked: its fleet agent is not running"
+    probe_ready
+    export STUB_FLEET_AGENT='{"state":"not_enrolled","enrolled":false}'
+    refused "not an enrolled probe now (its state: not_enrolled)"
+    probe_ready
+    export STUB_FLEET_AGENT='{"state":"enrolled","enrolled":true,"data":{"capable":false,"why_not":"INFLUX_ORG, INFLUX_BUCKET or INFLUX_TOKEN is empty"}}'
+    refused "data plane cannot send (INFLUX_ORG, INFLUX_BUCKET or INFLUX_TOKEN is empty)"
+    probe_ready
+    export STUB_FLEET_AGENT='{"state":"enrolled","enrolled":true,"data":{"capable":true,"route":"the lead has named no store for this node yet"}}'
+    refused "sends nothing to its lead now (the lead has named no store for this node yet)"
+    probe_ready
+    printf 'OPENCLAW_PUSH=agent\n' >> "$SMOKING_PI_ENV_FILE"
+    refused "OpenClaw's automations"
+    [[ "$output" == *"smoking-pi openclaw --push message"* ]]
+    # A dedicated lead: it measures nothing, so it is no probe.
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\nFLEET_LEAD_MODE=dedicated\n' > "$SMOKING_PI_ENV_FILE"
+    refused "This host is a dedicated lead"
+    SMOKING_PI_EDITION=basic run "$CLI" role probe
+    [ "$status" -eq 2 ]
+}
+
+@test "role: a light probe goes to lead only through all; a lead to probe is refused (above)" {
+    probe_set
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    run "$CLI" role lead --stop-measuring
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"This host is a light probe"* ]]
+    [[ "$output" == *"smoking-pi role all"*"smoking-pi fleet leave"*"smoking-pi role lead"* ]]
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+}
+
+@test "role all on a light probe brings Grafana back over its volume, without the overlay; mcp and inference stay off" {
+    probe_set
+    run "$CLI" role all
+    [ "$status" -eq 0 ]
+    grep -qx 'SMOKING_PI_ROLE=all' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'COMPOSE_PROFILES=influxdb,alerts,fleet' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"Grafana and its own dashboards are back, over Grafana's kept volume"* ]]
+    [[ "$output" == *"smoking-pi enable mcp, smoking-pi enable inference"* ]]
+    [[ "$output" != *"FLEET_LEAD_MODE"* ]]
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.yml up -d --remove-orphans"* ]]
+    [[ "$output" != *"role-probe.yml"* ]]
+    if grep -q 'volume rm' "$DOCKER_LOG"; then false; fi
+}
+
+@test "role probe: what a light probe does not run is refused by name, and so is leaving its fleet or leading one" {
+    probe_set
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    for name in mcp inference; do
+        run "$CLI" enable "$name"
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"$name does not run on a light probe"* ]]
+        [[ "$output" == *"smoking-pi role all, then smoking-pi enable $name"* ]]
+    done
+    run "$CLI" enable fleet-lead
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"fleet-lead does not run on a light probe"* ]]
+    run "$CLI" disable fleet
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"smoking-pi role all, then smoking-pi disable fleet"* ]]
+    run "$CLI" fleet leave --force
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"smoking-pi role all, then smoking-pi fleet leave"* ]]
+    for cmd in "fleet init --yes --url https://192.0.2.10:8443" "fleet lead join --url https://192.0.2.10:8443 --yes" "fleet lead promote --yes"; do
+        # shellcheck disable=SC2086
+        run "$CLI" $cmd </dev/null
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"This host is a light probe (no Grafana)"* ]]
+    done
+    run "$CLI" openclaw </dev/null
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"mcp does not run on a light probe"* ]]
+    run "$CLI" connect claude </dev/null
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"mcp does not run on a light probe"* ]]
+    for svc in grafana mcp-server inference; do
+        run "$CLI" up -d "$svc"
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"$svc does not run on a light probe"* ]]
+    done
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    run compose_calls
+    [[ "$output" != *" up "* ]]
+    # Measuring services are still started by name.
+    run "$CLI" up -d smokeping
+    [ "$status" -eq 0 ]
+    run "$CLI" enable
+    [[ "$output" == *"mcp        off  "*"not on a light probe"* ]]
+    [[ "$output" == *"fleet      on   "* ]]
+}
+
+@test "role probe: COMPOSE_PROFILES keeps influxdb and fleet, and takes neither clickhouse nor fleet-lead" {
+    config_setup
+    probe_set
+    for v in influxdb fleet influxdb,fleet,fleet-lead clickhouse,fleet,influxdb; do
+        run "$CLI" config set COMPOSE_PROFILES "$v"
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"A light probe needs influxdb and fleet"* ]]
+    done
+    grep -qx 'COMPOSE_PROFILES=influxdb,alerts,fleet' "$SMOKING_PI_ENV_FILE"
+    run "$CLI" config set COMPOSE_PROFILES fleet,influxdb --no-apply
+    [ "$status" -eq 0 ]
+    run "$CLI" config set SMOKING_PI_ROLE all
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"smoking-pi role all | lead | probe"* ]]
+    # OpenClaw's automations need the MCP server a light probe does not run.
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    for k in OPENCLAW_PUSH OPENCLAW_WEEKLY; do
+        run "$CLI" config set "$k" agent --no-apply
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"$k=agent calls this host's MCP server"* ]]
+    done
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+}
+
+@test "role probe: status, url, the brief, fleet status, links and the Avahi record say there is no Grafana here" {
+    probe_set
+    run "$CLI" status
+    [[ "${lines[0]}" == "Role: probe -- a light probe: measures and sends to its lead, no Grafana here; dashboards on its lead's Grafana"*"smoking-pi links --lead-grafana URL)" ]]
+    run "$CLI" url
+    [[ "$output" == *"Web admin  http://192.0.2.10:8080/"* ]]
+    [[ "$output" == *"Grafana    none here (a light probe): dashboards on its lead's Grafana"* ]]
+    [[ "$output" != *":3000/"* ]]
+    run "$CLI"
+    [[ "$output" == *"Role:     probe -- a light probe: measures and sends to its lead, no Grafana here"* ]]
+    [[ "$output" == *"Open:     http://192.0.2.10:8080/   (dashboards on its lead's Grafana"* ]]
+    [[ "$output" != *"Grafana on :3000"* ]]
+    run "$CLI" fleet status
+    [[ "$output" == *"host role:  probe: a light probe, it measures and sends, and shows nothing of its own"* ]]
+    run "$CLI" fleet status --json
+    [[ "$output" == *'"host_role": "probe"'* ]]
+    run "$CLI" role
+    [[ "$output" == *"Role: probe: a light probe"* ]]
+    [[ "$output" == *"Change: smoking-pi role all"* ]]
+    run "$CLI" links
+    [[ "$output" == *"Grafana:       none (a light probe has none; the lead's: smoking-pi links --lead-grafana http://LEAD:3000)"* ]]
+    printf 'GF_SECURITY_ADMIN_USER=grafadmin\nFLEET_LEAD_GRAFANA_URL=http://lead.example.net:3000\n' >> "$SMOKING_PI_ENV_FILE"
+    run "$CLI" status
+    [[ "${lines[0]}" == *"dashboards on its lead: http://lead.example.net:3000/d/fleet-node-overview-v1?var-node=node-$PROBE_ID" ]]
+    run "$CLI" url
+    [[ "$output" == *"Grafana    none here (a light probe): dashboards on its lead: http://lead.example.net:3000/d/fleet-node-overview-v1?var-node=node-$PROBE_ID"* ]]
+}
+
+@test "role probe: the Avahi record and the quick tunnels leave Grafana out; a lead's tunnels are Grafana's alone" {
+    probe_set
+    export SMOKING_PI_AVAHI_FILE="$BATS_TEST_TMPDIR/avahi/smoking-pi.service"
+    mkdir -p "$BATS_TEST_TMPDIR/avahi"
+    run "$CLI" up
+    [ "$status" -eq 0 ]
+    [ -f "$SMOKING_PI_AVAHI_FILE" ]
+    if grep -q 'grafana=3000' "$SMOKING_PI_AVAHI_FILE"; then false; fi
+    grep -q '<port>8080</port>' "$SMOKING_PI_AVAHI_FILE"
+    printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" up
+    grep -q 'grafana=3000' "$SMOKING_PI_AVAHI_FILE"
+    # The quick tunnels: one per page this host's role runs.
+    pages() {
+        printf '%b' "$1" > "$SMOKING_PI_ENV_FILE"
+        SMOKING_PI_EDITION=pro ENV_FILE="$SMOKING_PI_ENV_FILE" bash -c \
+            ". '$REPO/cli/lib/env.sh'; . '$REPO/cli/lib/core.sh'; . '$REPO/cli/lib/tunnel.sh'; tunnel_targets pro" | cut -d' ' -f1 | paste -sd' ' -
+    }
+    [ "$(pages 'SMOKING_PI_ROLE=probe\n')" = "smokeping webadmin" ]
+    [ "$(pages 'SMOKING_PI_ROLE=lead\n')" = "grafana" ]
+    [ "$(pages '')" = "smokeping webadmin grafana" ]
+}
+
+@test "role: the services up refuses on a light probe are exactly those its overlay leaves out" {
+    want="$(awk '/^  [a-z-]+:$/ { s = $1; sub(":", "", s) } /profiles: !override \[role-probe-excluded\]/ { print s }' "$REPO/editions/pro/docker-compose.role-probe.yml" | sort | paste -sd' ' -)"
+    got="$(bash -c ". '$REPO/cli/lib/role.sh'; echo \"\$ROLE_PROBE_EXCLUDED_SERVICES\"" | tr ' ' '\n' | sort | paste -sd' ' -)"
+    [ "$want" = "grafana inference mcp-server" ]
+    [ "$want" = "$got" ]
+    # ...and the profiles it turns off are those services' profiles.
+    for name in $(bash -c ". '$REPO/cli/lib/role.sh'; echo \"\$ROLE_PROBE_EXCLUDED_PROFILES\""); do
+        grep -q "^ *profiles: \[$name\]" "$REPO/editions/pro/docker-compose.yml"
+    done
+}
+
+@test "role probe: backup and purge take Grafana's kept volume too, when it exists; restore puts a backup's back" {
+    probe_set
+    run "$CLI" backup "$BATS_TEST_TMPDIR/bk"
+    [ "$status" -eq 0 ]
+    grep -qx 'volume=grafana-data=pro_grafana-data' "$BATS_TEST_TMPDIR/bk/manifest"
+    [ -f "$BATS_TEST_TMPDIR/bk/volumes/grafana-data.tgz" ]
+    # Rendered with the role's left-out services, never started: the stack
+    # comes back through the overlay.
+    grep -q 'COMPOSE_PROFILES=influxdb,alerts,fleet,role-probe-excluded' "$DOCKER_LOG.env"
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.role-probe.yml up -d"* ]]
+    if compose_calls | grep 'up -d' | grep -qv 'role-probe.yml'; then false; fi
+    # A Grafana volume that was never created is not made by the backup,
+    # and that is no news.
+    rm -rf "$BATS_TEST_TMPDIR/bk"; : > "$DOCKER_LOG"
+    cp "$BATS_TEST_TMPDIR/bin/docker" "$BATS_TEST_TMPDIR/docker.orig"
+    absent_volume pro_grafana-data
+    run "$CLI" backup "$BATS_TEST_TMPDIR/bk"
+    [ "$status" -eq 0 ]
+    if grep -q grafana "$BATS_TEST_TMPDIR/bk/manifest"; then false; fi
+    [[ "$output" != *"Could not tell"* ]]
+    # Docker not answering is said, never a silent omission.
+    rm -rf "$BATS_TEST_TMPDIR/bk"
+    cp "$BATS_TEST_TMPDIR/docker.orig" "$BATS_TEST_TMPDIR/bin/docker"
+    fail_docker_on "volume inspect pro_grafana-data"
+    run "$CLI" backup "$BATS_TEST_TMPDIR/bk"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Could not tell whether pro_grafana-data exists"* ]]
+    if grep -q grafana "$BATS_TEST_TMPDIR/bk/manifest"; then false; fi
+    grep -qx 'volume=postgres-data=pro_postgres-data' "$BATS_TEST_TMPDIR/bk/manifest"
+    run bash -c "echo pro | '$CLI' purge"
+    [ "$status" -eq 0 ]
+    grep -q 'volume rm pro_postgres-data smokeping-pro-config$' "$DOCKER_LOG"
+}
+
+@test "role probe: purge removes Grafana's kept volume; restore fills it even on a probe that never had it" {
+    probe_set
+    run bash -c "echo pro | '$CLI' purge"
+    [ "$status" -eq 0 ]
+    grep -q 'volume rm pro_postgres-data pro_grafana-data smokeping-pro-config' "$DOCKER_LOG"
+    : > "$DOCKER_LOG"
+    probe_set
+    make_backup_dir
+    touch "$BATS_TEST_TMPDIR/bk/volumes/grafana-data.tgz"
+    fail_docker_on "volume inspect pro_grafana-data"
+    run bash -c "echo pro | '$CLI' restore '$BATS_TEST_TMPDIR/bk'"
+    [ "$status" -eq 0 ]
+    grep -q 'volume create --label com.docker.compose.project=pro --label com.docker.compose.volume=grafana-data pro_grafana-data' "$DOCKER_LOG"
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.role-probe.yml up -d"* ]]
+}
+
+@test "role probe: an upgrade keeps the role, pulls and starts no Grafana, and touches no Grafana API" {
+    probe_set
+    printf 'GF_SECURITY_ADMIN_PASSWORD=s3cret\n' >> "$SMOKING_PI_ENV_FILE"
+    printf '#!/bin/sh\necho "CURL $*" >> "%s"\ncat >/dev/null\necho 200\n' "$DOCKER_LOG" > "$BATS_TEST_TMPDIR/bin/curl"
+    chmod +x "$BATS_TEST_TMPDIR/bin/curl"
+    SMOKING_PI_VERSION=2.99.0 run "$CLI" upgrade --skip-doctor
+    [ "$status" -eq 0 ]
+    grep -qx 'SMOKING_PI_ROLE=probe' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'COMPOSE_PROFILES=influxdb,alerts,fleet' "$SMOKING_PI_ENV_FILE"
+    run compose_calls
+    [[ "${lines[0]}" == *"-f docker-compose.yml -f docker-compose.role-probe.yml pull" ]]
+    [[ "$output" == *"-f docker-compose.role-probe.yml up -d --remove-orphans"* ]]
+    if compose_calls | grep -v 'role-probe.yml'; then false; fi
+    if grep -q '^CURL' "$DOCKER_LOG"; then false; fi
+    [[ "$output" != *"retired dashboard"* ]]
+}
+
+@test "links --lead-grafana: written, checked, recreates the readers only on a light probe" {
+    probe_set
+    run "$CLI" links --lead-grafana http://lead.example.net:3000
+    [ "$status" -eq 0 ]
+    grep -qx 'FLEET_LEAD_GRAFANA_URL=http://lead.example.net:3000' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"Grafana:       the lead's, this node's Fleet views: http://lead.example.net:3000/d/fleet-node-overview-v1?var-node=node-$PROBE_ID"* ]]
+    [[ "$output" == *"Applying: recreating"* ]]
+    run "$CLI" links --lead-grafana ftp://lead.example.net
+    [ "$status" -eq 2 ]
+    grep -qx 'FLEET_LEAD_GRAFANA_URL=http://lead.example.net:3000' "$SMOKING_PI_ENV_FILE"
+    run "$CLI" links --lead-grafana off
+    [ "$status" -eq 0 ]
+    grep -qx 'FLEET_LEAD_GRAFANA_URL=' "$SMOKING_PI_ENV_FILE"
+    # role probe --lead-grafana on a probe already is the same command.
+    run "$CLI" role probe --lead-grafana http://lead.example.net:3000
+    [ "$status" -eq 0 ]
+    grep -qx 'FLEET_LEAD_GRAFANA_URL=http://lead.example.net:3000' "$SMOKING_PI_ENV_FILE"
+    # On another role: written, said to be unused, nothing recreated.
+    printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"; : > "$DOCKER_LOG"
+    run "$CLI" links --lead-grafana http://lead.example.net:3000
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"read on a light probe only"* ]]
+    run compose_calls
+    [[ "$output" != *" up "* ]]
+}
+
+@test "role probe --help and links --help name the options" {
+    run "$CLI" role --help
+    [[ "$output" == *"probe [--lead-grafana URL]"* ]]
+    [[ "$output" == *"a light probe"* ]]
+    run "$CLI" links --help
+    [[ "$output" == *"--lead-grafana"* ]]
 }

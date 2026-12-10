@@ -26,9 +26,13 @@ tunnel_targets() {
         pro)
             # SmokePing runs on the host network in Pro: reached through the
             # host's gateway address from the default bridge.
-            echo "smokeping http://host.docker.internal:80 bridge --add-host=host.docker.internal:host-gateway"
-            echo "webadmin http://web-admin:8080 ${proj}_default"
-            echo "grafana http://grafana:3000 ${proj}_default" ;;
+            # Only the pages this host's role runs: a dedicated lead has
+            # Grafana alone, a light probe everything but Grafana.
+            if [ "$(host_role)" != lead ]; then
+                echo "smokeping http://host.docker.internal:80 bridge --add-host=host.docker.internal:host-gateway"
+                echo "webadmin http://web-admin:8080 ${proj}_default"
+            fi
+            [ "$(host_role)" = probe ] || echo "grafana http://grafana:3000 ${proj}_default" ;;
     esac
 }
 

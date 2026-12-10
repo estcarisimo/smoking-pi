@@ -11,6 +11,7 @@ from __future__ import annotations
 import time
 
 import pytest
+from common.tsdb import TARGETS_PER_STEP_COUNT as TARGETS_PER_STEP
 
 import alert_diagnosis
 import main
@@ -219,7 +220,7 @@ def test_diagnosis_query_runs_on_fake_rows_and_survives_a_failing_optional_query
                      "_time": NOW - 600},
                     {"target": "amazon", "category": "topsites", "_value": 1.0,
                      "_time": NOW - 600}]
-        if 'distinct(column: "target") |> count()' in flux:
+        if TARGETS_PER_STEP in flux:
             return [{"_time": NOW - 600, "_value": 10}]
         return []
     result = diagnosis_query.run(query, 3, {})

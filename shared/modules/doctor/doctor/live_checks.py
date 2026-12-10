@@ -60,7 +60,7 @@ import subprocess
 import sys
 import time
 
-from . import dashboard_queries, sources
+from . import dashboard_queries, influx_limits, sources
 from .report import CheckResult, Finding, Status, result, skipped
 
 # module directory in the repo -> its docker-compose SERVICE name. Only
@@ -978,13 +978,112 @@ def lead_excused(name: str) -> CheckResult:
     return skipped(name, f"absent by design on a dedicated lead ({LEAD_ABSENT[name]})")
 
 
+#: On a light probe (SMOKING_PI_ROLE=probe, docs/fleet.md "A light probe"),
+#: the checks of what it does not run by design: no Grafana, so no
+#: dashboard to query here. `light-probe` says where they are instead.
+PROBE_ABSENT = {
+    "dashboard-queries-run": "no Grafana here: this node's dashboards are its lead's "
+                             "Fleet views",
+}
+
+
+def probe_excused(name: str) -> CheckResult:
+    return skipped(name, f"absent by design on a light probe ({PROBE_ABSENT[name]})")
+
+
+#: A light probe that has not reached its lead for this long warns: its data
+#: is safe here (InfluxDB, and the replication queue), but no dashboard shows
+#: any of it, since it has none of its own. Six hours: longer than an
+#: ordinary outage or a night's ISP maintenance, short enough to act the
+#: same day.
+LIGHT_PROBE_SILENT = 6 * 3600
+LIGHT_PROBE = "light-probe"
+_NODE_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+
+def _probe_env(repo, environ) -> dict[str, str]:
+    try:
+        return dashboard_queries.read_env_file(dashboard_queries._env_path(repo, environ))
+    except (OSError, ValueError):
+        return {}
+
+
+def lead_view_url(env: dict[str, str]) -> str | None:
+    """This node's Fleet – Node overview on the lead's Grafana, as the
+    command prints it (cli/lib/role.sh role_lead_view_url); None unless both
+    the lead's Grafana address and a valid node id are known."""
+    base = (env.get("FLEET_LEAD_GRAFANA_URL") or "").strip().rstrip("/")
+    node_id = (env.get("FLEET_NODE_ID") or "").strip().lower()
+    if not base or not _NODE_ID_RE.fullmatch(node_id):
+        return None
+    return f"{base}/d/fleet-node-overview-v1?var-node=node-{node_id}"
+
+
+def check_light_probe(repo, docker: Docker | None = None, environ=os.environ,
+                      now=time.time) -> CheckResult:
+    """A light probe has no dashboards of its own: say so, and where they
+    are; warn when it has not reached its lead for a long time.
+
+    Its measurements are kept here and queued for the lead whatever happens,
+    so nothing is lost; but with no Grafana here, a probe cut off from its
+    lead shows nothing to anybody, which nothing else would say.
+    """
+    if host_role(repo, environ) != "probe":
+        return skipped(LIGHT_PROBE, "not a light probe: this host's own Grafana shows it")
+    env = _probe_env(repo, environ)
+    view = lead_view_url(env)
+    where = (f"on its lead: {view}" if view else
+             "on its lead's Grafana, Fleet – Node overview, this node (its address is not "
+             "set here: smoking-pi links --lead-grafana URL; until then alerts carry no "
+             "Grafana link)")
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(LIGHT_PROBE, "docker is not available here")
+    findings: list[Finding] = []
+    if docker.container_for_service("grafana"):
+        findings.append(Finding("a Grafana container runs on this light probe (started by "
+                                "hand?): smoking-pi up removes it"))
+    container, report = _fleet_status(docker, "fleet-agent")
+    if not container:
+        findings.append(Finding(
+            "the fleet agent is not running: nothing reaches the lead, and this host has "
+            "no dashboard of its own (smoking-pi up; smoking-pi fleet status)"))
+    elif report is None:
+        findings.append(Finding("could not read the fleet agent's status; see "
+                                "smoking-pi logs fleet-agent"))
+    else:
+        last_text = report.get("last_heartbeat")
+        last = _epoch(last_text) if isinstance(last_text, str) else None
+        if last is None or now() - last > LIGHT_PROBE_SILENT:
+            since = (f"since {last_text} ({(now() - last) / 3600:.0f} h)" if last is not None
+                     else "since the agent started")
+            findings.append(Finding(
+                f"this light probe has not reached its lead {since}: its measurements are "
+                "kept here and queued for the lead, nothing is lost, but nothing shows "
+                "them -- this host has no dashboard, and the lead's are behind "
+                "(smoking-pi fleet status says why)"))
+    if findings:
+        problems = len(findings)
+        findings.append(Finding(f"no dashboards here by design; they are {where}"))
+        return CheckResult(LIGHT_PROBE, Status.WARN,
+                           f"{problems} problem{'s' if problems > 1 else ''}", findings)
+    return CheckResult(LIGHT_PROBE, Status.OK,
+                       f"no dashboards here by design (a light probe); they are {where}. "
+                       f"It last reached its lead at {report.get('last_heartbeat')}")
+
+
 def run_all(repo, docker: Docker | None = None, environ=os.environ) -> list[CheckResult]:
     docker = docker or Docker()
-    lead = host_role(repo, environ) == "lead"
+    role = host_role(repo, environ)
+    lead = role == "lead"
+    probe = role == "probe"
     listen = listen_address(repo, environ)
 
     def unless_lead(name, check, *args):
         return lead_excused(name) if lead else check(*args)
+
+    def unless_probe(name, check, *args):
+        return probe_excused(name) if probe else check(*args)
 
     return [
         check_deployed_code_current(repo, docker),
@@ -1001,12 +1100,16 @@ def run_all(repo, docker: Docker | None = None, environ=os.environ) -> list[Chec
         unless_lead("uplink-counters", check_uplink_counters, docker),
         check_avahi_host_name(),
         check_disk_free(docker),
+        check_influxdb_query_limits(docker),
         check_fleet_lead_role(docker),
         check_fleet_lead_credential(docker),
         check_fleet_probe_sending(docker),
+        check_fleet_probe_verified(docker),
         check_fleet_probe_renewal(docker),
         check_fleet_node_certificates(docker),
-        dashboard_queries.check_dashboard_queries_run(repo, docker),
+        check_light_probe(repo, docker, environ),
+        unless_probe("dashboard-queries-run", dashboard_queries.check_dashboard_queries_run,
+                     repo, docker),
     ]
 
 
@@ -1082,6 +1185,59 @@ def check_fleet_probe_sending(docker: Docker | None = None) -> CheckResult:
                              "release)")
     return result(name, [], f"the replication queue moves ({rep.get('remaining_bytes')} "
                             "bytes waiting)")
+
+
+#: An hour the lead lacks that is still not repaired this long after it was
+#: found is a warning (a repair takes minutes once the queue drains).
+FLEET_HOLE_WARN = 24 * 3600
+
+
+def check_fleet_probe_verified(docker: Docker | None = None, now=time.time) -> CheckResult:
+    """The lead's copy of this probe is complete, or being made so.
+
+    InfluxDB's replication can leave a hole in the lead's copy that only
+    the probe still holds (a full queue, a batch the lead answered 400, a
+    replication re-created). The agent counts each hour on both sides and
+    sends the missing ones again (fleet/reconcile.py); this warns when an
+    hour has stayed missing for a day, or could not be repaired at all.
+    """
+    name = "fleet-probe-verified"
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, "docker is not available here")
+    container, report = _fleet_status(docker, "fleet-agent")
+    if not container:
+        return skipped(name, "no fleet agent runs here")
+    if report is None:
+        return result(name, [Finding("could not read the fleet agent's status; see "
+                                     "smoking-pi logs fleet-agent")], "", status=Status.WARN)
+    if report.get("state") != "enrolled":
+        return skipped(name, f"this node is not sending to a fleet ({report.get('state')})")
+    data = report.get("data") or {}
+    if "reconcile" not in data:
+        return skipped(name, "this agent does not verify the lead's copy (an older release)")
+    rec = data.get("reconcile")
+    if not isinstance(rec, dict):
+        return skipped(name, "the lead has not asked to verify its copy (a lead of an older "
+                             "release never does)")
+    look = (" smoking-pi fleet status says where it stands; smoking-pi logs fleet-agent "
+            "names each hour (docs/fleet.md, \"The doctor's Fleet warnings\")")
+    if rec.get("unrepairable"):
+        return result(name, [Finding(
+            f"{rec['unrepairable']} hour(s) of this probe's data are still missing on the lead "
+            f"after three repairs (the oldest from {rec.get('oldest_hole')}): the lead's "
+            "InfluxDB refuses those points, or the copy fails on the way. They stay complete "
+            "here, and the agent tries again once a day." + look)], "", status=Status.WARN)
+    found = _epoch(rec.get("hole_found_at") or "")
+    if rec.get("missing") and found is not None and now() - found > FLEET_HOLE_WARN:
+        return result(name, [Finding(
+            f"{rec['missing']} hour(s) of this probe's data have been missing on the lead since "
+            f"{rec.get('hole_found_at')} (the oldest from {rec.get('oldest_hole')}) and are "
+            "not repaired yet: repairs wait for the replication queue to drain and for the "
+            "lead to answer." + look)], "", status=Status.WARN)
+    pending = (f"; {rec['missing']} hour(s) being repaired" if rec.get("missing") else "")
+    return result(name, [], f"the lead's copy is verified complete up to "
+                            f"{rec.get('verified_through')}{pending}")
 
 
 #: A probe renews its certificate from two thirds of its 90-day life on
@@ -1536,6 +1692,18 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
             f"{', '.join(names)}. This lead cannot tell why (their data does not move, or "
             "they measure nothing); on each, smoking-pi fleet status says which "
             "(docs/fleet.md, \"A probe sends nothing\")")], "", status=Status.WARN)
+    holes = ((lead.get("store") or {}).get("directory") or {}).get("holes") or []
+    late = [h for h in holes if h.get("unrepairable") or (
+        _epoch(h.get("hole_found_at") or "") is not None
+        and now() - _epoch(h.get("hole_found_at") or "") > FLEET_HOLE_WARN)]
+    if role == "active" and late:
+        names = [f"{h.get('node_name') or h.get('node_id')} ({h.get('holes')} h, the oldest "
+                 f"from {h.get('oldest_hole')})" for h in late[:8]]
+        return result(name, [Finding(
+            f"{len(late)} probe(s) report hours of their data missing on this lead for over a "
+            f"day, or that could not be repaired: {', '.join(names)}. Each probe still holds "
+            "them; on each, smoking-pi fleet status says where the repair stands "
+            "(docs/fleet.md, \"The doctor's Fleet warnings\")")], "", status=Status.WARN)
     if role == "active" and ahead:
         return result(name, [Finding(
             f"{ahead} probe(s) hold a lead list newer than this lead's (epoch {epoch}): this "
@@ -2095,6 +2263,101 @@ def check_disk_free(
         "",
         status=status,
     )
+
+
+# The running influxd's configuration, asked from inside its container: the
+# token stays there ($VAR expands in the container), never on this host's
+# command line or in the doctor's output.
+_INFLUX_CONFIG = ('curl -fsS --max-time 10 -H "Authorization: Token '
+                  '$DOCKER_INFLUXDB_INIT_ADMIN_TOKEN" http://127.0.0.1:8086/api/v2/config')
+
+
+def _container_env(docker: Docker, container: str, names) -> dict[str, str] | None:
+    """The named variables of a container's environment, and only those.
+
+    The environment also holds the InfluxDB token and password: every other
+    line is dropped here, unread.
+    """
+    code, out = docker.run(
+        ["inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", container])
+    if code != 0:
+        return None
+    wanted = set(names)
+    env = {}
+    for line in out.splitlines():
+        key, _, value = line.partition("=")
+        if key in wanted:
+            env[key] = value
+    return env
+
+
+def check_influxdb_query_limits(docker: Docker | None = None) -> CheckResult:
+    """The running influxd refuses a heavy query rather than taking the host down.
+
+    The settings are in the compose file (the static check says so), but a
+    container created before them runs without: influxd's defaults are no
+    memory limit per query or in total and 1024 queries at once. On
+    2026-12-08 one such query on a 4 GB Pi left the host unanswering until
+    the watchdog reset it. Asked from influxd's own configuration endpoint,
+    so the values are the ones it runs with, not the ones the files say.
+    """
+    name = "influxdb-query-limits"
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, "docker is not available here")
+    container = docker.container_for_service("influxdb")
+    if not container:
+        return skipped(name, "no InfluxDB here (ClickHouse, or not running)")
+    code, out = docker.run(["exec", container, "sh", "-c", _INFLUX_CONFIG])
+    try:
+        config = json.loads(out).get("config") if code == 0 else None
+    except (ValueError, AttributeError):
+        config = None
+    if not isinstance(config, dict):
+        return result(name, [Finding("could not read influxd's configuration "
+                                     "(GET /api/v2/config from its container)")], "",
+                      status=Status.WARN)
+    values = {}
+    for variable, key in influx_limits.CONFIG_KEYS.items():
+        try:
+            values[variable] = int(config.get(key))
+        except (TypeError, ValueError):
+            return result(name, [Finding(f"influxd's configuration has no {key}")], "",
+                          status=Status.WARN)
+    memory = values["INFLUXD_QUERY_MEMORY_BYTES"]
+    total = values["INFLUXD_QUERY_MAX_MEMORY_BYTES"]
+    concurrency = values["INFLUXD_QUERY_CONCURRENCY"]
+    queue = values["INFLUXD_QUERY_QUEUE_SIZE"]
+    env = _container_env(docker, container, influx_limits.SETTINGS)
+    if env is None:
+        return result(name, [Finding("could not read the InfluxDB container's environment "
+                                     "(docker inspect)")], "", status=Status.WARN)
+    recreate = _recreate_hint(docker, container)
+    if "INFLUXD_QUERY_MEMORY_BYTES" not in env and memory == 0 and total == 0:
+        return result(name, [Finding(
+            f"influxd runs with no query limits (no memory limit, {concurrency} queries at "
+            "once): its container was created before them, and one heavy query can take "
+            f"all the host's memory. Recreate it: `smoking-pi up` (or {recreate})")], "")
+    state = (f"per query {influx_limits.mib(memory)}, all queries "
+             f"{influx_limits.mib(total)}, {concurrency} at once, {queue} queued")
+    findings = []
+    unlimited = [what for what, n in (("per query", memory), ("in total", total)) if n == 0]
+    if unlimited:
+        findings.append(Finding(
+            f"no query memory limit {' or '.join(unlimited)} (set to 0): a heavy query "
+            f"can take the host's memory ({state})"))
+    if concurrency == 0 or concurrency > influx_limits.MAX_CONCURRENCY:
+        findings.append(Finding(
+            f"{concurrency or 'unlimited'} queries may run at once (the setting's maximum is "
+            f"{influx_limits.MAX_CONCURRENCY}): the 2026-12-08 reset was one such query among "
+            f"no limits; recreate InfluxDB: `smoking-pi up` (or {recreate})"))
+    if "GOMEMLIMIT" not in env:
+        findings.append(Finding(
+            f"influxd has no GOMEMLIMIT: its container predates it; recreate it: "
+            f"`smoking-pi up` (or {recreate})"))
+    gomem = env.get("GOMEMLIMIT", "")
+    gomem_text = f", GOMEMLIMIT {influx_limits.mib(int(gomem))}" if gomem.isdigit() else ""
+    return result(name, findings, state + gomem_text, status=Status.WARN)
 
 
 # As silent-series runs Flux: the token, org and bucket stay in the

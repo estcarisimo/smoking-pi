@@ -158,6 +158,19 @@ services:
       DOCKER_INFLUXDB_INIT_BUCKET: ${INFLUX_BUCKET}
       DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: "${INFLUX_TOKEN:?Error: Please run ./setup.sh first to generate passwords}"
       TZ: ${TZ:-UTC}
+      # Query limits (docs/upgrades.md, "InfluxDB query limits"). Without
+      # them one heavy Flux query may take all the memory a 4 GB Pi has
+      # left. They bound what Flux itself holds, not the storage engine's
+      # reads, so GOMEMLIMIT makes the Go runtime collect harder near its
+      # value; it refuses nothing. The initial reservation is fixed and
+      # small so that no values `smoking-pi config set` accepts can break
+      # influxd's own check (concurrency x initial <= total).
+      INFLUXD_QUERY_MEMORY_BYTES: ${INFLUXD_QUERY_MEMORY_BYTES:-33554432}
+      INFLUXD_QUERY_MAX_MEMORY_BYTES: ${INFLUXD_QUERY_MAX_MEMORY_BYTES:-67108864}
+      INFLUXD_QUERY_INITIAL_MEMORY_BYTES: 4194304
+      INFLUXD_QUERY_CONCURRENCY: ${INFLUXD_QUERY_CONCURRENCY:-4}
+      INFLUXD_QUERY_QUEUE_SIZE: ${INFLUXD_QUERY_QUEUE_SIZE:-1024}
+      GOMEMLIMIT: ${INFLUXD_GOMEMLIMIT:-805306368}
     healthcheck:
       test: ["CMD", "influx", "ping"]
       interval: 30s

@@ -31,6 +31,9 @@ os.environ['CONFIG_MANAGER_URL'] = 'http://127.0.0.1:9'
 for _name in ('MICROCUT_LOSS_PCT', 'WIFI_WEAK_DBM', 'WIFI_WEAK_SAMPLES',
               'WIDESPREAD_PCT', 'WIDESPREAD_LOSS_PCT', 'VERDICT_BROAD_PCT'):
     os.environ.pop(_name, None)
+# A light probe (SMOKING_PI_ROLE=probe) re-points or hides its Grafana links.
+for _name in ('SMOKING_PI_ROLE', 'FLEET_NODE_ID', 'FLEET_LEAD_GRAFANA_URL'):
+    os.environ.pop(_name, None)
 
 from app import create_app  # noqa: E402
 

@@ -14,7 +14,8 @@ avahi_service_xml() {
     # `&` would make Avahi reject the whole file, silently.
     port="$(ui_port)"; case "$port" in ""|*[!0-9]*) port=8080 ;; esac
     version="$(installed_version | tr -cd 'A-Za-z0-9._+~-')"
-    [ "$SMOKING_PI_EDITION" = pro ] && grafana="
+    # A light probe runs no Grafana: none is announced.
+    [ "$SMOKING_PI_EDITION" = pro ] && [ "$(host_role)" != probe ] && grafana="
     <txt-record>grafana=3000</txt-record>"
     cat <<XML
 <?xml version="1.0" standalone='no'?>
@@ -170,7 +171,10 @@ cmd_url() {
     fi
     echo "Open Smoking Pi:"
     printf '  %-10s %s   (%s)\n' "$label" "$url" "$login"
-    if [ "$SMOKING_PI_EDITION" = pro ] && [ "$lead" = 0 ]; then
+    if [ "$SMOKING_PI_EDITION" = pro ] && [ "$(host_role)" = probe ]; then
+        # A light probe has no Grafana: its dashboards are the lead's.
+        printf '  %-10s %s\n' "Grafana" "none here (a light probe): dashboards $(role_probe_dashboards_line)"
+    elif [ "$SMOKING_PI_EDITION" = pro ] && [ "$lead" = 0 ]; then
         printf '  %-10s %s   (user %s)\n' "Grafana" "http://$host:3000/" "$(env_value GF_SECURITY_ADMIN_USER | grep . || echo admin)"
     fi
     if [ "$SMOKING_PI_EDITION" != basic ]; then

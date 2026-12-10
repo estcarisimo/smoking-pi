@@ -49,6 +49,7 @@ from common import (
     notification_ledger,
     openclaw,
     patterns,
+    tsdb,
     updates,
     weekly,
 )
@@ -220,6 +221,12 @@ def _tool_error(message: str, exc: BaseException | None = None, **extra) -> dict
     """
     error_id = secrets.token_hex(4)
     log.error("%s [%s]", message, error_id, exc_info=exc)
+    # InfluxDB's query limits refusing reads as what it is, with what to
+    # do: a narrower range, not a broken tool (common/tsdb.py).
+    refusal = tsdb.query_limit_message(exc)
+    if refusal:
+        return {"error": f"{refusal} (log id {error_id})", "error_id": error_id,
+                **extra, "reason": "query_limit"}
     return {"error": f"{message} (log id {error_id})", "error_id": error_id,
             **extra}
 
