@@ -47,6 +47,20 @@ version gets a matching GitHub release and git tag.
 
 ### Fixed
 
+- **An upgrade no longer makes the house's DNS wait for every other
+  container to stop.** Every release replaces the `dns-observer` container
+  (its image tag is the version), and `upgrade` replaced it inside one
+  `compose up`. On the reference Pi, where the router forwards only to the
+  Pi, AdGuard's query log shows no answer for 30 s at the v2.67.0 upgrade
+  and 33 s at the v2.67.1 one (2026-12-10); the Docker journal shows no new
+  container started before the last old one ended, three of them killed at
+  Docker's 10 s. The house could not resolve anything meanwhile, and the
+  household took the Pi out of the router. `upgrade` now replaces
+  `dns-observer` first and on its own, says that DNS pauses, then recreates
+  the rest. On the staging Pi, with a query every 100 ms from another host,
+  the old single `up` left 51 s without DNS; the observer alone left 6.5, 8,
+  23 and 36 s (the spread is not explained), and recreating the other
+  fourteen containers afterwards caused no second gap.
 - **CI installs bats from its own repository, at a pinned commit.** The
   `smoking-pi command (bats)` job installed `bats` with `apt-get`. GitHub's
   runner image `ubuntu-26.04` 20261207.23 no longer finds that package, so the job

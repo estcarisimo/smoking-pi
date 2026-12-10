@@ -263,6 +263,14 @@ worked.
 
 ## AdGuard Home
 
+**An upgrade pauses the house's DNS.** Every release replaces the
+`dns-observer` container, and while it restarts nothing answers on port 53:
+a router that forwards only to the Pi leaves the house without DNS for that
+long, from a few seconds to about half a minute. `upgrade` replaces it
+first and on its own, so it does not also wait for every other container to
+stop. A secondary DNS on the router keeps the house online meanwhile ([DNS
+observer, step 4](dns-observer.md#4-decide-on-a-secondary)).
+
 The DNS observer's AdGuard Home owns a config file
 (`AdGuardHome.yaml`, in the `dns-observer-conf` volume) that it migrates
 **one way**, by a `schema_version` it moves forward. Its query log and
