@@ -54,7 +54,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from influxdb_client import InfluxDBClient, Point, WritePrecision
-from influxdb_client.client.write_api import SYNCHRONOUS
+from common import spool
 
 log = logging.getLogger("resolver_identity")
 
@@ -372,7 +372,7 @@ def main() -> int:
     bucket = os.environ["INFLUX_BUCKET"]
     client = InfluxDBClient(url=os.environ["INFLUX_URL"], token=os.environ["INFLUX_TOKEN"],
                             org=os.environ["INFLUX_ORG"], timeout=10_000)
-    write_api = client.write_api(write_options=SYNCHRONOUS)
+    write_api = spool.write_api(client)
     tracker = ChangeTracker(last_owners(client.query_api(), bucket))
     table = routing_table("resolver_identity")
     owners = OwnerCache()

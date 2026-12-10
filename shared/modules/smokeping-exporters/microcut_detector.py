@@ -32,7 +32,7 @@ import sys
 import time
 
 from influxdb_client import InfluxDBClient, Point, WritePrecision
-from influxdb_client.client.write_api import SYNCHRONOUS
+from common import spool
 
 logging.basicConfig(
     level=logging.INFO,
@@ -245,7 +245,7 @@ def main() -> int:
 
     client = InfluxDBClient(url=INFLUX_URL, token=INFLUX_TOKEN, org=INFLUX_ORG,
                             timeout=10_000)
-    write_api = client.write_api(write_options=SYNCHRONOUS)
+    write_api = spool.write_api(client)
     writer = CycleWriter(lambda points: write_api.write(bucket=INFLUX_BUCKET, record=points))
 
     log.info(

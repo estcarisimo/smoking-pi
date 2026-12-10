@@ -88,15 +88,11 @@ import urllib.error
 import urllib.request
 
 from influxdb_client import InfluxDBClient, Point, WritePrecision
-from influxdb_client.client.write_api import SYNCHRONOUS
 
-try:
-    # Baked into the image at /opt/smoking-pi (shared/modules/smokeping/
-    # Dockerfile). An image built before that has no delivery axis.
-    from common import asn as routing
-    from common.operators import Operators
-except ImportError:  # pragma: no cover -- an older image under a newer checkout
-    Operators = routing = None
+# Baked into the image at /opt/smoking-pi (shared/modules/smokeping/Dockerfile).
+from common import asn as routing
+from common import spool
+from common.operators import Operators
 
 REQUIRED_ENV = ("INFLUX_URL", "INFLUX_TOKEN", "INFLUX_ORG", "INFLUX_BUCKET")
 DEFAULT_STATE_FILE = "/tmp/rrd2influx_state.json"
@@ -735,21 +731,15 @@ def main() -> int:
 
     client = InfluxDBClient(url=influx_url, token=influx_token,
                             org=influx_org, timeout=10000)
-    write_api = client.write_api(write_options=SYNCHRONOUS)
+    write_api = spool.write_api(client)
     state = load_state(state_file)
     # In memory on purpose: a restart writes every target's host once more,
     # which is a few hundred points and no harm.
     hosts = {}
     labels = {}
     labels_due = 0.0
-    operators = (Operators(pathlib.Path(state_file).with_name("rrd2influx_operators.json"))
-                 if Operators is not None else None)
-    table = (routing.use_table(pathlib.Path(SMOKEPING_CONFIG_DIR) / "routing" / "rrd2influx")
-             if routing is not None else None)
-    if operators is None:
-        logging.warning("target_labels: common/ is not in this image (built before the "
-                        "delivery axis): every target's operator and kind stay unknown "
-                        "until the smokeping image is rebuilt")
+    operators = Operators(pathlib.Path(state_file).with_name("rrd2influx_operators.json"))
+    table = routing.use_table(pathlib.Path(SMOKEPING_CONFIG_DIR) / "routing" / "rrd2influx")
 
     logging.info("RRD exporter started → %s (bucket: %s, pings/cycle: per-RRD "
                  "(fallback %d), state: %s)",
@@ -764,8 +754,7 @@ def main() -> int:
                     logging.info("target_host: %d target(s) new or moved", changed)
                 if time.time() >= labels_due:
                     labels_due = time.time() + LABELS_INTERVAL
-                    if table is not None:
-                        table.refresh()  # never raises; owners unknown until it loads
+                    table.refresh()  # never raises; owners unknown until it loads
                     changed = record_labels(write_api, influx_bucket, labels,
                                             int(time.time()), operators=operators)
                     if changed:

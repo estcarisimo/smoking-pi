@@ -1,0 +1,240 @@
+"""The measurement spool: where a probe without a local InfluxDB keeps what
+its exporters write until the fleet's lead has stored it.
+
+Every exporter writes through :func:`write_api`. With ``MEASUREMENT_SINK``
+unset or ``influxdb`` (every install today) that is the local InfluxDB's
+synchronous write API, exactly as before. With ``MEASUREMENT_SINK=spool``
+it is :class:`SpoolWriteApi`, which appends the same points, as InfluxDB
+line protocol, to a SQLite file at ``SPOOL_PATH``.
+
+The data shape, one row per ``write()`` call and precision::
+
+    batch(id, precision, lines, first_ts, appended, body)
+
+``id`` is the order to ship in and the handle an acknowledgment names;
+``precision`` is the line protocol's (``s``, ``ms``, ``us``, ``ns``), as
+the lead's ``/api/v2/write`` takes it; ``first_ts`` is the oldest point's
+time in Unix seconds; ``body`` is the lines, newline-joined, as the
+exporter's client would have sent them. Every line carries its timestamp
+(one is added at append if a point has none), so sending a row twice
+stores each point once: InfluxDB keeps one value per series, field and
+timestamp.
+
+**Nothing is dropped unacknowledged.** Rows leave only through
+:meth:`Spool.ack`, which the shipper calls for rows the lead answered 204.
+When the spool holds :data:`MAX_BYTES`, or its disk has less than
+:data:`MIN_FREE_BYTES` free, :meth:`Spool.append` raises
+:class:`SpoolFull` instead of writing. The exporter sees a failed write,
+as when InfluxDB is down (``rrd2influx`` keeps its RRD state and exports
+the window again), and the refusal is counted in ``meta``, which
+:meth:`Spool.stats` reports.
+
+SQLite in WAL mode with ``synchronous=NORMAL``: each append is one
+transaction and no fsync; the WAL is synced at checkpoints. A power cut can
+lose the last few seconds of appends, never corrupt the file. Several
+processes append at once (each exporter is its own); they wait for each
+other up to :data:`BUSY_TIMEOUT` seconds.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import time
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+
+DEFAULT_PATH = "/spool/measurements.db"
+#: What the spool may hold, live rows and SQLite's overhead (≈ 6 months of
+#: a Pi's measurements: 5.4 MB of line protocol a day, measured on staging).
+MAX_BYTES = 1 << 30
+#: The spool never takes the disk below this: SmokePing's RRDs and the
+#: rest of the host share it.
+MIN_FREE_BYTES = 512 << 20
+BUSY_TIMEOUT = 30.0
+
+#: Seconds per unit of each precision, to read ``first_ts``.
+_DIVISORS = {"s": 1, "ms": 10**3, "us": 10**6, "ns": 10**9}
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS batch (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    precision TEXT NOT NULL,
+    lines INTEGER NOT NULL,
+    first_ts INTEGER NOT NULL,
+    appended REAL NOT NULL,
+    body BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value
+);
+"""
+
+
+class SpoolFull(Exception):
+    """The spool is at its size limit or its disk is short: nothing written."""
+
+
+@dataclass(frozen=True)
+class Batch:
+    id: int
+    precision: str
+    lines: int
+    first_ts: int
+    body: bytes
+
+
+@dataclass(frozen=True)
+class Stats:
+    batches: int
+    lines: int
+    bytes: int
+    #: Oldest point not yet acknowledged, Unix seconds; None when empty.
+    oldest_point: int | None
+    #: When the oldest unacknowledged row was appended; None when empty.
+    oldest_appended: float | None
+    refused_lines: int
+    last_refused: float | None
+
+
+class Spool:
+    def __init__(self, path: str, max_bytes: int = MAX_BYTES,
+                 min_free: int = MIN_FREE_BYTES):
+        self.path = path
+        self.max_bytes = max_bytes
+        self.min_free = min_free
+        self._db: sqlite3.Connection | None = None
+
+    def _conn(self) -> sqlite3.Connection:
+        if self._db is None:
+            db = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT)
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
+            db.executescript(_SCHEMA)
+            self._db = db
+        return self._db
+
+    def close(self) -> None:
+        if self._db is not None:
+            self._db.close()
+            self._db = None
+
+    def held_bytes(self) -> int:
+        """Pages in use: the file's size less the pages acks freed for reuse."""
+        db = self._conn()
+        pages = db.execute("PRAGMA page_count").fetchone()[0]
+        free = db.execute("PRAGMA freelist_count").fetchone()[0]
+        size = db.execute("PRAGMA page_size").fetchone()[0]
+        return (pages - free) * size
+
+    def _room(self, incoming: int) -> bool:
+        st = os.statvfs(os.path.dirname(os.path.abspath(self.path)))
+        return (self.held_bytes() + incoming <= self.max_bytes
+                and st.f_bavail * st.f_frsize - incoming >= self.min_free)
+
+    def append(self, lines_by_precision: Mapping[str, list[str]]) -> None:
+        """Store each precision's lines as one row, all in one transaction.
+
+        Every line must end in its timestamp (:class:`SpoolWriteApi` sees to
+        it). Raises :class:`SpoolFull`, having written nothing, when there
+        is no room.
+        """
+        rows = []
+        for precision, lines in lines_by_precision.items():
+            if not lines:
+                continue
+            first = min(int(line.rpartition(" ")[2]) for line in lines)
+            body = "\n".join(lines).encode()
+            rows.append((precision, len(lines), first // _DIVISORS[precision], body))
+        if not rows:
+            return
+        db = self._conn()
+        if not self._room(sum(len(r[3]) for r in rows)):
+            self._refused(sum(r[1] for r in rows))
+            raise SpoolFull(f"spool {self.path} is full or its disk is short")
+        now = time.time()
+        with db:
+            db.executemany(
+                "INSERT INTO batch (precision, lines, first_ts, appended, body)"
+                " VALUES (?, ?, ?, ?, ?)",
+                [(p, n, first, now, body) for p, n, first, body in rows])
+
+    def _refused(self, lines: int) -> None:
+        db = self._conn()
+        try:
+            with db:
+                db.execute("INSERT INTO meta VALUES ('refused_lines', ?) ON CONFLICT(key)"
+                           " DO UPDATE SET value = value + excluded.value", (lines,))
+                db.execute("INSERT OR REPLACE INTO meta VALUES ('last_refused', ?)",
+                           (time.time(),))
+        except sqlite3.OperationalError:
+            pass  # a disk too full to count on; the raise that follows still says so
+
+    def peek(self, max_bytes: int) -> list[Batch]:
+        """The oldest rows, in order, up to ``max_bytes`` of body (at least one)."""
+        out: list[Batch] = []
+        total = 0
+        for row in self._conn().execute(
+                "SELECT id, precision, lines, first_ts, body FROM batch ORDER BY id"):
+            if out and total + len(row[4]) > max_bytes:
+                break
+            out.append(Batch(*row))
+            total += len(row[4])
+        return out
+
+    def ack(self, ids: Iterable[int]) -> int:
+        """Forget rows the lead has stored. Acking a row twice is harmless."""
+        db = self._conn()
+        with db:
+            cur = db.executemany("DELETE FROM batch WHERE id = ?", [(i,) for i in ids])
+        return cur.rowcount
+
+    def stats(self) -> Stats:
+        db = self._conn()
+        batches, lines, oldest_point, oldest_appended = db.execute(
+            "SELECT count(*), coalesce(sum(lines), 0), min(first_ts), min(appended)"
+            " FROM batch").fetchone()
+        meta = dict(db.execute("SELECT key, value FROM meta"))
+        return Stats(batches=batches, lines=lines, bytes=self.held_bytes(),
+                     oldest_point=oldest_point, oldest_appended=oldest_appended,
+                     refused_lines=int(meta.get("refused_lines", 0)),
+                     last_refused=meta.get("last_refused"))
+
+
+class SpoolWriteApi:
+    """The part of influxdb_client's synchronous ``WriteApi`` the exporters
+    use: ``write(bucket=..., record=...)`` with a Point or a list of them.
+    The bucket is not kept: a probe writes one bucket, INFLUX_BUCKET."""
+
+    def __init__(self, spool: Spool):
+        self.spool = spool
+
+    def write(self, bucket: str, org: str | None = None, record=None, **_kwargs) -> None:
+        points = [record] if hasattr(record, "to_line_protocol") else list(record or ())
+        by_precision: dict[str, list[str]] = {}
+        now_ns = time.time_ns()
+        for point in points:
+            if not hasattr(point, "to_line_protocol"):
+                raise TypeError(f"the spool takes Points, not {type(point).__name__}")
+            line = point.to_line_protocol()
+            if not line:
+                continue  # a point with no fields, which InfluxDB would not store either
+            precision = str(point.write_precision)
+            if not line.rpartition(" ")[2].isdigit():
+                # No timestamp: InfluxDB would stamp it on arrival; stamp it
+                # here so a resend stores the same point, not a second one.
+                line, precision = f"{line} {now_ns}", "ns"
+            by_precision.setdefault(precision, []).append(line)
+        self.spool.append(by_precision)
+
+
+def write_api(client, env: Mapping[str, str] = os.environ):
+    """Where an exporter's points go: the local InfluxDB, or the spool."""
+    sink = env.get("MEASUREMENT_SINK") or "influxdb"
+    if sink == "influxdb":
+        from influxdb_client.client.write_api import SYNCHRONOUS
+        return client.write_api(write_options=SYNCHRONOUS)
+    if sink == "spool":
+        return SpoolWriteApi(Spool(env.get("SPOOL_PATH") or DEFAULT_PATH))
+    raise ValueError(f"MEASUREMENT_SINK must be influxdb or spool, not {sink!r}")

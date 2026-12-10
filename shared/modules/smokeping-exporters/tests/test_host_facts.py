@@ -1,6 +1,7 @@
 """host_facts.py: the JSON config-manager reads through `docker exec`."""
 
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -87,8 +88,10 @@ def test_a_corrupt_cpe_state_is_none(tmp_path):
 
 def test_the_command_prints_one_json_object():
     """What config-manager parses: a single line of JSON on stdout."""
+    # The image's PYTHONPATH (/opt/smoking-pi), which `docker exec` inherits.
+    env = {**os.environ, "PYTHONPATH": str(MODULE_DIR.parent)}
     out = subprocess.run([sys.executable, str(MODULE_DIR / "host_facts.py")],
-                         capture_output=True, text=True, check=True).stdout
+                         capture_output=True, text=True, check=True, env=env).stdout
     assert set(json.loads(out)) == {"uplink", "wireless", "gateway4", "gateway6",
                                     "resolvers", "cpe", "public_resolver"}
 

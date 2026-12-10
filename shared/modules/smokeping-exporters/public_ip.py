@@ -39,7 +39,7 @@ import urllib.request
 from dataclasses import dataclass
 
 from influxdb_client import InfluxDBClient, Point, WritePrecision
-from influxdb_client.client.write_api import SYNCHRONOUS
+from common import spool
 
 from resolver_identity import OwnerCache, _is_ip, _unquote, dig, routing_table
 
@@ -235,7 +235,7 @@ def main(argv: list[str] | None = None) -> int:
     bucket = os.environ["INFLUX_BUCKET"]
     client = InfluxDBClient(url=os.environ["INFLUX_URL"], token=os.environ["INFLUX_TOKEN"],
                             org=os.environ["INFLUX_ORG"], timeout=10_000)
-    write_api = client.write_api(write_options=SYNCHRONOUS)
+    write_api = spool.write_api(client)
     tracker = ChangeTracker(last_keys(client.query_api(), bucket))
     log.info("public address collector started (every %ds, geolocation %s)",
              interval, "on" if geo._enabled else "off")
