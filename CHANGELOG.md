@@ -45,6 +45,16 @@ version gets a matching GitHub release and git tag.
   the compose files render byte for byte as before, which CI checks
   (docs/fleet.md, "A lead outside your home").
 
+### Fixed
+
+- **CI refreshes the package index before it installs a package.** Three
+  workflow steps ran `apt-get install` on the runner's image without
+  `apt-get update`, so they worked only while the image shipped a package
+  index. On 2026-12-10 a runner came without one, `bats` could not be
+  located, and the push to `main` showed red on a change that touched no
+  code. Each of those steps now updates the index first.
+
+
 ## [2.67.1] — 2026-12-09
 
 One fix for a Pi with many targets: v2.67.0's query limits refused a DNS
