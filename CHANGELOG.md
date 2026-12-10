@@ -47,6 +47,20 @@ version gets a matching GitHub release and git tag.
 
 ### Fixed
 
+- **An upgrade leaves the house without DNS for less time, and says so.**
+  Every release replaces the `dns-observer` container (its image tag is the
+  version), and `upgrade` replaced it inside one `compose up`, which starts
+  no new container before it has stopped every old one. On the reference Pi
+  three other containers ignored SIGTERM and were killed at Docker's 10 s
+  limit, so the house, whose router forwards only to the Pi, had no DNS for
+  30 s at the v2.67.0 upgrade and 33 s at the v2.67.1 one (2026-12-10, from
+  AdGuard's query log). Every lookup in the house failed meanwhile, and the
+  household took the Pi out of the router. `upgrade` now replaces
+  `dns-observer` first and on its own, says that DNS pauses, and then
+  recreates the rest. On the staging Pi, with a query every 100 ms from
+  another host, the house is without DNS for 6.5 to 36 s (four runs, two
+  under 10 s), against 51 s for the old single `up`; recreating the other
+  fourteen containers afterwards causes no second gap.
 - **CI refreshes the package index before it installs a package.** Three
   workflow steps ran `apt-get install` on the runner's image without
   `apt-get update`, so they worked only while the image shipped a package

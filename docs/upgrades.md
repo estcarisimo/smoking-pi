@@ -263,6 +263,19 @@ worked.
 
 ## AdGuard Home
 
+**An upgrade pauses the house's DNS.** Every release
+replaces the `dns-observer` container, because its image tag is the
+version. While it is replaced nothing answers on port 53, so a router that
+forwards only to the Pi leaves the house without DNS for that long; a
+router with a secondary DNS sends the house there meanwhile ([DNS
+observer, step 4](dns-observer.md#4-decide-on-a-secondary)). `upgrade`
+replaces it first and on its own, then the rest. Measured on the staging
+Pi with a query every 100 ms from another host, that is 6.5 to 36 s
+without DNS (four runs, two under 10 s). It used to be replaced inside the
+stack's single `compose up`, which starts no new container before every
+old one has stopped, and containers that ignore SIGTERM are killed only at
+Docker's 10 s: 30 and 33 s on the reference Pi, 51 s on staging.
+
 The DNS observer's AdGuard Home owns a config file
 (`AdGuardHome.yaml`, in the `dns-observer-conf` volume) that it migrates
 **one way**, by a `schema_version` it moves forward. Its query log and
