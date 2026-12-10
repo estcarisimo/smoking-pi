@@ -122,6 +122,7 @@ jobs:
           APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
         run: |
           set -e
+          sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends dpkg-dev apt-utils gnupg >/dev/null
           [ -n "$(find debs -name '*.deb')" ] || { echo "::warning::no release carries a .deb yet; /apt not published"; exit 0; }
           packaging/apt/build-repo.sh site/apt debs/*.deb
