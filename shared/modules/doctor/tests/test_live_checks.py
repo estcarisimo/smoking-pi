@@ -2064,7 +2064,9 @@ class _PortDocker:
 
     def run(self, args):
         if args[0] == "port":
-            return 0, self.ports[args[1][4:-2]]
+            out = self.ports[args[1][4:-2]]
+            # None: `docker port` failed (the container restarting, gone).
+            return (1, "") if out is None else (0, out)
         return 1, ""
 
 
@@ -2159,6 +2161,30 @@ def test_listen_address_fails_for_containers_running_without_ports(tmp_path):
         proc_route=_route(tmp_path, [("enp1s0", "00000000", 100)]))
     assert res.status is Status.FAIL
     assert [f.message.split(" runs")[0] for f in res.findings] == ["grafana"]
+
+
+def test_listen_address_does_not_fail_when_docker_port_itself_fails(tmp_path):
+    """An error is not an empty answer: a container restarting or removed
+    mid-check is not "running with none of its ports"."""
+    route = _route(tmp_path, [("enp1s0", "00000000", 100)])
+    res = live_checks.check_listen_address(
+        "100.64.0.7", docker=_PortDocker(dict(BOUND, grafana=None)),
+        run=_AllIp(["100.64.0.7"], uplink=[]), connect=lambda h, p: h == "100.64.0.7",
+        proc_route=route)
+    assert res.status is Status.OK, res.findings
+    assert "fleet-lead, influxdb listen on 100.64.0.7 only" in res.summary
+    assert "docker port did not answer for grafana" in res.summary
+    # The lead itself unread: nothing said about where it is published.
+    res = live_checks.check_listen_address(
+        "100.64.0.7", docker=_PortDocker(dict(BOUND, **{"fleet-lead": None})),
+        run=_AllIp(["100.64.0.7"], uplink=[]), connect=lambda h, p: False,
+        proc_route=route)
+    assert res.status is Status.OK, res.findings
+    # Nothing readable at all: skipped, not ok.
+    res = live_checks.check_listen_address(
+        "100.64.0.7", docker=_PortDocker({k: None for k in BOUND}),
+        run=_AllIp(["100.64.0.7"], uplink=[]), proc_route=route)
+    assert res.status is Status.SKIP and "did not answer" in res.summary
 
 
 def test_listen_address_without_docker_or_ip_skips():

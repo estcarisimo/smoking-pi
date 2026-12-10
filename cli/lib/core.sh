@@ -287,18 +287,23 @@ listen_unbound() {
     # no network at all, healthy to Docker, reachable by nobody (seen on
     # Docker 29.1.3 and reproduced in isolation). Only a recreated container
     # publishes again. So: exited with that error, or running with ports
-    # configured and no network. Unset address: nothing (it cannot happen,
-    # and no call is made).
+    # configured and no network; and only a service this stack runs now (a
+    # leftover container of a profile turned off is left alone). Unset
+    # address: nothing (it cannot happen, and no call is made).
     [ -n "$(listen_address)" ] || return 0
     local proj ids
     proj="$(project)" || proj=""
     [ -n "$proj" ] || return 0
     ids="$(docker ps -aq --filter "label=com.docker.compose.project=$proj" 2>/dev/null)" || return 0
     [ -n "$ids" ] || return 0
+    local active
+    active=" $(compose_exec config --services 2>/dev/null | paste -sd' ' -) "
+    # State.Error last and matched on the whole line: it is free text.
     # shellcheck disable=SC2086
     docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}}|{{.State.Running}}|{{len .HostConfig.PortBindings}}|{{len .NetworkSettings.Networks}}|{{.State.Error}}' \
-        $ids 2>/dev/null | awk -F'|' '
-        $3 > 0 && $2 == "false" && $5 ~ /cannot assign requested address/ { print $1; next }
+        $ids 2>/dev/null | awk -F'|' -v active="$active" '
+        index(active, " " $1 " ") == 0 { next }
+        $3 > 0 && $2 == "false" && $0 ~ /cannot assign requested address/ { print $1; next }
         $3 > 0 && $2 == "true" && $4 == 0 { print $1 }' | sort -u | paste -sd' ' -
 }
 compose_up() {
@@ -327,14 +332,38 @@ compose_up() {
     # appeared (listen_unbound) are recreated first: starting them again,
     # which is all `compose up` would do, leaves them without ports.
     # Never a service this host's role leaves out: naming it would start it.
-    local unbound="" svc
-    for svc in $(listen_unbound); do
-        case " $excluded " in *" $svc "*) ;; *) unbound="${unbound:+$unbound }$svc" ;; esac
+    # Only for a plain `up` (-d, --remove-orphans), and only the services it
+    # names when it names some: `up --no-start` or `up grafana` must not
+    # recreate the rest. And only once the address is here: recreating
+    # before would fail to bind again.
+    local unbound="" svc arg plain=1 named=""
+    for arg in "$@"; do
+        case "$arg" in
+            -d|--detach|--remove-orphans) ;;
+            -*) plain=0 ;;
+            *) named="$named $arg " ;;
+        esac
     done
+    if [ "$plain" = 1 ]; then
+        for svc in $(listen_unbound); do
+            case " $excluded " in *" $svc "*) continue ;; esac
+            if [ -n "$named" ]; then
+                case "$named" in *" $svc "*) ;; *) continue ;; esac
+            fi
+            unbound="${unbound:+$unbound }$svc"
+        done
+    fi
     if [ -n "$unbound" ]; then
-        echo "Recreating $unbound: Docker started them before $(listen_address) was on this host, and only a new container publishes its ports there." >&2
-        # shellcheck disable=SC2086
-        compose_exec up -d --no-deps --force-recreate $unbound || true
+        local addr; addr="$(listen_address)"
+        # (No `ip` to ask: try; Compose says if it cannot bind.)
+        if ! command -v ip >/dev/null 2>&1 || host_has_v4 "$addr"; then
+            echo "Recreating $unbound: Docker started them before $addr was on this host, and only a new container publishes its ports there." >&2
+            # shellcheck disable=SC2086
+            compose_exec up -d --no-deps --force-recreate $unbound \
+                || echo "Warning: recreating $unbound failed; Compose said why above. $(cli_name) doctor --live says what still listens nowhere." >&2
+        else
+            echo "Not recreating $unbound yet: $addr is not on this host, so they could not bind now either. Once it is: $(cli_name) up" >&2
+        fi
     fi
     # `compose up`, then put right what an interrupted or raced recreate
     # left behind (repair_temp_names). The lock keeps two smoking-pi

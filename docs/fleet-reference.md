@@ -2125,22 +2125,26 @@ start are not retried. The unit (`packaging/systemd/smoking-pi.service`)
 is ordered `After=tailscaled.service` (ordering only; no `Wants=` or
 `Requires=`, so a host without Tailscale is unaffected). Its `smoking-pi
 up` (`listen_ready`, `cli/lib/core.sh`) checks the address off a terminal
-every 2 seconds for up to `SMOKING_PI_LISTEN_WAIT` seconds (300). Then
-`compose_up` recreates, with `up --no-deps --force-recreate`, the services
-`listen_unbound` names, and runs `compose up` for the rest. Those are the
-containers with port bindings that are either exited with Docker's
-"cannot assign requested address" in `State.Error`, or running with no
-network. Starting a container that failed that way is not enough: on
-Docker 29 it then runs with `NetworkSettings.Ports` and `.Networks` empty
-while `HostConfig.PortBindings` still lists its bindings, and `docker
-restart` does not repair it (seen on a lead, reproduced on 29.1.3); a new
-container publishes. Unset, nothing is inspected; a service the host's
-role leaves out is never named. When the time runs out it says so and
-starts the rest anyway; on a terminal it does not wait. Rejected alternatives: `net.ipv4.ip_nonlocal_bind=1` changes how
-every program on the host binds, and turns a mistyped address into ports
-that bind and never answer, with nothing saying why; a container restart
-loop cannot help, because the failure is Docker's port allocation before
-the container exists.
+every 2 seconds for up to `SMOKING_PI_LISTEN_WAIT` seconds (300); on a
+terminal it does not wait. Then `compose_up` recreates, with `up --no-deps
+--force-recreate`, the services `listen_unbound` names, and runs `compose
+up` for the rest. Those are the containers of a service the stack runs
+now, with port bindings, that are either exited with Docker's "cannot
+assign requested address" in `State.Error`, or running with no network;
+never a service the host's role leaves out, and, on an `up` that names
+services, only those (an `up` with any other option, such as `--no-start`,
+recreates nothing). Starting a container that failed that way is not
+enough: on Docker 29 it then runs with `NetworkSettings.Ports` and
+`.Networks` empty while `HostConfig.PortBindings` still lists its
+bindings, and `docker restart` does not repair it (seen on a lead,
+reproduced on 29.1.3); a new container publishes. When the wait runs out,
+nothing is recreated (it could not bind either): `up` says so, starts the
+rest, and the next `smoking-pi up` once the address is back finishes.
+Unset, nothing is inspected. Rejected alternatives:
+`net.ipv4.ip_nonlocal_bind=1` changes how every program on the host binds,
+and turns a mistyped address into ports that bind and never answer, with
+nothing saying why; a container restart loop cannot help, because the
+failure is Docker's port allocation before the container exists.
 
 **Probes need nothing.** A lead URL on a tailnet address is a URL like any
 other: `protocol.valid_https_url` refuses only link-local, unspecified and

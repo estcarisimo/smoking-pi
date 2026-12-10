@@ -80,7 +80,7 @@ case "$*" in
             echo '{"name":"pro","services":{"postgres":{"volumes":[{"type":"volume","source":"postgres-data"}]},"smokeping":{"volumes":[{"type":"volume","source":"smokeping-config"}]},"web-admin":{"volumes":null}},"volumes":{"postgres-data":{},"smokeping-config":{"name":"smokeping-pro-config"},"clickhouse-data":{"name":"smokeping-pro-clickhouse-data"}}}'
         fi ;;
     *"config --services"*"role-probe.yml"*|*"role-probe.yml"*"config --services"*) printf 'postgres\nsmokeping\nweb-admin\nalerter\n' ;;
-    *"config --services"*) printf 'postgres\ngrafana\nsmokeping\n' ;;
+    *"config --services"*) printf '%b' "${STUB_SERVICES:-postgres\ngrafana\nsmokeping\n}" ;;
     # The project's containers, "service name" per line (STUB_CONTAINERS,
     # \n-separated; unset = none).
     *"ps -a --filter label=com.docker.compose.project=pro "*) printf '%b' "${STUB_CONTAINERS:-}" ;;
@@ -8126,14 +8126,16 @@ STUB
 
 @test "up recreates what Docker could not bind before the listen address appeared, and only that" {
     listen_setup
-    echo SMOKING_PI_LISTEN_ADDRESS=100.64.0.7 >> "$SMOKING_PI_ENV_FILE"
+    printf 'SMOKING_PI_LISTEN_ADDRESS=100.64.0.7\nSMOKING_PI_ROLE=lead\n' >> "$SMOKING_PI_ENV_FILE"
     # After a Docker restart with Tailscale late: fleet-lead and influxdb
-    # failed to bind, grafana was started anyway and runs without a network,
-    # smokeping (no ports) and postgres (bound and fine) are untouched, and
-    # web-admin, which the role leaves out on a lead, is never named.
-    export STUB_ALL_IDS='a\nb\nc\nd\ne\nf\n'
-    export STUB_INSPECT='fleet-lead|false|1|1|failed to set up container networking: driver failed programming external connectivity on endpoint x: failed to bind host port 100.64.0.7:8443/tcp: cannot assign requested address\ninfluxdb|false|1|1|failed to bind host port 100.64.0.7:8086/tcp: cannot assign requested address\ngrafana|true|1|0|\nsmokeping|true|0|1|\npostgres|true|1|1|\nweb-admin|false|1|1|cannot assign requested address\n'
-    printf 'SMOKING_PI_ROLE=lead\n' >> "$SMOKING_PI_ENV_FILE"
+    # failed to bind (influxdb's error text holds a "|"), grafana was
+    # started anyway and runs without a network. Left alone: smokeping (no
+    # ports), postgres (bound and fine), web-admin (the role leaves it
+    # out), clickhouse (a leftover of a profile now off) and fleet-agent
+    # (exited without the bind error: stopped, or crashed).
+    export STUB_SERVICES='fleet-lead\ngrafana\ninfluxdb\nsmokeping\npostgres\nweb-admin\nfleet-agent\n'
+    export STUB_ALL_IDS='a\nb\nc\nd\ne\nf\ng\nh\n'
+    export STUB_INSPECT='fleet-lead|false|1|1|failed to set up container networking: driver failed programming external connectivity on endpoint x: failed to bind host port 100.64.0.7:8443/tcp: cannot assign requested address\ninfluxdb|false|1|1|a | b: failed to bind host port 100.64.0.7:8086/tcp: cannot assign requested address\ngrafana|true|1|0|\nsmokeping|true|0|1|\npostgres|true|1|1|\nweb-admin|false|1|1|cannot assign requested address\nclickhouse|false|1|1|cannot assign requested address\nfleet-agent|false|1|1|\n'
     run bash -c "'$CLI' up < /dev/null"
     [ "$status" -eq 0 ]
     [[ "$output" == *"Recreating fleet-lead grafana influxdb: Docker started them before 100.64.0.7 was on this host"* ]]
@@ -8142,9 +8144,25 @@ STUB
     rec=$(grep -n 'force-recreate' "$DOCKER_LOG" | head -1 | cut -d: -f1)
     last=$(grep -n 'compose.* up -d' "$DOCKER_LOG" | tail -1 | cut -d: -f1)
     [ "$rec" -lt "$last" ]
-    if compose_calls | grep -- '--force-recreate' | grep -q 'web-admin\|postgres\|smokeping'; then false; fi
-    # A healthy stack: nothing recreated.
+    if compose_calls | grep -- '--force-recreate' | grep -q 'web-admin\|postgres\|smokeping\|clickhouse\|fleet-agent'; then false; fi
+    # `up grafana`: grafana alone. `up --no-start`: nothing recreated.
     : > "$DOCKER_LOG"
+    run bash -c "'$CLI' up -d grafana < /dev/null"
+    [ "$status" -eq 0 ]
+    compose_calls | grep -q ' up -d --no-deps --force-recreate grafana$'
+    : > "$DOCKER_LOG"
+    run bash -c "'$CLI' up --no-start < /dev/null"
+    if grep -q 'force-recreate' "$DOCKER_LOG"; then false; fi
+    # The address never came: nothing recreated (it would fail to bind
+    # again), and said.
+    : > "$DOCKER_LOG"; rm -f "$DOCKER_LOG.addr"
+    export STUB_ADDRS="203.0.113.7"
+    SMOKING_PI_LISTEN_WAIT=0 run bash -c "'$CLI' up < /dev/null"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Not recreating fleet-lead grafana influxdb yet: 100.64.0.7 is not on this host"* ]]
+    if grep -q 'force-recreate' "$DOCKER_LOG"; then false; fi
+    # A healthy stack: nothing recreated.
+    : > "$DOCKER_LOG"; export STUB_ADDRS="203.0.113.7 100.64.0.7"
     export STUB_INSPECT='fleet-lead|true|1|1|\ngrafana|true|1|1|\n'
     run bash -c "'$CLI' up < /dev/null"
     [ "$status" -eq 0 ]

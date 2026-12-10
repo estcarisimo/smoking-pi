@@ -1946,11 +1946,16 @@ def _all_ipv4_addresses(run=subprocess.run) -> list[str] | str:
             if isinstance(a, dict) and a.get("local")]
 
 
-def _port_bindings(docker: Docker, container: str) -> list[tuple[str, str, str]]:
-    """``docker port``: (container port, host address, host port) per binding."""
+def _port_bindings(docker: Docker, container: str) -> list[tuple[str, str, str]] | None:
+    """``docker port``: (container port, host address, host port) per binding.
+
+    None when it could not say (the container restarting or gone
+    mid-check, a timeout): not the same as an empty answer, which is a
+    running container with no port published.
+    """
     code, out = docker.run(["port", container])
     if code != 0:
-        return []
+        return None
     found = []
     for line in out.splitlines():
         inner, sep, outer = line.partition(" -> ")
@@ -2001,12 +2006,16 @@ def check_listen_address(listen: str, docker: Docker | None = None,
     findings: list[Finding] = []
     lead_port = None
     seen = []
+    unread = []
     for service in LISTEN_SERVICES:
         container = docker.container_for_service(service)
         if not container:
             continue
-        seen.append(service)
         bindings = _port_bindings(docker, container)
+        if bindings is None:
+            unread.append(service)
+            continue
+        seen.append(service)
         if not bindings:
             # Every one of these services publishes a port. Running with none
             # is what Docker leaves when it restored the container before the
@@ -2043,10 +2052,14 @@ def check_listen_address(listen: str, docker: Docker | None = None,
                     "that port (a firewall rule, a proxy)"))
     if findings:
         return result(name, findings, "")
+    if not seen and unread:
+        return skipped(name, f"docker port did not answer for {', '.join(unread)} (restarting?); "
+                             "run it again")
     if not seen:
         return result(name, [], f"{listen} is this host's; no publishing container runs")
     return result(name, [], f"{', '.join(seen)} listen on {listen} only"
-                            + (f"; the fleet lead answers on {listen}:{lead_port}" if lead_port else ""))
+                            + (f"; the fleet lead answers on {listen}:{lead_port}" if lead_port else "")
+                            + (f"; docker port did not answer for {', '.join(unread)}" if unread else ""))
 
 
 #: The uplink meter's state, in the smokeping container
