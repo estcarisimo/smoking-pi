@@ -9,6 +9,14 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.67.1] — 2026-12-09
+
+One fix for a Pi with many targets: v2.67.0's query limits refused a DNS
+Wizard panel at its default week on a 247-target Pi, and the upgrade's
+doctor failed on it. That panel and the two others of the same shape now
+cost the same whatever the range. Nothing else changes; an upgrade needs
+no step of its own.
+
 ### Fixed
 
 - **The DNS Wizard's median panel is no longer refused on a Pi with many
