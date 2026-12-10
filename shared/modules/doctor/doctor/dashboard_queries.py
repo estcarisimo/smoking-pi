@@ -397,6 +397,31 @@ def _interval_ms(span_ms: int) -> int:
     return max((span_ms // MAX_DATA_POINTS) // 1000 * 1000, 1000)
 
 
+_DURATION = re.compile(r"^>?\s*(\d+)(ms|s|m|h|d)$")
+_UNIT_MS = {"ms": 1, "s": 1000, "m": 60_000, "h": 3_600_000, "d": 86_400_000}
+
+
+def _panel_interval(panel: dict, span_ms: int) -> dict[str, int]:
+    """The interval and points a panel's own query options ask for, as
+    Grafana's frontend sends them: ``maxDataPoints`` caps the points (and
+    so widens ``v.windowPeriod`` on a long range), ``interval`` is a floor.
+    Empty when the panel sets neither: the defaults then apply. Without
+    this, a panel that limits its points to stay cheap on a long range was
+    run with narrower windows than any browser would send."""
+    out: dict[str, int] = {}
+    points = panel.get("maxDataPoints")
+    if isinstance(points, int) and not isinstance(points, bool) and points > 0:
+        out["maxDataPoints"] = min(points, MAX_DATA_POINTS)
+    floor = 0
+    m = _DURATION.match(str(panel.get("interval") or "").strip())
+    if m:
+        floor = int(m.group(1)) * _UNIT_MS[m.group(2)]
+    if out or floor:
+        per = span_ms // out.get("maxDataPoints", MAX_DATA_POINTS)
+        out["intervalMs"] = max(per // 1000 * 1000, floor, 1000)
+    return out
+
+
 def _builtins(start_ms: int, end_ms: int, timezone: str, uid: str) -> dict[str, str]:
     span = max(end_ms - start_ms, 1000)
     interval_ms = _interval_ms(span)
@@ -845,6 +870,7 @@ def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
                 continue
             query = _substitute_all(copy.deepcopy(target), values, multi)
             query["datasource"] = {"uid": ds_uid}
+            query.update(_panel_interval(panel, max(end_ms - start_ms, 1000)))
             outcome, detail = _attempt(run, query, start_ms, end_ms)
             if outcome == "stop":
                 return

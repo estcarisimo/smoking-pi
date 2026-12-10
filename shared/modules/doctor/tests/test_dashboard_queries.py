@@ -361,6 +361,31 @@ def test_the_interval_is_whole_seconds():
     assert sent["intervalMs"] == 86_000
 
 
+def test_a_panel_s_max_data_points_widens_its_windows_as_grafana_does():
+    # The DNS Wizard's median panel caps its points so a long range runs in
+    # wide windows; run with the default 1000 it was measured at windows no
+    # browser sends, and refused on a 247-target Pi (v2.67.0).
+    g = FakeGrafana({"a": dict(_dash("a", [_panel("Capped", "capped", maxDataPoints=500),
+                                           _panel("Plain", "plain")]),
+                               time={"from": "now-7d", "to": "now"})})
+    _run(g)
+    capped, plain = g.sent
+    assert capped["maxDataPoints"] == 500
+    assert capped["intervalMs"] == 1_209_000  # 7 d / 500, whole seconds
+    assert plain["maxDataPoints"] == dq.MAX_DATA_POINTS
+    assert plain["intervalMs"] == 604_000
+
+
+def test_a_panel_s_min_interval_is_a_floor():
+    g = FakeGrafana({"a": dict(_dash("a", [_panel("Floor", "floor", interval="5m"),
+                                           _panel("Odd", "odd", interval="$__auto")]),
+                               time={"from": "now-24h", "to": "now"})})
+    _run(g)
+    floor, odd = g.sent
+    assert floor["intervalMs"] == 300_000  # 24 h / 1000 = 86 s < 5 min
+    assert odd["intervalMs"] == 86_000  # not a duration: the default
+
+
 def test_grafana_going_away_mid_run_is_a_warning_not_a_crash():
     g = FakeGrafana({"a": _dash("a", [_panel("P1", "first"), _panel("P2", "dies")]),
                      "b": _dash("b", [_panel("P3", "never")])},
