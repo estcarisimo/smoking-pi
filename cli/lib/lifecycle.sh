@@ -391,12 +391,12 @@ cmd_upgrade() {
     # The images are here; from now on the containers change.
     upgrade_mark_start
     # The house's DNS goes first, alone. Every release replaces the
-    # dns-observer container (its image tag is the version), and the `up`
-    # below starts nothing new until it has stopped everything it replaces:
-    # the house had no DNS until the slowest container was killed at
-    # Docker's 10 s limit: 30 s on the reference Pi. Alone, 6.5-36 s.
+    # dns-observer container (its image tag is the version). Inside the one
+    # `up` below, the reference Pi's journal showed no new container started
+    # before the last old one ended, the slowest killed at Docker's 10 s:
+    # 30 s without DNS. Alone it waits on its own restart only.
     if has_service dns-observer; then
-        echo "The DNS observer first, alone: if it is replaced, the house's DNS pauses until it is back."
+        echo "The DNS observer first, alone: if it is replaced, the house's DNS pauses while it restarts."
         compose up -d --no-deps dns-observer
     fi
     # Only the services whose image or config changed are recreated.

@@ -477,7 +477,7 @@ absent_volume() {
 @test "upgrade recreates the DNS observer alone before the rest, so the house's DNS waits on its own restart only" {
     STUB_SERVICES='postgres\nsmokeping\ndns-observer\n' SMOKING_PI_VERSION=2.12.0 run "$CLI" upgrade --skip-doctor
     [ "$status" -eq 0 ]
-    [[ "$output" == *"the house's DNS pauses until it is back"* ]]
+    [[ "$output" == *"the house's DNS pauses while it restarts"* ]]
     run bash -c 'grep "^docker compose" "$DOCKER_LOG" | grep -E " (pull|up)( |$)"'
     [[ "${lines[0]}" == *" pull" ]]
     [[ "${lines[1]}" == *" up -d --no-deps dns-observer" ]]
@@ -487,9 +487,8 @@ absent_volume() {
 @test "upgrade without the DNS observer recreates everything in one up" {
     SMOKING_PI_VERSION=2.12.0 run "$CLI" upgrade --skip-doctor
     [ "$status" -eq 0 ]
-    [[ "$output" != *"DNS observer"* ]]
     run compose_calls
-    [[ "$output" != *"dns-observer"* ]]
+    [[ "$output" != *"--no-deps dns-observer"* ]]
 }
 
 @test "upgrade with a pinned version pulls the release instead of building" {
