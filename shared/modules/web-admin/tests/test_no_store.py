@@ -211,5 +211,5 @@ def test_a_lead_address_that_is_not_a_web_address_gives_no_link(monkeypatch, pro
     from app.services import store
     monkeypatch.setenv("FLEET_LEAD_GRAFANA_URL", "javascript://alert(1)")
     assert store.lead_view_url() is None
-    monkeypatch.setenv("FLEET_LEAD_GRAFANA_URL", "https://lead.example:3000")
-    assert store.lead_view_url().startswith("https://lead.example:3000/")
+    monkeypatch.setenv("FLEET_LEAD_GRAFANA_URL", LEAD_GRAFANA)
+    assert store.lead_view_url() == NODE_VIEW
