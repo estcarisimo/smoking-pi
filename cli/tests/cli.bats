@@ -103,7 +103,9 @@ case "$*" in
     # unset, the write fails.
     *"exec -T fleet-agent python -c"*)
         [ -n "${STUB_SPOOL_MARK:-}" ] || exit 1
-        printf '%s\n' "${@: -1}" >> "$DOCKER_LOG.spool" ;;
+        # The line is the last argument (POSIX: this stub runs under dash on CI).
+        for last; do :; done
+        printf '%s\n' "$last" >> "$DOCKER_LOG.spool" ;;
     *"exec -T fleet-agent python -m fleet.drain"*)
         echo "  1.0 MiB still to send" >&2
         printf '%s\n' "${STUB_FLEET_DRAIN:-}"
