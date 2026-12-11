@@ -33,7 +33,10 @@ A probe with no store (``MEASUREMENT_SINK=spool``) has no InfluxDB and no
 replication: its exporters write a spool, which the shipper thread sends
 through the same forwarder and the same store route (fleet/shipper.py).
 The heartbeat reports the spool where a replicating node reports its queue
-and its verified hours, so a lead needs nothing new to serve it.
+and its verified hours, so a lead needs nothing new to serve it. Every
+answer says whether that lead alerts for such a probe (``lead_alerts``);
+the agent keeps the last one, and `fleet status` shows it, so nobody gives
+up alerting here on a promise no lead made.
 """
 
 from __future__ import annotations
@@ -212,6 +215,7 @@ def _report(cfg: settings.Settings, local: Local, **runtime: Any) -> dict:
     endpoints = local.endpoints
     store = e.get("store") if isinstance(e.get("store"), dict) else None
     revoked = e.get("revoked") if isinstance(e.get("revoked"), dict) else None
+    alerts = e.get("lead_alerts") if isinstance(e.get("lead_alerts"), bool) else None
     values = dict(
         role="agent", state=local.state, node_id=cfg.node_id or None,
         node_name=cfg.node_name, site_name=cfg.site_name,
@@ -223,6 +227,9 @@ def _report(cfg: settings.Settings, local: Local, **runtime: Any) -> dict:
         renew_after=iso(local.creds.renew_after()) if local.creds else None,
         revoked_at=revoked.get("at") if revoked else None,
         store_received=bool(store),
+        # What the last lead that answered said about alerting for this
+        # probe while it keeps no store; null until one has answered.
+        lead_alerts=alerts,
         data=_data_facts(store),
         lead_link=("idle" if local.state in ("no_identity", "not_enrolled")
                 else "ok" if local.state == "enrolled" else "failing"),
@@ -631,6 +638,7 @@ class Agent:
             if self.shipper is not None:
                 self.shipper.acknowledged()
             self._check_skew(resp.server_time)
+            self._keep_lead_alerts(resp)
             refused, self.refused = self.refused, None
             self.apply(resp)
             if refused is not None and self.local is not None and (
@@ -680,6 +688,30 @@ class Agent:
         self._say(f"failed:{what}:{out.kind}",
                   "%s failed (%s); next attempt in %d s. The node measures as usual.",
                   what, self.last_error, int(delay))
+
+    def _keep_lead_alerts(self, resp: protocol.HeartbeatResponse) -> None:
+        """Keep what the lead answered about alerting for a probe that keeps
+        no store (``lead_alerts`` in the enrollment, and in `fleet status`).
+
+        A lead that predates the field says nothing, which is a no; so the
+        answer of whichever lead is answering now replaces the last one.
+        Written only when it changed (a heartbeat a minute costs no
+        SD-card write), and never a reason to fail a heartbeat."""
+        local = self.local
+        assert local is not None
+        answered = bool(resp.lead_alerts)
+        if local.enrollment.get("lead_alerts") is answered:
+            return
+        kept = dict(local.enrollment, lead_alerts=answered)
+        try:
+            nodestate.write_enrollment(self.paths, kept)
+        except OSError as err:
+            self._say("lead-alerts", "cannot record whether the lead alerts for this probe "
+                      "(%s); it keeps measuring and sending as usual", type(err).__name__)
+            return
+        local.enrollment = kept
+        log.info("the lead %s for this probe while it keeps no store",
+                 "alerts" if answered else "does not alert")
 
     def _check_skew(self, server_time: str) -> None:
         try:

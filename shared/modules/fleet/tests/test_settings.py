@@ -58,6 +58,25 @@ def test_elected_is_not_a_v1_mode():
     assert settings.LEAD_MODES == ("dedicated", "node")
 
 
+def test_a_lead_alerts_for_storeless_probes_only_when_its_alerter_runs():
+    """What a heartbeat answers: the alerts profile, a role that keeps the
+    alerter, and an InfluxDB store for the probes' points to land in."""
+    full = {"SMOKING_PI_ROLE": "all", "COMPOSE_PROFILES": "influxdb, alerts ,fleet-lead",
+            "TSDB_TYPE": "influxdb"}
+    assert settings.lead_alerts(full) is True
+    # A dedicated lead: docker-compose.role-lead.yml leaves the alerter out
+    # however the profiles read.
+    assert settings.lead_alerts(dict(full, SMOKING_PI_ROLE="lead")) is False
+    assert settings.lead_alerts(dict(full, COMPOSE_PROFILES="influxdb,fleet-lead")) is False
+    # ClickHouse: this lead has no store, so no probe's points reach it.
+    assert settings.lead_alerts(dict(full, TSDB_TYPE="clickhouse",
+                                     COMPOSE_PROFILES="clickhouse,alerts,fleet-lead")) is False
+    # Nothing set: the default role is `all` and TSDB_TYPE InfluxDB, but
+    # without the alerts profile no alerter runs.
+    assert settings.lead_alerts({}) is False
+    assert settings.lead_alerts({"COMPOSE_PROFILES": "alerts"}) is True
+
+
 def test_only_version_4_ids():
     assert settings.valid_node_id(NODE)
     assert not settings.valid_node_id("6f1c2a3b-4d5e-1f60-8a7b-9c0d1e2f3a4b")

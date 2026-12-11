@@ -280,6 +280,33 @@ def test_a_revoked_node_is_told_to_stop_and_cannot_renew(enrolled):
     assert status == 200 and protocol.HeartbeatResponse.from_wire(out).directives == ()
 
 
+def test_a_heartbeat_says_whether_this_lead_alerts_for_a_storeless_probe(tmp_path, monkeypatch):
+    """A probe that keeps no store runs no alerter of its own, so every
+    answer tells it whether this lead's alerter speaks for it: the plain
+    answer and the one that revokes it alike."""
+    monkeypatch.setenv("COMPOSE_PROFILES", "influxdb,alerts,fleet-lead")
+    monkeypatch.setenv("SMOKING_PI_ROLE", "all")
+    paths, service = make_lead(tmp_path)
+    _key, resp = enroll(service, paths)
+    body = heartbeat_body(epoch=service.endpoints.epoch)
+    _s, out = call(service, "POST", "/fleet/heartbeat", body, cert_pem=leaf_of(resp))
+    assert protocol.HeartbeatResponse.from_wire(out).lead_alerts is True
+    assert "Revoked node" in admin.revoke(paths, NODE[:8])
+    _s, out = call(service, "POST", "/fleet/heartbeat", body, cert_pem=leaf_of(resp))
+    told = protocol.HeartbeatResponse.from_wire(out)
+    assert isinstance(told.directives[0], protocol.Revoked) and told.lead_alerts is True
+    # A dedicated lead runs no alerter: it answers no, rather than leaving
+    # the probe to guess from silence.
+    monkeypatch.setenv("SMOKING_PI_ROLE", "lead")
+    _k, again = enroll(service, paths, node_id=NODE2, instance=INSTANCE2)
+    dedicated = rebuild(paths)
+    _s, out = call(dedicated, "POST", "/fleet/heartbeat",
+                   heartbeat_body(node_id=NODE2, instance=INSTANCE2,
+                                  epoch=dedicated.endpoints.epoch),
+                   cert_pem=leaf_of(again))
+    assert protocol.HeartbeatResponse.from_wire(out).lead_alerts is False
+
+
 def test_two_installations_with_one_node_id_are_duplicate_node(enrolled):
     _paths, service, _clock, _key, resp = enrolled
     cert = leaf_of(resp)

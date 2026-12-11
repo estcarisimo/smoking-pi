@@ -34,6 +34,9 @@ SCRUB_ENV_VARS = [
     "COMPOSE_PROFILES",
     # The release a heartbeat reports, and the lead's own row (admin.lead_view).
     "SMOKING_PI_VERSION",
+    # What this host is for: whether the lead's alerter runs at all
+    # (fleet/settings.py lead_alerts).
+    "SMOKING_PI_ROLE",
 ]
 
 

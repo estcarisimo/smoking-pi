@@ -164,6 +164,43 @@ version gets a matching GitHub release and git tag.
   runs no alerter.
   ([alerting](alerting.md#a-fleets-lead-alerts-for-probes-that-cannot))
 
+- **`smoking-pi role probe --no-store`: a probe that keeps no database
+  (fifth step).** The four steps before it built a spool, writers that
+  use it, a shipper and alerts from the lead, but nothing turned them on.
+  A probe still had to run InfluxDB, its largest memory user, to keep
+  data its lead already has. The new mode, on top of a light probe,
+  removes InfluxDB and the alerter (`docker-compose.role-probe-no-store.yml`).
+  The writers and the fleet agent get `MEASUREMENT_SINK=spool` and the
+  `spool` volume, and the path meter reads SmokePing's Targets.
+
+  It is refused on a lead or standby, on ClickHouse, and unless the host
+  is an enrolled probe that sends. Nothing is lost either way: measuring
+  pauses while the replication queue (going) or the spool (coming back
+  with `--store` or `role all`) reaches the lead, at most `--wait` seconds.
+  Otherwise nothing changes. InfluxDB's volume is never removed.
+  `upgrade` keeps the mode. `config set MEASUREMENT_SINK` is refused (the
+  role owns it). The spool's file and folder are now writable by the
+  fleet agent, which runs as `nobody`, while the writers run as root;
+  before this the agent could not have deleted what the lead acknowledged.
+  A spool no writer has created yet reads as empty, not unreadable.
+
+  Leaving no store must not leave a host that nobody alerts for, or a hole
+  that reads as loss. The way back turns on again the alerts that no store
+  turned off (`NO_STORE_RESTORE_ALERTS`). A lead now tells its probes
+  whether it alerts for them (`lead_alerts` in the heartbeat answer; an
+  older lead says nothing, which reads as no). With this host's alerts on
+  and a lead that does not say it alerts, `--no-store` is refused unless
+  `--without-alerts`. The pause is written as an `upgrade` window
+  (`change=no_store|store`) where the points go: InfluxDB before, the
+  spool after, and the reverse on the way back. `upgrade` on such a probe
+  writes its own window into the spool, and `restart` no longer waits for
+  an InfluxDB it does not run. Ctrl-C during the wait measures again. A
+  failed apply resumes the paused writers. `--leave-unsent` goes back
+  from a lead that is gone, keeping what was not sent in the spool volume.
+  `backup` and `purge` include the spool volume even after going back to
+  a store, so its unsent rows are never left behind or out.
+  ([fleet](fleet.md#a-probe-with-no-store))
+
 ### Security
 
 - **A lead on a host with a public address can listen on its tailnet

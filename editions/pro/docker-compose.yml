@@ -865,6 +865,10 @@ services:
       # What this host is for (`smoking-pi role`): all, or lead (a dedicated
       # lead: docker-compose.role-lead.yml leaves measurement out).
       - SMOKING_PI_ROLE=${SMOKING_PI_ROLE:-all}
+      # With the role and TSDB_TYPE: whether this host's alerter runs, which
+      # every heartbeat answers to a probe that keeps no store (its own
+      # alerter cannot run, so it needs to know the lead's does).
+      - COMPOSE_PROFILES=${COMPOSE_PROFILES:-}
       - FLEET_SITE_NAME=${FLEET_SITE_NAME:-}
       # The release this lead runs, for its own row in `fleet nodes` and the
       # Fleet – Nodes view (a probe's comes from its heartbeats).

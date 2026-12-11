@@ -474,6 +474,99 @@ def test_light_probe_warns_without_its_agent_or_with_a_grafana(tmp_path):
     assert res.status is Status.SKIP
 
 
+# -- a probe that keeps no database (MEASUREMENT_SINK=spool) ------------------------------
+
+
+def _no_store_repo(tmp_path, sink="spool"):
+    return _probe_repo(tmp_path, f"MEASUREMENT_SINK={sink}\n")
+
+
+@pytest.mark.parametrize("name", sorted(live_checks.NO_STORE_ABSENT))
+def test_a_probe_with_no_store_excuses_what_needs_influxdb(tmp_path, name, monkeypatch):
+    """Each check that asks the local InfluxDB is skipped with the reason,
+    and never run: there is no InfluxDB here by design, and the series it
+    would read are in the spool and on the lead."""
+    def must_not_run(*args, **kwargs):
+        raise AssertionError(f"{name} ran on a probe with no store")
+    monkeypatch.setattr(live_checks, "check_" + name.replace("-", "_"), must_not_run)
+    results = {r.name: r for r in live_checks.run_all(
+        _no_store_repo(tmp_path), FakeDocker({}, present=False), environ={})}
+    assert results[name].status is Status.SKIP
+    assert results[name].summary.startswith("absent by design on a probe with no store (")
+    assert live_checks.NO_STORE_ABSENT[name] in results[name].summary
+
+
+def test_a_probe_with_no_store_keeps_every_other_check(tmp_path):
+    spool = live_checks.run_all(_no_store_repo(tmp_path), FakeDocker({}, present=False),
+                                environ={})
+    every = live_checks.run_all(_no_store_repo(tmp_path, sink="influxdb"),
+                                FakeDocker({}, present=False), environ={})
+    # The same checks, in the same order: only the reasons differ.
+    assert [r.name for r in spool] == [r.name for r in every]
+    for res in spool:
+        if res.name in live_checks.NO_STORE_ABSENT:
+            continue
+        assert "probe with no store" not in res.summary, res.name
+    # Still a probe: what a light probe lacks is excused as before, and the
+    # measuring checks (SmokePing, the config API, the traffic meter) run.
+    by_name = {r.name: r for r in spool}
+    assert by_name["dashboard-queries-run"].summary.startswith(
+        "absent by design on a light probe")
+    for name in ("targets-measured", "targets-labeled", "config-manager-database",
+                 "uplink-counters", "disk-free"):
+        assert "absent by design" not in by_name[name].summary, name
+    # A probe with a store (the sink unset, or influxdb) is unchanged: every
+    # InfluxDB check runs and says for itself why it could not.
+    assert not any("probe with no store" in r.summary for r in every)
+    assert not any("probe with no store" in r.summary for r in live_checks.run_all(
+        _probe_repo(tmp_path), FakeDocker({}, present=False), environ={}))
+
+
+def test_measurement_sink_from_the_command_or_the_env_file(tmp_path):
+    env = tmp_path / "editions/pro/.env"
+    env.parent.mkdir(parents=True)
+    repo = type("R", (), {"root": tmp_path})()
+    env.write_text("SMOKING_PI_ROLE=probe\n")
+    assert live_checks.measurement_sink(repo, environ={}) == "influxdb"
+    env.write_text("SMOKING_PI_ROLE=probe\nMEASUREMENT_SINK=spool\n")
+    assert live_checks.measurement_sink(repo, environ={}) == "spool"
+    # What the command passes wins over the file, and anything but `spool`
+    # is the InfluxDB every existing host writes.
+    assert live_checks.measurement_sink(repo, environ={"MEASUREMENT_SINK": "influxdb"}) \
+        == "influxdb"
+    env.write_text("SMOKING_PI_ROLE=probe\nMEASUREMENT_SINK=  \n")
+    assert live_checks.measurement_sink(repo, environ={}) == "influxdb"
+    env.write_text("SMOKING_PI_ROLE=probe\nMEASUREMENT_SINK=spol\n")
+    assert live_checks.measurement_sink(repo, environ={}) == "influxdb"
+    other = tmp_path / "elsewhere.env"
+    other.write_text("SMOKING_PI_ROLE=probe\nMEASUREMENT_SINK='spool'\n")
+    assert live_checks.measurement_sink(
+        repo, environ={"SMOKING_PI_ENV_FILE": str(other)}) == "spool"
+    # The role too, as cli/lib/core.sh probe_sink reads it: only a light
+    # probe's overlay leaves InfluxDB out, so the setting alone changes
+    # nothing on a host whose InfluxDB runs.
+    for role in ("all", "lead"):
+        env.write_text(f"SMOKING_PI_ROLE={role}\nMEASUREMENT_SINK=spool\n")
+        assert live_checks.measurement_sink(repo, environ={}) == "influxdb"
+        assert not any("probe with no store" in r.summary for r in live_checks.run_all(
+            repo, FakeDocker({}, present=False), environ={}))
+
+
+def test_light_probe_says_a_spool_keeps_what_has_not_reached_the_lead(tmp_path):
+    repo = _no_store_repo(tmp_path)
+    quiet = PROBE_NOW - live_checks.LIGHT_PROBE_SILENT - 3600
+    res = live_checks.check_light_probe(repo, _probe_agent(_iso(quiet)), environ={},
+                                        now=lambda: PROBE_NOW)
+    assert res.status is Status.WARN
+    text = " ".join(f.message for f in res.findings)
+    assert "kept in its spool, which the agent ships to the lead" in text
+    assert "nothing is lost, but nothing shows them" in text
+    # A probe with its own database says what it said before.
+    res = live_checks.check_light_probe(_probe_repo(tmp_path), _probe_agent(_iso(quiet)),
+                                        environ={}, now=lambda: PROBE_NOW)
+    assert "kept here and queued for the lead" in res.findings[0].message
+
+
 def test_host_role_from_the_command_or_the_env_file(tmp_path):
     env = tmp_path / "editions/pro/.env"
     env.parent.mkdir(parents=True)
@@ -1854,6 +1947,46 @@ def test_a_probe_whose_queue_moves_is_ok_and_others_skip():
     assert live_checks.check_fleet_probe_sending(_agent({}, rc=1)).status == Status.WARN
 
 
+def _spool_agent(spool, rep="from-spool", state="enrolled"):
+    """The agent of a probe with no store: the spool's facts, and the queue
+    it reports from them (fleet/agent.py data_report)."""
+    data = {"spool": spool}
+    if rep == "from-spool":
+        rep = {"remaining_bytes": spool.get("pending_bytes", 0),
+               "latest_response_code": spool.get("last_answer") or 0,
+               "latest_error": spool.get("waiting_because"),
+               "stalled_since": spool.get("stalled_since")}
+    data["replication"] = rep
+    report = {"role": "node", "state": state, "data": data}
+    return FakeDocker({PS_AGENT: (0, "pro-fleet-agent-1\n"),
+                       EXEC_AGENT: (0, json.dumps(report))})
+
+
+def test_a_spool_that_does_not_move_warns_in_the_spools_words():
+    res = live_checks.check_fleet_probe_sending(_spool_agent({
+        "pending_bytes": 712105, "last_answer": 503, "stalled_since": "2026-12-09T21:20:00Z",
+        "waiting_because": "503 from the lead"}))
+    assert res.status == Status.WARN
+    msg = res.findings[0].message
+    assert msg.startswith("the lead answers this node's reports, but the spool does not move")
+    assert "712105 bytes wait in the spool (the lead's last answer 503" in msg
+    # It moves: the same reading, named for the spool.
+    ok = live_checks.check_fleet_probe_sending(_spool_agent({
+        "pending_bytes": 4096, "last_answer": 204, "stalled_since": None}))
+    assert ok.status == Status.OK and ok.summary == "the spool moves (4096 bytes waiting)"
+
+
+def test_an_unreadable_spool_warns_instead_of_skipping_as_not_replicating():
+    """A spool that cannot be read reports no queue at all, which read as
+    'this node does not replicate': the one node whose data path nobody can
+    see would have been the one that said nothing."""
+    res = live_checks.check_fleet_probe_sending(_spool_agent(
+        {"error": "the spool cannot be read (error id 7f3a1c)"}, rep=None))
+    assert res.status == Status.WARN
+    assert "its spool cannot be read (the spool cannot be read (error id 7f3a1c))" in \
+        res.findings[0].message
+
+
 def test_the_lead_warns_about_probes_that_report_in_and_send_nothing():
     at = live_checks._epoch("2026-12-01T00:15:00Z")
     lead = {"role": "active", "epoch": 3, "superseded": None, "nodes_ahead": 0,
@@ -1905,6 +2038,30 @@ def test_a_probe_whose_copy_is_verified_or_not_verifiable_never_warns():
         _agent_data({"reconcile": None})).status == Status.SKIP
     assert live_checks.check_fleet_probe_verified(
         _agent_data({}, state="not_enrolled")).status == Status.SKIP
+
+
+def test_a_spools_dead_letters_are_not_promised_another_repair(tmp_path):
+    """On a probe with no store the hours the lead will not get are the
+    spool's dead letters, which nothing retries: the replicating text would
+    promise three repairs and a daily attempt that never happen."""
+    rec = {"spool": True, "verified_through": "2026-12-09T10:00:00Z", "missing": 0,
+           "unrepairable": 2, "oldest_hole": "2026-12-08T03:00:00Z", "counted_through": None}
+    res = live_checks.check_fleet_probe_verified(_agent_data({"reconcile": rec}))
+    assert res.status == Status.WARN
+    msg = res.findings[0].message
+    assert "2 hour(s) of this probe's data will not reach the lead" in msg
+    assert "the spool's dead letters" in msg and "never deleted" in msg
+    assert "after three repairs" not in msg and "once a day" not in msg
+    # No dead letter: nothing is merely missing in a spool, so this is OK.
+    ok = live_checks.check_fleet_probe_verified(
+        _agent_data({"reconcile": dict(rec, unrepairable=0)}))
+    assert ok.status == Status.OK and "2026-12-09T10:00:00Z" in ok.summary
+    # An unreadable spool: fleet-probe-sending warns about it, so this says
+    # it cannot answer rather than "verified complete up to None".
+    unreadable = live_checks.check_fleet_probe_verified(_agent_data({"reconcile": dict(
+        rec, verified_through=None, unrepairable=0, error="the spool cannot be read")}))
+    assert unreadable.status == Status.SKIP
+    assert "the spool cannot be read" in unreadable.summary
 
 
 def test_the_lead_warns_about_probes_with_old_or_unrepairable_holes():

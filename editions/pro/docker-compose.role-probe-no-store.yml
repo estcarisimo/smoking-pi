@@ -1,0 +1,62 @@
+# A light probe with no store (docs/fleet.md, "A probe with no store"): a
+# light probe (docker-compose.role-probe.yml, always read with this file)
+# that keeps no database of its own. Its measurements go into a spool, a
+# SQLite file on the `spool` volume that keeps every point until the lead
+# has it (shared/modules/common/spool.py), and its fleet agent ships them to
+# the lead (shared/modules/fleet/fleet/shipper.py). The lead alerts for it
+# (shared/modules/alerter/fleet_nodes.py).
+#
+# The smoking-pi command adds this file when SMOKING_PI_ROLE=probe and
+# MEASUREMENT_SINK=spool are in the env file (cli/lib/core.sh), and only
+# then. `smoking-pi role probe --no-store` is the one way to set it; it
+# refuses unless this host is an enrolled probe whose data reaches its lead,
+# on InfluxDB, leading no fleet, and it waits for everything already
+# measured to reach the lead before InfluxDB stops.
+#
+# Removed, besides what a light probe removes:
+#   influxdb -- its volume is kept, with everything this host stored before
+#               (`smoking-pi role probe --store` or `role all` runs it again
+#               over it);
+#   alerter  -- with no database here it has nothing to read; the lead
+#               alerts for this probe.
+# The web admin stays (it configures what is measured); its pages that read
+# InfluxDB have nothing to show here.
+#
+# By hand: docker compose -f docker-compose.yml -f docker-compose.role-probe.yml \
+#   -f docker-compose.role-probe-no-store.yml up -d
+services:
+  influxdb:
+    profiles: !override [role-probe-excluded]
+  alerter:
+    profiles: !override [role-probe-excluded]
+
+  # The writers: every point into the spool (common/spool.py sink()).
+  smokeping:
+    environment:
+      MEASUREMENT_SINK: ${MEASUREMENT_SINK:-spool}
+    volumes:
+      - spool:/spool
+  netmeter:
+    environment:
+      MEASUREMENT_SINK: ${MEASUREMENT_SINK:-spool}
+    volumes:
+      - spool:/spool
+  pathmeter:
+    environment:
+      MEASUREMENT_SINK: ${MEASUREMENT_SINK:-spool}
+    volumes:
+      - spool:/spool
+      # Its destinations, with no InfluxDB to ask: SmokePing's own Targets
+      # (pathmeter/targets.py), read-only, as SmokePing sees them.
+      - smokeping-config:/config:ro
+      - ${SMOKING_PI_OUTPUT_DIR:-./config-manager/output}:/config/generated:ro
+
+  # The shipper: reads the spool, sends it, deletes what the lead has.
+  fleet-agent:
+    environment:
+      MEASUREMENT_SINK: ${MEASUREMENT_SINK:-spool}
+    volumes:
+      - spool:/spool
+
+volumes:
+  spool:

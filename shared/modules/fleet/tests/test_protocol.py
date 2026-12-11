@@ -320,6 +320,33 @@ def test_redacted_hides_a_write_token_inside_a_directive():
     assert WRITE_TOKEN in p.encode_json(resp)
 
 
+def test_whether_the_lead_alerts_round_trips_and_is_absent_when_unknown():
+    """The probes that keep no store are told whether their lead alerts for
+    them. A lead older than the field says nothing: absent, which is a no,
+    and never 'false' invented on the wire."""
+    said = p.HeartbeatResponse(protocol=1, server_time=T0, next_heartbeat=60,
+                               lead_alerts=True)
+    wire = json.loads(p.encode_json(said))
+    assert wire["lead_alerts"] is True
+    assert p.decode(p.HeartbeatResponse, wire) == said
+    no = p.HeartbeatResponse(protocol=1, server_time=T0, next_heartbeat=60,
+                             lead_alerts=False)
+    assert json.loads(p.encode_json(no))["lead_alerts"] is False
+    assert p.decode(p.HeartbeatResponse, json.loads(p.encode_json(no))) == no
+    silent = p.HeartbeatResponse(protocol=1, server_time=T0, next_heartbeat=60)
+    assert "lead_alerts" not in p.encode(silent)
+    older = p.decode(p.HeartbeatResponse,
+                     {"protocol": 1, "server_time": T0, "next_heartbeat": 60})
+    assert older.lead_alerts is None and older == silent
+    # Null is absent too, and a known field is strict about its type.
+    assert p.decode(p.HeartbeatResponse, {"protocol": 1, "server_time": T0,
+                                          "next_heartbeat": 60,
+                                          "lead_alerts": None}).lead_alerts is None
+    with pytest.raises(p.ValidationError):
+        p.decode(p.HeartbeatResponse, {"protocol": 1, "server_time": T0,
+                                       "next_heartbeat": 60, "lead_alerts": "yes"})
+
+
 def test_heartbeat_interval_is_bounded():
     for n in (p.HEARTBEAT_MIN - 1, p.HEARTBEAT_MAX + 1):
         with pytest.raises(p.ValidationError):

@@ -28,6 +28,17 @@ profiles() {
     [ -f "$ENV_FILE" ] && sed -n 's/^COMPOSE_PROFILES=//p' "$ENV_FILE" | tail -1 || true
 }
 
+# Where this host's measurements go (MEASUREMENT_SINK): spool only on a
+# light probe that keeps no store (cli/lib/role.sh); influxdb otherwise,
+# whatever the file says.
+probe_sink() {
+    [ "$(host_role)" = probe ] || { echo influxdb; return 0; }
+    case "$(env_value MEASUREMENT_SINK)" in
+        spool) echo spool ;;
+        *) echo influxdb ;;
+    esac
+}
+
 host_role() {
     # What this installation is for (cli/lib/role.sh): all (the default,
     # and every edition but Pro), lead or probe. Any other value is printed
@@ -101,6 +112,12 @@ compose_exec() {
     # only with that role, like the lead's.
     if [ "$(host_role)" = probe ] && [ -f "$EDITION_DIR/docker-compose.role-probe.yml" ]; then
         extra+=(-f docker-compose.role-probe.yml)
+        # A light probe with no store (MEASUREMENT_SINK=spool, `role probe
+        # --no-store`): no InfluxDB or alerter here, the writers spool and
+        # the agent ships. Only on a light probe, after its overlay.
+        if [ "$(probe_sink)" = spool ] && [ -f "$EDITION_DIR/docker-compose.role-probe-no-store.yml" ]; then
+            extra+=(-f docker-compose.role-probe-no-store.yml)
+        fi
     fi
     # A fleet lead's Grafana shows the Fleet folder (docs/fleet.md, "Seeing
     # the fleet"); without the fleet-lead profile the file is not read, so a
@@ -442,6 +459,28 @@ project() {
 }
 
 volumes() {
+    # With --kept / --kept-all, also the spool of a probe with no store
+    # (`role probe --no-store`): only its overlay declares it, so after
+    # `role probe --store` or `role all` no active service mounts it, and
+    # what it may still hold must not be left behind by `purge`, nor out of
+    # a `backup`. Listed when it exists (always with --kept-all).
+    case "${1:-}" in
+        --kept|--kept-all)
+            local listed proj
+            listed="$(volumes_listed "$1")" || return
+            [ -z "$listed" ] || echo "$listed"
+            grep -q '^spool ' <<<"$listed" && return 0
+            proj="$(project 2>/dev/null)" || proj=""
+            [ -n "$proj" ] || return 0
+            if [ "$1" = --kept-all ] || docker volume inspect "${proj}_spool" >/dev/null 2>&1; then
+                echo "spool ${proj}_spool"
+            fi
+            return 0 ;;
+    esac
+    volumes_listed "$@"
+}
+
+volumes_listed() {
     # --kept: also the volumes of the services this host's role leaves out
     # (a dedicated lead's SmokePing and PostgreSQL, a light probe's
     # Grafana), when they exist: what `backup` copies and `purge` deletes,

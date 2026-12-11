@@ -999,3 +999,23 @@ def test_the_lead_counts_nothing_while_short_of_memory():
     auditor = audit.Auditor(_Store(), reg, influx=_Counts(timer), timer=timer,
                             memory=lambda: 64 << 20)
     assert auditor.tick() == 0 and reg.judged == [] and not auditor.more
+
+
+def test_a_probe_back_from_no_store_has_a_hole_the_lead_does_not_repair_or_doubt(tmp_path):
+    # `role probe --no-store`, then `--store`: the local InfluxDB holds
+    # nothing for the hours it kept no store (they went to the lead through
+    # the spool), and part of the hours either side. The lead has them all.
+    probe = hours(10)
+    for h in list(probe)[3:7]:
+        del probe[h]                                  # the no-store hours
+    edge = list(probe)
+    probe[edge[2]] = {m: n // 2 for m, n in probe[edge[2]].items()}  # left that hour midway
+    probe[edge[3]] = {m: n // 3 for m, n in probe[edge[3]].items()}  # came back midway
+    w = World(tmp_path, probe, hours(10))
+    w.rec.configure(w.directive(), STORE)
+    w.run()
+    facts = w.rec.facts()
+    assert w.sent == []                               # nothing repaired from the node
+    assert facts["missing"] == 0
+    assert facts["verified_through"] == end(w)        # every hour verified complete
+    assert w.lead == hours(10)                        # the lead keeps all of it

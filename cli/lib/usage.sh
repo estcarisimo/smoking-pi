@@ -34,7 +34,7 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      COMPOSE_PROFILES and starts or removes them -- the one
                      way to change that list, so a later 'up' or 'down'
                      keeps what you chose. dns hands over to 'dns enable'.
-  role [all | lead [--stop-measuring] | probe [--lead-grafana URL]]
+  role [all | lead [--stop-measuring] | probe [--lead-grafana URL] [--no-store [--without-alerts] | --store] [--wait S]]
                      What this installation is for (Pro, docs/fleet.md, "A
                      dedicated lead", "A light probe"). No argument: the role now. all (the
                      default): it measures, stores and shows. lead: a
@@ -58,6 +58,20 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      sends, on InfluxDB, on a host that leads no fleet, and
                      while OpenClaw's agent push uses this host's MCP server.
                      'role all' brings Grafana back over its kept volume.
+                     probe --no-store: a light probe that keeps no database
+                     ("A probe with no store"): no InfluxDB or alerter; its
+                     measurements go through a spool to its lead. Refused on a lead, on ClickHouse, and
+                     unless the probe is enrolled and sends. Measuring
+                     pauses until what this host measured is on the lead
+                     (at most --wait seconds, 600 by default; otherwise
+                     nothing changes). InfluxDB's volume is kept.
+                     Refused while this host alerts and its lead does not
+                     say it alerts for its probes: --without-alerts goes
+                     anyway, knowing nothing will alert for it. The pause
+                     is marked in the data as an upgrade's window is.
+                     probe --store (or 'role all') goes back: the spool
+                     reaches the lead first, then InfluxDB runs again,
+                     and the alerts no store turned off come back on.
   fleet status [--json]
                      This installation's place in a Fleet (Pro, docs/fleet.md):
                      its node id (the first run creates it and writes it to

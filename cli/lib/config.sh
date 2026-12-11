@@ -334,6 +334,10 @@ cmd_config() {
                 echo "The role decides what this host runs: change it with $(cli_name) role all | lead | probe, which says what starts and stops." >&2
                 return 2
             fi
+            if [ "$key" = MEASUREMENT_SINK ] || [ "$key" = NO_STORE_RESTORE_ALERTS ]; then
+                echo "Where measurements go is part of the role: $(cli_name) role probe --no-store (or --store), which waits for what was measured to reach the lead first." >&2
+                return 2
+            fi
             # Where every port listens: its command checks the address is
             # this host's and that the lead URLs still reach it.
             if [ "$key" = SMOKING_PI_LISTEN_ADDRESS ]; then

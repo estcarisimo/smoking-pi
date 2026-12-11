@@ -244,3 +244,29 @@ def test_settle_keeps_only_the_refused_lines_apart(path):
     assert st.oldest_dead_point == 1700003601
     assert s._conn().execute("SELECT body, status FROM dead").fetchall() == [
         (b"m x=2 1700003601", 400)]
+
+
+def test_the_writers_and_the_agent_share_the_spool(tmp_path):
+    """The writers run as root, the agent that ships and deletes as nobody:
+    the file and its folder are writable by both (SQLite gives -wal and
+    -shm the file's mode)."""
+    import os
+    import stat
+
+    from common import spool as spool_mod
+    folder = tmp_path / "spool"
+    path = folder / "measurements.db"
+    s = spool_mod.Spool(str(path))
+    s.append({"s": ["m v=1 1"]})
+    assert stat.S_IMODE(os.stat(path).st_mode) == spool_mod.SHARED_FILE_MODE
+    assert stat.S_IMODE(os.stat(folder).st_mode) == spool_mod.SHARED_DIR_MODE
+    s.close()
+
+
+def test_a_spool_no_writer_has_created_yet_is_empty_not_unreadable(tmp_path):
+    """The agent can start before the first writer: no file, and a folder
+    it may not write to. Reading must not create (or fail to create) it."""
+    path = tmp_path / "spool" / "measurements.db"
+    s = Spool(str(path))
+    assert s.peek(1000) == [] and s.stats().pending_bytes == 0
+    assert not path.exists()

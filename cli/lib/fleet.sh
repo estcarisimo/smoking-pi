@@ -186,6 +186,11 @@ out = {
     "renew_after": link["renew_after"],
     "revoked_at": link["revoked_at"],
     "store_received": link["store_received"],
+    # Whether its lead alerts for the probes that keep no store, as the
+    # lead's last heartbeat answer said (true, false: said no or too old to
+    # say, null: no answer yet). What `role probe --no-store` checks.
+    "lead_alerts": (agent.get("lead_alerts") if isinstance(agent.get("lead_alerts"), bool)
+                    else None) if enrolled else None,
     # What leaves this node: the store as applied, the replication's
     # queue, the history seed (docs/fleet-reference.md, "Data: what a node sends").
     "data": data if enrolled else None,
@@ -429,6 +434,11 @@ if enrolled:
         else:
             store_text = "received, not set up yet"
         print(f"  store:      {store_text}")
+        la = out.get("lead_alerts")
+        print("  lead alerts: " + ("yes, for this probe when it keeps no store" if la is True
+                                   else "no (a dedicated lead, alerts off there, or a lead "
+                                        "too old to say)" if la is False
+                                   else "not known yet (no answer from the lead)"))
         if data.get("error"):
             print(f"  data error: {data['error']}")
         # A probe with no store (MEASUREMENT_SINK=spool): its queue is the

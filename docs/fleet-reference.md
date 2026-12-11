@@ -3003,6 +3003,7 @@ What the agent did with a directive of the previous response.
 | `server_time` | time | yes | The lead's clock (the agent logs a skew over 60 s). |
 | `next_heartbeat` | integer | yes | Seconds until the next heartbeat. (10..3600) |
 | `directives` | list of object | no | Instructions, applied in order (types below); `revoked` overrides the rest. Read-only toward the node's configuration: none changes what or how the node measures. One without a usable `id` is dropped and logged by the agent (the lead never sends one); the others still apply. (0..32 items) |
+| `lead_alerts` | boolean | no | Whether this lead's alerter runs and alerts for the probes that keep no store (the ones whose inventory says `alerts_by_lead`); absent from a lead older than this field, which a probe reads as no. |
 
 #### Revoked — directive `revoked`
 

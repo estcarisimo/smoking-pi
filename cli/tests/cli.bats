@@ -24,6 +24,7 @@ setup() {
     cp "$REPO/editions/pro/docker-compose.yml" "$REPO/editions/pro/docker-compose.clickhouse.yml" \
        "$REPO/editions/pro/docker-compose.fleet-lead.yml" "$REPO/editions/pro/docker-compose.role-lead.yml" \
        "$REPO/editions/pro/docker-compose.role-probe.yml" \
+       "$REPO/editions/pro/docker-compose.role-probe-no-store.yml" \
        "$REPO/editions/pro/docker-compose.packaged.yml" \
        "$REPO/editions/pro/docker-compose.listen.yml" "$STUB_HOME/editions/pro/"
     printf '#!/bin/sh\necho SETUP "$@" >> "%s"\necho SETUP_INSTALL=$SMOKING_PI_INSTALL >> "%s"\nenv >> "%s.env"\nprintf "COMPOSE_PROFILES=%%s\\n" "${2:-influxdb}" > "$SMOKING_PI_ENV_FILE"\n' "$DOCKER_LOG" "$DOCKER_LOG" "$DOCKER_LOG" > "$STUB_HOME/editions/pro/setup.sh"
@@ -88,7 +89,7 @@ case "$*" in
     # "service|running|port bindings|networks|error" (STUB_INSPECT).
     *"ps -aq --filter label=com.docker.compose.project=pro"*) printf '%b' "${STUB_ALL_IDS:-}" ;;
     *"inspect --format {{index .Config.Labels"*) printf '%b' "${STUB_INSPECT:-}" ;;
-    *"ps --status running --services"*) printf 'postgres\n' ;;
+    *"ps --status running --services"*) printf '%b' "${STUB_RUNNING:-postgres\n}" ;;
     # The mdns service's status (STUB_MDNS; unset = not running).
     *"exec -T mdns python status.py --json"*) [ -n "${STUB_MDNS:-}" ] || exit 1; printf '%b' "$STUB_MDNS" ;;
     # The fleet agent's status (STUB_FLEET_AGENT; unset = not running).
@@ -97,6 +98,14 @@ case "$*" in
     # queue wait before a leave: stdout STUB_FLEET_DRAIN, exit
     # STUB_FLEET_DRAIN_RC (unset = 0), a progress line on stderr.
     *"ps -q --status running fleet-agent"*) printf '%b' "${STUB_FLEET_AGENT_ID:-}" ;;
+    # A line into the spool through the agent (a role switch's mark):
+    # STUB_SPOOL_MARK=1 takes it (the line is kept in $DOCKER_LOG.spool);
+    # unset, the write fails.
+    *"exec -T fleet-agent python -c"*)
+        [ -n "${STUB_SPOOL_MARK:-}" ] || exit 1
+        # The line is the last argument (POSIX: this stub runs under dash on CI).
+        for last; do :; done
+        printf '%s\n' "$last" >> "$DOCKER_LOG.spool" ;;
     *"exec -T fleet-agent python -m fleet.drain"*)
         echo "  1.0 MiB still to send" >&2
         printf '%s\n' "${STUB_FLEET_DRAIN:-}"
@@ -200,6 +209,8 @@ case "$*" in
     *"exec -T postgres pg_dumpall"*) echo "-- dump" ;;
     # The SmokePing data volume: there (this host has measured) when
     # STUB_MEASURED is set, its creation time; else no such volume.
+    # A no-store probe's spool volume (STUB_SPOOL_VOLUME; unset = none).
+    *"volume inspect pro_spool"*) [ -n "${STUB_SPOOL_VOLUME:-}" ] || { echo "Error response from daemon: get pro_spool: no such volume" >&2; exit 1; } ;;
     *"volume inspect -f {{.CreatedAt}} pro_smokeping-data"*) [ -n "${STUB_MEASURED:-}" ] || exit 1; echo "$STUB_MEASURED" ;;
     # Quick tunnels: labeled ones as "page name" (STUB_TUNNELS), every
     # container name (STUB_NAMES), and a log with two hostnames, the
@@ -8847,7 +8858,7 @@ lead_env() {
 @test "role --help is its entry in the reference" {
     run "$CLI" role --help
     [ "$status" -eq 0 ]
-    [[ "$output" == *"role [all | lead [--stop-measuring] | probe [--lead-grafana URL]]"* ]]
+    [[ "$output" == *"role [all | lead [--stop-measuring] | probe [--lead-grafana URL] [--no-store [--without-alerts] | --store] [--wait S]]"* ]]
     [[ "$output" == *"measures nothing"* ]]
 }
 
@@ -9286,6 +9297,339 @@ probe_set() {
     if compose_calls | grep -v 'role-probe.yml'; then false; fi
     if grep -q '^CURL' "$DOCKER_LOG"; then false; fi
     [[ "$output" != *"retired dashboard"* ]]
+}
+
+# -- A probe with no store (docs/fleet.md, "A probe with no store") ------------------------
+
+NO_STORE_DRAINED='{"drained": true, "remaining_bytes": 0, "replication": true}'
+
+# A light probe with a store whose agent runs, sends, and has sent it all.
+PROBE_AGENT_LEAD_ALERTS='{"state":"enrolled","enrolled":true,"lead_alerts":true,"data":{"capable":true,"route":null}}'
+
+no_store_ready() {
+    probe_set
+    export STUB_FLEET_AGENT="$PROBE_AGENT_LEAD_ALERTS"
+    export STUB_FLEET_AGENT_ID=abc123 STUB_FLEET_DRAIN="$NO_STORE_DRAINED"
+    export STUB_RUNNING='postgres\nsmokeping\nnetmeter\nfleet-agent\n'
+}
+
+@test "role probe --no-store: writers pause, what they wrote reaches the lead, then InfluxDB and the alerter go" {
+    no_store_ready
+    run "$CLI" role probe --no-store
+    [ "$status" -eq 0 ]
+    grep -qx 'MEASUREMENT_SINK=spool' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'SMOKING_PI_ROLE=probe' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"Measuring pauses (smokeping netmeter)"* ]]
+    [[ "$output" == *"Everything it measured is on the lead."* ]]
+    [[ "$output" == *"Its lead alerts for this probe"* ]]
+    [[ "$output" == *"InfluxDB's volume is kept"* ]]
+    run compose_calls
+    # Paused, drained, then the stack with both overlays.
+    [[ "$output" == *"stop smokeping netmeter"* ]]
+    [[ "$output" == *"exec -T fleet-agent python -m fleet.drain --timeout 600"* ]]
+    [[ "$output" == *"-f docker-compose.yml -f docker-compose.role-probe.yml -f docker-compose.role-probe-no-store.yml up -d --remove-orphans"* ]]
+    if grep -q 'volume rm' "$DOCKER_LOG"; then false; fi
+    # From then on every command reads the no-store overlay, an upgrade too.
+    : > "$DOCKER_LOG"
+    SMOKING_PI_VERSION=2.99.0 run "$CLI" upgrade --skip-doctor
+    [ "$status" -eq 0 ]
+    grep -qx 'MEASUREMENT_SINK=spool' "$SMOKING_PI_ENV_FILE"
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.role-probe-no-store.yml up -d --remove-orphans"* ]]
+    if compose_calls | grep -v 'role-probe-no-store.yml'; then false; fi
+    run "$CLI" role
+    [[ "$output" == *"probe, no store"* ]]
+    [[ "$output" == *"role probe --store"* ]]
+}
+
+@test "role probe --no-store from the role all: a light probe and no store in one step" {
+    probe_ready
+    export STUB_FLEET_AGENT_ID=abc123 STUB_FLEET_DRAIN="$NO_STORE_DRAINED" STUB_FLEET_AGENT="$PROBE_AGENT_LEAD_ALERTS"
+    run "$CLI" role probe --no-store --wait 30
+    [ "$status" -eq 0 ]
+    grep -qx 'SMOKING_PI_ROLE=probe' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'MEASUREMENT_SINK=spool' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet' "$SMOKING_PI_ENV_FILE"
+    grep -q 'fleet.drain --timeout 30' "$DOCKER_LOG"
+}
+
+@test "role probe --no-store refuses, changing nothing: a lead, ClickHouse, no fleet, not sending, not drained" {
+    no_store_ready
+    before="$(cat "$SMOKING_PI_ENV_FILE")"
+    for profiles in influxdb,fleet,fleet-lead clickhouse,fleet influxdb; do
+        sed -i "s/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=$profiles/" "$SMOKING_PI_ENV_FILE"
+        run "$CLI" role probe --no-store
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"Nothing was changed"* ]]
+        if grep -q MEASUREMENT_SINK "$SMOKING_PI_ENV_FILE"; then false; fi
+    done
+    printf '%s\n' "$before" > "$SMOKING_PI_ENV_FILE"
+    STUB_FLEET_AGENT='{"state":"enrolled","enrolled":true,"data":{"capable":true,"route":"the lead refused the token"}}' \
+        run "$CLI" role probe --no-store
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"sends nothing to its lead now"* ]]
+    # Not everything reached the lead in time: the writers run again.
+    : > "$DOCKER_LOG"
+    STUB_FLEET_DRAIN='{"drained": false, "remaining_bytes": 4096, "replication": true}' STUB_FLEET_DRAIN_RC=1 \
+        run "$CLI" role probe --no-store
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"4096 bytes of measurements had not reached the lead"* ]]
+    [ "$(cat "$SMOKING_PI_ENV_FILE")" = "$before" ]
+    run compose_calls
+    [[ "$output" == *"stop smokeping netmeter"* ]]
+    [[ "$output" == *"start smokeping netmeter"* ]]
+    [[ "$output" != *"up -d"* ]]
+    # No agent running: nothing paused at all.
+    : > "$DOCKER_LOG"
+    STUB_FLEET_AGENT_ID= run "$CLI" role probe --no-store
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"The fleet agent is not running"* ]]
+    if grep -q ' stop ' "$DOCKER_LOG"; then false; fi
+    # --no-store and --store belong to role probe; the sink is the role's.
+    run "$CLI" role all --no-store
+    [ "$status" -eq 2 ]
+    cp "$REPO/editions/pro/.env.template" "$STUB_HOME/editions/pro/"
+    run "$CLI" config set MEASUREMENT_SINK spool
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"role probe --no-store"* ]]
+}
+
+@test "role probe --store and role all: the spool reaches the lead first, then InfluxDB is back over its volume" {
+    no_store_ready
+    printf 'MEASUREMENT_SINK=spool\n' >> "$SMOKING_PI_ENV_FILE"
+    sed -i 's/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=influxdb,fleet/' "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_DRAIN='{"drained": true, "remaining_bytes": 0, "replication": false, "spool": true}'
+    run "$CLI" role probe --store
+    [ "$status" -eq 0 ]
+    grep -qx 'MEASUREMENT_SINK=influxdb' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'SMOKING_PI_ROLE=probe' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"Its own alerts are off, as they were before no store"* ]]
+    run compose_calls
+    [[ "$output" == *"fleet.drain"* ]]
+    [[ "$(compose_calls | tail -2)" != *"role-probe-no-store.yml"* ]]
+    # A spool that does not drain keeps the probe with no store.
+    sed -i 's/^MEASUREMENT_SINK=.*/MEASUREMENT_SINK=spool/' "$SMOKING_PI_ENV_FILE"
+    STUB_FLEET_DRAIN='{"drained": false, "remaining_bytes": 512, "replication": false, "spool": true}' \
+        run "$CLI" role all
+    [ "$status" -eq 1 ]
+    grep -qx 'SMOKING_PI_ROLE=probe' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'MEASUREMENT_SINK=spool' "$SMOKING_PI_ENV_FILE"
+    run "$CLI" role all
+    [ "$status" -eq 0 ]
+    grep -qx 'SMOKING_PI_ROLE=all' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'MEASUREMENT_SINK=influxdb' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "role probe --no-store: what it does not run is refused by name, and the overlay leaves out exactly that" {
+    no_store_ready
+    printf 'MEASUREMENT_SINK=spool\n' >> "$SMOKING_PI_ENV_FILE"
+    run "$CLI" enable alerts
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"Its lead alerts for it"* ]]
+    for svc in influxdb alerter; do
+        run "$CLI" up "$svc"
+        [ "$status" -eq 2 ]
+    done
+    # MEASUREMENT_SINK=spool means nothing on a host that is not a light probe.
+    sed -i 's/^SMOKING_PI_ROLE=.*/SMOKING_PI_ROLE=all/' "$SMOKING_PI_ENV_FILE"
+    : > "$DOCKER_LOG"
+    run "$CLI" up
+    [[ "$(compose_calls)" != *"no-store"* ]]
+    want="$(awk '/^  [a-z-]+:$/ { s = $1; sub(":", "", s) } /profiles: !override \[role-probe-excluded\]/ { print s }' "$REPO/editions/pro/docker-compose.role-probe-no-store.yml" | sort | paste -sd' ' -)"
+    got="$(bash -c ". '$REPO/cli/lib/role.sh'; echo \"\$ROLE_NO_STORE_EXCLUDED_SERVICES\"" | tr ' ' '\n' | sort | paste -sd' ' -)"
+    [ "$want" = "alerter influxdb" ]
+    [ "$want" = "$got" ]
+}
+
+@test "role probe --no-store: refused while the host alerts and its lead does not say it alerts for it, unless --without-alerts" {
+    no_store_ready
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    export STUB_FLEET_AGENT="$PROBE_AGENT_OK"
+    run "$CLI" role probe --no-store
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not known yet"* ]]
+    [[ "$output" == *"role probe --no-store --without-alerts"* ]]
+    export STUB_FLEET_AGENT='{"state":"enrolled","enrolled":true,"lead_alerts":false,"data":{"capable":true,"route":null}}'
+    run "$CLI" role probe --no-store
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"lead does not alert for its probes"* ]]
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    run compose_calls
+    [[ "$output" != *" stop "* ]]
+    run "$CLI" role probe --store --without-alerts
+    [ "$status" -eq 2 ]
+    run "$CLI" role probe --no-store --without-alerts
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Nothing alerts for this host now"* ]]
+    grep -qx 'MEASUREMENT_SINK=spool' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'NO_STORE_RESTORE_ALERTS=true' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "role probe --no-store: with its alerts already off, a lead that does not alert is said, not refused" {
+    no_store_ready
+    sed -i 's/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=influxdb,fleet/' "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_AGENT='{"state":"enrolled","enrolled":true,"lead_alerts":false,"data":{"capable":true,"route":null}}'
+    run "$CLI" role probe --no-store
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Nothing alerts for this host now"* ]]
+    if grep -q '^NO_STORE_RESTORE_ALERTS=true' "$SMOKING_PI_ENV_FILE"; then false; fi
+    # Back: alerts stay as they were, off, and it says how to turn them on.
+    run "$CLI" role probe --store
+    [ "$status" -eq 0 ]
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"enable alerts turns them on"* ]]
+}
+
+@test "fleet status: says whether the lead alerts for this probe, as role probe --no-store reads it" {
+    no_store_ready
+    run "$CLI" fleet status --json
+    [ "$status" -eq 0 ]
+    [ "$(echo "$output" | python3 -c 'import json,sys; print(json.load(sys.stdin)["lead_alerts"])')" = True ]
+    run "$CLI" fleet status
+    [[ "$output" == *"lead alerts: yes"* ]]
+    export STUB_FLEET_AGENT="$PROBE_AGENT_OK"
+    run "$CLI" fleet status --json
+    [ "$(echo "$output" | python3 -c 'import json,sys; print(json.load(sys.stdin)["lead_alerts"])')" = None ]
+    run "$CLI" fleet status
+    [[ "$output" == *"lead alerts: not known yet"* ]]
+}
+
+@test "role probe --store and role all: the alerts no store turned off come back on" {
+    no_store_ready
+    run "$CLI" role probe --no-store
+    [ "$status" -eq 0 ]
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet' "$SMOKING_PI_ENV_FILE"
+    run "$CLI" role probe --store
+    [ "$status" -eq 0 ]
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet,alerts' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'NO_STORE_RESTORE_ALERTS=' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"Turned on again"* ]]
+    [[ "$output" == *"Its own alerts are on, as they were before no store"* ]]
+    run "$CLI" role probe --no-store
+    [ "$status" -eq 0 ]
+    run "$CLI" role all
+    [ "$status" -eq 0 ]
+    grep -qx 'SMOKING_PI_ROLE=all' "$SMOKING_PI_ENV_FILE"
+    grep -q '^COMPOSE_PROFILES=.*alerts' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"gap marked as this switch, not as loss"* ]]
+    # A failed drain back changes nothing: alerts stay off, the mark stays.
+    run "$CLI" role probe --no-store
+    export STUB_FLEET_DRAIN='{"drained": false, "remaining_bytes": 4096, "spool": true}'
+    run "$CLI" role probe --store
+    [ "$status" -eq 1 ]
+    grep -qx 'NO_STORE_RESTORE_ALERTS=true' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'MEASUREMENT_SINK=spool' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "role probe --no-store and --store: the pause is an upgrade-style window, written where the points go" {
+    no_store_ready
+    export STUB_INFLUX_ID="$INFLUX_C" STUB_SPOOL_MARK=1
+    SMOKING_PI_VERSION=2.68.0 run "$CLI" role probe --no-store
+    [ "$status" -eq 0 ]
+    # Going: the start into InfluxDB (replicated) before the writers stop,
+    # the end into the spool (shipped) after the stack is up.
+    grep -Eqx 'upgrade,phase=start,change=no_store,from_version=2\.68\.0,to_version=2\.68\.0 value=1 [0-9]{19}' "$DOCKER_LOG.stdin"
+    grep -Eqx 'upgrade,phase=end,change=no_store,from_version=2\.68\.0,to_version=2\.68\.0,result=ok value=1 [0-9]{19}' "$DOCKER_LOG.spool"
+    start=$(grep -n '^docker exec -i infx1 ' "$DOCKER_LOG" | head -1 | cut -d: -f1)
+    stop=$(grep -n ' stop smokeping' "$DOCKER_LOG" | head -1 | cut -d: -f1)
+    up=$(grep -n ' up -d --remove-orphans' "$DOCKER_LOG" | tail -1 | cut -d: -f1)
+    end=$(grep -n 'exec -T fleet-agent python -c' "$DOCKER_LOG" | tail -1 | cut -d: -f1)
+    [ "$start" -lt "$stop" ] && [ "$up" -lt "$end" ]
+    : > "$DOCKER_LOG"; : > "$DOCKER_LOG.stdin"; : > "$DOCKER_LOG.spool"
+    # Coming back: the start into the spool (drained to the lead first),
+    # the end into InfluxDB.
+    SMOKING_PI_VERSION=2.68.0 run "$CLI" role probe --store
+    [ "$status" -eq 0 ]
+    grep -Eqx 'upgrade,phase=start,change=store,from_version=2\.68\.0,to_version=2\.68\.0 value=1 [0-9]{19}' "$DOCKER_LOG.spool"
+    grep -Eqx 'upgrade,phase=end,change=store,from_version=2\.68\.0,to_version=2\.68\.0,result=ok value=1 [0-9]{19}' "$DOCKER_LOG.stdin"
+    start=$(grep -n 'exec -T fleet-agent python -c' "$DOCKER_LOG" | head -1 | cut -d: -f1)
+    drain=$(grep -n 'fleet.drain' "$DOCKER_LOG" | head -1 | cut -d: -f1)
+    [ "$start" -lt "$drain" ]
+    # A drain that fails closes the window as failed, where it opened.
+    : > "$DOCKER_LOG.stdin"
+    export STUB_FLEET_DRAIN='{"drained": false, "remaining_bytes": 4096, "replication": true}'
+    run "$CLI" role probe --no-store
+    [ "$status" -eq 1 ]
+    grep -Eq 'upgrade,phase=end,change=no_store,.*,result=failed value=1' "$DOCKER_LOG.stdin"
+}
+
+@test "role probe --no-store --lead-grafana: a bad address is refused before anything pauses" {
+    no_store_ready
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    run "$CLI" role probe --no-store --lead-grafana ftp://192.0.2.50:3000
+    [ "$status" -eq 2 ]
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    run compose_calls
+    [[ "$output" != *" stop "* ]]
+    [[ "$output" != *"fleet.drain"* ]]
+    run "$CLI" role probe --no-store --lead-grafana http://192.0.2.50:3000
+    [ "$status" -eq 0 ]
+    grep -qx 'FLEET_LEAD_GRAFANA_URL=http://192.0.2.50:3000' "$SMOKING_PI_ENV_FILE"
+}
+
+@test "role probe --store --leave-unsent: a lead that is gone does not lock the probe in no store, and nothing is deleted" {
+    no_store_ready
+    run "$CLI" role probe --no-store
+    [ "$status" -eq 0 ]
+    : > "$DOCKER_LOG"
+    # The agent is down (the lead gone, the stack stopped): refused, as before.
+    export STUB_FLEET_AGENT_ID=""
+    run "$CLI" role probe --store
+    [ "$status" -eq 1 ]
+    grep -qx 'MEASUREMENT_SINK=spool' "$SMOKING_PI_ENV_FILE"
+    run "$CLI" role probe --store --leave-unsent
+    [ "$status" -eq 0 ]
+    grep -qx 'MEASUREMENT_SINK=influxdb' "$SMOKING_PI_ENV_FILE"
+    grep -q '^COMPOSE_PROFILES=.*alerts' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"stays in its spool volume, kept"* ]]
+    run compose_calls
+    [[ "$output" != *"fleet.drain"* ]]
+    if grep -q 'volume rm' "$DOCKER_LOG"; then false; fi
+    # With the agent up it says how much stays.
+    export STUB_FLEET_AGENT_ID=abc123
+    run "$CLI" role probe --no-store
+    [ "$status" -eq 0 ]
+    export STUB_FLEET_DRAIN='{"drained": false, "remaining_bytes": 4096, "spool": true}'
+    run "$CLI" role probe --store --leave-unsent
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"4096 bytes of what this host measured"* ]]
+    run "$CLI" role probe --no-store --leave-unsent
+    [ "$status" -eq 2 ]
+    run "$CLI" role lead --wait 5
+    [ "$status" -eq 2 ]
+}
+
+@test "upgrade and restart on a probe with no store: the window goes into the spool, and no InfluxDB is waited for" {
+    no_store_ready
+    run "$CLI" role probe --no-store
+    [ "$status" -eq 0 ]
+    : > "$DOCKER_LOG"
+    export STUB_SPOOL_MARK=1
+    SMOKING_PI_VERSION=2.68.0 run "$CLI" upgrade --skip-doctor
+    [ "$status" -eq 0 ]
+    grep -Eq '^upgrade,phase=start,from_version=[^,]+,to_version=2\.68\.0 value=1 [0-9]{19}$' "$DOCKER_LOG.spool"
+    grep -Eq '^upgrade,phase=end,from_version=[^,]+,to_version=2\.68\.0,result=ok value=1 [0-9]{19}$' "$DOCKER_LOG.spool"
+    [[ "$output" != *"InfluxDB did not take"* ]]
+    : > "$DOCKER_LOG"
+    printf '#!/bin/sh\necho SYNC >> "%s"\n' "$DOCKER_LOG" > "$STUB_HOME/editions/pro/sync-influx-token.sh"
+    chmod +x "$STUB_HOME/editions/pro/sync-influx-token.sh"
+    run "$CLI" restart
+    [ "$status" -eq 0 ]
+    if grep -q 'exec -T influxdb influx ping\|^SYNC' "$DOCKER_LOG"; then false; fi
+}
+
+@test "role probe --store: purge and backup still take the spool volume, which only the no-store overlay declares" {
+    probe_set
+    printf 'MEASUREMENT_SINK=influxdb\n' >> "$SMOKING_PI_ENV_FILE"
+    run bash -c "echo pro | '$CLI' purge"
+    [ "$status" -eq 0 ]
+    if grep 'volume rm' "$DOCKER_LOG" | grep -q pro_spool; then false; fi
+    : > "$DOCKER_LOG"
+    export STUB_SPOOL_VOLUME=1
+    run bash -c "echo pro | '$CLI' purge"
+    [ "$status" -eq 0 ]
+    grep 'volume rm' "$DOCKER_LOG" | grep -q 'pro_spool'
 }
 
 @test "links --lead-grafana: written, checked, recreates the readers only on a light probe" {

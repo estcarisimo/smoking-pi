@@ -37,7 +37,7 @@ from urllib.parse import parse_qs
 
 from cryptography import x509
 
-from . import differences, pki, protocol, roster
+from . import differences, pki, protocol, roster, settings
 from . import registry as registry_mod
 from .registry import Registry
 from .store import Store
@@ -217,7 +217,8 @@ class LeadService:
     def __init__(self, fleet: Fleet, ca: pki.CA, registry: Registry,
                  lead_state: roster.LeadState, lead_urls: tuple[str, ...], paths=None,
                  heartbeat_interval: int = protocol.HEARTBEAT_DEFAULT,
-                 clock: Callable[[], float] = time.time, store: Store | None = None):
+                 clock: Callable[[], float] = time.time, store: Store | None = None,
+                 env: dict[str, str] | None = None):
         if not lead_urls:
             raise ValueError("a lead needs at least one URL")
         self.fleet = fleet
@@ -234,6 +235,10 @@ class LeadService:
         self.monotonic = time.monotonic
         self.heartbeat_interval = heartbeat_interval
         self.intermediate_sha256 = pki.fingerprint(ca.intermediate)
+        #: Answered in every heartbeat: whether this lead's alerter alerts
+        #: for the probes that keep no store (settings.lead_alerts). Read
+        #: from the environment once: a change of it recreates the container.
+        self.lead_alerts = settings.lead_alerts(env)
         self.routes = {
             ("GET", "/fleet/root"): self.root,
             ("POST", "/fleet/enroll"): self.enroll,
@@ -953,7 +958,7 @@ class LeadService:
             log.info("heartbeat from revoked node %s: told to stop", req.node_id)
             return 200, protocol.HeartbeatResponse(
                 protocol=version, server_time=self._server_time(),
-                next_heartbeat=protocol.HEARTBEAT_MAX,
+                next_heartbeat=protocol.HEARTBEAT_MAX, lead_alerts=self.lead_alerts,
                 directives=(protocol.Revoked(id=directive_id(), reason=reason),))
         if req.lead_epoch > self.endpoints.epoch:
             self._ahead(req)
@@ -978,7 +983,7 @@ class LeadService:
             now = self.registry.node(req.node_id) or {}
             return 200, protocol.HeartbeatResponse(
                 protocol=version, server_time=self._server_time(),
-                next_heartbeat=protocol.HEARTBEAT_MAX,
+                next_heartbeat=protocol.HEARTBEAT_MAX, lead_alerts=self.lead_alerts,
                 directives=(protocol.Revoked(
                     id=directive_id(),
                     reason="left" if now.get("state") == "left" else "operator"),))
@@ -996,7 +1001,8 @@ class LeadService:
                                                       node.get("reported_store_id")))
         return 200, protocol.HeartbeatResponse(
             protocol=version, server_time=self._server_time(),
-            next_heartbeat=self.heartbeat_interval, directives=tuple(directives))
+            next_heartbeat=self.heartbeat_interval, lead_alerts=self.lead_alerts,
+            directives=tuple(directives))
 
     def renew(self, environ: dict):
         req, version = self._request(environ, protocol.RenewRequest)

@@ -12,6 +12,10 @@
 #         and shows nothing of its own -- no Grafana, MCP server or
 #         inference; its dashboards are its lead's Fleet views
 #         (editions/pro/docker-compose.role-probe.yml, added by core.sh).
+#         With --no-store (MEASUREMENT_SINK=spool) it keeps no database
+#         either: no InfluxDB or alerter; its measurements go through a
+#         spool to its lead, which alerts for it
+#         (docker-compose.role-probe-no-store.yml, added after it).
 #
 # The role is SMOKING_PI_ROLE in the env file, and this is the only code
 # that writes it (`config set` refuses it): a change of role starts or
@@ -32,12 +36,29 @@ ROLE_LEAD_EXCLUDED_SERVICES="smokeping netmeter pathmeter inference dns-observer
 # only in the services. Kept equal to the overlay by a test.
 ROLE_PROBE_EXCLUDED_PROFILES="mcp inference"
 ROLE_PROBE_EXCLUDED_SERVICES="grafana mcp-server inference"
+# A light probe with no store leaves these out as well
+# (docker-compose.role-probe-no-store.yml). Kept equal to it by a test.
+ROLE_NO_STORE_EXCLUDED_PROFILES="alerts"
+ROLE_NO_STORE_EXCLUDED_SERVICES="influxdb alerter"
+# The services that write measurements: paused while what they wrote
+# reaches the lead, before the store goes or comes back.
+ROLE_WRITERS="smokeping netmeter pathmeter"
+# How long `role probe --no-store` / `--store` waits for that, by default.
+ROLE_DRAIN_WAIT=600
+# Set by `role probe --no-store` when it turned this host's alerts off; the
+# way back (`role probe --store`, `role all`) turns them on again.
+ROLE_ALERTS_KEY=NO_STORE_RESTORE_ALERTS
 
 # The services this host's role leaves out (none with the role `all`).
 role_excluded_services() {
     case "$(host_role)" in
         lead) echo "$ROLE_LEAD_EXCLUDED_SERVICES" ;;
-        probe) echo "$ROLE_PROBE_EXCLUDED_SERVICES" ;;
+        probe)
+            if [ "$(probe_sink)" = spool ]; then
+                echo "$ROLE_PROBE_EXCLUDED_SERVICES $ROLE_NO_STORE_EXCLUDED_SERVICES"
+            else
+                echo "$ROLE_PROBE_EXCLUDED_SERVICES"
+            fi ;;
     esac
 }
 
@@ -45,7 +66,12 @@ role_excluded_services() {
 role_excluded_profiles() {
     case "$(host_role)" in
         lead) echo "$ROLE_LEAD_EXCLUDED_PROFILES" ;;
-        probe) echo "$ROLE_PROBE_EXCLUDED_PROFILES" ;;
+        probe)
+            if [ "$(probe_sink)" = spool ]; then
+                echo "$ROLE_PROBE_EXCLUDED_PROFILES $ROLE_NO_STORE_EXCLUDED_PROFILES"
+            else
+                echo "$ROLE_PROBE_EXCLUDED_PROFILES"
+            fi ;;
     esac
 }
 
@@ -53,7 +79,8 @@ role_excluded_profiles() {
 role_title() {
     case "$1" in
         lead) echo "a dedicated lead" ;;
-        probe) echo "a light probe" ;;
+        probe)
+            if [ "$(probe_sink)" = spool ]; then echo "a light probe with no store"; else echo "a light probe"; fi ;;
         *) echo "this role" ;;
     esac
 }
@@ -85,7 +112,12 @@ role_describe() {
     case "$1" in
         all) echo "all: this host measures, stores and shows (SmokePing, the web admin, Grafana)" ;;
         lead) echo "lead: this host stores a fleet's data, leads the fleet and shows the Fleet views in Grafana; it measures nothing" ;;
-        probe) echo "probe: a light probe -- this host measures, stores and sends to its lead, and shows nothing of its own (no Grafana, MCP server or inference here)" ;;
+        probe)
+            if [ "$(probe_sink)" = spool ]; then
+                echo "probe, no store: a light probe that keeps no database -- this host measures and sends everything to its lead through a spool; no InfluxDB, alerter, Grafana, MCP server or inference here; its lead alerts for it if that lead alerts for its probes"
+            else
+                echo "probe: a light probe -- this host measures, stores and sends to its lead, and shows nothing of its own (no Grafana, MCP server or inference here)"
+            fi ;;
         *) echo "$1: not a role this release knows (all, lead or probe): $ENV_FILE was edited by hand" ;;
     esac
 }
@@ -95,7 +127,12 @@ role_describe() {
 role_status_line() {
     case "$(host_role)" in
         lead) echo "Role: lead -- a dedicated lead: stores, leads and shows a fleet, measures nothing ($(cli_name) role)" ;;
-        probe) echo "Role: probe -- a light probe: measures and sends to its lead, no Grafana here; dashboards $(role_probe_dashboards_line)" ;;
+        probe)
+            if [ "$(probe_sink)" = spool ]; then
+                echo "Role: probe, no store -- measures and sends everything to its lead (no InfluxDB or Grafana here; alerts come from the lead, if it alerts for its probes); dashboards $(role_probe_dashboards_line)"
+            else
+                echo "Role: probe -- a light probe: measures and sends to its lead, no Grafana here; dashboards $(role_probe_dashboards_line)"
+            fi ;;
     esac
 }
 
@@ -115,6 +152,11 @@ role_refuses_profile() {
             fi
             return 0 ;;
         probe)
+            if [ "$(probe_sink)" = spool ] && [ "$1" = alerts ]; then
+                echo "alerts does not run on a light probe with no store: there is no database here for it to read. Its lead alerts for it, if that lead alerts for its probes ('$cli role')." >&2
+                echo "To alert from this host, it keeps a store again first: $cli role probe --store, then $cli enable alerts." >&2
+                return 0
+            fi
             case " $ROLE_PROBE_EXCLUDED_PROFILES fleet-lead " in *" $1 "*) ;; *) return 1 ;; esac
             if [ "$1" = fleet-lead ]; then
                 echo "fleet-lead does not run on a light probe: a lead shows its fleet in Grafana, which a light probe does not run ('$cli role')." >&2
@@ -188,7 +230,13 @@ role_show() {
             echo "Change: $cli role all   (this host measures again; what it measured before is still there)" ;;
         probe)
             echo "Dashboards: $(role_probe_dashboards_line)"
-            echo "Change: $cli role all   (Grafana, the MCP server and inference can run here again, over their kept volumes)" ;;
+            if [ "$(probe_sink)" = spool ]; then
+                echo "Change: $cli role probe --store   (InfluxDB runs here again, over its kept volume, once the spool has reached the lead)"
+                echo "        $cli role all   (the same, and Grafana, the MCP server and inference can run here again)"
+            else
+                echo "Change: $cli role all   (Grafana, the MCP server and inference can run here again, over their kept volumes)"
+                echo "        $cli role probe --no-store   (no InfluxDB here either: everything goes to the lead through a spool)"
+            fi ;;
         *)
             echo "Set one: $cli role all, $cli role lead or $cli role probe" ;;
     esac
@@ -353,8 +401,290 @@ role_lead_host() {
     esac
 }
 
+# Pause the measurement writers and wait, at most $1 s, for everything they
+# wrote to reach the lead: the replication queue on a store, the spool with
+# none (the running agent sends either; fleet/drain.py). 0: all of it is
+# there, writers stay paused for the switch that follows (its `up` starts
+# them again). 1: not all of it, or it could not be checked; said, and the
+# writers run again: nothing was changed.
+# The switch's pause, in the measurements, as an upgrade's window is
+# (cli/lib/lifecycle.sh, #398): measurement `upgrade`, phase=start before the
+# writers stop, phase=end (result=ok|failed) once the switch is applied or
+# given up, with tag change=no_store|store. Whatever reads upgrade windows
+# reads this one: the alerter's episodes take it as a blind span, not as
+# loss (alerter/episodes.py), inference leaves it out, Grafana draws it.
+# Written where this host's points go at that moment, so it reaches the
+# lead with them: InfluxDB (replicated) with a store, the spool (shipped)
+# with none. Best effort, like the upgrade's: a mark not taken is one line.
+ROLE_MARK=""
+role_mark_write() { mark_write_line "$1"; }
+
+role_mark_start() {
+    # $1: no_store | store.
+    local v; v="$(mark_tag "${SMOKING_PI_VERSION:-dev}")"
+    ROLE_MARK=""
+    if role_mark_write "upgrade,phase=start,change=$1,from_version=$v,to_version=$v value=1 $(mark_now)"; then
+        ROLE_MARK="$1 $v"
+    else
+        echo "The pause was not marked in the measurements (where it starts could not be written); charts show it as a gap." >&2
+    fi
+}
+
+role_mark_end() {
+    # $1: ok | failed. Retried for up to a minute while what takes it
+    # (InfluxDB, or the agent over the spool) comes back.
+    [ -n "$ROLE_MARK" ] || return 0
+    local change="${ROLE_MARK% *}" v="${ROLE_MARK#* }" line try=1 deadline=$((SECONDS + UPGRADE_MARK_WAIT))
+    ROLE_MARK=""
+    line="upgrade,phase=end,change=$change,from_version=$v,to_version=$v,result=$1 value=1 $(mark_now)"
+    until role_mark_write "$line"; do
+        if [ "$try" -ge "$UPGRADE_MARK_TRIES" ] || [ "$SECONDS" -ge "$deadline" ]; then
+            echo "The pause's end was not marked in the measurements within a minute; its window shows no end." >&2
+            return 0
+        fi
+        try=$((try + 1)); sleep 3
+    done
+}
+
+# Whether this probe's lead alerts for the probes that keep no store, as
+# its last heartbeat answer said (fleet agent status `lead_alerts`): yes,
+# no (said no, or a lead too old to say), or unknown (no answer yet).
+role_lead_alerts() {
+    ROLE_AGENT="$(fleet_agent_status)" python3 -c '
+import json, os
+try:
+    v = json.loads(os.environ.get("ROLE_AGENT") or "{}").get("lead_alerts")
+except (ValueError, AttributeError):
+    v = None
+print("yes" if v is True else "no" if v is False else "unknown")' 2>/dev/null || echo unknown
+}
+
+ROLE_PAUSED=()
+role_flush_measured() {
+    local wait="$1" running s out drained
+    ROLE_PAUSED=()
+    if [ -z "$(compose ps -q --status running fleet-agent 2>/dev/null)" ]; then
+        echo "The fleet agent is not running, and it is what sends this host's measurements to the lead. Nothing was changed." >&2
+        echo "Start it ($(cli_name) up), check '$(cli_name) fleet status', then try again." >&2
+        return 1
+    fi
+    running=" $(compose ps --status running --services 2>/dev/null | paste -sd' ' -) "
+    # The alerter writes to the store too (its incident history): going to
+    # no store, it stops with the writers, so the queue it drains is all.
+    local writers="$ROLE_WRITERS"
+    [ "${2:-store}" != no_store ] || writers="$writers alerter"
+    for s in $writers; do
+        case "$running" in *" $s "*) ROLE_PAUSED+=("$s") ;; esac
+    done
+    echo "Measuring pauses (${ROLE_PAUSED[*]:-nothing was running}) while what this host already measured reaches the lead (at most ${wait} s; Ctrl-C measures again and changes nothing)."
+    role_mark_start "${2:-store}"
+    # Interrupted (Ctrl-C, a dropped SSH session) while it waits: measuring
+    # starts again and nothing was changed, as when the wait runs out.
+    trap 'echo; echo "Interrupted: measuring again; nothing was changed." >&2; role_resume_writers; role_mark_end failed; exit 130' INT
+    trap 'role_resume_writers; role_mark_end failed; exit 143' TERM HUP
+    if [ "${#ROLE_PAUSED[@]}" -gt 0 ] && ! compose stop "${ROLE_PAUSED[@]}" >/dev/null 2>&1; then
+        echo "The writers could not be paused. Nothing was changed." >&2
+        role_resume_writers
+        role_mark_end failed
+        return 1
+    fi
+    out="$(compose exec -T fleet-agent python -m fleet.drain --timeout "$wait")" || true
+    drained="$(FLEET_OUT="$out" python3 -c '
+import json, os
+try:
+    d = json.loads(os.environ["FLEET_OUT"])
+except ValueError:
+    d = {}
+r = d.get("remaining_bytes")
+if d.get("drained") is True:
+    print("yes")
+elif isinstance(r, int) and not isinstance(r, bool):
+    print(r)
+' 2>/dev/null)"
+    trap - INT TERM HUP
+    if [ "$drained" = yes ]; then
+        echo "Everything it measured is on the lead."
+        return 0
+    fi
+    if [ -n "$drained" ]; then
+        echo "$drained bytes of measurements had not reached the lead after ${wait} s. Nothing was changed: measuring again." >&2
+    else
+        echo "Whether everything reached the lead could not be checked. Nothing was changed: measuring again." >&2
+    fi
+    echo "'$(cli_name) fleet status' says why the lead is not taking them; then try again (--wait SECONDS waits longer)." >&2
+    role_resume_writers
+    role_mark_end failed
+    return 1
+}
+
+# The switch is written but the stack did not apply it: the writers paused
+# for it run again (their containers as they were) until `up` applies it.
+role_apply_failed() {
+    [ "${#ROLE_PAUSED[@]}" -eq 0 ] || echo "Measuring again meanwhile, as before the switch: ${ROLE_PAUSED[*]}." >&2
+    role_resume_writers
+    role_mark_end failed
+}
+
+# `--leave-unsent`: back to a store without waiting for the spool, for a
+# lead that is gone or down for good (a no-store probe could not otherwise
+# leave the mode: its way out waits for the lead, and `fleet leave` asks for
+# `role all` first). Nothing is deleted: what was not sent stays in the
+# spool volume (backup and purge include it), and is sent if this host
+# keeps no store again under a lead that takes it.
+role_leave_unsent() {
+    local out left=""
+    if [ -n "$(compose ps -q --status running fleet-agent 2>/dev/null)" ]; then
+        out="$(compose exec -T fleet-agent python -m fleet.drain --timeout 0 2>/dev/null)" || true
+        left="$(FLEET_OUT="$out" python3 -c '
+import json, os
+try:
+    r = json.loads(os.environ["FLEET_OUT"]).get("remaining_bytes")
+except (ValueError, AttributeError):
+    r = None
+print(r if isinstance(r, int) and not isinstance(r, bool) else "")' 2>/dev/null)"
+    fi
+    if [ "$left" = 0 ]; then
+        echo "The spool is empty: everything this host measured is on the lead."
+    else
+        echo "Not waiting for the lead (--leave-unsent): ${left:+$left bytes of }what this host measured and did not send stays in its spool volume, kept (backup and purge include it)."
+        echo "It is sent if this host keeps no store again under a lead that takes it ($(cli_name) role probe --no-store); until then the lead lacks it."
+    fi
+}
+
+role_resume_writers() {
+    [ "${#ROLE_PAUSED[@]}" -eq 0 ] || compose start "${ROLE_PAUSED[@]}" >/dev/null 2>&1 || true
+}
+
+# A light probe keeps no store from now on: checked, flushed, written,
+# applied. Called with the role already probe, or by role_to_probe before it
+# writes the role. $1: the wait.
+# The no-store mode's own refusals on top of a light probe's (said,
+# return 0): only on InfluxDB (a ClickHouse host has no data plane), never
+# on a lead, and only an enrolled probe whose data reaches its lead.
+role_no_store_refused() {
+    local cli p verdict
+    cli="$(cli_name)"
+    p="$(env_get COMPOSE_PROFILES)"
+    case ",$p," in
+        *,fleet-lead,*)
+            echo "This host leads a fleet (the active lead or a standby): a lead keeps the fleet's store, so it cannot keep none. Nothing was changed." >&2
+            return 0 ;;
+        *,clickhouse,*)
+            echo "This host runs ClickHouse, which has no spool or data plane to send with (docs/fleet-reference.md): no store is a mode of InfluxDB hosts. Nothing was changed." >&2
+            return 0 ;;
+    esac
+    case ",$p," in
+        *,fleet,*) ;;
+        *)
+            echo "This host is no probe of a fleet (its fleet agent is off): with no store, its measurements exist only on its lead. Nothing was changed." >&2
+            echo "Join a fleet first ($cli fleet join), check that it sends ($cli fleet status), then: $cli role probe --no-store" >&2
+            return 0 ;;
+    esac
+    verdict="$(role_probe_verdict)"
+    if [ "$verdict" != ok ]; then
+        echo "${verdict:-Whether this host is an enrolled probe could not be checked.} Nothing was changed." >&2
+        echo "With no store, its measurements exist only on its lead. '$cli fleet status' says where it stands." >&2
+        return 0
+    fi
+    # With no store this host's alerter goes, and its lead is what alerts
+    # for it -- if it does. A loss of alerting is accepted knowingly.
+    if [ "${ROLE_WITHOUT_ALERTS:-0}" != 1 ] && case ",$p," in *,alerts,*) true ;; *) false ;; esac && [ "$(role_lead_alerts)" != yes ]; then
+        if [ "$(role_lead_alerts)" = unknown ]; then
+            echo "Whether this probe's lead alerts for its probes is not known yet (its fleet agent has had no answer from it). This host's alerts are on, and with no store they go: nothing might alert for it. Nothing was changed." >&2
+        else
+            echo "This probe's lead does not alert for its probes (a dedicated lead, a lead with alerts off, or one too old to say). This host's alerts are on, and with no store they go: nothing would alert for it. Nothing was changed." >&2
+        fi
+        echo "To go anyway, knowing it: $cli role probe --no-store --without-alerts" >&2
+        return 0
+    fi
+    return 1
+}
+
+role_store_off() {
+    local wait="$1" cli p next
+    cli="$(cli_name)"
+    role_flush_measured "$wait" no_store || return 1
+    p="$(env_get COMPOSE_PROFILES)"
+    next="$(profiles_from "$p" remove alerts)"
+    env_set MEASUREMENT_SINK spool
+    if [ "$next" = "$p" ]; then
+        env_set "$ROLE_ALERTS_KEY" ""
+    else
+        env_set COMPOSE_PROFILES "$next"
+        env_set "$ROLE_ALERTS_KEY" true
+    fi
+    echo "MEASUREMENT_SINK=spool${next:+, COMPOSE_PROFILES=$next}"
+    if [ "$next" != "$p" ]; then
+        echo "Turned off (no database here to read): alerts. They come back with the store ($cli role probe --store)."
+    fi
+    if [ "$(role_lead_alerts)" = yes ]; then
+        echo "Its lead alerts for this probe."
+    else
+        echo "Its lead does not say it alerts for its probes: nothing alerts for this host while it keeps no store."
+    fi
+    return 0
+}
+
+# Back to a store: what the spool holds reaches the lead first, then
+# InfluxDB runs again over its kept volume.
+role_store_on() {
+    local wait="$1" p
+    if [ "${ROLE_LEAVE_UNSENT:-0}" = 1 ]; then
+        role_leave_unsent
+    else
+        role_flush_measured "$wait" store || return 1
+    fi
+    env_set MEASUREMENT_SINK influxdb
+    echo "MEASUREMENT_SINK=influxdb"
+    # Back as it was before no store: alerts, if no store turned them off.
+    if [ "$(env_get "$ROLE_ALERTS_KEY")" = true ]; then
+        p="$(env_get COMPOSE_PROFILES)"
+        env_set COMPOSE_PROFILES "$(profiles_from "$p" add alerts)"
+        echo "Turned on again (no store had turned them off): alerts. COMPOSE_PROFILES=$(env_get COMPOSE_PROFILES)"
+    fi
+    env_set "$ROLE_ALERTS_KEY" ""
+    return 0
+}
+
+# --lead-grafana with --no-store / --store: written with the switch, which
+# recreates the services that read it. $1: given (0|1), $2: checked URL or off.
+role_set_lead_grafana() {
+    [ "$1" = 1 ] || return 0
+    if [ "$2" = off ]; then env_set FLEET_LEAD_GRAFANA_URL ""; else env_set FLEET_LEAD_GRAFANA_URL "$2"; fi
+    echo "FLEET_LEAD_GRAFANA_URL=$([ "$2" = off ] || echo "$2")"
+}
+
+role_store_back_said() {
+    local cli; cli="$(cli_name)"
+    echo
+    echo "This host is a light probe with its store again: InfluxDB runs over its kept volume, with what it"
+    echo "stored before; from now on it stores and sends again. While it kept no store, its measurements went"
+    echo "to the lead only: here, that period is a gap marked as this switch, not as loss."
+    if profile_on alerts; then
+        echo "Its own alerts are on, as they were before no store."
+    else
+        echo "Its own alerts are off, as they were before no store: $cli enable alerts turns them on."
+    fi
+}
+
+role_probe_no_store_said() {
+    local cli; cli="$(cli_name)"
+    echo
+    echo "This host is a light probe with no store: it measures and sends everything to its lead through a"
+    echo "spool, which keeps every point until the lead has it. InfluxDB and the alerter are removed from it;"
+    echo "InfluxDB's volume is kept, with everything stored here before."
+    if [ "$(role_lead_alerts)" = yes ]; then
+        echo "Its lead alerts for this probe."
+    else
+        echo "Nothing alerts for this host now: its lead does not say it alerts for its probes."
+    fi
+    echo "Still here: SmokePing and its graphs on port 80, the web admin, the traffic and path meters."
+    echo "Dashboards: $(role_probe_dashboards_line)"
+    echo "'$cli fleet status' shows the spool. Back: $cli role probe --store"
+}
+
 role_to_probe() {
-    local lead_grafana="$1" cli p next name off=() verdict host
+    local lead_grafana="$1" no_store="${2:-0}" wait="${3:-$ROLE_DRAIN_WAIT}" cli p next name off=() verdict host
     cli="$(cli_name)"
     if [ "$(host_role)" = lead ]; then
         echo "This host is a dedicated lead: it leads and shows a fleet, and measures nothing; a light probe measures and shows nothing of its own. Nothing was changed." >&2
@@ -410,6 +740,10 @@ role_to_probe() {
     done
     # The node's view on the lead is named by its id (fleet/store.py).
     fleet_ensure_node_id || return 1
+    if [ "$no_store" = 1 ]; then
+        role_store_off "$wait" || return 1
+        next="$(profiles_from "$next" remove alerts)"
+    fi
     env_set SMOKING_PI_ROLE probe
     [ -z "$lead_grafana" ] || env_set FLEET_LEAD_GRAFANA_URL "$lead_grafana"
     env_set COMPOSE_PROFILES "$next"
@@ -420,7 +754,13 @@ role_to_probe() {
     esac
     if ! config_apply COMPOSE_PROFILES; then
         echo "The role is written, but the stack did not apply it (see above): $cli up" >&2
+        role_apply_failed
         return 3
+    fi
+    role_mark_end ok
+    if [ "$no_store" = 1 ]; then
+        role_probe_no_store_said
+        return 0
     fi
     echo
     echo "This host is a light probe: it measures, stores and sends to its lead. Grafana, the MCP server"
@@ -441,16 +781,30 @@ role_to_probe() {
 }
 
 role_to_all() {
-    local cli was
+    local wait="${1:-$ROLE_DRAIN_WAIT}" cli was no_store=0
     cli="$(cli_name)"
     was="$(host_role)"
+    # With no store, the spool reaches the lead before InfluxDB is back.
+    if [ "$(probe_sink)" = spool ]; then
+        role_store_on "$wait" || return 1
+        no_store=1
+    fi
     env_set SMOKING_PI_ROLE all
     echo "SMOKING_PI_ROLE=all"
     if ! config_apply COMPOSE_PROFILES; then
         echo "The role is written, but the stack did not apply it (see above): $cli up" >&2
+        role_apply_failed
         return 3
     fi
+    role_mark_end ok
     echo
+    if [ "$was" = probe ] && [ "$no_store" = 1 ]; then
+        echo "This host shows again: Grafana and its own dashboards are back, over Grafana's kept volume, and InfluxDB"
+        echo "over its own. While it kept no store, its measurements went to the lead only: here, that period is a"
+        echo "gap marked as this switch, not as loss; the lead has all of it. It still sends to its lead."
+        echo "The MCP server and inference stay off; turn on what you had: $cli enable mcp, $cli enable inference"
+        return 0
+    fi
     if [ "$was" = probe ]; then
         echo "This host shows again: Grafana and its own dashboards are back, over Grafana's kept volume, with every"
         echo "measurement this host took meanwhile (it never stopped measuring). It still sends to its lead."
@@ -467,10 +821,17 @@ role_to_all() {
 
 cmd_role() {
     need_edition
-    local want="" stop=0 lead_grafana="" lg_given=0
+    local want="" stop=0 lead_grafana="" lg_given=0 store="" wait="$ROLE_DRAIN_WAIT"
     while [ $# -gt 0 ]; do
         case "$1" in
             --stop-measuring) stop=1; shift ;;
+            --no-store) store=off; shift ;;
+            --store) store=on; shift ;;
+            --without-alerts) ROLE_WITHOUT_ALERTS=1; shift ;;
+            --leave-unsent) ROLE_LEAVE_UNSENT=1; shift ;;
+            --wait)
+                [[ "${2:-}" =~ ^[0-9]+$ ]] || { echo "--wait takes whole seconds" >&2; return 2; }
+                wait="$2"; shift 2 ;;
             --lead-grafana)
                 case "${2:-}" in ""|-*) echo "--lead-grafana needs the lead's Grafana URL (http(s)://host:3000)" >&2; return 2 ;; esac
                 lead_grafana="$2"; lg_given=1; shift 2 ;;
@@ -504,6 +865,57 @@ cmd_role() {
         echo "--lead-grafana goes with 'role probe' (or 'links --lead-grafana')." >&2
         return 2
     fi
+    if [ "${ROLE_WITHOUT_ALERTS:-0}" = 1 ] && [ "$store" != off ]; then
+        echo "--without-alerts goes with 'role probe --no-store'." >&2
+        return 2
+    fi
+    if [ "${ROLE_LEAVE_UNSENT:-0}" = 1 ] && [ "$store" != on ] && [ "$want" != all ]; then
+        echo "--leave-unsent goes with 'role probe --store' or 'role all', on a probe with no store." >&2
+        return 2
+    fi
+    if [ "$want" = lead ] && [ "$wait" != "$ROLE_DRAIN_WAIT" ]; then
+        echo "--wait goes with 'role probe' and 'role all': a lead waits for no spool." >&2
+        return 2
+    fi
+    if [ "$want" != probe ] && [ -n "$store" ]; then
+        echo "--no-store and --store go with 'role probe': only a light probe can keep no database." >&2
+        return 2
+    fi
+    if [ "$want" = probe ] && [ "$now" = probe ] && [ -n "$store" ]; then
+        local sink; sink="$(probe_sink)"
+        # Checked before anything pauses: a bad address changes nothing.
+        if [ "$lg_given" = 1 ] && [ "$lead_grafana" != off ]; then
+            lead_grafana="$(lead_grafana_url_check "$lead_grafana")" || return 2
+        fi
+        if [ "$store" = off ] && [ "$sink" = influxdb ]; then
+            role_no_store_refused && return 1
+            role_store_off "$wait" || return 1
+            role_set_lead_grafana "$lg_given" "$lead_grafana"
+            if ! config_apply COMPOSE_PROFILES; then
+                echo "No store is written, but the stack did not apply it (see above): $(cli_name) up" >&2
+                role_apply_failed
+                return 3
+            fi
+            role_mark_end ok
+            role_probe_no_store_said
+            return 0
+        fi
+        if [ "$store" = on ] && [ "$sink" = spool ]; then
+            role_store_on "$wait" || return 1
+            role_set_lead_grafana "$lg_given" "$lead_grafana"
+            if ! config_apply COMPOSE_PROFILES; then
+                echo "The store is written, but the stack did not apply it (see above): $(cli_name) up" >&2
+                role_apply_failed
+                return 3
+            fi
+            role_mark_end ok
+            role_store_back_said
+            return 0
+        fi
+    fi
+    if [ "$want" = probe ] && [ "$now" != probe ] && [ "$store" = off ]; then
+        role_no_store_refused && return 1
+    fi
     if [ "$want" = "$now" ]; then
         # A probe that is one already may still be told where its lead's
         # Grafana is: that changes no service but the links' readers.
@@ -516,7 +928,7 @@ cmd_role() {
     fi
     case "$want" in
         lead) role_to_lead "$stop" ;;
-        probe) role_to_probe "$lead_grafana" ;;
-        all) role_to_all ;;
+        probe) role_to_probe "$lead_grafana" "$([ "$store" = off ] && echo 1 || echo 0)" "$wait" ;;
+        all) role_to_all "$wait" ;;
     esac
 }
