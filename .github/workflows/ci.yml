@@ -255,7 +255,8 @@ jobs:
           gone=$(comm -23 <(echo "$light") <(echo "$none") | paste -sd' ' -)
           [ "$gone" = "alerter influxdb" ] || { echo "no store removes: $gone"; exit 1; }
           [ -z "$(comm -13 <(echo "$light") <(echo "$none"))" ] || { echo "no store adds a service"; exit 1; }
-          json=$(COMPOSE_PROFILES=$all $probe -f docker-compose.role-probe-no-store.yml config --format json)
+          # The value the role writes (this job's .env sets every empty key to dummy).
+          json=$(MEASUREMENT_SINK=spool COMPOSE_PROFILES=$all $probe -f docker-compose.role-probe-no-store.yml config --format json)
           for svc in smokeping netmeter pathmeter fleet-agent; do
             echo "$json" | jq -e --arg s "$svc" '.services[$s].environment.MEASUREMENT_SINK == "spool"
               and ([.services[$s].volumes[] | select(.source == "spool" and .target == "/spool")] | length == 1)' >/dev/null \
