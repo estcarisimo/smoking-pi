@@ -782,6 +782,11 @@ alerter. InfluxDB's volume is kept, with everything this host stored
 before. SmokePing, the web admin, the traffic meter and the path meter
 keep running, and write to the spool.
 
+`smoking-pi doctor --live` skips the checks that read the local InfluxDB:
+`silent-series`, `targets-in-tsdb`, `monitor-radio` and
+`influxdb-query-limits`. Each says it is absent by design. Its fleet
+checks read the spool instead.
+
 What it needs:
 
 - It is refused on a lead or a standby lead (a lead keeps the fleet's
