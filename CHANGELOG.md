@@ -162,7 +162,7 @@ version gets a matching GitHub release and git tag.
   Not here: a probe's weekly summary, incident history and its own mutes
   (mutes stay by target name, shared). A dedicated lead (`role lead`) still
   runs no alerter.
-  ([alerting](docs/alerting.md#a-fleets-lead-alerts-for-probes-that-cannot))
+  ([alerting](alerting.md#a-fleets-lead-alerts-for-probes-that-cannot))
 
 ### Security
 
