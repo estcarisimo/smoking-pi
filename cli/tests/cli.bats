@@ -9481,6 +9481,20 @@ no_store_ready() {
     [[ "$output" == *"enable alerts turns them on"* ]]
 }
 
+@test "fleet status: says whether the lead alerts for this probe, as role probe --no-store reads it" {
+    no_store_ready
+    run "$CLI" fleet status --json
+    [ "$status" -eq 0 ]
+    [ "$(echo "$output" | python3 -c 'import json,sys; print(json.load(sys.stdin)["lead_alerts"])')" = True ]
+    run "$CLI" fleet status
+    [[ "$output" == *"lead alerts: yes"* ]]
+    export STUB_FLEET_AGENT="$PROBE_AGENT_OK"
+    run "$CLI" fleet status --json
+    [ "$(echo "$output" | python3 -c 'import json,sys; print(json.load(sys.stdin)["lead_alerts"])')" = None ]
+    run "$CLI" fleet status
+    [[ "$output" == *"lead alerts: not known yet"* ]]
+}
+
 @test "role probe --store and role all: the alerts no store turned off come back on" {
     no_store_ready
     run "$CLI" role probe --no-store
