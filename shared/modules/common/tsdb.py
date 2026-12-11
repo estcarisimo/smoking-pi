@@ -41,6 +41,7 @@ DEFAULT_INFLUX_ORG = "smokeping"
 DEFAULT_INFLUX_BUCKET = "smokeping"
 
 _influx_client = None
+_spool_api = None  # write_points' spool, with MEASUREMENT_SINK=spool
 
 
 def influx_bucket() -> str:
@@ -67,9 +68,19 @@ def write_points(points: list) -> None:
     Raises on failure: the caller decides whether that costs anything.
 
     Nearly everything here reads; the exporters write the measurements.
-    The one writer through this helper is the alerter's incident history
-    (``loss_incident``, alerter/incident_history.py)."""
+    The writers through this helper are the alerter's incident history
+    (``loss_incident``, alerter/incident_history.py) and pathmeter. With
+    ``MEASUREMENT_SINK=spool`` the points go to the spool (common/spool.py)
+    instead, as the exporters' do."""
     if not points:
+        return
+    from common import spool
+
+    if spool.sink() == "spool":
+        global _spool_api
+        if _spool_api is None:
+            _spool_api = spool.write_api(None)
+        _spool_api.write(bucket=influx_bucket(), record=points)
         return
     from influxdb_client.client.write_api import SYNCHRONOUS
 

@@ -10,8 +10,10 @@ RUN apt-get update \
 
 WORKDIR /app
 
-COPY pyproject.toml ./
-COPY *.py ./
+COPY modules/netmeter/pyproject.toml ./
+COPY modules/netmeter/*.py ./
+# The spool (common/spool.py), for a probe that keeps no InfluxDB.
+COPY modules/common/*.py ./common/
 
 RUN pip install --no-cache-dir . && mkdir -p /var/lib/netmeter
 

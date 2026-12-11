@@ -93,6 +93,7 @@ from influxdb_client import InfluxDBClient, Point, WritePrecision
 from common import asn as routing
 from common import spool
 from common.operators import Operators
+from common.smokeping_targets import CATEGORY_MAP, parse_targets
 
 REQUIRED_ENV = ("INFLUX_URL", "INFLUX_TOKEN", "INFLUX_ORG", "INFLUX_BUCKET")
 DEFAULT_STATE_FILE = "/tmp/rrd2influx_state.json"
@@ -127,25 +128,6 @@ HTTP_VERSION_SUFFIXES = {"_h1": "http1", "_h2": "http2", "_h3": "http3"}
 
 # SmokePing's per-ping data sources: ping1, ping2, ... one per ping sent.
 PING_DS_RE = re.compile(r"^ping\d+$")
-
-# Directory → category tag. Current names are what smokeping_targets.j2
-# generates (websites, Netflix, DNS_Resolvers, Custom); legacy names are kept
-# so old RRD trees keep exporting with the same tags.
-CATEGORY_MAP = {
-    "websites": "topsites",
-    "Netflix": "netflix",
-    "DNS_Resolvers": "dns",
-    "Custom": "custom",
-    "HTTP": "http",
-    "TCP": "tcp",
-    "DNS_Wizard": "dns_wizard",
-    # cpe_discovery.py's own section (CPE_Targets, @included by Targets):
-    # the ISP gateway over ICMP. Unmapped, it charted as "unknown".
-    "CPE": "cpe",
-    # legacy directory names
-    "TopSites": "topsites",
-    "resolvers": "dns",
-}
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(message)s")
@@ -388,56 +370,6 @@ def flush(write_api, bucket: str, pending, state: dict) -> tuple[bool, int]:
 # ───────────────────────── target hosts ─────────────────────────
 SMOKEPING_CONFIG_DIR = os.getenv("SMOKEPING_CONFIG_DIR", "/config")
 TARGETS_FILE = "Targets"
-SECTION_RE = re.compile(r"^(\+{1,})\s*(\S+)")
-INCLUDE_RE = re.compile(r"^@include\s+(\S+)")
-SETTING_RE = re.compile(r"^(host|title)\s*=\s*(.*?)\s*$")
-
-
-def parse_targets(path: str, _seen=None) -> dict:
-    """{target name: {"host", "title", "category"}} from a SmokePing Targets
-    file and the files it @includes (CPE_Targets). A target is a section
-    with a host; its category is the top-level section's, mapped the way
-    the RRD directories are (CATEGORY_MAP). A missing file is no targets."""
-    seen = _seen if _seen is not None else set()
-    real = os.path.realpath(path)
-    if real in seen:
-        return {}
-    seen.add(real)
-    try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            lines = fh.read().splitlines()
-    except OSError:
-        return {}
-    targets = {}
-    top = None
-    node = None
-    for raw in lines:
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        inc = INCLUDE_RE.match(line)
-        if inc:
-            child = inc.group(1)
-            if not os.path.isabs(child):
-                child = os.path.join(os.path.dirname(path), child)
-            targets.update(parse_targets(child, seen))
-            continue
-        sec = SECTION_RE.match(line)
-        if sec:
-            depth, name = len(sec.group(1)), sec.group(2)
-            if depth == 1:
-                top, node = name, None
-            else:
-                node = {"name": name, "category": CATEGORY_MAP.get(top, "unknown")}
-            continue
-        setting = SETTING_RE.match(line)
-        if setting and node is not None:
-            node[setting.group(1)] = setting.group(2)
-            if "host" in node:
-                targets[node["name"]] = {
-                    "host": node["host"], "title": node.get("title", ""),
-                    "category": node["category"]}
-    return targets
 
 
 def host_points(targets: dict, known: dict, now: int):

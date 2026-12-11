@@ -265,3 +265,16 @@ def test_a_cap_that_is_not_a_multiple_of_twelve_holds_over_any_hour():
                  detect=lambda at: episode_at(at, targets=FAR), limit=7)["traces"]
               for n in range(30)]
     assert all(sum(traced[n:n + 12]) <= 7 for n in range(30)) and sum(traced[:12]) == 7
+
+
+def test_with_no_store_the_rounds_are_off_and_the_cycle_says_why(monkeypatch, tmp_path):
+    """The episode check reads the last hour of loss, which a probe with no
+    store does not keep: no rounds, and the status says so."""
+    monkeypatch.setenv("PATHMETER_EPISODE_TRACES_PER_HOUR", "60")
+    assert episodes.off_reason() is None and episodes.cap() == 60
+    monkeypatch.setenv("MEASUREMENT_SINK", "spool")
+    monkeypatch.setenv("PATHMETER_TARGETS", str(tmp_path / "Targets"))
+    assert episodes.cap() == 0
+    report = run_cycle(Network(routes()), 1_000_000, [])
+    assert report["episodes_off"] == episodes.off_reason()
+    assert status.read()["episodes_off"] == episodes.off_reason()

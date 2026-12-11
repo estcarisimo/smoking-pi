@@ -14,6 +14,7 @@ the same file that /traffic reads.
     NETMETER_STATE_DIR    state.json and status.json (default /var/lib/netmeter)
     CONFIG_API_URL/TOKEN  config-manager (default http://127.0.0.1:5000)
     TSDB_TYPE, INFLUX_*   where the series go (InfluxDB only)
+    MEASUREMENT_SINK      spool: to the spool instead (common/spool.py)
 
 Runs on the host network with CAP_NET_ADMIN and the host's cgroup
 namespace. Stopping it removes the table. See docs/measurement-budget.md.
@@ -120,6 +121,13 @@ def write_status(path: str, body: dict) -> None:
 
 
 def influx_writer(env: dict):
+    """Where the points go: the local InfluxDB, or with
+    ``MEASUREMENT_SINK=spool`` the spool a probe with no store ships to its
+    lead (common/spool.py), which needs no InfluxDB setting."""
+    from common import spool
+    if spool.sink(env) == "spool":
+        api = spool.write_api(None, env)
+        return lambda points: api.write(bucket=env.get("INFLUX_BUCKET", ""), record=points)
     if env.get("TSDB_TYPE", "influxdb") != "influxdb":
         return None
     needed = ("INFLUX_URL", "INFLUX_TOKEN", "INFLUX_ORG", "INFLUX_BUCKET")
@@ -127,10 +135,9 @@ def influx_writer(env: dict):
         log.warning("InfluxDB settings missing: the state file only")
         return None
     from influxdb_client import InfluxDBClient
-    from influxdb_client.client.write_api import SYNCHRONOUS
     client = InfluxDBClient(url=env["INFLUX_URL"], token=env["INFLUX_TOKEN"],
                             org=env["INFLUX_ORG"], timeout=10_000)
-    api = client.write_api(write_options=SYNCHRONOUS)
+    api = spool.write_api(client, env)
     return lambda points: api.write(bucket=env["INFLUX_BUCKET"], record=points)
 
 

@@ -647,7 +647,10 @@ services:
   # namespace are what nft needs; it asks config-manager which container is
   # which, so it holds no Docker socket.
   netmeter:
-    build: ../../shared/modules/netmeter
+    build:
+      # Context is `shared/` so the image can copy shared/modules/common.
+      context: ../../shared
+      dockerfile: modules/netmeter/Dockerfile
     image: ${SMOKING_PI_REGISTRY:-ghcr.io/estcarisimo/smoking-pi}/netmeter:${SMOKING_PI_VERSION:-dev}
     pull_policy: missing
     network_mode: host

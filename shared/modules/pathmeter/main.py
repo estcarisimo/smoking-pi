@@ -11,7 +11,9 @@ path is written to InfluxDB with its AS path and whether it changed
 
 IPv4 only: the reference Pi has no global IPv6, and the targets gate it out
 the same way (``IPV6_MODE``). Reads and writes InfluxDB: with
-``TSDB_TYPE=clickhouse`` it idles and says so in its status.
+``TSDB_TYPE=clickhouse`` it idles and says so in its status. On a probe
+with no store (``MEASUREMENT_SINK=spool``) it writes the spool, reads its
+destinations from the Targets file, and runs no episode rounds.
 
 What it costs is in ``status.json`` (``probes_per_hour``), which
 ``smoking-pi budget`` counts with the rest of the measurements.
@@ -272,6 +274,8 @@ def cycle(now: int, query=query_influx, run=trace.run, resolve=lookup.addresses,
     # unless they were turned off: then the budget must stop reserving them.
     if previous.get("episodes") and episodes.cap() > 0:
         report["episodes"] = previous["episodes"]
+    if episodes.off_reason():
+        report["episodes_off"] = episodes.off_reason()
     store.save(STATE, state)
     status.write(report)
     log.info("path cycle: %d destinations, %d traces, %d probes in %.0f s, %d changed%s%s%s",

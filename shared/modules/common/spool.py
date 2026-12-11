@@ -36,6 +36,14 @@ refusing, and since when; what a writer did about it is the writer's.
 The bounds are checked and the rows inserted under one write lock
 (``BEGIN IMMEDIATE``), so concurrent writers cannot overshoot them together.
 
+**Last values survive a restart.** A few exporters mark a change against
+the last value they wrote (``public_ip``'s address, ``resolver_identity``'s
+owners, ``wifi_link``'s uplink) and read that value back from InfluxDB when
+they start. With the spool there is nothing to read back, so they keep it
+here instead (:func:`recall`, :func:`remember`: a ``state:`` row in
+``meta``), after the point is written. A crash between the two marks the
+same change once more at the next start; losing it would be worse.
+
 SQLite in WAL mode with ``synchronous=NORMAL``: each append is one
 transaction and no fsync; the WAL is synced at checkpoints. A power cut can
 lose the last few seconds of appends, never corrupt the file. Several
@@ -45,10 +53,11 @@ other up to :data:`BUSY_TIMEOUT` seconds.
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 
 DEFAULT_PATH = "/spool/measurements.db"
@@ -115,6 +124,7 @@ class Spool:
         self.max_bytes = max_bytes
         self.min_free = min_free
         self._db: sqlite3.Connection | None = None
+        self._kept: dict[str, str] = {}
 
     def _conn(self) -> sqlite3.Connection:
         # One connection per Spool, used from the thread that opened it:
@@ -122,9 +132,21 @@ class Spool:
         if self._db is None:
             os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
             db = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT)
-            db.execute("PRAGMA journal_mode=WAL")
-            db.execute("PRAGMA synchronous=NORMAL")
-            db.executescript(_SCHEMA)
+            # Writers opening a new file at once: switching it to WAL can
+            # answer "locked" at once instead of waiting, so wait here.
+            deadline = time.monotonic() + BUSY_TIMEOUT
+            while True:
+                try:
+                    db.execute("PRAGMA journal_mode=WAL")
+                    db.execute("PRAGMA synchronous=NORMAL")
+                    db.executescript(_SCHEMA)
+                    break
+                except sqlite3.OperationalError as exc:
+                    if (exc.sqlite_errorcode != sqlite3.SQLITE_BUSY
+                            or time.monotonic() > deadline):
+                        db.close()
+                        raise
+                    time.sleep(0.05)
             self._db = db
         return self._db
 
@@ -194,6 +216,30 @@ class Spool:
         except sqlite3.OperationalError:
             pass  # a disk too full to count on; the raise that follows still says so
 
+    def remember(self, key: str, value) -> None:
+        """Keep ``value`` (JSON) under ``key`` until replaced. Written only
+        when it changed; a disk too full to take it loses the value, not
+        the exporter's cycle (the next start then marks no change)."""
+        text = json.dumps(value, sort_keys=True)
+        if self._kept.get(key) == text:
+            return
+        db = self._conn()
+        try:
+            with db:
+                db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (f"state:{key}", text))
+        except sqlite3.OperationalError:
+            return
+        self._kept[key] = text
+
+    def recall(self, key: str):
+        """The value last kept under ``key``, or None."""
+        row = self._conn().execute("SELECT value FROM meta WHERE key = ?",
+                                   (f"state:{key}",)).fetchone()
+        if row is None:
+            return None
+        self._kept[key] = row[0]
+        return json.loads(row[0])
+
     def peek(self, max_bytes: int) -> list[Batch]:
         """The oldest rows, in order, up to ``max_bytes`` of body (at least one)."""
         out: list[Batch] = []
@@ -218,7 +264,7 @@ class Spool:
         batches, lines, oldest_point, oldest_appended = db.execute(
             "SELECT count(*), coalesce(sum(lines), 0), min(first_ts), min(appended)"
             " FROM batch").fetchone()
-        meta = dict(db.execute("SELECT key, value FROM meta"))
+        meta = dict(db.execute("SELECT key, value FROM meta WHERE key NOT LIKE 'state:%'"))
         return Stats(batches=batches, lines=lines, bytes=self.held_bytes(),
                      oldest_point=oldest_point, oldest_appended=oldest_appended,
                      refused_writes=int(meta.get("refused_writes", 0)),
@@ -252,16 +298,36 @@ class SpoolWriteApi:
         self.spool.append(by_precision)
 
 
+def sink(env: Mapping[str, str] = os.environ) -> str:
+    """``influxdb`` (unset or empty too) or ``spool``; anything else raises."""
+    value = env.get("MEASUREMENT_SINK") or "influxdb"
+    if value not in ("influxdb", "spool"):
+        raise ValueError(f"MEASUREMENT_SINK must be influxdb or spool, not {value!r}")
+    return value
+
+
+def recall(api, key: str, read: Callable[[], object]):
+    """An exporter's last value at start: from the spool when ``api`` writes
+    it, else ``read()`` (the exporter's own InfluxDB query, as before)."""
+    if isinstance(api, SpoolWriteApi):
+        return api.spool.recall(key)
+    return read()
+
+
+def remember(api, key: str, value) -> None:
+    """Keep the value :func:`recall` returns at the next start. Nothing with
+    InfluxDB: there the points written are the record."""
+    if isinstance(api, SpoolWriteApi):
+        api.spool.remember(key, value)
+
+
 def write_api(client, env: Mapping[str, str] = os.environ):
     """Where an exporter's points go: the local InfluxDB, or the spool."""
-    sink = env.get("MEASUREMENT_SINK") or "influxdb"
-    if sink == "influxdb":
+    if sink(env) == "influxdb":
         from influxdb_client.client.write_api import SYNCHRONOUS
         return client.write_api(write_options=SYNCHRONOUS)
-    if sink == "spool":
-        # Opened now, so that a spool that cannot be written stops the
-        # exporter at start instead of failing every write like a down lead.
-        store = Spool(env.get("SPOOL_PATH") or DEFAULT_PATH)
-        store._conn()
-        return SpoolWriteApi(store)
-    raise ValueError(f"MEASUREMENT_SINK must be influxdb or spool, not {sink!r}")
+    # Opened now, so that a spool that cannot be written stops the exporter
+    # at start instead of failing every write like a down lead.
+    store = Spool(env.get("SPOOL_PATH") or DEFAULT_PATH)
+    store._conn()
+    return SpoolWriteApi(store)

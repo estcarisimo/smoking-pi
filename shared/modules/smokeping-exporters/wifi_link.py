@@ -672,7 +672,9 @@ def main() -> int:
     client = InfluxDBClient(url=os.environ["INFLUX_URL"], token=os.environ["INFLUX_TOKEN"],
                             org=os.environ["INFLUX_ORG"], timeout=10_000)
     write_api = spool.write_api(client)
-    tracker = UplinkTracker(last_uplink(client.query_api(), bucket))
+    kept = spool.recall(write_api, "wifi_link",
+                        lambda: {"interface": last_uplink(client.query_api(), bucket)})
+    tracker = UplinkTracker((kept or {}).get("interface"))
 
     have_iw = shutil.which("iw") is not None
     if not have_iw:
@@ -696,6 +698,7 @@ def main() -> int:
             point = tracker.due(up, started)
             if point is not None and write_with_retry(write_api, bucket, point):
                 tracker.written(up, started)
+                spool.remember(write_api, "wifi_link", {"interface": tracker.last})
         except Exception as exc:  # the uplink record must not stop the Wi-Fi samples
             log.error("uplink record failed: %s", exc)
         try:

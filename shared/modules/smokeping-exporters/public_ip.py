@@ -172,6 +172,12 @@ class ChangeTracker:
         if p.ok:
             self._last[p.family] = p.key()
 
+    @property
+    def last(self) -> dict[str, str]:
+        """What :func:`last_keys` would read back: kept in the spool on a
+        probe with no store."""
+        return dict(self._last)
+
 
 def last_keys(query_api, bucket: str) -> dict[str, str]:
     """The last address and network per family, from InfluxDB."""
@@ -236,7 +242,8 @@ def main(argv: list[str] | None = None) -> int:
     client = InfluxDBClient(url=os.environ["INFLUX_URL"], token=os.environ["INFLUX_TOKEN"],
                             org=os.environ["INFLUX_ORG"], timeout=10_000)
     write_api = spool.write_api(client)
-    tracker = ChangeTracker(last_keys(client.query_api(), bucket))
+    tracker = ChangeTracker(spool.recall(write_api, "public_ip",
+                                         lambda: last_keys(client.query_api(), bucket)) or {})
     log.info("public address collector started (every %ds, geolocation %s)",
              interval, "on" if geo._enabled else "off")
     while True:
@@ -253,6 +260,7 @@ def main(argv: list[str] | None = None) -> int:
                 previous = tracker.previous_for(p)
                 write_api.write(bucket=bucket, record=build_point(p, previous, int(started)))
                 tracker.written(p)
+                spool.remember(write_api, "public_ip", tracker.last)
                 if previous is not None:
                     log.info("public %s changed: %s -> %s", family, previous, p.key())
             except Exception as exc:

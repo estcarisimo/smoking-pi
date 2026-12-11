@@ -7,10 +7,11 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # shared/modules: `common`
 
 SCRUB_ENV_VARS = ["NETMETER", "NETMETER_INTERFACES", "NETMETER_STATE_DIR", "CONFIG_API_URL",
                   "CONFIG_API_TOKEN", "TSDB_TYPE", "INFLUX_URL", "INFLUX_TOKEN", "INFLUX_ORG",
-                  "INFLUX_BUCKET"]
+                  "INFLUX_BUCKET", "MEASUREMENT_SINK", "SPOOL_PATH"]
 
 
 @pytest.fixture(autouse=True)
