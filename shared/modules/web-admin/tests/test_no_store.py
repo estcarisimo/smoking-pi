@@ -205,3 +205,11 @@ def test_the_chat_is_told_the_record_is_not_here(client, monkeypatch, probe_no_s
 
 def test_a_host_with_a_store_tells_the_chat_nothing_of_the_kind(client, monkeypatch):
     assert 'keeps no database of its own' not in _system_prompt_of_one_turn(client, monkeypatch)
+
+
+def test_a_lead_address_that_is_not_a_web_address_gives_no_link(monkeypatch, probe_no_store):
+    from app.services import store
+    monkeypatch.setenv("FLEET_LEAD_GRAFANA_URL", "javascript://alert(1)")
+    assert store.lead_view_url() is None
+    monkeypatch.setenv("FLEET_LEAD_GRAFANA_URL", "https://lead.example:3000")
+    assert store.lead_view_url().startswith("https://lead.example:3000/")

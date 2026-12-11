@@ -21,7 +21,8 @@ decides:
   puts those rows back at the end of the sending order, bodies, precision
   and refusal count unchanged. The agent picks them up on its own: the
   shipper looks at the spool every few seconds while it has something to
-  send, so nothing is restarted.
+  send (in store mode, the leftover shipper looks again within 5 minutes
+  once it was empty), so nothing is restarted.
 
 Refused again, a line comes back to the dead letters with one more try to
 its name and the new status. **Nothing requeues anything by itself**: a
@@ -104,7 +105,7 @@ def _say_requeued(result: dict, say) -> None:
         return
     say(f"{result['requeued_lines']} line(s), {result['requeued_bytes']} bytes, are back in "
         f"the sending order ({len(result['hours'])} hour(s), oldest {result['hours'][0]}). "
-        "The agent sends them within a few minutes; refused again, they return to the dead "
+        "The agent sends them within 5 minutes; refused again, they return to the dead "
         "letters and are not sent again by themselves.")
 
 

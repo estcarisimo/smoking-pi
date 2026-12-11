@@ -3276,9 +3276,11 @@ fleet_dead_letters() {
             --requeue) requeue=1; shift ;;
             --all) all=1; shift ;;
             --hour)
-                [[ "${2:-}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}(:00(:00)?)?Z?$ ]] \
+                # Any spelling of the hour (…T05, …T05:00Z, …T05:00:00Z): the
+                # agent takes it whole, as the list shows it.
+                [[ "${2:-}" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2})(:00(:00)?)?Z?$ ]] \
                     || { echo "--hour takes an hour in UTC, as the list shows it (2026-01-31T05:00:00Z)" >&2; return 2; }
-                hours+=(--hour "$2"); shift 2 ;;
+                hours+=(--hour "${BASH_REMATCH[1]}:00:00Z"); shift 2 ;;
             -h|--help) command_help fleet; return 0 ;;
             *) echo "unknown option $1" >&2; return 2 ;;
         esac
@@ -3331,8 +3333,18 @@ try:
     d = json.loads(os.environ.get("FLEET_OUT") or "")
 except ValueError:
     d = None
-if not isinstance(d, dict) or os.environ["FLEET_RC"] != "0":
-    err = clean(d.get("error")) if isinstance(d, dict) and d.get("error") else "no answer"
+rc = os.environ["FLEET_RC"]
+if not isinstance(d, dict) or rc != "0":
+    if not isinstance(d, dict):
+        # No JSON at all: most likely an agent from before this command.
+        print(f"The fleet agent did not answer (exit {rc}). If this host was not upgraded "
+              f"since this command came, run '{cli} upgrade' first; otherwise "
+              f"'{cli} logs fleet-agent' says why.", file=sys.stderr)
+        sys.exit(1)
+    err = clean(d.get("error")) if d.get("error") else "no answer"
+    if rc == "2":
+        print(f"The fleet agent refused that: {err}", file=sys.stderr)
+        sys.exit(2)
     print(f"The spool could not be read ({err}). '{cli} fleet status' says where it stands.",
           file=sys.stderr)
     sys.exit(1)

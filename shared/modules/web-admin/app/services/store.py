@@ -60,7 +60,12 @@ def lead_view_url() -> str | None:
     """This node's page on the lead's Grafana (Fleet - Node overview), or
     None while the lead's Grafana address is not set here (or this host has
     no valid node id: common/links.py builds no link it cannot aim)."""
-    return links.grafana_url("smoking-pi-overview-v1")
+    url = links.grafana_url("smoking-pi-overview-v1")
+    # Only a web address becomes a link: the CLI checks the setting is
+    # http(s), but a hand-edited env file could hold another scheme.
+    if url and not url.lower().startswith(("http://", "https://")):
+        return None
+    return url
 
 
 def notice() -> dict | None:

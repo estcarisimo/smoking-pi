@@ -9633,7 +9633,7 @@ no_store_ready() {
     if grep -q 'exec -T influxdb influx ping\|^SYNC' "$DOCKER_LOG"; then false; fi
 }
 
-@test "role probe --store: purge and backup still take the spool volume, which only the no-store overlay declares" {
+@test "role probe --store: purge and backup still take the spool volume, even when no running service mounts it" {
     probe_set
     printf 'MEASUREMENT_SINK=influxdb\n' >> "$SMOKING_PI_ENV_FILE"
     run bash -c "echo pro | '$CLI' purge"
@@ -9707,7 +9707,7 @@ DEAD_LIST='{"groups": [{"hour": "2026-01-31T05:00:00Z", "status": 400, "lines": 
 @test "fleet dead-letters --requeue: all or by hour, through the agent; never deletes; says what a second refusal does" {
     no_store_ready
     export STUB_DEAD_REQUEUE='{"requeued_lines": 12, "requeued_bytes": 1300, "hours": ["2026-01-31T05:00:00Z"]}'
-    run "$CLI" fleet dead-letters --requeue --hour 2026-01-31T05:00:00Z --hour 2026-01-31T06:00:00Z
+    run "$CLI" fleet dead-letters --requeue --hour 2026-01-31T05:00:00Z --hour 2026-01-31T06
     [ "$status" -eq 0 ]
     compose_calls | grep -q 'fleet.deadletters requeue --hour 2026-01-31T05:00:00Z --hour 2026-01-31T06:00:00Z'
     [[ "$output" == *"Put back in the sending order: 12 lines (1.3 KiB), hours 2026-01-31T05:00:00Z"* ]]
@@ -9738,4 +9738,14 @@ DEAD_LIST='{"groups": [{"hour": "2026-01-31T05:00:00Z", "status": 400, "lines": 
     run "$CLI" fleet dead-letters
     [ "$status" -eq 1 ]
     [[ "$output" == *"The spool could not be read (database disk image is malformed)"* ]]
+    # An agent older than the command: no JSON at all.
+    export STUB_DEAD_LIST=""
+    run "$CLI" fleet dead-letters
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"upgrade' first"* ]]
+    # The agent refusing the arguments is a usage error, not a damaged spool.
+    export STUB_DEAD_REQUEUE='{"error": "an hour must be on the hour"}' STUB_DEAD_RC=2
+    run "$CLI" fleet dead-letters --requeue --all
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"refused that: an hour must be on the hour"* ]]
 }

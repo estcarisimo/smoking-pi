@@ -1967,7 +1967,8 @@ def check_spool_health(repo, docker: Docker | None = None, environ=os.environ,
                else "nothing waiting: the lead has every point in the spool")
     return result(name, findings, waiting
                   + ("; left over from an earlier no-store period, still being sent"
-                     if leftover else "")
+                     if leftover and pending else
+                     "; left over from an earlier no-store period" if leftover else "")
                   + (f"; {refused} write(s) refused, the last at {refused_at}"
                      if refused and not recent else ""),
                   status=Status.FAIL if failed else Status.WARN)
