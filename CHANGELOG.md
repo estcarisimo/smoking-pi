@@ -52,7 +52,13 @@ version gets a matching GitHub release and git tag.
   pathmeter's episode rounds are off on such a probe, and its status says
   why: they read the last hour of every target's loss, which lives on the
   lead. netmeter's image now builds from `shared/` to carry `common`.
-  Nothing sets the sink yet, so every path is the one it was.
+  pathmeter writes through `common.tsdb.write_points`, which now follows
+  the sink too. A missing Targets file is logged and shown in pathmeter's
+  status (`no_targets`) instead of tracing nothing in silence. The spool
+  now waits out a busy database when several writers create its file at
+  once; before, one of them could fail at start (1 run in 6 of the
+  parallel-writer test). Nothing sets the sink yet, so every path is the
+  one it was.
 
   Measured on staging in throwaway containers, with InfluxDB at a closed
   port:
