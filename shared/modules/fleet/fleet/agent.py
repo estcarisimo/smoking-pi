@@ -28,6 +28,12 @@ forwarder thread (fleet/forwarder.py); its state goes out in every
 heartbeat, and a ``start_seed`` runs in the seed thread (fleet/seed.py).
 The loop gives the forwarder an immutable route each turn and never waits
 on either thread. A node without InfluxDB has no data plane, and says so.
+
+A probe with no store (``MEASUREMENT_SINK=spool``) has no InfluxDB and no
+replication: its exporters write a spool, which the shipper thread sends
+through the same forwarder and the same store route (fleet/shipper.py).
+The heartbeat reports the spool where a replicating node reports its queue
+and its verified hours, so a lead needs nothing new to serve it.
 """
 
 from __future__ import annotations
@@ -324,7 +330,13 @@ class Agent:
                                              self._writes_refused, self._token_refused)
         self.seeder = None
         self.reconciler: reconcile.Reconciler | None = None
-        if self.data.capable:
+        self.shipper = None
+        if self.data.capable and self.data.spool:
+            from .shipper import Shipper, SpoolVerifier
+            self.shipper = Shipper(str(self.data.spool_path), self.forwarder,
+                                   self.paths.store_token, clock)
+            self.reconciler = SpoolVerifier(self.shipper.stats, clock)
+        elif self.data.capable:
             influx = Influx(self.data.influx_url, self.data.token, self.data.org,
                             self.data.bucket, influx_http)
             self.plane = dataplane.DataPlane(self.data, influx, clock)
@@ -616,6 +628,8 @@ class Agent:
             self.pending = []
             if self.plane is not None:
                 self.plane.acknowledged()
+            if self.shipper is not None:
+                self.shipper.acknowledged()
             self._check_skew(resp.server_time)
             refused, self.refused = self.refused, None
             self.apply(resp)
@@ -679,7 +693,9 @@ class Agent:
 
     def inventory(self) -> protocol.Inventory:
         caps = tuple(c for c in ("influxdb", "clickhouse") if c in self.profiles)
-        if self.data.capable:
+        if self.data.capable and self.data.spool:
+            caps += ("replication", "reconcile")  # no local history to seed from
+        elif self.data.capable:
             caps += ("replication", "seed", "reconcile")
         return protocol.Inventory(node_name=self.cfg.node_name, site_name=self.cfg.site_name,
                                   version=self.version, edition=EDITION,
@@ -750,12 +766,13 @@ class Agent:
                 local.enrollment = kept
                 nodestate.write_enrollment(self.paths, kept)
                 self.verified = False
-            if self.plane is None:
+            if self.plane is None and self.shipper is None:
                 log.info("directive %s: store %s kept, not applied (%s)", d.id,
                          d.store.store_id, self.data.why_not)
                 self._result(d.id, "ignored")
                 return
-            log.info("directive %s: replicating to store %s from now on", d.id,
+            log.info("directive %s: %s to store %s from now on", d.id,
+                     "shipping the spool" if self.shipper is not None else "replicating",
                      d.store.store_id)
             ok, error_id = self.apply_store(self.clock(), force=True)
             if ok:
@@ -768,7 +785,8 @@ class Agent:
                 local.enrollment = kept
                 nodestate.write_enrollment(self.paths, kept)
             if self.seeder is None:
-                log.info("directive %s: history seed not run (%s)", d.id, self.data.why_not)
+                log.info("directive %s: history seed not run (%s)", d.id,
+                         self.data.why_not or "this node keeps no history to copy")
                 self._result(d.id, "ignored")
                 return
             self.seeder.request(d)
@@ -854,11 +872,13 @@ class Agent:
         """Bring the replication in line with the enrollment, look at it,
         and give the forwarder its route. Never raises for InfluxDB."""
         local = self.local
-        if local is None or self.plane is None:
+        if local is None or (self.plane is None and self.shipper is None):
             self._route = Nowhere(self.data.why_not or "the fleet agent is starting")
             return
         if local.state == "revoked":
             self._route = Nowhere("this node was revoked from its fleet")
+            if self.plane is None:
+                return  # a spool: nothing to tear down, and every row stays on this node
             if not local.enrollment.get("data_stopped") and now >= self.data_retry_at:
                 try:
                     self.plane.teardown()
@@ -904,6 +924,8 @@ class Agent:
             self._route = Nowhere("the store is this node's own InfluxDB")
             return
         self._route = self._route_for(store, local)
+        if self.plane is None:
+            return  # the shipper sends the spool on its own thread
         try:
             self.replication = self.plane.look()
             self.replication_at = self.clock()
@@ -933,7 +955,7 @@ class Agent:
         """Apply the enrollment's store to the node's InfluxDB (in place)
         and record it applied. (ok, error id)."""
         local = self.local
-        assert local is not None and self.plane is not None
+        assert local is not None and (self.plane is not None or self.shipper is not None)
         store = local.enrollment.get("store")
         if not isinstance(store, dict):
             return False, None
@@ -948,10 +970,14 @@ class Agent:
                       "send the store again", error_id)
             self.data_retry_at = now + DATA_RETRY_SECONDS
             return False, error_id
-        try:
-            done = self.plane.apply(store, token)
-        except InfluxError as err:
-            return False, self._data_failed("setting up the replication", err, now)
+        if self.plane is None:
+            # A spool: nothing to set up on this node, only the token to hold.
+            done = dataplane.Applied("spool")
+        else:
+            try:
+                done = self.plane.apply(store, token)
+            except InfluxError as err:
+                return False, self._data_failed("setting up the replication", err, now)
         applied = dict(store, applied=True, applied_at=iso(now), local=done.kind == "local")
         enrollment = dict(local.enrollment, store=applied)
         enrollment.pop("data_stopped", None)
@@ -970,6 +996,11 @@ class Agent:
             log.info("store %s is this node's own InfluxDB: nothing to replicate",
                      store.get("store_id"))
             self._route = Nowhere("the store is this node's own InfluxDB")
+        elif self.plane is None:
+            log.info("shipping the spool to store %s (%s)", store.get("store_id"),
+                     store.get("bucket_name"))
+            if self.shipper is not None:
+                self.shipper.wake()  # a new store or token: send now
         elif done.kind != "unchanged" or force:
             log.info("replication to store %s (%s) %s; queue limit %d MiB",
                      store.get("store_id"), store.get("bucket_name"), done.kind,
@@ -983,11 +1014,14 @@ class Agent:
         out: dict[str, Any] = {}
         local = self.local
         store = local.enrollment.get("store") if local is not None else None
-        if (self.plane is not None and isinstance(store, dict) and store.get("applied")
-                and not store.get("local") and protocol.valid_uuid(str(store.get("store_id")))):
+        if ((self.plane is not None or self.shipper is not None) and isinstance(store, dict)
+                and store.get("applied") and not store.get("local")
+                and protocol.valid_uuid(str(store.get("store_id")))):
             if self.token_refused is None:
                 out["store_id"] = store["store_id"]
-            if self.replication is not None:
+            if self.shipper is not None:
+                out["replication"] = self.shipper.replication_state(store["store_id"])
+            elif self.replication is not None:
                 out["replication"] = self.plane.state(store["store_id"], self.replication)
         if self.seeder is not None:
             seed = self.seeder.progress()
@@ -1004,8 +1038,9 @@ class Agent:
         InfluxDB), else None."""
         local = self.local
         store = local.enrollment.get("store") if local is not None else None
-        if (self.plane is not None and isinstance(store, dict) and store.get("applied")
-                and not store.get("local") and protocol.valid_uuid(str(store.get("store_id")))):
+        if ((self.plane is not None or self.shipper is not None) and isinstance(store, dict)
+                and store.get("applied") and not store.get("local")
+                and protocol.valid_uuid(str(store.get("store_id")))):
             return str(store["store_id"])
         return None
 
@@ -1041,6 +1076,20 @@ class Agent:
         out["forwarder"]["store_answered_at"] = {
             url: iso(t) for url, t in out["forwarder"]["store_answered_at"].items()}
         out["seed"] = self.seeder.facts() if self.seeder is not None else None
+        if self.shipper is not None:
+            spool = out["spool"] = self.shipper.facts()
+            if "error" not in spool:
+                # The queue `fleet status` shows, from the spool (the lines
+                # a replication's would fill), so the command reads one shape.
+                out["replication"] = {
+                    "remaining_bytes": spool["pending_bytes"],
+                    "max_queue_bytes": spool["max_bytes"],
+                    "latest_response_code": spool["last_answer"] or 0,
+                    "latest_error": spool["waiting_because"],
+                    "queue_full": dataplane.queue_full(spool["pending_bytes"],
+                                                       spool["max_bytes"]),
+                    "queue_full_last_at": spool["last_refused"],
+                    "stalled_since": spool["stalled_since"], "as_of": iso(self.clock())}
         if out["seed"] is not None:
             out["seed"]["as_of"] = iso(self.clock())
         # Verifying the lead's copy: None until a lead asked for it (a lead
@@ -1136,7 +1185,12 @@ def main(argv: list[str] | None = None, *, stop: threading.Event | None = None,
     for problem in agent.data.problems:
         log.warning("setting ignored: %s", problem)
     stop = stop or threading.Event()
-    if agent.plane is not None and agent.seeder is not None:
+    if agent.shipper is not None:
+        # A probe with no store: the shipper sends the spool through the
+        # forwarder in this process; nothing posts to its listener.
+        threading.Thread(target=agent.shipper.run, name="fleet-ship", daemon=True).start()
+        log.info("shipping the spool %s to the fleet store", agent.data.spool_path)
+    elif agent.plane is not None and agent.seeder is not None:
         try:
             forwarder.serve(agent.forwarder, port=settings.FORWARDER_PORT, stop=stop)
         except OSError as err:
@@ -1149,6 +1203,8 @@ def main(argv: list[str] | None = None, *, stop: threading.Event | None = None,
     runner.loop(agent.tick, stop=stop)
     if agent.seeder is not None:
         agent.seeder.stop()
+    if agent.shipper is not None:
+        agent.shipper.stop()
     return 0
 
 

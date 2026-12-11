@@ -22,6 +22,11 @@ WORKDIR = "/app"
 ENTRYPOINTS = ("fleet.agent", "fleet.lead", "fleet.status", "fleet.join", "fleet.leave",
                "fleet.admin")
 LOCAL_TOPS = ("fleet", "common")
+#: (importing module, top-level package) pairs this image may lack, each
+#: imported inside a function the fleet never calls: common.spool's
+#: ``write_api`` hands an exporter its InfluxDB client's writer, and the
+#: fleet only reads and acknowledges the spool (fleet/shipper.py).
+NOT_CALLED_HERE = {("common.spool", "influxdb_client")}
 
 
 def installed() -> list[str]:
@@ -100,23 +105,25 @@ def imports(module: str, path: Path) -> set[str]:
 
 def closure() -> dict[str, Path]:
     seen: dict[str, Path] = {}
-    todo = list(ENTRYPOINTS) + ["fleet"]
+    todo: list[tuple[str, str | None]] = [(e, None) for e in ENTRYPOINTS] + [("fleet", None)]
     while todo:
-        name = todo.pop()
+        name, by = todo.pop()
         if name in seen:
             continue
         path = source_of(name)
         if path is None:
             top = name.split(".")[0]
+            if (by, top) in NOT_CALLED_HERE:
+                continue
             assert top in sys.stdlib_module_names or top in installed_tops(), (
                 f"{name} is neither the standard library nor installed by the Dockerfile")
             continue
         assert path.exists(), f"{name} is imported but {path} does not exist"
         seen[name] = path
-        todo.extend(imports(name, path))
+        todo.extend((i, name) for i in imports(name, path))
         parent = name.rpartition(".")[0]
         if parent:
-            todo.append(parent)
+            todo.append((parent, by))
     return seen
 
 

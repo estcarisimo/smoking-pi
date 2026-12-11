@@ -70,6 +70,70 @@ version gets a matching GitHub release and git tag.
   - netmeter's last hour of real intervals, replayed through the spool,
     equals InfluxDB's rows for that hour byte for byte (sums and counts);
   - after a restart, no tracker marked a false change.
+- **The fleet agent ships the spool to the lead (third step of a probe
+  with no database).** The spool kept every point, but nothing sent it
+  anywhere. The agent's only data path was InfluxDB's replication, which
+  needs the InfluxDB such a probe no longer runs. So a probe without it
+  would have measured into a file that only grows, and the lead would have
+  shown it as never sending data. With `MEASUREMENT_SINK=spool`, the agent
+  sets up no replication. A shipper thread (`fleet/shipper.py`) sends the
+  spool oldest row first, gzip, at most 1 MiB raw per request, through the
+  forwarder the history seed uses. That is the lead's existing store route
+  with the node's certificate and store token, so a lead older than this
+  release takes it unchanged. Each answer has one fate:
+  - **204**: the rows are acknowledged and leave the spool;
+  - **400/422 from the lead's InfluxDB, or 413**: the batch's lines are
+    sent again in halves, about 2·log2(n) requests to find one bad line
+    among n. Only a line still refused alone goes to the spool's dead
+    letters, which are counted, kept on the node and never deleted; the
+    other lines are stored. A batch whose every line is refused (a proxy,
+    a broken lead) is tried 3 times with a growing wait first, and the
+    wait is not reset afterwards, so such a lead costs at most a batch
+    every 10 minutes, never the spool in minutes;
+  - **429/503 or a network failure**: kept, with `Retry-After`, then
+    doubling up to 10 minutes;
+  - **401/403 (the store token revoked or rotated)**: kept and held, the
+    heartbeat reports no store, and the lead sends a new token, which
+    wakes the shipper at once. This is neither a dead letter nor a tight
+    loop.
+
+  `smoking-pi fleet status` shows the spool: the queue, the lines to send
+  and why they wait, the dead letters and their hours, and the verified
+  hours. A spool that cannot be read (a damaged file, a failing disk)
+  says so, with an error id, and never stops the heartbeat or the status.
+
+  The heartbeat reports the spool where a replication reports its queue,
+  and `verified_through` comes from the spool's oldest unsent point. So a
+  lead of 2.67.x shows such a probe with nothing new. `fleet.drain` waits
+  for the spool. `fleet leave` refuses while rows are unsent; with
+  `--force` it leaves them in the spool and never deletes them.
+  `fleet.dropstore` refuses, because a probe with no InfluxDB cannot become
+  a lead. With the sink unset, the agent builds no shipper and takes every
+  path it took before. Measured against the same 2.67.1 lead, an agent of
+  this branch with the sink unset set up its replication as before, and
+  600 of 600 points reached the lead.
+
+  Measured on the dev box against a throwaway lead running the released
+  2.67.1 image, with its own InfluxDB on a private network. The test wrote
+  7,200 points across 7 hours of timestamps:
+  - With the lead stopped for 96 s mid-run, the spool grew from 60 to
+    5,760 rows.
+  - After the restore it drained to 0 in 63 s (the backoff had reached
+    80 s).
+  - The lead held 7,200 points, equal in each of the 7 hours.
+  - Writing the same 7,200 points again (a lost acknowledgment) left
+    every hour's count unchanged.
+  - Deleting the node's write token in that InfluxDB held 30 rows, with 0
+    dead letters. The lead sent a new token 43 s later, and the rows
+    landed 16 s after that.
+  - One invalid line inside a 200-line write: the lead stored 199, and the
+    one line went to the dead letters (400), found by halving.
+
+  The run also found a stalled-queue report on any short hold, fixed
+  before this PR: the lead listed the probe as "STALLED" after a hold of
+  a few seconds. A spool now says stalled only after the 10 minutes a
+  replication waits. Re-run with a 77 s outage, the lead showed
+  "replicating".
 
 ### Security
 

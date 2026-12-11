@@ -5719,6 +5719,25 @@ assert d["data"]["seed"]["state"] == "running", d
     [[ "$output" == *"InfluxDB's last answer: none yet (nothing sent so far)"* ]]
 }
 
+@test "fleet status: a probe with no store shows its spool, dead letters and an unreadable spool" {
+    printf 'COMPOSE_PROFILES=fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://a.example\n' > "$SMOKING_PI_ENV_FILE"
+    local base='"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok"'
+    local store='"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "applied": true, "local": false'
+    export STUB_FLEET_AGENT="{$base, \"data\": {$store, \"replication\": {\"remaining_bytes\": 46920, \"max_queue_bytes\": 1073741824, \"latest_response_code\": 0, \"latest_error\": \"the store could not be reached\", \"queue_full\": false, \"stalled_since\": \"2026-12-11T02:00:00Z\", \"as_of\": \"2026-12-11T02:11:19Z\"}, \"spool\": {\"path\": \"/spool/measurements.db\", \"pending_lines\": 1020, \"oldest_point\": \"2026-12-10T20:00:00Z\", \"acked_lines\": 60, \"waiting_because\": \"the store could not be reached\", \"dead_lines\": 2, \"dead_hours\": 1, \"oldest_dead_point\": \"2026-12-10T21:10:00Z\"}, \"reconcile\": {\"store_id\": \"a5e1e000-0000-4000-8000-0000000000b1\", \"since\": \"2026-11-11T03:00:00Z\", \"verified_through\": \"2026-12-10T20:00:00Z\", \"counted_through\": null, \"spool\": true, \"missing\": 0, \"unrepairable\": 1, \"as_of\": \"2026-12-11T02:11:19Z\"}}}"
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"queue:      45.8 KiB waiting, limit 1.0 GiB; the store's last answer: none (the store cannot be reached) (as of 2026-12-11T02:11:19Z)"* ]]
+    [[ "$output" != *"looked at once a minute"* ]]
+    [[ "$output" == *"STALLED:    nothing has reached the lead since 2026-12-11T02:00:00Z"* ]]
+    [[ "$output" == *"spool:      1020 line(s) to send, oldest point 2026-12-10T20:00:00Z; 60 stored on the lead since the agent started; waiting: the store could not be reached"* ]]
+    [[ "$output" == *"dead letters: 2 line(s) the lead refused as invalid (1 h, oldest 2026-12-10T21:10:00Z)"* ]]
+    [[ "$output" == *"verified:   the lead's copy is complete up to 2026-12-10T20:00:00Z"*"1 h the lead still lacks"* ]]
+    export STUB_FLEET_AGENT="{$base, \"data\": {$store, \"spool\": {\"path\": \"/spool/measurements.db\", \"error\": \"the spool cannot be read (error id e-1)\"}}}"
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"spool:      the spool cannot be read (error id e-1) (/spool/measurements.db)"* ]]
+}
+
 @test "fleet status: once enrolled, the lead in use, heartbeats, the certificate, and revoked" {
     printf 'COMPOSE_PROFILES=influxdb,fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://a.example\n' > "$SMOKING_PI_ENV_FILE"
     export STUB_FLEET_AGENT='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "lead_in_use": "https://b.example", "lead_urls": ["https://b.example", "https://a.example"], "last_heartbeat": "2026-11-27T12:00:00Z", "next_heartbeat": "2026-11-27T12:01:00Z", "failures": 0, "cert_not_after": "2027-02-25T12:00:00Z", "renew_after": "2027-01-26T12:00:00Z"}'

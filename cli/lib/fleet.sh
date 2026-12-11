@@ -431,15 +431,20 @@ if enrolled:
         print(f"  store:      {store_text}")
         if data.get("error"):
             print(f"  data error: {data['error']}")
+        # A probe with no store (MEASUREMENT_SINK=spool): its queue is the
+        # spool the fleet agent ships (shared/modules/fleet/fleet/shipper.py).
+        spool = data.get("spool") if isinstance(data.get("spool"), dict) else None
         if rep:
             code = rep.get("latest_response_code")
             answer = ("?" if not isinstance(code, int) else f"{code}" if code
                       else "none (the store cannot be reached)" if rep.get("latest_error")
                       else "none yet (nothing sent so far)")
             print(f"  queue:      {size(rep.get('remaining_bytes'))} waiting, limit "
-                  f"{size(rep.get('max_queue_bytes'))}; InfluxDB's last answer: {answer}"
+                  f"{size(rep.get('max_queue_bytes'))}; "
+                  f"{'the store' if spool else 'InfluxDB'}'s last answer: {answer}"
                   + (f" (as of {rep['as_of']}; looked at once a minute)"
-                     if rep.get("as_of") else ""))
+                     if rep.get("as_of") and not spool else
+                     f" (as of {rep['as_of']})" if rep.get("as_of") else ""))
             if rep.get("queue_full"):
                 print("  QUEUE FULL: the newest measurements are not kept for the store until "
                       "it is reachable (they stay on this node)")
@@ -453,6 +458,21 @@ if enrolled:
                       f"while {size(rep.get('remaining_bytes'))} wait here: {why}. The lead's "
                       "copy is behind; this node's own data is complete (docs/fleet.md, \"A "
                       "probe sends nothing\")")
+        if spool and spool.get("error"):
+            print(f"  spool:      {spool['error']} ({spool.get('path') or '?'}); the queue "
+                  "and verified hours cannot be shown (smoking-pi logs fleet-agent)")
+        elif spool:
+            print(f"  spool:      {spool.get('pending_lines') or 0} line(s) to send, oldest "
+                  f"point {spool.get('oldest_point') or '-'}; {spool.get('acked_lines') or 0} "
+                  "stored on the lead since the agent started"
+                  + (f"; waiting: {spool['waiting_because']}"
+                     if spool.get("waiting_because") else ""))
+            if spool.get("dead_lines"):
+                print(f"  dead letters: {spool['dead_lines']} line(s) the lead refused as "
+                      f"invalid ({spool.get('dead_hours') or '?'} h, oldest "
+                      f"{spool.get('oldest_dead_point') or '?'}): missing from the lead's "
+                      "copy, kept in this node's spool, never sent again "
+                      "(smoking-pi logs fleet-agent)")
         if data.get("token_refused"):
             print(f"  token:      the lead's InfluxDB refused this node's token or bucket "
                   f"(HTTP {data['token_refused']}); writes stay queued, and the lead is asked "

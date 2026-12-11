@@ -63,7 +63,9 @@ def _stop_replication(plane: dataplane.DataPlane | None, force: bool, say) -> bo
 
 def leave(cfg: settings.Settings, paths: NodePaths, transport: Transport, force: bool,
           say, plane: dataplane.DataPlane | None = None, drained: bool | None = None,
-          remaining: int | None = None) -> tuple[int, dict]:
+          remaining: int | None = None, unknown: bool = False) -> tuple[int, dict]:
+    """``unknown``: what is still to send could not be read (a spool that
+    cannot be opened, with --force): the lead is told "not drained"."""
     local = assess(cfg, paths, datetime.now(timezone.utc))
     if local.state in ("no_identity", "not_enrolled"):
         # Leftovers of an interrupted join or leave, if any.
@@ -114,7 +116,15 @@ def leave(cfg: settings.Settings, paths: NodePaths, transport: Transport, force:
             rep = None
         remaining = rep.remaining_bytes if rep is not None else 0
     remaining = remaining or 0
-    drained = bool(drained) or remaining == 0
+    drained = not unknown and (bool(drained) or remaining == 0)
+    if not drained and not force and plane is None:
+        # Only a spool has something to send with no plane (main).
+        say(f"{human(remaining)} of measurements in this node's spool have not reached the "
+            "fleet store; leaving now would stop sending them (they stay in the spool, "
+            "never deleted). Nothing was removed. With the agent running ('smoking-pi up'), "
+            "'smoking-pi fleet leave' waits for the spool; 'smoking-pi fleet leave --force' "
+            "leaves now.")
+        return 1, {"left": False, "told_lead": False}
     if not drained and not force:
         say(f"{human(remaining)} of measurements are still queued for the fleet store, and "
             "removing the replication would drop them. Nothing was removed. With the agent "
@@ -150,6 +160,10 @@ def leave(cfg: settings.Settings, paths: NodePaths, transport: Transport, force:
     if plane is not None and not drained:
         say(f"The replication is removed; {human(remaining)} that had not reached the store "
             "were dropped from the queue (they stay in this node's own data).")
+    elif plane is None and remaining:
+        say(f"{human(remaining)} that had not reached the store stay in this node's spool; "
+            "nothing sends them now, and the exporters keep adding to it until "
+            "MEASUREMENT_SINK is unset or the node joins a fleet again.")
     if told:
         say(f"Left fleet {fleet}: the lead was told, and the key and certificate are removed.")
     else:
@@ -180,13 +194,31 @@ def main(argv: list[str] | None = None, *, stdout=None, stderr=None,
 
     data = settings.load_data()
     plane = None
-    if data.capable:
+    unknown = False
+    if data.capable and data.spool:
+        # A probe with no store: no replication to delete. What is still to
+        # send is the spool's, which stays on this node whatever happens.
+        if drained is None and remaining is None:
+            from .drain import spool_pending
+            try:
+                remaining = spool_pending(str(data.spool_path))
+            except Exception:  # noqa: BLE001 -- unreadable: as unknown, leave refuses
+                if not force:
+                    say("This node's spool cannot be read, so what is still to send is not "
+                        "known. Nothing was removed: try again, or 'smoking-pi fleet leave "
+                        "--force'.")
+                    print(json.dumps({"left": False, "told_lead": False}), file=stdout)
+                    return 1
+                remaining, drained, unknown = 0, False, True
+            else:
+                drained = remaining == 0
+    elif data.capable:
         influx = Influx(data.influx_url, data.token, data.org, data.bucket, influx_http)
         plane = dataplane.DataPlane(data, influx, time.time)
     try:
         code, result = leave(settings.load(), paths or node_paths(),
                              transport or HttpsTransport(), force, say, plane, drained,
-                             remaining)
+                             remaining, unknown)
     except OSError as err:
         say(f"Leaving failed: the enrollment files could not be removed "
             f"({type(err).__name__}).")
