@@ -230,3 +230,17 @@ def test_a_dead_letter_leaves_the_order_and_stays_on_disk(path):
     assert st.pending_bytes == len(b"m x=2 1700000002") * 2
     row = s._conn().execute("SELECT body, status FROM dead").fetchone()
     assert row == (b"m x=1 1700000001", 400)
+
+
+def test_settle_keeps_only_the_refused_lines_apart(path):
+    s = Spool(path)
+    api = SpoolWriteApi(s)
+    api.write(bucket="b", record=FakePoint("m x=1 1700000001"))
+    api.write(bucket="b", record=FakePoint("m x=2 1700003601"))
+    ids = [b.id for b in s.peek(1 << 20)]
+    s.settle(ids, "s", [(b"m x=2 1700003601", 400)])
+    st = s.stats()
+    assert (st.batches, st.dead_batches, st.dead_lines, st.dead_hours) == (0, 1, 1, 1)
+    assert st.oldest_dead_point == 1700003601
+    assert s._conn().execute("SELECT body, status FROM dead").fetchall() == [
+        (b"m x=2 1700003601", 400)]

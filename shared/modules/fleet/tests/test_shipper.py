@@ -126,18 +126,52 @@ def shipper_for(tmp_path, fw, *points):
     return Shipper(str(tmp_path / "s.db"), fw, token)
 
 
-def test_a_batch_refused_as_content_is_split_and_only_the_bad_row_kept_apart(tmp_path):
-    bad = Reply(400, upstream_status=400)
-    fw = FakeForwarder(bad, Reply(204), bad, Reply(204))
-    sh = shipper_for(tmp_path, fw, P("m x=1 1765000000"), P("m x=oops 1765000001"),
-                     P("m x=3 1765000002"))
+def refuse_bad(body):
+    """The lead's InfluxDB: 400 for any request holding a line with x=oops."""
+    return Reply(400, upstream_status=400) if b"oops" in body else Reply(204)
+
+
+def test_a_refused_batch_is_halved_and_only_the_bad_line_kept_apart(tmp_path):
+    fw = FakeForwarder(*[refuse_bad] * 20)
+    sh = shipper_for(tmp_path, fw)
+    sh.spool().append({"s": ["m x=1 1765000000", "m x=oops 1765003600"]})
+    sh.spool().append({"s": ["m x=3 1765000002", "m x=4 1765000003"]})
     drain(sh)
-    assert [b for _t, b in fw.sent] == [
-        b"m x=1 1765000000\nm x=oops 1765000001\nm x=3 1765000002",
-        b"m x=1 1765000000", b"m x=oops 1765000001", b"m x=3 1765000002"]
     st = sh.stats()
-    assert (st.batches, st.dead_batches, st.dead_lines) == (0, 1, 1)
-    assert sh.facts()["acked_lines"] == 2
+    assert (st.batches, st.dead_batches, st.dead_lines, st.dead_hours) == (0, 1, 1, 1)
+    assert st.oldest_dead_point == 1765003600
+    # whole batch, then halves: [1, oops] refused -> [1] ok, [oops] alone; [3, 4] ok
+    assert [b for _t, b in fw.sent] == [
+        b"m x=1 1765000000\nm x=oops 1765003600\nm x=3 1765000002\nm x=4 1765000003",
+        b"m x=1 1765000000\nm x=oops 1765003600", b"m x=1 1765000000",
+        b"m x=oops 1765003600", b"m x=3 1765000002\nm x=4 1765000003"]
+    assert sh.facts()["acked_lines"] == 3 and sh.facts()["dead_lines"] == 1
+
+
+def test_one_bad_line_among_many_costs_a_few_requests(tmp_path):
+    fw = FakeForwarder(*[refuse_bad] * 64)
+    sh = shipper_for(tmp_path, fw)
+    lines = [f"m x={i} {1765000000 + i}" for i in range(1024)]
+    lines[700] = "m x=oops 1765000700"
+    sh.spool().append({"s": lines})
+    drain(sh)
+    assert sh.stats().dead_lines == 1 and len(fw.sent) <= 2 * 10 + 1
+
+
+def test_a_store_that_refuses_everything_is_tried_again_before_dead_letters(tmp_path):
+    """Every line refused (a proxy, a broken lead): held twice with a
+    growing wait, then kept apart, and the wait is not reset, so the next
+    batch waits too: a batch per BACKOFF_MAX at most, never the spool in
+    minutes."""
+    fw = FakeForwarder(*[Reply(400, upstream_status=400)] * 40)
+    sh = shipper_for(tmp_path, fw, P("m x=1 1765000000"), P("m x=2 1765000001"))
+    waits = [sh.step() for _ in range(3)]
+    assert waits[0] > 0 and waits[1] > waits[0] and waits[2] >= waits[1]
+    st = sh.stats()
+    assert (st.batches, st.dead_lines) == (0, 2)
+    sh.spool().append({"s": ["m x=3 1765000002"]})
+    assert sh.step() > waits[2]  # held, the wait still growing
+    assert sh.stats().batches == 1
 
 
 def test_a_hold_keeps_the_rows_and_honors_retry_after(tmp_path):
@@ -312,3 +346,103 @@ def test_a_refusal_for_want_of_room_is_told_until_a_heartbeat_is_answered(tmp_pa
     assert sh.replication_state(sid).queue_full_seen is True  # the lead has not heard
     sh.acknowledged()
     assert sh.replication_state(sid).queue_full_seen is False
+
+
+def test_a_row_too_large_for_the_route_goes_in_parts_not_to_the_dead_letters(tmp_path):
+    """413 is good data, too big: split by lines, acknowledged once every
+    part is stored."""
+    big = 413
+    def answer(body):
+        return Reply(big) if body.count(b"\n") >= 3 else Reply(204)
+    fw = FakeForwarder(*[answer] * 10)
+    sh = shipper_for(tmp_path, fw)
+    sh.spool().append({"s": ["m x=1 1765000000", "m x=2 1765000001",
+                             "m x=3 1765000002", "m x=4 1765000003"]})
+    drain(sh)
+    st = sh.stats()
+    assert (st.batches, st.dead_batches) == (0, 0)
+    assert [b for _t, b in fw.sent[1:]] == [b"m x=1 1765000000\nm x=2 1765000001",
+                                            b"m x=3 1765000002\nm x=4 1765000003"]
+
+
+def test_a_single_line_still_too_large_is_the_only_413_dead_letter(tmp_path):
+    fw = FakeForwarder(*[Reply(413)] * 4)
+    sh = shipper_for(tmp_path, fw, P("m x=1 1765000000"))
+    drain(sh)
+    assert sh.stats().dead_batches == 1
+
+
+def test_a_part_held_keeps_the_whole_row(tmp_path):
+    fw = FakeForwarder(Reply(413), Reply(204), Reply(0, abort=True))
+    sh = shipper_for(tmp_path, fw)
+    sh.spool().append({"s": ["m x=1 1765000000", "m x=2 1765000001"]})
+    assert sh.step() == shipper.BACKOFF_MIN
+    assert sh.stats().batches == 1 and sh.stats().dead_batches == 0
+
+
+def test_an_unreadable_spool_never_stops_the_heartbeat_or_the_status(tmp_path):
+    bad = tmp_path / "s.db"
+    bad.write_bytes(b"\x07" * 8192)  # not a database
+    token = tmp_path / "token"
+    token.write_text("T")
+    sh = Shipper(str(bad), FakeForwarder(), token)
+    state = sh.replication_state("0b0e7b3e-0000-4000-8000-000000000001")
+    assert "cannot be read" in state.latest_error
+    protocol.encode(state)
+    assert "cannot be read" in sh.facts()["error"]
+    v = SpoolVerifier(sh.stats, clock=lambda: NOW)
+    v.scope = ("0b0e7b3e-0000-4000-8000-000000000001", 1765000000)
+    assert v.report("0b0e7b3e-0000-4000-8000-000000000001") is None
+    assert v.facts()["error"] == "the spool cannot be read"
+
+
+def test_nowhere_to_send_is_not_a_stall_and_grows_no_backoff(tmp_path):
+    fw = FakeForwarder()
+    fw.where = Nowhere("this node is not in a fleet")
+    sh = shipper_for(tmp_path, fw, P("m x=1 1765000000"))
+    now = [1765000000.0]
+    sh.clock = lambda: now[0]
+    for _ in range(5):
+        assert sh.step() == shipper.NOWHERE_SECONDS
+        now[0] += 3600
+    assert sh.backoff == 0 and sh.held_since is None
+    assert sh.replication_state("0b0e7b3e-0000-4000-8000-000000000001").stalled_since is None
+
+
+def test_a_missing_token_file_waits_without_sending(tmp_path):
+    fw = FakeForwarder()
+    sh = shipper_for(tmp_path, fw, P("m x=1 1765000000"))
+    sh.token_path.unlink()
+    assert sh.step() == shipper.NOWHERE_SECONDS and fw.sent == []
+    assert "token" in sh.facts()["waiting_because"]
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_bare_auth_refusal_is_held_not_dead(tmp_path, status):
+    """A 401/403 with no upstream status (a proxy in front of the lead)."""
+    fw = FakeForwarder(*[Reply(status)] * 3)
+    sh = shipper_for(tmp_path, fw, P("m x=1 1765000000"))
+    waits = [sh.step() for _ in range(3)]
+    assert waits == [5.0, 10.0, 20.0]
+    assert (sh.stats().batches, sh.stats().dead_batches) == (1, 0)
+
+
+def test_wake_cuts_the_wait_short(tmp_path):
+    import threading
+    fw = FakeForwarder()
+    fw.where = Nowhere("no store yet")
+    sh = shipper_for(tmp_path, fw, P("m x=1 1765000000"))
+    t = threading.Thread(target=sh.run, daemon=True)
+    t.start()
+    import time as _t
+    _t.sleep(0.2)
+    fw.where = Route(targets=("https://lead",), tls=Tls(root=None), org_id="o", bucket_id="b")
+    fw.replies = [Reply(204)] * 2
+    sh.wake()
+    for _ in range(50):
+        if fw.sent:
+            break
+        _t.sleep(0.05)
+    sh.stop()
+    t.join(2)
+    assert fw.sent, "the shipper did not wake"

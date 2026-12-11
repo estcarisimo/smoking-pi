@@ -166,14 +166,18 @@ def load_data(env: dict[str, str] | None = None) -> DataSettings:
     env = os.environ if env is None else env
     problems: list[str] = []
     seed_kib = _int_setting(env, "FLEET_SEED_KIBPS", DEFAULT_SEED_KIBPS, 8, 1 << 20, problems)
-    sink = (env.get("MEASUREMENT_SINK") or "").strip()
+    from common import spool  # the exporters' own reading of the sink
+    try:
+        sink = spool.sink(env)
+    except ValueError:
+        sink = None
     if sink == "spool":
-        from common.spool import DEFAULT_PATH
         return DataSettings(capable=True, influx_url="", org="", bucket="", token=Secret(""),
                             queue_bytes=DEFAULT_QUEUE_MB << 20,
                             seed_bytes_per_second=seed_kib << 10, problems=tuple(problems),
-                            spool_path=(env.get("SPOOL_PATH") or "").strip() or DEFAULT_PATH)
-    if sink not in ("", "influxdb"):
+                            spool_path=env.get("SPOOL_PATH") or spool.DEFAULT_PATH)
+    if sink is None:
+        # The exporters refuse it too (common.spool.sink): nothing is written.
         return DataSettings(capable=False, influx_url="", org="", bucket="", token=Secret(""),
                             queue_bytes=DEFAULT_QUEUE_MB << 20,
                             seed_bytes_per_second=seed_kib << 10,

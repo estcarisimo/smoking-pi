@@ -999,6 +999,8 @@ class Agent:
         elif self.plane is None:
             log.info("shipping the spool to store %s (%s)", store.get("store_id"),
                      store.get("bucket_name"))
+            if self.shipper is not None:
+                self.shipper.wake()  # a new store or token: send now
         elif done.kind != "unchanged" or force:
             log.info("replication to store %s (%s) %s; queue limit %d MiB",
                      store.get("store_id"), store.get("bucket_name"), done.kind,
@@ -1075,7 +1077,19 @@ class Agent:
             url: iso(t) for url, t in out["forwarder"]["store_answered_at"].items()}
         out["seed"] = self.seeder.facts() if self.seeder is not None else None
         if self.shipper is not None:
-            out["spool"] = self.shipper.facts()
+            spool = out["spool"] = self.shipper.facts()
+            if "error" not in spool:
+                # The queue `fleet status` shows, from the spool (the lines
+                # a replication's would fill), so the command reads one shape.
+                out["replication"] = {
+                    "remaining_bytes": spool["pending_bytes"],
+                    "max_queue_bytes": spool["max_bytes"],
+                    "latest_response_code": spool["last_answer"] or 0,
+                    "latest_error": spool["waiting_because"],
+                    "queue_full": dataplane.queue_full(spool["pending_bytes"],
+                                                       spool["max_bytes"]),
+                    "queue_full_last_at": spool["last_refused"],
+                    "stalled_since": spool["stalled_since"], "as_of": iso(self.clock())}
         if out["seed"] is not None:
             out["seed"]["as_of"] = iso(self.clock())
         # Verifying the lead's copy: None until a lead asked for it (a lead

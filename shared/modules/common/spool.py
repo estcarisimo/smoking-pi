@@ -140,6 +140,8 @@ class Stats:
     dead_lines: int = 0
     #: The oldest point among them, Unix seconds; None when there is none.
     oldest_dead_point: int | None = None
+    #: The hours (UTC) those rows start in: holes in the lead's copy.
+    dead_hours: int = 0
 
 
 class Spool:
@@ -303,20 +305,38 @@ class Spool:
             cur = db.executemany("DELETE FROM batch WHERE id = ?", [(i,) for i in ids])
         return cur.rowcount
 
+    def settle(self, ids: Iterable[int], precision: str,
+               refused: Iterable[tuple[bytes, int]]) -> None:
+        """The lead stored every line of rows ``ids`` but ``refused`` (each
+        a line and the status it was refused with): in one transaction the
+        rows leave the sending order and each refused line is kept in
+        ``dead``, one row per line, never deleted here."""
+        ids = list(ids)
+        now = time.time()
+        dead = [(precision, 1, int(line.rpartition(b" ")[2]) // _DIVISORS[precision], now,
+                 line, status, now) for line, status in refused]
+        db = self._conn()
+        with db:
+            db.executemany(
+                "INSERT INTO dead (precision, lines, first_ts, appended, body, status, dead_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)", dead)
+            db.executemany("DELETE FROM batch WHERE id = ?", [(i,) for i in ids])
+
     def stats(self) -> Stats:
         db = self._conn()
         batches, lines, oldest_point, oldest_appended, pending = db.execute(
             "SELECT count(*), coalesce(sum(lines), 0), min(first_ts), min(appended),"
             " coalesce(sum(length(body)), 0) FROM batch").fetchone()
-        dead_batches, dead_lines, oldest_dead = db.execute(
-            "SELECT count(*), coalesce(sum(lines), 0), min(first_ts) FROM dead").fetchone()
+        dead_batches, dead_lines, oldest_dead, dead_hours = db.execute(
+            "SELECT count(*), coalesce(sum(lines), 0), min(first_ts),"
+            " count(DISTINCT first_ts / 3600) FROM dead").fetchone()
         meta = dict(db.execute("SELECT key, value FROM meta WHERE key NOT LIKE 'state:%'"))
         return Stats(batches=batches, lines=lines, bytes=self.held_bytes(),
                      oldest_point=oldest_point, oldest_appended=oldest_appended,
                      refused_writes=int(meta.get("refused_writes", 0)),
                      last_refused=meta.get("last_refused"), pending_bytes=pending,
                      dead_batches=dead_batches, dead_lines=dead_lines,
-                     oldest_dead_point=oldest_dead)
+                     oldest_dead_point=oldest_dead, dead_hours=dead_hours)
 
 
 class SpoolWriteApi:

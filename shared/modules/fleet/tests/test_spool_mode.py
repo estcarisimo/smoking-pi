@@ -103,3 +103,17 @@ def test_dropstore_refuses_a_probe_with_no_store(paths, spool):
     code, result, err = run(dropstore, paths=paths)
     assert code == 1 and result == {"dropped": False} and "cannot become a lead" in err
     assert paths.enrollment.read_bytes() == before
+
+
+def test_leave_force_with_an_unreadable_spool_never_says_drained(paths, tmp_path, monkeypatch):
+    bad = tmp_path / "bad.db"
+    bad.write_bytes(b"\x07" * 8192)
+    monkeypatch.setenv("FLEET_NODE_ID", NODE)
+    monkeypatch.setenv("MEASUREMENT_SINK", "spool")
+    monkeypatch.setenv("SPOOL_PATH", str(bad))
+    lead = enrolled(paths)
+    code, _result, err = run(leave, transport=lead, paths=paths)
+    assert code == 1 and "cannot be read" in err and lead.to("/fleet/leave") == []
+    code, result, _err = run(leave, "--force", transport=lead, paths=paths)
+    assert code == 0 and result["left"] is True
+    assert lead.to("/fleet/leave")[0].body["drained"] is False
