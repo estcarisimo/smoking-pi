@@ -333,10 +333,10 @@ def influx_writer():
         log.warning("InfluxDB settings missing: the state file only")
         return None
     from influxdb_client import InfluxDBClient
-    from influxdb_client.client.write_api import SYNCHRONOUS
+    from common import spool
     client = InfluxDBClient(url=os.environ["INFLUX_URL"], token=os.environ["INFLUX_TOKEN"],
                             org=os.environ["INFLUX_ORG"], timeout=10_000)
-    api = client.write_api(write_options=SYNCHRONOUS)
+    api = spool.write_api(client)
     bucket = os.environ["INFLUX_BUCKET"]
     return lambda points: api.write(bucket=bucket, record=points)
 

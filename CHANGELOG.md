@@ -9,6 +9,30 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Added
+
+- **The exporters can write a durable spool instead of the local
+  InfluxDB (first step of a probe with no database).** A probe that only
+  measures still has to run InfluxDB, because every exporter wrote straight
+  to it. On a small machine that is the largest memory user of the stack,
+  and its history is already on the lead. So such a probe pays the cost of
+  storage for data it does not keep. Each exporter now gets its writer
+  from `common/spool.py`. With `MEASUREMENT_SINK=spool`, the points go as
+  timestamped line protocol into a SQLite file (WAL; one row per write) that
+  survives restarts and keeps every point until the lead acknowledges it.
+  The spool never drops a point that has not been acknowledged. When it holds
+  1 GiB, or the disk has less than 512 MiB free, it refuses the write and
+  counts the refusal. Then `rrd2influx` keeps its place and re-exports
+  from the RRDs later. Nothing sets `MEASUREMENT_SINK` yet: every install
+  keeps writing InfluxDB exactly as before, and the shipper to the lead
+  and the role that turns the spool on are the next PRs. Measured on
+  staging over 77 minutes (rrd2influx, wifi_link, dns_wizard,
+  measurement_budget, uplink_traffic): 36,885 lines and 9.4 MB per day in
+  12,133 writes. That is the same points, field for field, that staging's
+  InfluxDB stored for those measurements in the same window. Inferred from InfluxDB's
+  own counters for the whole probe: about 13 MB and 15,600 writes per day,
+  so the 1 GiB bound holds about 80 days of an unreachable lead.
+
 ### Security
 
 - **A lead on a host with a public address can listen on its tailnet

@@ -41,7 +41,7 @@ import time
 from pathlib import Path
 
 from influxdb_client import InfluxDBClient, Point, WritePrecision
-from influxdb_client.client.write_api import SYNCHRONOUS
+from common import spool
 
 log = logging.getLogger("dns_wizard")
 
@@ -151,7 +151,7 @@ def main() -> int:
     bucket = os.environ["INFLUX_BUCKET"]
     client = InfluxDBClient(url=os.environ["INFLUX_URL"], token=os.environ["INFLUX_TOKEN"],
                             org=os.environ["INFLUX_ORG"], timeout=10_000)
-    write_api = client.write_api(write_options=SYNCHRONOUS)
+    write_api = spool.write_api(client)
     names = names_enabled()
     log.info("DNS wizard exporter started (service names %s)",
              "exported" if names else "kept on the Pi; DNS_EXPORT_NAMES=1 exports them")

@@ -58,7 +58,7 @@ from pathlib import Path
 from typing import Any
 
 from influxdb_client import InfluxDBClient, Point, WritePrecision
-from influxdb_client.client.write_api import SYNCHRONOUS
+from common import spool
 
 logging.basicConfig(
     level=logging.INFO,
@@ -671,7 +671,7 @@ def main() -> int:
 
     client = InfluxDBClient(url=os.environ["INFLUX_URL"], token=os.environ["INFLUX_TOKEN"],
                             org=os.environ["INFLUX_ORG"], timeout=10_000)
-    write_api = client.write_api(write_options=SYNCHRONOUS)
+    write_api = spool.write_api(client)
     tracker = UplinkTracker(last_uplink(client.query_api(), bucket))
 
     have_iw = shutil.which("iw") is not None

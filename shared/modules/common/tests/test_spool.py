@@ -1,0 +1,169 @@
+"""The measurement spool: what goes in comes out in order, and leaves only
+when acknowledged. Stdlib only: points are stand-ins with the two members
+the spool reads from influxdb_client's Point."""
+
+import threading
+from dataclasses import dataclass
+
+import pytest
+
+from common import spool
+from common.spool import Spool, SpoolFull, SpoolWriteApi
+
+
+@dataclass
+class FakePoint:
+    line: str
+    write_precision: str = "s"
+
+    def to_line_protocol(self) -> str:
+        return self.line
+
+
+@pytest.fixture
+def path(tmp_path):
+    return str(tmp_path / "measurements.db")
+
+
+def lines_in(s: Spool) -> list[str]:
+    return [line for b in s.peek(1 << 30) for line in b.body.decode().split("\n")]
+
+
+def test_points_come_out_as_written_in_order(path):
+    api = SpoolWriteApi(Spool(path))
+    api.write(bucket="smokeping", record=FakePoint("latency,target=a median=0.01 100"))
+    api.write(bucket="smokeping", record=[FakePoint("latency,target=b median=0.02 200"),
+                                          FakePoint("latency,target=c loss=0 150")])
+
+    batches = Spool(path).peek(1 << 30)
+    assert [b.lines for b in batches] == [1, 2]
+    assert [b.first_ts for b in batches] == [100, 150]
+    assert lines_in(Spool(path)) == ["latency,target=a median=0.01 100",
+                                     "latency,target=b median=0.02 200",
+                                     "latency,target=c loss=0 150"]
+
+
+def test_each_precision_is_its_own_row_with_first_ts_in_seconds(path):
+    SpoolWriteApi(Spool(path)).write(bucket="b", record=[
+        FakePoint("m x=1 1700000000", "s"),
+        FakePoint("m x=2 1700000005000", "ms"),
+    ])
+    batches = Spool(path).peek(1 << 30)
+    assert {(b.precision, b.first_ts) for b in batches} == {("s", 1700000000),
+                                                           ("ms", 1700000005)}
+
+
+def test_a_point_without_a_time_is_stamped_once_at_append(path, monkeypatch):
+    monkeypatch.setattr(spool.time, "time_ns", lambda: 1_700_000_000_123_456_789)
+    SpoolWriteApi(Spool(path)).write(bucket="b", record=FakePoint('m note="a b"'))
+
+    (batch,) = Spool(path).peek(1 << 30)
+    assert batch.precision == "ns"
+    assert batch.body == b'm note="a b" 1700000000123456789'
+    assert batch.first_ts == 1_700_000_000
+
+
+def test_records_other_than_points_are_refused(path):
+    with pytest.raises(TypeError):
+        SpoolWriteApi(Spool(path)).write(bucket="b", record=["m x=1 1"])
+    assert Spool(path).stats().batches == 0
+
+
+def test_rows_survive_a_restart_until_acked(path):
+    first = Spool(path)
+    SpoolWriteApi(first).write(bucket="b", record=FakePoint("m x=1 10"))
+    SpoolWriteApi(first).write(bucket="b", record=FakePoint("m x=2 20"))
+    # The process dies without closing anything.
+    del first
+
+    again = Spool(path)
+    batches = again.peek(1 << 30)
+    assert len(batches) == 2
+    assert again.ack([batches[0].id]) == 1
+    assert again.ack([batches[0].id]) == 0  # acked twice: nothing more happens
+    assert lines_in(Spool(path)) == ["m x=2 20"]
+
+
+def test_peek_is_bounded_by_bytes_but_returns_at_least_one_row(path):
+    s = Spool(path)
+    for i in range(3):
+        SpoolWriteApi(s).write(bucket="b", record=FakePoint(f"m x={i} {i + 1}"))
+    assert len(s.peek(1)) == 1
+    assert len(s.peek(len(b"m x=0 1") * 2)) == 2
+
+
+def test_a_full_spool_refuses_writes_nothing_and_counts_it(path):
+    s = Spool(path, max_bytes=0)
+    with pytest.raises(SpoolFull):
+        SpoolWriteApi(s).write(bucket="b", record=[FakePoint("m x=1 1"), FakePoint("m x=2 2")])
+    stats = s.stats()
+    assert (stats.batches, stats.refused_writes) == (0, 1)
+    assert stats.last_refused is not None
+
+
+def test_a_short_disk_refuses_before_filling_it(path):
+    s = Spool(path, min_free=1 << 62)
+    with pytest.raises(SpoolFull):
+        SpoolWriteApi(s).write(bucket="b", record=FakePoint("m x=1 1"))
+    assert s.stats().refused_writes == 1
+
+
+def test_stats_report_depth_and_age(path, monkeypatch):
+    monkeypatch.setattr(spool.time, "time", lambda: 5000.0)
+    s = Spool(path)
+    assert s.stats().oldest_point is None
+    SpoolWriteApi(s).write(bucket="b", record=[FakePoint("m x=1 300"), FakePoint("m x=1 100")])
+    stats = s.stats()
+    assert (stats.batches, stats.lines, stats.oldest_point, stats.oldest_appended) == (
+        1, 2, 100, 5000.0)
+    assert stats.bytes > 0
+
+
+def test_writers_in_parallel_lose_nothing(path):
+    def writer(n):
+        api = SpoolWriteApi(Spool(path))
+        for i in range(50):
+            api.write(bucket="b", record=FakePoint(f"m,w={n} x={i} {i + 1}"))
+
+    threads = [threading.Thread(target=writer, args=(n,)) for n in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert Spool(path).stats().lines == 200
+
+
+def test_the_sink_is_influxdb_unless_told_otherwise(path):
+    pytest.importorskip("influxdb_client")
+
+    class Client:
+        def write_api(self, write_options):
+            return ("influx", write_options)
+
+    assert spool.write_api(Client(), env={})[0] == "influx"
+    assert spool.write_api(Client(), env={"MEASUREMENT_SINK": "influxdb"})[0] == "influx"
+
+
+def test_the_spool_sink_writes_where_spool_path_says(path):
+    api = spool.write_api(None, env={"MEASUREMENT_SINK": "spool", "SPOOL_PATH": path})
+    api.write(bucket="b", record=FakePoint("m x=1 1"))
+    assert Spool(path).stats().lines == 1
+
+
+def test_the_spool_sink_makes_its_directory(tmp_path):
+    path = tmp_path / "spool" / "measurements.db"
+    spool.write_api(None, env={"MEASUREMENT_SINK": "spool", "SPOOL_PATH": str(path)})
+    assert path.exists()
+
+
+def test_a_spool_that_cannot_be_written_fails_at_start(tmp_path):
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("")
+    with pytest.raises(OSError):
+        spool.write_api(None, env={"MEASUREMENT_SINK": "spool",
+                                   "SPOOL_PATH": str(blocker / "measurements.db")})
+
+
+def test_an_unknown_sink_is_an_error_not_a_default():
+    with pytest.raises(ValueError):
+        spool.write_api(None, env={"MEASUREMENT_SINK": "spol"})
