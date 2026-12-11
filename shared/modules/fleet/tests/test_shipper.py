@@ -544,3 +544,28 @@ def test_wake_cuts_the_wait_short(tmp_path):
     sh.stop()
     t.join(2)
     assert fw.sent, "the shipper did not wake"
+
+
+def test_every_storing_node_after_the_upgrade_creates_nothing_says_nothing_logs_nothing(
+        tmp_path, caplog):
+    """What every existing fleet node runs once upgraded: the base compose
+    file gives its agent an empty `spool` volume, root-owned (Docker's), and
+    the agent, running as nobody, starts a leftover shipper over it. No file
+    is created, `fleet status` says nothing, no line is logged per look, and
+    an unwritable /spool does not stop the agent."""
+    import logging
+    import os
+    folder = tmp_path / "spool"
+    folder.mkdir()
+    os.chmod(folder, 0o555)          # as nobody sees a root-owned 0755 folder
+    try:
+        a = agent_with_a_store(tmp_path, env={"SPOOL_PATH": str(folder / "measurements.db")})
+        assert a.leftover is not None and a.plane is not None
+        caplog.set_level(logging.DEBUG)
+        assert [a.leftover.step() for _ in range(5)] == [shipper.LEFTOVER_IDLE_SECONDS] * 5
+        assert list(folder.iterdir()) == []
+        assert "spool" not in a.data_report()
+        assert [r for r in caplog.records if r.name.startswith("fleet")
+                and r.levelno >= logging.INFO] == []
+    finally:
+        os.chmod(folder, 0o755)

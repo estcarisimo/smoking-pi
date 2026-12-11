@@ -384,3 +384,21 @@ def test_a_spool_no_writer_has_created_yet_is_empty_not_unreadable(tmp_path):
     s = Spool(str(path))
     assert s.peek(1000) == [] and s.stats().pending_bytes == 0
     assert not path.exists()
+
+
+def test_dead_letter_never_drops_a_row_whose_id_a_dead_letter_already_has(tmp_path):
+    """settle() gives each refused line an id of its own; a batch whose id
+    equals one of those must still be kept when it is dead-lettered."""
+    s = Spool(str(tmp_path / "m.db"))
+    s.append({"ns": ["a v=1 1", "b v=1 2"]})
+    first = s.peek(1)[0]
+    s.settle([first.id], "ns", [(b"a v=1 1", 400), (b"b v=1 2", 400)])
+    s.append({"ns": ["c v=1 3"]})
+    s.append({"ns": ["d v=1 4"]})
+    taken = {r[0] for r in s._conn().execute("SELECT id FROM dead")}
+    rows = s.peek(1 << 20)
+    clash = [r.id for r in rows if r.id in taken] or [rows[0].id]
+    before = s._conn().execute("SELECT count(*) FROM dead").fetchone()[0]
+    assert s.dead_letter(clash, 422) == len(clash)
+    assert s._conn().execute("SELECT count(*) FROM dead").fetchone()[0] == before + len(clash)
+    assert not {r.id for r in s.peek(1 << 20)} & set(clash)

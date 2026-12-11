@@ -207,7 +207,13 @@ version gets a matching GitHub release and git tag.
     --leave-unsent`, its rows stayed in the spool and the lead kept a hole
     until the host went no-store again, which nothing promised it would.
     Measured on a test fleet. The fleet agent now mounts the spool always,
-    and in store mode ships a leftover until it is empty.
+    and in store mode ships a leftover until it is empty. What changes on
+    every fleet node after the upgrade, a lead included: one empty named
+    volume, `<project>_spool`, which `backup` copies and `purge` removes
+    like any other. No file is created in it, `fleet status` says nothing
+    about it, and nothing is logged while it is empty (one look every 5
+    minutes). An unwritable or root-owned empty volume does not stop the
+    agent.
   - **Dead letters had no way out.** Lines the lead refused as content
     were kept but could not be sent again. `smoking-pi fleet dead-letters`
     lists them by hour with why, since when and how often. `--requeue

@@ -388,17 +388,22 @@ class Spool:
     def dead_letter(self, ids: Iterable[int], status: int) -> int:
         """Move rows the lead refused as content out of the sending order,
         keeping them (see the module docstring). Returns how many moved."""
-        ids = list(ids)
         db = self._conn()
         now = time.time()
+        moved = 0
         with db:
-            db.executemany(
-                "INSERT OR IGNORE INTO dead (id, precision, lines, first_ts, appended, body,"
-                " status, dead_at, tries) SELECT id, precision, lines, first_ts, appended,"
-                " body, ?, ?, tries + 1 FROM batch WHERE id = ?",
-                [(status, now, i) for i in ids])
-            cur = db.executemany("DELETE FROM batch WHERE id = ?", [(i,) for i in ids])
-        return cur.rowcount
+            for i in ids:
+                # A dead letter gets its own id: a batch's could already be
+                # one of settle()'s. A row leaves the sending order only once
+                # its copy is in `dead`, in the same transaction.
+                cur = db.execute(
+                    "INSERT INTO dead (precision, lines, first_ts, appended, body, status,"
+                    " dead_at, tries) SELECT precision, lines, first_ts, appended, body, ?, ?,"
+                    " tries + 1 FROM batch WHERE id = ?", (status, now, i))
+                if cur.rowcount == 1:
+                    db.execute("DELETE FROM batch WHERE id = ?", (i,))
+                    moved += 1
+        return moved
 
     def _tries_of(self, ids: list[int]) -> dict[bytes, int]:
         """How many times each line of rows ``ids`` has been refused, for
