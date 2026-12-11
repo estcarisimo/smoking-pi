@@ -685,6 +685,12 @@ def _notify_webhook(event: dict, text: str) -> bool:
     if event.get("episode") is not None:
         payload["kind"] = event.get("kind")
         payload["episode"] = event["episode"]
+    # A lead's message about one of its probes (fleet_nodes.py): which one.
+    if templates.node_label():
+        payload["node"] = {"id": os.environ.get("FLEET_NODE_ID") or None,
+                           "label": templates.node_label()}
+    elif event.get("node"):
+        payload["node"] = event["node"]
     headers = {}
     _handed(text, "webhook")
     token = os.environ.get("ALERT_WEBHOOK_TOKEN", "")

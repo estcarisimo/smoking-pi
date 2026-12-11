@@ -630,6 +630,10 @@ services:
       # there is no race to lock against. An unreadable mutes file means
       # everything alerts -- see shared/modules/common/mutes.py
       - ALERT_MUTES_FILE=${ALERT_MUTES_FILE:-/var/lib/alerter-mutes/mutes.json}
+      # Read, never set: with fleet-lead in it, this alerter also alerts for
+      # the fleet's probes that run no alerter of their own
+      # (shared/modules/alerter/fleet_nodes.py).
+      - COMPOSE_PROFILES=${COMPOSE_PROFILES:-}
     volumes:
       - alerter-state:/var/lib/alerter
       - alerter-mutes:/var/lib/alerter-mutes:ro

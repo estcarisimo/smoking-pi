@@ -694,7 +694,10 @@ class Agent:
     def inventory(self) -> protocol.Inventory:
         caps = tuple(c for c in ("influxdb", "clickhouse") if c in self.profiles)
         if self.data.capable and self.data.spool:
-            caps += ("replication", "reconcile")  # no local history to seed from
+            # No local history to seed from; and no InfluxDB, so no alerter
+            # of its own can run here: the lead alerts for it
+            # (alerter/fleet_nodes.py). Said, never guessed from silence.
+            caps += ("replication", "reconcile", "alerts_by_lead")
         elif self.data.capable:
             caps += ("replication", "seed", "reconcile")
         return protocol.Inventory(node_name=self.cfg.node_name, site_name=self.cfg.site_name,

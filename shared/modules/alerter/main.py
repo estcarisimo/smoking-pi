@@ -13,7 +13,9 @@ pipeline:
       -> policy (policy.decide: what is said, and how loud)
       -> delivery (_deliver: quiet hours, outbox, notifier)
 
-then the reports watcher, the incident history and the weekly summary. Exceptions
+then the reports watcher, the incident history and the weekly summary. On a
+fleet's lead, then the probes it alerts for (fleet_nodes.py): the same
+pipeline per node, in a child process run with ``--node``. Exceptions
 are logged per iteration and never crash the loop. Pass ``--once`` to run a
 single iteration. With NOTIFY_MODE=off the engine still evaluates and logs
 episodes -- visibility without spam.
@@ -33,6 +35,7 @@ import clock
 import dead_man
 import episodes
 import evaluator
+import fleet_nodes
 import flux
 import incident_history
 import ledger
@@ -45,7 +48,7 @@ import state
 import templates
 import watchdog_events
 import weekly
-from common import patterns
+from common import links, patterns
 
 DEFAULT_INTERVAL = 60  # seconds; ALERT_INTERVAL
 # How long InfluxDB may be unreadable before that is itself an alert: five
@@ -330,7 +333,10 @@ def _patterns(current: dict, cycle: dict | None, now: float, step: int) -> list[
         return []
 
 
-def run_iteration() -> None:
+def run_iteration(node: bool = False) -> None:
+    """One cycle. ``node``: a fleet node's, run by its lead (fleet_nodes.py):
+    the incident history, the weekly summary and the dead-man check-in are
+    the lead's own, never a node's."""
     # Loaded first: which signals are open changes what exporter_stale
     # may conclude from an empty window (evaluator.rule_exporter_stale).
     current = state.load_state()
@@ -381,6 +387,9 @@ def run_iteration() -> None:
 
     # Every half hour, in the background: the incidents that are over, into
     # InfluxDB (loss_incident). Never in the way of the alerts above.
+    if node:
+        state.save_state(current)
+        return
     try:
         incident_history.merge(current)
         incident_history.maybe_record(current, context.get("cadences"))
@@ -399,6 +408,16 @@ def run_iteration() -> None:
     dead_man.check_in(ok=True)
 
 
+def fleet_iteration() -> None:
+    """On a fleet's lead, after its own cycle: the probes it alerts for
+    (fleet_nodes.py). Nothing on any other installation. Never raises: a
+    node's trouble never costs this installation's alerts."""
+    try:
+        fleet_nodes.step(evaluator._query, _deliver, grafana_base=links.grafana_base)
+    except Exception:  # noqa: BLE001
+        log.exception("Alerting for the fleet's probes failed")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="SmokePing alerting engine")
     parser.add_argument(
@@ -410,6 +429,11 @@ def main(argv: list[str] | None = None) -> int:
         "--test",
         action="store_true",
         help="send one labeled test message through the configured delivery and exit",
+    )
+    parser.add_argument(
+        "--node",
+        action="store_true",
+        help=argparse.SUPPRESS,  # a lead's cycle for one probe (fleet_nodes.py)
     )
     args = parser.parse_args(argv)
 
@@ -444,10 +468,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.once:
         try:
-            run_iteration()
+            run_iteration(node=args.node)
         except Exception:
             log.exception("Iteration failed")
             return 1
+        if not args.node:
+            fleet_iteration()
         return 0
 
     while True:
@@ -456,6 +482,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             # Loop mode: log and retry next interval rather than dying.
             log.exception("Iteration failed; retrying next interval")
+        fleet_iteration()
         time.sleep(interval)
 
 
