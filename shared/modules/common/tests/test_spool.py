@@ -207,3 +207,10 @@ def test_write_points_goes_to_the_spool_when_told(path, monkeypatch):
                         lambda: pytest.fail("write_points reached InfluxDB"))
     tsdb.write_points([FakePoint("path_trace,target=G hops=9i 1765000000")])
     assert lines_in(Spool(path)) == ["path_trace,target=G hops=9i 1765000000"]
+
+
+def test_a_damaged_kept_value_reads_as_none(path):
+    s = Spool(path)
+    with s._conn() as db:
+        db.execute("INSERT INTO meta VALUES ('state:k', '{not json')")
+    assert s.recall("k") is None

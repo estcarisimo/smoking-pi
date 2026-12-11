@@ -20,6 +20,7 @@ what is measured, so the two-hour test has nothing left to filter.
 
 from __future__ import annotations
 
+import logging
 import os
 
 from common import spool
@@ -30,6 +31,8 @@ from common.tsdb import flux_str, influx_bucket, query_influx
 MEASUREMENTS = ("latency", "dns_latency", "http_latency", "tcp_latency")
 ACTIVE_HOURS = 2
 DEFAULT_TARGETS = "/config/Targets"
+
+log = logging.getLogger("pathmeter.targets")
 
 
 def hosts_flux() -> str:
@@ -58,7 +61,13 @@ def wanted(query=query_influx, env=os.environ) -> dict[str, tuple[str, str]]:
     names of one base point at different hosts, the ICMP one (the bare
     name) wins, else the first in order."""
     if spool.sink(env) == "spool":
-        configured = parse_targets(env.get("PATHMETER_TARGETS") or DEFAULT_TARGETS)
+        path = env.get("PATHMETER_TARGETS") or DEFAULT_TARGETS
+        configured = parse_targets(path)
+        if not configured:
+            # A Targets file that is missing or not mounted whole (its
+            # target list is a symlink into /config/generated) reads as no
+            # targets: say so, or the probe measures nothing in silence.
+            log.warning("no targets in %s (PATHMETER_TARGETS): nothing to trace", path)
         return by_base((name, t["category"], t["host"]) for name, t in configured.items())
     active = {row.get("_value") for row in query(active_flux())}
     return by_base((row.get("target"), row.get("category"), row.get("_value"))

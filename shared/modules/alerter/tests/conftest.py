@@ -14,6 +14,8 @@ MODULE_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(MODULE_ROOT))
 
 SCRUB_ENV_VARS = [
+    "MEASUREMENT_SINK",
+    "SPOOL_PATH",
     "INFLUX_URL",
     "INFLUX_TOKEN",
     "INFLUX_ORG",

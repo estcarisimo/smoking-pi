@@ -81,3 +81,9 @@ def test_the_targets_file_and_influxdb_agree(tmp_path):
     from_file = targets.wanted(None, {"MEASUREMENT_SINK": "spool",
                                       "PATHMETER_TARGETS": str(path)})
     assert targets.wanted(influx, {}) == from_file
+
+
+def test_a_targets_file_that_is_not_there_is_said(tmp_path, caplog):
+    env = {"MEASUREMENT_SINK": "spool", "PATHMETER_TARGETS": str(tmp_path / "nope")}
+    assert targets.wanted(None, env) == {}
+    assert "nothing to trace" in caplog.text

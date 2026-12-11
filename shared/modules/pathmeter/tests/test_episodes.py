@@ -278,3 +278,4 @@ def test_with_no_store_the_rounds_are_off_and_the_cycle_says_why(monkeypatch, tm
     report = run_cycle(Network(routes()), 1_000_000, [])
     assert report["episodes_off"] == episodes.off_reason()
     assert status.read()["episodes_off"] == episodes.off_reason()
+    assert report["no_targets"] == str(tmp_path / "Targets")  # none there: said

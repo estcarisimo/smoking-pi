@@ -134,6 +134,8 @@ def cycle(now: int, query=query_influx, run=trace.run, resolve=lookup.addresses,
     report = {"at": now, "interval": every, "destinations": len(by_ip), "targets": len(wanted),
               "traces": 0, "probes": 0, "failed": 0, "full_traces": 0, "waiting": 0,
               "prefix_moved": False, "access_moved": False}
+    if not wanted and episodes.off_reason():
+        report["no_targets"] = os.environ.get("PATHMETER_TARGETS") or targets.DEFAULT_TARGETS
 
     traced: dict[str, trace.Trace] = {}
     joined_hops: dict[str, tuple[list, list]] = {}

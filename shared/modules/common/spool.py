@@ -142,7 +142,9 @@ class Spool:
                     db.executescript(_SCHEMA)
                     break
                 except sqlite3.OperationalError as exc:
-                    if (exc.sqlite_errorcode != sqlite3.SQLITE_BUSY
+                    # The primary code: under WAL it can come extended
+                    # (SQLITE_BUSY_RECOVERY, SQLITE_BUSY_SNAPSHOT).
+                    if (exc.sqlite_errorcode & 0xFF != sqlite3.SQLITE_BUSY
                             or time.monotonic() > deadline):
                         db.close()
                         raise
@@ -237,8 +239,12 @@ class Spool:
                                    (f"state:{key}",)).fetchone()
         if row is None:
             return None
+        try:
+            value = json.loads(row[0])
+        except ValueError:
+            return None  # as when InfluxDB cannot be read: no change is marked
         self._kept[key] = row[0]
-        return json.loads(row[0])
+        return value
 
     def peek(self, max_bytes: int) -> list[Batch]:
         """The oldest rows, in order, up to ``max_bytes`` of body (at least one)."""
