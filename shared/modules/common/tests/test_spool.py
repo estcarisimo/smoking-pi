@@ -167,3 +167,50 @@ def test_a_spool_that_cannot_be_written_fails_at_start(tmp_path):
 def test_an_unknown_sink_is_an_error_not_a_default():
     with pytest.raises(ValueError):
         spool.write_api(None, env={"MEASUREMENT_SINK": "spol"})
+
+
+def test_a_kept_value_survives_a_restart(path):
+    api = spool.write_api(None, env={"MEASUREMENT_SINK": "spool", "SPOOL_PATH": path})
+    spool.remember(api, "wifi_link", {"interface": "wlan0"})
+    api.spool.close()
+    again = spool.write_api(None, env={"MEASUREMENT_SINK": "spool", "SPOOL_PATH": path})
+    assert spool.recall(again, "wifi_link", lambda: "never asked") == {"interface": "wlan0"}
+    assert spool.recall(again, "public_ip", lambda: "never asked") is None
+    assert again.spool.stats().refused_writes == 0  # state rows are not spool counters
+
+
+def test_with_influxdb_the_value_is_read_as_before(path):
+    class Api:
+        pass
+    spool.remember(Api(), "wifi_link", {"interface": "wlan0"})  # nothing to keep
+    assert spool.recall(Api(), "wifi_link", lambda: {"interface": "eth0"}) == {"interface": "eth0"}
+
+
+def test_an_unchanged_value_is_not_written_again(path):
+    s = Spool(path)
+    s.remember("k", {"a": 1})
+    db = s._conn()
+    before = db.total_changes
+    s.remember("k", {"a": 1})
+    assert db.total_changes == before
+    s.remember("k", {"a": 2})
+    assert db.total_changes == before + 1
+
+
+def test_write_points_goes_to_the_spool_when_told(path, monkeypatch):
+    from common import tsdb
+
+    monkeypatch.setenv("MEASUREMENT_SINK", "spool")
+    monkeypatch.setenv("SPOOL_PATH", path)
+    monkeypatch.setattr(tsdb, "_spool_api", None)
+    monkeypatch.setattr(tsdb, "_get_query_api",
+                        lambda: pytest.fail("write_points reached InfluxDB"))
+    tsdb.write_points([FakePoint("path_trace,target=G hops=9i 1765000000")])
+    assert lines_in(Spool(path)) == ["path_trace,target=G hops=9i 1765000000"]
+
+
+def test_a_damaged_kept_value_reads_as_none(path):
+    s = Spool(path)
+    with s._conn() as db:
+        db.execute("INSERT INTO meta VALUES ('state:k', '{not json')")
+    assert s.recall("k") is None

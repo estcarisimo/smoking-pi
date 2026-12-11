@@ -37,6 +37,15 @@ hop-1 trace runs. Rounds run in the same loop as the hourly cycle, never
 beside it, so ``PATHMETER_PPS`` holds over both; while a cycle runs (about
 two minutes for 76 destinations) the rounds wait.
 
+**Not on a probe with no store** (``MEASUREMENT_SINK=spool``): the
+rounds are off there (:func:`cap` is 0), and the hourly cycle says so in
+its status. The episode is a reading of the last hour of every target's
+loss, a step or two old at most; on such a probe that history is on the
+lead, behind the shipper's delay, and the node has no way to ask the lead
+for it. Where it belongs is the lead telling the node to trace, once the
+lead reads each node's widespread episodes as the alerter does here today
+(the lead's alerting, the next step for a probe with no store).
+
 **What the check costs.** Every five minutes, the loss-event query of the
 last hour (``loss_events.answer``: five Flux queries, a fraction of a
 second each on the reference Pi) and the targets' cadence.
@@ -70,7 +79,7 @@ import store
 import targets
 import trace
 from common import asn as lookup
-from common import cadence, loss_events
+from common import cadence, loss_events, spool
 from common.links import target_base_name
 from common.tsdb import query_influx, write_points
 
@@ -101,7 +110,16 @@ TRIGGER = "episode"
 STATE = "episodes.json"
 
 
+def off_reason(env=os.environ) -> str | None:
+    """Why the rounds cannot run here, or None."""
+    if spool.sink(env) == "spool":
+        return "no local store: the episode check needs the last hour of loss (on the lead)"
+    return None
+
+
 def cap() -> int:
+    if off_reason():
+        return 0
     try:
         value = int(os.environ.get("PATHMETER_EPISODE_TRACES_PER_HOUR", "")
                     or DEFAULT_CAP)

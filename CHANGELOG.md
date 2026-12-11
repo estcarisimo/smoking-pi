@@ -32,6 +32,44 @@ version gets a matching GitHub release and git tag.
   InfluxDB stored for those measurements in the same window. Inferred from InfluxDB's
   own counters for the whole probe: about 13 MB and 15,600 writes per day,
   so the 1 GiB bound holds about 80 days of an unreachable lead.
+- **netmeter, pathmeter and the change trackers work without the local
+  InfluxDB (second step of a probe with no database).** After the
+  exporters, three parts of a probe still needed InfluxDB, and each would
+  have failed in its own way on a probe without it:
+  - netmeter would have had nowhere to write;
+  - pathmeter would have traced nothing, because it learns its
+    destinations from InfluxDB;
+  - `public_ip`, `resolver_identity` and `wifi_link` would have lost a
+    change made across a restart. Each reads its last value back from
+    InfluxDB, and a reboot is the likeliest moment for a cable to move.
+
+  With `MEASUREMENT_SINK=spool`:
+  - netmeter and pathmeter write the spool;
+  - pathmeter reads its destinations from SmokePing's Targets file, with
+    the parser `rrd2influx` uses (now `common/smokeping_targets.py`);
+  - the three trackers keep their last value in the spool.
+
+  pathmeter's episode rounds are off on such a probe, and its status says
+  why: they read the last hour of every target's loss, which lives on the
+  lead. netmeter's image now builds from `shared/` to carry `common`.
+  pathmeter writes through `common.tsdb.write_points`, which now follows
+  the sink too. A missing Targets file is logged and shown in pathmeter's
+  status (`no_targets`) instead of tracing nothing in silence. The spool
+  now waits out a busy database when several writers create its file at
+  once; before, one of them could fail at start (1 run in 6 of the
+  parallel-writer test). Nothing sets the sink yet, so every path is the
+  one it was.
+
+  Measured on staging in throwaway containers, with InfluxDB at a closed
+  port:
+  - pathmeter's destinations from the Targets file equal those it reads
+    from InfluxDB (27 of 27);
+  - one pathmeter cycle wrote 278 points and 44.9 KB in one write, with
+    the same field-value counts per measurement as the running
+    pathmeter's last cycle in InfluxDB;
+  - netmeter's last hour of real intervals, replayed through the spool,
+    equals InfluxDB's rows for that hour byte for byte (sums and counts);
+  - after a restart, no tracker marked a false change.
 
 ### Security
 

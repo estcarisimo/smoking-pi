@@ -338,6 +338,13 @@ class ChangeTracker:
         else:
             self.seen[r.path].update(r.owners)
 
+    @property
+    def last(self) -> dict[str, str]:
+        """Every owner remembered per path, as labels :class:`ChangeTracker`
+        starts from: kept in the spool on a probe with no store."""
+        return {path: " + ".join(f"AS{a} {n}".strip() for a, n in sorted(seen.items()))
+                for path, seen in self.seen.items()}
+
 
 def paths(env: dict[str, str] | None = None) -> list[tuple[str, str, int]]:
     """(path, server, port) to probe this cycle."""
@@ -373,7 +380,8 @@ def main() -> int:
     client = InfluxDBClient(url=os.environ["INFLUX_URL"], token=os.environ["INFLUX_TOKEN"],
                             org=os.environ["INFLUX_ORG"], timeout=10_000)
     write_api = spool.write_api(client)
-    tracker = ChangeTracker(last_owners(client.query_api(), bucket))
+    tracker = ChangeTracker(spool.recall(write_api, "resolver_identity",
+                                         lambda: last_owners(client.query_api(), bucket)) or {})
     table = routing_table("resolver_identity")
     owners = OwnerCache()
     log.info("resolver identity collector started (every %ds)", interval)
@@ -397,6 +405,7 @@ def main() -> int:
                 previous = tracker.previous_for(r)
                 write_api.write(bucket=bucket, record=build_point(r, previous, int(started)))
                 tracker.written(r, previous is not None)
+                spool.remember(write_api, "resolver_identity", tracker.last)
                 snapshot[path] = snapshot_entry(r, int(started))
                 label = owner_label(r) if r.ok else "no answer"
                 if previous is not None:

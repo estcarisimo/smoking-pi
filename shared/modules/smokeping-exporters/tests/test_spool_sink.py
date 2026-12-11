@@ -12,6 +12,7 @@ sys.path.insert(0, str(MODULE_DIR))
 
 import rrd2influx  # noqa: E402
 import uplink_traffic  # noqa: E402
+from common import spool  # noqa: E402
 from common.spool import Spool, SpoolWriteApi  # noqa: E402
 
 INFLUX_ENV = {"INFLUX_URL": "http://127.0.0.1:1", "INFLUX_TOKEN": "t",
@@ -48,3 +49,60 @@ def test_a_full_spool_leaves_rrd2influx_state_behind(tmp_path, monkeypatch):
     assert (up, written) == (False, 0)
     assert state == {"a.rrd": 1_764_999_700}
     assert api.spool.stats().refused_writes == rrd2influx.WRITE_RETRIES
+
+
+def spool_api(tmp_path):
+    return spool.write_api(None, env={"MEASUREMENT_SINK": "spool",
+                                      "SPOOL_PATH": str(tmp_path / "s.db")})
+
+
+def no_influx():
+    raise AssertionError("a probe with no store asked InfluxDB")
+
+
+def test_a_public_address_change_across_a_restart_is_marked(tmp_path):
+    import public_ip
+
+    api = spool_api(tmp_path)
+    before = public_ip.Public(family="ipv4", ip="198.51.100.7", asn=64500)
+    tracker = public_ip.ChangeTracker(spool.recall(api, "public_ip", no_influx) or {})
+    tracker.written(before)
+    spool.remember(api, "public_ip", tracker.last)
+
+    again = spool_api(tmp_path)
+    after = public_ip.ChangeTracker(spool.recall(again, "public_ip", no_influx) or {})
+    moved = public_ip.Public(family="ipv4", ip="203.0.113.9", asn=64501)
+    assert after.previous_for(moved) == before.key()
+
+
+def test_a_resolver_change_across_a_restart_is_marked(tmp_path):
+    import resolver_identity as ri
+
+    api = spool_api(tmp_path)
+    tracker = ri.ChangeTracker(spool.recall(api, "resolver_identity", no_influx) or {})
+    first = ri.Resolver(path="router", via="192.0.2.53", egress=["192.0.2.10"],
+                        owners=[(15169, "GOOGLE")])
+    tracker.written(first, False)
+    spool.remember(api, "resolver_identity", tracker.last)
+
+    again = ri.ChangeTracker(spool.recall(spool_api(tmp_path), "resolver_identity",
+                                          no_influx) or {})
+    moved = ri.Resolver(path="router", via="192.0.2.53", egress=["192.0.2.11"],
+                        owners=[(13335, "CLOUDFLARENET")])
+    assert again.previous_for(moved) == "AS15169 GOOGLE"
+    assert again.previous_for(first) is None
+
+
+def test_an_uplink_change_across_a_restart_is_marked(tmp_path):
+    import wifi_link
+
+    api = spool_api(tmp_path)
+    tracker = wifi_link.UplinkTracker((spool.recall(api, "wifi_link", no_influx)
+                                       or {}).get("interface"))
+    tracker.written(wifi_link.Uplink("eth0", "wired", 4), 1000.0)
+    spool.remember(api, "wifi_link", {"interface": tracker.last})
+
+    kept = spool.recall(spool_api(tmp_path), "wifi_link", no_influx)
+    again = wifi_link.UplinkTracker(kept["interface"])
+    point = again.due(wifi_link.Uplink("wlan0", "wireless", 4), 2000.0)
+    assert 'previous="eth0"' in point.to_line_protocol()
