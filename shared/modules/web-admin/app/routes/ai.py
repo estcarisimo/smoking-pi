@@ -26,7 +26,7 @@ import os
 from app.errors import error_response
 from flask import Blueprint, jsonify, redirect, render_template, request, url_for
 
-from app.services import ai_tools
+from app.services import ai_tools, store
 from common import guide
 
 ai_bp = Blueprint('ai', __name__)
@@ -60,15 +60,38 @@ CHAT_HEADER = (
 )
 
 
+# On a probe that keeps no database (app/services/store.py) the record is not
+# here, so the tools that read it answer that instead of numbers. Said up
+# front as well, so the assistant does not try one tool after another and
+# then report a string of failures.
+NO_STORE_NOTE = (
+    "This Pi keeps no database of its own: it is a fleet probe with no store "
+    "(smoking-pi role probe --no-store), and everything it measures goes to "
+    "its fleet's lead. So get_latency_stats, get_loss_events, diagnose_loss, "
+    "get_incident_history and get_microcut_stats have nothing to read here and "
+    "say so; do not retry them, and never answer a question about the record "
+    "from your own knowledge. Say that the measurements are on the lead and "
+    "that this page links to this node on the lead's Grafana (Fleet - Node "
+    "overview). The configuration tools (list_targets, add_target, "
+    "remove_target, toggle_target, system_status) work as everywhere else: "
+    "this host measures, it only stores nothing."
+)
+
+
 def _system_prompt() -> str:
     """CHAT_HEADER, this Pi's timezone and the shared answering guide,
-    the way the MCP server builds its instructions."""
+    the way the MCP server builds its instructions. On a probe with no
+    store, what cannot be answered from here."""
     tz = (os.environ.get('TZ') or '').strip()
     zone = (f"This Pi's clock is set to {tz}; it may not be where the reader "
             "is -- ask or infer the reader's zone, and name it."
             if tz and tz != 'UTC' else
             "This Pi's clock is UTC; give times in the reader's zone and name it.")
-    return CHAT_HEADER + '\n\n' + zone + '\n\n' + guide.GUIDE
+    parts = [CHAT_HEADER, zone]
+    if store.no_store():
+        parts.append(NO_STORE_NOTE)
+    parts.append(guide.GUIDE)
+    return '\n\n'.join(parts)
 
 
 def _ai_configured() -> bool:

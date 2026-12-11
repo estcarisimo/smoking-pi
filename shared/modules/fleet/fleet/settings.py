@@ -12,6 +12,9 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 
+from common.spool import DEFAULT_PATH as DEFAULT_SPOOL_PATH
+from common.spool import sink as measurement_sink
+
 from .protocol import Secret, valid_https_url, valid_name
 
 #: Lead modes v1 implements. The protocol carries the mode as an open token,
@@ -164,14 +167,21 @@ class DataSettings:
     seed_bytes_per_second: int
     why_not: str | None = None
     problems: tuple[str, ...] = field(default=())
-    #: Set on a probe with no store (``MEASUREMENT_SINK=spool``): the
-    #: spool the exporters write, which the agent ships (fleet/shipper.py)
-    #: instead of setting up a replication. The InfluxDB fields are empty.
-    spool_path: str | None = None
+    #: Where the spool is, whatever the sink: the file exists only once a
+    #: writer has created it. On a probe with no store it is what the
+    #: exporters write and the agent ships (fleet/shipper.py) instead of
+    #: setting up a replication; on a host that keeps a store again it is
+    #: where rows from such a stint are left over, which the agent ships
+    #: all the same (``python -m fleet.deadletters`` reads it either way).
+    spool_path: str = DEFAULT_SPOOL_PATH
+    #: True on a probe with no store (``MEASUREMENT_SINK=spool``): the
+    #: InfluxDB fields are then empty and there is no replication.
+    no_store: bool = False
 
     @property
     def spool(self) -> bool:
-        return self.spool_path is not None
+        """Whether this host's measurements go to the spool, not InfluxDB."""
+        return self.no_store
 
 
 def _int_setting(env, name: str, default: int, low: int, high: int,
@@ -189,23 +199,23 @@ def load_data(env: dict[str, str] | None = None) -> DataSettings:
     env = os.environ if env is None else env
     problems: list[str] = []
     seed_kib = _int_setting(env, "FLEET_SEED_KIBPS", DEFAULT_SEED_KIBPS, 8, 1 << 20, problems)
-    from common import spool  # the exporters' own reading of the sink
     try:
-        sink = spool.sink(env)
+        sink = measurement_sink(env)  # the exporters' own reading of it
     except ValueError:
         sink = None
+    spool_path = env.get("SPOOL_PATH") or DEFAULT_SPOOL_PATH
     if sink == "spool":
         return DataSettings(capable=True, influx_url="", org="", bucket="", token=Secret(""),
                             queue_bytes=DEFAULT_QUEUE_MB << 20,
                             seed_bytes_per_second=seed_kib << 10, problems=tuple(problems),
-                            spool_path=env.get("SPOOL_PATH") or spool.DEFAULT_PATH)
+                            spool_path=spool_path, no_store=True)
     if sink is None:
         # The exporters refuse it too (common.spool.sink): nothing is written.
         return DataSettings(capable=False, influx_url="", org="", bucket="", token=Secret(""),
                             queue_bytes=DEFAULT_QUEUE_MB << 20,
                             seed_bytes_per_second=seed_kib << 10,
                             why_not="MEASUREMENT_SINK is neither influxdb nor spool",
-                            problems=tuple(problems))
+                            problems=tuple(problems), spool_path=spool_path)
     url = (env.get("INFLUX_URL") or "").strip() or DEFAULT_INFLUX_URL
     org = (env.get("INFLUX_ORG") or "").strip()
     bucket = (env.get("INFLUX_BUCKET") or "").strip()
@@ -222,4 +232,4 @@ def load_data(env: dict[str, str] | None = None) -> DataSettings:
     return DataSettings(capable=why_not is None, influx_url=url.rstrip("/"), org=org,
                         bucket=bucket, token=Secret(token), queue_bytes=DEFAULT_QUEUE_MB << 20,
                         seed_bytes_per_second=seed_kib << 10, why_not=why_not,
-                        problems=tuple(problems))
+                        problems=tuple(problems), spool_path=spool_path)

@@ -263,6 +263,120 @@ def test_the_writers_and_the_agent_share_the_spool(tmp_path):
     s.close()
 
 
+#: The spool as the release before `fleet.deadletters` wrote it: no `tries`
+#: column in either table.
+BEFORE_TRIES = """
+CREATE TABLE batch (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, precision TEXT NOT NULL, lines INTEGER NOT NULL,
+    first_ts INTEGER NOT NULL, appended REAL NOT NULL, body BLOB NOT NULL);
+CREATE TABLE meta (key TEXT PRIMARY KEY, value);
+CREATE TABLE dead (
+    id INTEGER PRIMARY KEY, precision TEXT NOT NULL, lines INTEGER NOT NULL,
+    first_ts INTEGER NOT NULL, appended REAL NOT NULL, body BLOB NOT NULL,
+    status INTEGER NOT NULL, dead_at REAL NOT NULL);
+INSERT INTO batch VALUES (1, 's', 1, 1700000000, 1.0, cast('m x=1 1700000000' AS BLOB));
+INSERT INTO dead VALUES (7, 's', 1, 1700003601, 1.0, cast('m x=bad 1700003601' AS BLOB), 400, 2.0);
+"""
+
+
+def hour(ts: int) -> int:
+    """The start of the UTC hour a point's time falls in."""
+    return ts - ts % 3600
+
+
+def older_spool(path) -> Spool:
+    import sqlite3
+    db = sqlite3.connect(path)
+    db.executescript(BEFORE_TRIES)
+    db.commit()
+    db.close()
+    return Spool(path)
+
+
+def test_an_older_spool_gains_tries_and_keeps_every_row(path):
+    """The column is added in place: the measurements an older agent
+    spooled, sent or not, are still there and still in order."""
+    s = older_spool(path)
+    assert lines_in(s) == ["m x=1 1700000000"]
+    st = s.stats()
+    assert (st.batches, st.dead_batches, st.dead_lines) == (1, 1, 1)
+    # Counted as they would have been had the column always existed: a
+    # pending row refused no times, a dead letter refused once.
+    assert [g.tries for g in s.dead_groups()] == [1]
+    assert s._conn().execute("SELECT tries FROM batch").fetchone() == (0,)
+    Spool(path)._conn()  # opened again: the migration does not run twice
+
+
+def test_a_dead_letter_requeued_goes_back_in_the_order_and_nothing_is_deleted(path):
+    s = Spool(path)
+    api = SpoolWriteApi(s)
+    api.write(bucket="b", record=FakePoint("m x=1 1700000001"))
+    api.write(bucket="b", record=FakePoint("m x=2 1700003601"))
+    ids = [b.id for b in s.peek(1 << 20)]
+    s.settle(ids, "s", [(b"m x=1 1700000001", 400), (b"m x=2 1700003601", 400)])
+    assert s.stats().batches == 0
+    (lines, size, hours) = s.requeue()
+    assert (lines, size) == (2, len(b"m x=1 1700000001") * 2)
+    assert hours == [hour(1700000001), hour(1700003601)]
+    st = s.stats()
+    assert (st.batches, st.lines, st.dead_batches, st.dead_lines) == (2, 2, 0, 0)
+    # The same bodies, in the hour order they were refused in.
+    assert lines_in(s) == ["m x=1 1700000001", "m x=2 1700003601"]
+    assert s.requeue() == (0, 0, [])  # nothing left to move
+
+
+def test_one_hour_can_be_requeued_and_the_others_stay_dead(path):
+    s = Spool(path)
+    api = SpoolWriteApi(s)
+    for ts in (1700000001, 1700003601, 1700007201):
+        api.write(bucket="b", record=FakePoint(f"m x=1 {ts}"))
+    ids = [b.id for b in s.peek(1 << 20)]
+    s.settle(ids, "s", [(f"m x=1 {ts}".encode(), 400) for ts in (1700000001, 1700003601,
+                                                                 1700007201)])
+    lines, _size, hours = s.requeue([1700003601 + 59])  # any second in the hour
+    assert (lines, hours) == (1, [hour(1700003601)])
+    assert lines_in(s) == ["m x=1 1700003601"]
+    assert [(g.hour, g.lines) for g in s.dead_groups()] == [(hour(1700000001), 1),
+                                                            (hour(1700007201), 1)]
+
+
+def test_a_requeued_line_refused_again_is_dead_once_more_with_its_tries(path):
+    s = Spool(path)
+    SpoolWriteApi(s).write(bucket="b", record=FakePoint("m x=bad 1700003601"))
+    s.settle([s.peek(1)[0].id], "s", [(b"m x=bad 1700003601", 400)])
+    for expected in (2, 3):
+        s.requeue()
+        s.settle([s.peek(1)[0].id], "s", [(b"m x=bad 1700003601", 422)])
+        (group,) = s.dead_groups()
+        assert (group.tries, group.status, group.lines) == (expected, 422, 1)
+    assert s.stats().dead_lines == 1  # the one line, never a copy of it
+
+
+def test_dead_groups_are_the_hour_and_the_status_oldest_first(path, monkeypatch):
+    monkeypatch.setattr(spool.time, "time", lambda: 9000.0)
+    s = Spool(path)
+    api = SpoolWriteApi(s)
+    lines = ["m x=1 1700003601", "m x=2 1700003602", "m x=3 1700000001"]
+    for line in lines:
+        api.write(bucket="b", record=FakePoint(line))
+    ids = [b.id for b in s.peek(1 << 20)]
+    s.settle(ids, "s", [(lines[0].encode(), 400), (lines[1].encode(), 422),
+                        (lines[2].encode(), 400)])
+    groups = s.dead_groups()
+    assert [(g.hour, g.status, g.lines, g.tries) for g in groups] == [
+        (hour(1700000001), 400, 1, 1),
+        (hour(1700003601), 400, 1, 1), (hour(1700003602), 422, 1, 1)]
+    assert [g.held_since for g in groups] == [9000.0] * 3
+    assert groups[0].bytes == len(b"m x=3 1700000001")
+
+
+def test_a_spool_with_no_file_has_no_dead_letters_and_requeues_nothing(tmp_path):
+    path = tmp_path / "spool" / "measurements.db"
+    s = Spool(str(path))
+    assert s.dead_groups() == [] and s.requeue() == (0, 0, [])
+    assert not path.exists()
+
+
 def test_a_spool_no_writer_has_created_yet_is_empty_not_unreadable(tmp_path):
     """The agent can start before the first writer: no file, and a folder
     it may not write to. Reading must not create (or fail to create) it."""
@@ -270,3 +384,21 @@ def test_a_spool_no_writer_has_created_yet_is_empty_not_unreadable(tmp_path):
     s = Spool(str(path))
     assert s.peek(1000) == [] and s.stats().pending_bytes == 0
     assert not path.exists()
+
+
+def test_dead_letter_never_drops_a_row_whose_id_a_dead_letter_already_has(tmp_path):
+    """settle() gives each refused line an id of its own; a batch whose id
+    equals one of those must still be kept when it is dead-lettered."""
+    s = Spool(str(tmp_path / "m.db"))
+    s.append({"ns": ["a v=1 1", "b v=1 2"]})
+    first = s.peek(1)[0]
+    s.settle([first.id], "ns", [(b"a v=1 1", 400), (b"b v=1 2", 400)])
+    s.append({"ns": ["c v=1 3"]})
+    s.append({"ns": ["d v=1 4"]})
+    taken = {r[0] for r in s._conn().execute("SELECT id FROM dead")}
+    rows = s.peek(1 << 20)
+    clash = [r.id for r in rows if r.id in taken] or [rows[0].id]
+    before = s._conn().execute("SELECT count(*) FROM dead").fetchone()[0]
+    assert s.dead_letter(clash, 422) == len(clash)
+    assert s._conn().execute("SELECT count(*) FROM dead").fetchone()[0] == before + len(clash)
+    assert not {r.id for r in s.peek(1 << 20)} & set(clash)

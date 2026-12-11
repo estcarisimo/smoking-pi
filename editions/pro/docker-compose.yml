@@ -292,6 +292,12 @@ services:
       INFLUX_TOKEN: ${INFLUX_TOKEN}
       INFLUX_ORG: ${INFLUX_ORG:-smokeping}
       INFLUX_BUCKET: ${INFLUX_BUCKET:-smokeping}
+      # Where this host's measurements go. On a light probe that keeps no
+      # store (`smoking-pi role probe --no-store`: spool) there is no
+      # InfluxDB here, so the pages and the assistant's tools that read it
+      # say the history is on the fleet's lead instead of querying a
+      # database that is not running (app/services/store.py).
+      MEASUREMENT_SINK: ${MEASUREMENT_SINK:-influxdb}
       # The assistant's get_microcut_stats reads CPE cuts against the same
       # threshold as the alerter and the MCP server.
       MICROCUT_LOSS_PCT: ${MICROCUT_LOSS_PCT:-50}
@@ -833,6 +839,15 @@ services:
       # Its key, certificate chain and enrollment (docs/fleet.md, "Where
       # the secrets live").
       - fleet-agent-state:/var/lib/fleet
+      # The measurement spool, in every role. A probe with no store writes
+      # it and the agent ships it (docker-compose.role-probe-no-store.yml);
+      # a host that keeps a store again can still hold rows that stint
+      # never sent, and the agent ships those beside the replication
+      # (shared/modules/fleet/fleet/shipper.py, `leftover`). Mounted here
+      # so leaving the no-store role cannot strand them: with no mount
+      # nothing would ever send them, and the lead would keep the hole.
+      # Empty and untouched on a host that never ran without a store.
+      - spool:/spool
 
   # The lead (opt-in: `smoking-pi fleet init` turns it on): the fleet's CA,
   # its node registry, the HTTPS endpoints nodes enroll and heartbeat at
@@ -1042,6 +1057,9 @@ volumes:
   pathmeter-state:
   fleet-agent-state:
   fleet-lead-state:
+  # The measurement spool (shared/modules/common/spool.py): written only by
+  # a probe with no store, read by the fleet agent in every role.
+  spool:
   clickhouse-data:
     name: smokeping-pro-clickhouse-data
   clickhouse-logs:

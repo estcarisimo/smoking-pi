@@ -37,6 +37,12 @@ and its verified hours, so a lead needs nothing new to serve it. Every
 answer says whether that lead alerts for such a probe (``lead_alerts``);
 the agent keeps the last one, and `fleet status` shows it, so nobody gives
 up alerting here on a promise no lead made.
+
+A host that keeps a store again (``role probe --store``) can still hold
+rows that stint never sent. A second shipper, ``leftover``, sends those
+beside the replication until the spool is empty, and `fleet status` shows
+them under ``data.spool`` with ``leftover`` true while any are left. It
+never creates a spool, so a host that always kept a store reports none.
 """
 
 from __future__ import annotations
@@ -338,12 +344,20 @@ class Agent:
         self.seeder = None
         self.reconciler: reconcile.Reconciler | None = None
         self.shipper = None
+        #: A second shipper on a host that keeps a store: it sends what a
+        #: stint with no store left in the spool, beside the replication,
+        #: and idles once the spool is empty (fleet/shipper.py). None when
+        #: this host has no data plane at all.
+        self.leftover = None
         if self.data.capable and self.data.spool:
             from .shipper import Shipper, SpoolVerifier
-            self.shipper = Shipper(str(self.data.spool_path), self.forwarder,
+            self.shipper = Shipper(self.data.spool_path, self.forwarder,
                                    self.paths.store_token, clock)
             self.reconciler = SpoolVerifier(self.shipper.stats, clock)
         elif self.data.capable:
+            from .shipper import Shipper
+            self.leftover = Shipper(self.data.spool_path, self.forwarder,
+                                    self.paths.store_token, clock, leftover=True)
             influx = Influx(self.data.influx_url, self.data.token, self.data.org,
                             self.data.bucket, influx_http)
             self.plane = dataplane.DataPlane(self.data, influx, clock)
@@ -1125,6 +1139,15 @@ class Agent:
                                                        spool["max_bytes"]),
                     "queue_full_last_at": spool["last_refused"],
                     "stalled_since": spool["stalled_since"], "as_of": iso(self.clock())}
+        if self.leftover is not None:
+            # A host with a store of its own: the spool is reported only
+            # while it still holds something, so a host that never ran
+            # without a store says nothing about it, as before. The
+            # replication above stays this host's queue: these rows are the
+            # tail of an older stint, not what it measures now.
+            spool = self.leftover.facts()
+            if spool.get("error") or spool.get("pending_rows") or spool.get("dead_rows"):
+                out["spool"] = spool
         if out["seed"] is not None:
             out["seed"]["as_of"] = iso(self.clock())
         # Verifying the lead's copy: None until a lead asked for it (a lead
@@ -1233,13 +1256,20 @@ def main(argv: list[str] | None = None, *, stop: threading.Event | None = None,
                       "reaches the lead; the node measures as usual",
                       settings.FORWARDER_PORT, type(err).__name__)
         threading.Thread(target=agent.seeder.run, name="fleet-seed", daemon=True).start()
+        if agent.leftover is not None:
+            # Rows a stint with no store left in the spool, if there are
+            # any: sent beside the replication until none is left, then an
+            # idle look every few minutes (fleet/shipper.py).
+            threading.Thread(target=agent.leftover.run, name="fleet-leftover",
+                             daemon=True).start()
     else:
         log.info("no data plane on this node: %s", agent.data.why_not)
     runner.loop(agent.tick, stop=stop)
     if agent.seeder is not None:
         agent.seeder.stop()
-    if agent.shipper is not None:
-        agent.shipper.stop()
+    for ship in (agent.shipper, agent.leftover):
+        if ship is not None:
+            ship.stop()
     return 0
 
 

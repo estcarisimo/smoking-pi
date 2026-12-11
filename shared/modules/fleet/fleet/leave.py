@@ -201,7 +201,7 @@ def main(argv: list[str] | None = None, *, stdout=None, stderr=None,
         if drained is None and remaining is None:
             from .drain import spool_pending
             try:
-                remaining = spool_pending(str(data.spool_path))
+                remaining = spool_pending(data.spool_path)
             except Exception:  # noqa: BLE001 -- unreadable: as unknown, leave refuses
                 if not force:
                     say("This node's spool cannot be read, so what is still to send is not "

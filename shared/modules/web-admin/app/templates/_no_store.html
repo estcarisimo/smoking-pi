@@ -1,0 +1,19 @@
+{# A probe that keeps no database (`smoking-pi role probe --no-store`): where
+   this host's measurements are, in place of the graphs and the answers that
+   a local InfluxDB would give. On every other host `no_store` is None and
+   this is not rendered (app/services/store.py, the no_store_notice context
+   processor). #}
+<div class="alert alert-info" id="no-store-notice">
+    <p class="mb-1"><i class="bi bi-hdd-stack"></i> {{ no_store.text }}</p>
+    {% if no_store.lead_url %}
+    <p class="mb-0">
+        <a href="{{ no_store.lead_url }}" target="_blank" rel="noopener" id="no-store-lead-link">This node on the lead's Grafana</a>
+        (Fleet &ndash; Node overview). Everything measured here is read there.
+    </p>
+    {% else %}
+    <p class="mb-0">
+        Its lead's Grafana address is not set here, so there is no link to it yet.
+        On the Pi: <code>{{ no_store.command }}</code>
+    </p>
+    {% endif %}
+</div>

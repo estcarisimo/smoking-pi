@@ -337,6 +337,101 @@ def test_an_unset_sink_builds_no_shipper(tmp_path):
     assert "alerts_by_lead" not in a.inventory().capabilities  # it alerts for itself
 
 
+# -- a leftover spool on a host that keeps a store -------------------------------------
+
+
+def leftover_for(tmp_path, fw, *points):
+    if points:
+        spool_with(tmp_path / "s.db", *points)
+    token = tmp_path / "token"
+    token.write_text("T")
+    return Shipper(str(tmp_path / "s.db"), fw, token, leftover=True)
+
+
+def test_a_leftover_shipper_with_no_spool_file_never_makes_one(tmp_path):
+    """Every Pro host with the fleet profile runs this, and almost none has
+    a spool: a look must cost one stat and leave no file behind."""
+    fw = FakeForwarder()
+    sh = leftover_for(tmp_path, fw)
+    assert sh.step() == shipper.LEFTOVER_IDLE_SECONDS
+    assert not (tmp_path / "s.db").exists() and fw.sent == []
+    assert sh.facts()["waiting_because"] is None
+
+
+def test_a_leftover_spool_is_sent_to_the_lead_and_then_idles(tmp_path):
+    fw = FakeForwarder(*[Reply(204)] * 4)
+    sh = leftover_for(tmp_path, fw, P("m x=1 1765000000"), P("m x=2 1765000001"))
+    waits = drain(sh)
+    assert [b for _t, b in fw.sent] == [b"m x=1 1765000000\nm x=2 1765000001"]
+    assert sh.stats().batches == 0 and waits == [0.0]
+    # Empty: it stops looking every few seconds.
+    assert sh.step() == shipper.LEFTOVER_IDLE_SECONDS
+    facts = sh.facts()
+    assert facts["leftover"] is True and facts["acked_lines"] == 2
+
+
+def test_a_leftover_spool_that_cannot_be_sent_keeps_every_row(tmp_path):
+    fw = FakeForwarder(*[Reply(0, abort=True)] * 3)
+    sh = leftover_for(tmp_path, fw, P("m x=1 1765000000"))
+    assert [sh.step() for _ in range(3)] == [5.0, 10.0, 20.0]
+    assert sh.stats().batches == 1 and sh.facts()["held_since"] is not None
+
+
+def test_a_spool_mode_shipper_says_nothing_about_being_leftover(tmp_path):
+    sh = shipper_for(tmp_path, FakeForwarder(), P("m x=1 1765000000"))
+    assert "leftover" not in sh.facts()
+
+
+def agent_with_a_store(tmp_path, env=None):
+    from fakelead import enrolled
+    from leadkit import STORE_ENV
+    from test_agent import make
+
+    from fleet import layout
+    paths = layout.node_paths(tmp_path / "state")
+    return make(paths, enrolled(paths),
+                env={"SMOKING_PI_VERSION": "2.68.0", "COMPOSE_PROFILES": "influxdb,fleet",
+                     "INFLUX_TOKEN": "T" * 20, "SPOOL_PATH": str(tmp_path / "s.db"),
+                     **STORE_ENV, **(env or {})})
+
+
+def test_an_agent_with_a_store_ships_what_a_no_store_stint_left(tmp_path):
+    """`role probe --store --leave-unsent`: the rows are still there, and
+    the agent sends them beside the replication instead of waiting for the
+    host to go without a store again."""
+    a = agent_with_a_store(tmp_path)
+    assert a.shipper is None and a.leftover is not None and a.plane is not None
+    # Nothing left over: the status says nothing about a spool, as before.
+    assert "spool" not in a.data_report()
+    spool_with(tmp_path / "s.db", P("m x=1 1765000000"))
+    spool = a.data_report()["spool"]
+    assert spool["leftover"] is True and spool["pending_lines"] == 1
+    # This host's queue stays the replication's: a leftover spool must not
+    # be read as the queue (in spool mode `replication` is built from it).
+    assert a.data_report().get("replication") is None
+    fw = FakeForwarder(Reply(204))
+    a.leftover.forwarder = fw
+    a.leftover.token_path.write_text("T")
+    drain(a.leftover)
+    assert "spool" not in a.data_report() and fw.sent
+
+
+def test_a_dead_letter_alone_is_still_reported_on_a_host_with_a_store(tmp_path):
+    """Nothing is pending, but the lead lacks those hours for good: the
+    status must keep saying so, here as on a probe with no store."""
+    a = agent_with_a_store(tmp_path)
+    s = spool_with(tmp_path / "s.db", P("m x=1 1765000000"))
+    s.settle([s.peek(1)[0].id], "s", [(b"m x=1 1765000000", 400)])
+    spool = a.data_report()["spool"]
+    assert (spool["leftover"], spool["pending_rows"], spool["dead_lines"]) == (True, 0, 1)
+
+
+def test_an_unreadable_leftover_spool_is_said_not_passed_over(tmp_path):
+    (tmp_path / "s.db").write_bytes(b"\x07" * 8192)
+    a = agent_with_a_store(tmp_path)
+    assert "cannot be read" in a.data_report()["spool"]["error"]
+
+
 def test_a_refusal_for_want_of_room_is_told_until_a_heartbeat_is_answered(tmp_path):
     sh = shipper_for(tmp_path, FakeForwarder())
     sid = "0b0e7b3e-0000-4000-8000-000000000001"
@@ -449,3 +544,28 @@ def test_wake_cuts_the_wait_short(tmp_path):
     sh.stop()
     t.join(2)
     assert fw.sent, "the shipper did not wake"
+
+
+def test_every_storing_node_after_the_upgrade_creates_nothing_says_nothing_logs_nothing(
+        tmp_path, caplog):
+    """What every existing fleet node runs once upgraded: the base compose
+    file gives its agent an empty `spool` volume, root-owned (Docker's), and
+    the agent, running as nobody, starts a leftover shipper over it. No file
+    is created, `fleet status` says nothing, no line is logged per look, and
+    an unwritable /spool does not stop the agent."""
+    import logging
+    import os
+    folder = tmp_path / "spool"
+    folder.mkdir()
+    os.chmod(folder, 0o555)          # as nobody sees a root-owned 0755 folder
+    try:
+        a = agent_with_a_store(tmp_path, env={"SPOOL_PATH": str(folder / "measurements.db")})
+        assert a.leftover is not None and a.plane is not None
+        caplog.set_level(logging.DEBUG)
+        assert [a.leftover.step() for _ in range(5)] == [shipper.LEFTOVER_IDLE_SECONDS] * 5
+        assert list(folder.iterdir()) == []
+        assert "spool" not in a.data_report()
+        assert [r for r in caplog.records if r.name.startswith("fleet")
+                and r.levelno >= logging.INFO] == []
+    finally:
+        os.chmod(folder, 0o755)

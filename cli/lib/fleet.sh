@@ -3260,6 +3260,125 @@ fleet_doc_images() {
     PYTHONDONTWRITEBYTECODE=1 exec python3 "$CLI_DIR/lib/fleet_doc_images.py" --root "$SMOKING_PI_HOME" ${args[@]+"${args[@]}"}
 }
 
+# `fleet dead-letters`: the lines this node's lead refused as content,
+# held apart in the spool (never deleted, never sent again by themselves):
+# listed with why and since when, and put back in the sending order on
+# request (`--requeue --all` or `--hour HOUR`, repeatable). A line the lead
+# refuses again goes back among them, its count of refusals one higher.
+# Through the running fleet agent (`python -m fleet.deadletters`), which
+# holds the spool.
+fleet_dead_letters() {
+    local json=0 requeue=0 all=0 hours=() cli out rc=0
+    cli="$(cli_name)"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --json) json=1; shift ;;
+            --requeue) requeue=1; shift ;;
+            --all) all=1; shift ;;
+            --hour)
+                # Any spelling of the hour (…T05, …T05:00Z, …T05:00:00Z): the
+                # agent takes it whole, as the list shows it.
+                [[ "${2:-}" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2})(:00(:00)?)?Z?$ ]] \
+                    || { echo "--hour takes an hour in UTC, as the list shows it (2026-01-31T05:00:00Z)" >&2; return 2; }
+                hours+=(--hour "${BASH_REMATCH[1]}:00:00Z"); shift 2 ;;
+            -h|--help) command_help fleet; return 0 ;;
+            *) echo "unknown option $1" >&2; return 2 ;;
+        esac
+    done
+    if [ "$requeue" = 0 ] && { [ "$all" = 1 ] || [ "${#hours[@]}" -gt 0 ]; }; then
+        echo "--all and --hour go with --requeue: $cli fleet dead-letters --requeue --all" >&2; return 2
+    fi
+    if [ "$requeue" = 1 ] && [ "$all" = 1 ] && [ "${#hours[@]}" -gt 0 ]; then
+        echo "--requeue takes --all or --hour, not both." >&2; return 2
+    fi
+    if [ "$requeue" = 1 ] && [ "$all" = 0 ] && [ "${#hours[@]}" -eq 0 ]; then
+        echo "--requeue needs what to put back: --all, or --hour HOUR (as the list shows it)." >&2; return 2
+    fi
+    if ! profile_on fleet || [ -z "$(compose ps -q --status running fleet-agent 2>/dev/null)" ]; then
+        echo "The fleet agent is not running here, and it is what holds this node's spool. Start it ($cli up), then try again." >&2
+        return 1
+    fi
+    if [ "$requeue" = 1 ]; then
+        if [ "$all" = 1 ]; then
+            out="$(compose exec -T fleet-agent python -m fleet.deadletters requeue --all 2>/dev/null)" || rc=$?
+        else
+            out="$(compose exec -T fleet-agent python -m fleet.deadletters requeue "${hours[@]}" 2>/dev/null)" || rc=$?
+        fi
+    else
+        out="$(compose exec -T fleet-agent python -m fleet.deadletters list 2>/dev/null)" || rc=$?
+    fi
+    if [ "$json" = 1 ]; then
+        printf '%s\n' "$out"
+        return "$rc"
+    fi
+    FLEET_OUT="$out" FLEET_RC="$rc" FLEET_REQUEUE="$requeue" FLEET_CLI="$cli" python3 - <<'PY'
+import json, os, sys
+
+def size(n):
+    if not isinstance(n, int):
+        return "?"
+    for unit, b in (("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)):
+        if n >= b:
+            return f"{n / b:.1f} {unit}"
+    return f"{n} bytes"
+
+def clean(v):
+    return " ".join(str(v).split())[:120]
+
+WHY = {400: "the lead could not read them (malformed, or a field of another type)",
+       413: "too large for the lead to take",
+       422: "the lead's store refused their content"}
+cli = os.environ["FLEET_CLI"]
+try:
+    d = json.loads(os.environ.get("FLEET_OUT") or "")
+except ValueError:
+    d = None
+rc = os.environ["FLEET_RC"]
+if not isinstance(d, dict) or rc != "0":
+    if not isinstance(d, dict):
+        # No JSON at all: most likely an agent from before this command.
+        print(f"The fleet agent did not answer (exit {rc}). If this host was not upgraded "
+              f"since this command came, run '{cli} upgrade' first; otherwise "
+              f"'{cli} logs fleet-agent' says why.", file=sys.stderr)
+        sys.exit(1)
+    err = clean(d.get("error")) if d.get("error") else "no answer"
+    if rc == "2":
+        print(f"The fleet agent refused that: {err}", file=sys.stderr)
+        sys.exit(2)
+    print(f"The spool could not be read ({err}). '{cli} fleet status' says where it stands.",
+          file=sys.stderr)
+    sys.exit(1)
+if os.environ["FLEET_REQUEUE"] == "1":
+    n = d.get("requeued_lines") or 0
+    if not n:
+        print("Nothing to put back: no dead letter matches.")
+        sys.exit(0)
+    hours = ", ".join(clean(h) for h in d.get("hours") or [])
+    print(f"Put back in the sending order: {n} lines ({size(d.get('requeued_bytes'))})"
+          + (f", hours {hours}" if hours else "") + ".")
+    print("The fleet agent sends them with the rest. A line the lead refuses again is held "
+          "apart again, its refusals counted; nothing is deleted.")
+    print(f"'{cli} fleet dead-letters' shows what remains.")
+    sys.exit(0)
+groups = d.get("groups") if isinstance(d.get("groups"), list) else []
+if not groups:
+    print("No dead letters: the lead has taken every line this node sent.")
+    sys.exit(0)
+print(f"Held apart, never deleted: {d.get('lines') or 0} lines ({size(d.get('bytes'))}) "
+      "the lead refused as content. The lead lacks them; nothing sends them again by itself.")
+for g in groups:
+    st = g.get("status")
+    why = WHY.get(st, "the lead refused them")
+    tries = g.get("tries") or 1
+    print(f"  {clean(g.get('hour'))}  {g.get('lines') or 0} lines ({size(g.get('bytes'))})  "
+          f"HTTP {clean(st)}: {why}; held since {clean(g.get('held_since'))}"
+          + (f"; refused {tries} times" if tries > 1 else ""))
+print(f"To send them again: {cli} fleet dead-letters --requeue --all (or --hour HOUR).")
+print("Worth it once the cause is gone (a lead upgraded, a field type fixed): a line refused "
+      "again is held apart again.")
+PY
+}
+
 cmd_fleet() {
     # Not about this installation: needs a clone, not an edition.
     if [ "${1:-}" = doc-images ]; then shift; fleet_doc_images "$@"; return; fi
@@ -3283,9 +3402,10 @@ cmd_fleet() {
             fleet_admin revoke "$1" ;;
         label) fleet_label "$@" ;;
         delete-data) fleet_delete_data "$@" ;;
+        dead-letters) fleet_dead_letters "$@" ;;
         ca) fleet_ca "$@" ;;
         lead) fleet_lead "$@" ;;
         ""|-h|--help) command_help fleet ;;
-        *) echo "unknown fleet command: $sub (one of: status, join, leave, init, token, nodes, label, revoke, delete-data, ca, lead, doc-images)" >&2; return 2 ;;
+        *) echo "unknown fleet command: $sub (one of: status, join, leave, init, token, nodes, label, revoke, delete-data, dead-letters, ca, lead, doc-images)" >&2; return 2 ;;
     esac
 }

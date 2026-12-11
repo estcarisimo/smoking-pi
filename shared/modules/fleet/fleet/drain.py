@@ -4,6 +4,14 @@ queue to empty, before ``fleet leave`` deletes it. On a probe with no store
 to send (:func:`drain_spool`; dead letters are not waited for, they are
 never sent).
 
+**On a host that keeps a store, this waits for the replication only.** Rows
+a stint with no store left in the spool are not waited for here, and do not
+hold up a ``smoking-pi role`` switch: the agent ships them beside the
+replication whichever role the host takes next (fleet/shipper.py,
+``leftover``), and nothing deletes the spool, so the wait would buy
+nothing. What such a switch must not do is leave them unsendable, which is
+why the agent mounts the spool volume in every role.
+
 Deleting a replication discards its queue at once (spike 3k), and there is
 no pause. So ``smoking-pi fleet leave`` first runs this inside the running
 agent's container (``compose exec``: the forwarder there is what empties
@@ -130,7 +138,7 @@ def main(argv: list[str] | None = None, *, stdout=None, stderr=None,
     if influx is None:
         data = settings.load_data()
         if data.capable and data.spool:
-            path = str(data.spool_path)
+            path = data.spool_path
             try:
                 result = drain_spool(lambda: spool_pending(path), timeout, say, clock, sleep)
             except Exception as err:  # noqa: BLE001 -- sqlite3 or OSError: say it, never hide it

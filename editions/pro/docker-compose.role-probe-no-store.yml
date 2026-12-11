@@ -51,12 +51,10 @@ services:
       - smokeping-config:/config:ro
       - ${SMOKING_PI_OUTPUT_DIR:-./config-manager/output}:/config/generated:ro
 
-  # The shipper: reads the spool, sends it, deletes what the lead has.
+  # The shipper: reads the spool, sends it, deletes what the lead has. The
+  # volume itself is in docker-compose.yml, mounted on the agent in every
+  # role: a host that goes back to a store must still be able to send what
+  # this stint left in the spool (fleet/shipper.py, `leftover`).
   fleet-agent:
     environment:
       MEASUREMENT_SINK: ${MEASUREMENT_SINK:-spool}
-    volumes:
-      - spool:/spool
-
-volumes:
-  spool:

@@ -3,6 +3,20 @@ replaces the replication. It sends the spool the exporters write
 (common/spool.py) to the lead, oldest row first, and forgets a row only
 once the lead has stored it.
 
+**A leftover spool is sent in store mode too** (``leftover=True``). A host
+that goes back to a store of its own (``smoking-pi role probe --store
+--leave-unsent``, or an InfluxDB that comes back before the spool drained)
+leaves rows nobody would send: the lead keeps a hole until the host goes
+no-store again, which nothing promises it ever will. So the agent runs a
+second shipper beside the replication, over the same spool and the same
+store route, until the spool is empty, and then idles
+(:data:`LEFTOVER_IDLE_SECONDS` between looks, one ``stat`` when there is no
+file). It never creates the spool: no file is an empty spool, as it is for
+a probe whose first writer has not started yet. The two senders share the
+forwarder's four slots and are held (429) past them, so the leftover costs
+the replication at most a wait, never a write. The exporters write InfluxDB
+in this mode, so the spool only shrinks, and the hole closes for good.
+
 * **The same route, unchanged.** Each batch goes through the forwarder in
   this process (:meth:`fleet.forwarder.Forwarder.handle`), as the history
   seed's do: the node's certificate, the pinned root, the store failover,
@@ -88,6 +102,11 @@ BATCH_RAW_BYTES = 1 << 20
 GZIP_LEVEL = 6
 #: Nothing to send: look again this soon.
 IDLE_SECONDS = 5.0
+#: A leftover spool in store mode, with nothing in it: look again this
+#: often. Nothing writes it here, so the only thing a look can find is a
+#: dead letter a person requeued (``fleet.deadletters requeue``), and that
+#: may wait a few minutes.
+LEFTOVER_IDLE_SECONDS = 300.0
 #: No route (not enrolled, revoked, no store yet) or no token: look again.
 NOWHERE_SECONDS = 60.0
 BACKOFF_MIN = 5.0
@@ -137,11 +156,14 @@ def _reason(reply) -> str:
 
 class Shipper:
     def __init__(self, path: str, forwarder: Forwarder, token_path: Path,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time, leftover: bool = False):
         self.path = path
         self.forwarder = forwarder
         self.token_path = token_path
         self.clock = clock
+        #: This host keeps a store of its own and this spool is what a
+        #: stint without one left behind (module docstring).
+        self.leftover = leftover
         self._spool: Spool | None = None  # the shipping thread's connection
         self._reader: Spool | None = None  # the agent loop's connection
         self._stop = threading.Event()
@@ -205,6 +227,11 @@ class Shipper:
 
     def step(self) -> float:
         """Send the next batch, if any; returns how long to wait."""
+        if self.leftover and not self.spool().peek(1):
+            # The usual case in store mode: nothing was left over. No route
+            # to ask about and nothing to say, so the replication's own
+            # state is the only one `fleet status` shows.
+            return LEFTOVER_IDLE_SECONDS
         route = self.forwarder.route()
         if isinstance(route, Nowhere):
             return self._nowhere(route.why)
@@ -421,7 +448,10 @@ class Shipper:
             self._refused_told = self._refused_sending
 
     def facts(self) -> dict:
-        """What `fleet status` shows of the spool (no secret)."""
+        """What `fleet status` shows of the spool (no secret). ``leftover``
+        says this host keeps a store of its own and these rows are what a
+        stint without one left: its measurements go to InfluxDB, and this
+        is only the tail of them still on their way to the lead."""
         with self._lock:
             out = {"path": self.path, "acked_rows": self.acked_rows,
                    "acked_lines": self.acked_lines, "sent_bytes": self.sent_bytes,
@@ -429,6 +459,8 @@ class Shipper:
                    "last_answer": self.last_answer,
                    "last_answer_at": _iso(self.last_answer_at),
                    "held_since": _iso(self.held_since), "waiting_because": self.last_error}
+            if self.leftover:
+                out["leftover"] = True
             held = self.held_since
         try:
             st = self.stats()

@@ -612,6 +612,9 @@ def test_run_all_returns_every_check(repo, host_resolv):
         "fleet-probe-verified",
         "fleet-probe-renewal",
         "fleet-node-certificates",
+        "spool-health",
+        "spool-shared",
+        "pathmeter-targets",
         "light-probe",
         "dashboard-queries-run",
     ]
@@ -2628,3 +2631,360 @@ def test_influxdb_with_influxds_own_concurrency_warns():
     res = live_checks.check_influxdb_query_limits(_limits_docker(_influx_config(concurrency=1024)))
     assert res.status is Status.WARN
     assert "1024 queries may run at once" in res.findings[0].message
+
+
+# -- the measurement spool (a probe with no store) ---------------------------------
+
+
+def _ps_filter(service):
+    return f"ps --filter label=com.docker.compose.service={service} --format {{{{.Names}}}}"
+
+
+def _spool_facts(**extra):
+    """The agent's `data.spool` on a healthy no-store probe (shipper.facts())."""
+    facts = {"path": "/spool/measurements.db", "pending_rows": 3, "pending_lines": 120,
+             "pending_bytes": 9000, "held_bytes": 40960, "max_bytes": 1 << 30,
+             "oldest_point": _iso(PROBE_NOW - 120), "dead_rows": 0, "dead_lines": 0,
+             "dead_hours": 0, "oldest_dead_point": None, "refused_writes": 0,
+             "last_refused": None, "stalled_since": None}
+    facts.update(extra)
+    return facts
+
+
+def _health_agent(facts, state="enrolled"):
+    data = {} if facts is None else {"spool": facts}
+    return FakeDocker({PS_FLEET_AGENT: (0, "pro-fleet-agent-1\n"),
+                       CAT_AGENT: (0, json.dumps({"state": state, "data": data}))})
+
+
+def _health(tmp_path, facts, sink="spool"):
+    return live_checks.check_spool_health(
+        _no_store_repo(tmp_path, sink=sink), _health_agent(facts), environ={},
+        now=lambda: PROBE_NOW)
+
+
+def test_a_spool_the_lead_is_taking_passes_and_says_how_much_waits(tmp_path):
+    res = _health(tmp_path, _spool_facts())
+    assert res.status is Status.OK
+    assert res.summary == ("9000 bytes (120 line(s) in 3 row(s)) waiting for the lead, the "
+                           f"oldest point from {_iso(PROBE_NOW - 120)}")
+    # An empty spool says the lead has everything, not "0 bytes".
+    res = _health(tmp_path, _spool_facts(pending_rows=0, pending_lines=0, pending_bytes=0,
+                                   oldest_point=None))
+    assert res.status is Status.OK
+    assert res.summary == "nothing waiting: the lead has every point in the spool"
+
+
+def test_a_spool_older_than_the_leads_behind_rule_warns_that_nothing_alerts(tmp_path):
+    old = _iso(PROBE_NOW - live_checks.SPOOL_BEHIND_WARN - 600)
+    res = _health(tmp_path, _spool_facts(oldest_point=old))
+    assert res.status is Status.WARN
+    msg = res.findings[0].message
+    assert f"the oldest measurement waiting for the lead is from {old} (40 min)" in msg
+    assert "9000 bytes (120 line(s) in 3 row(s)) waiting" in msg
+    assert "older than 15 minutes is not judged by the lead at all" in msg
+    assert "nothing alerts for this host" in msg
+    # Just inside the limit: the lead's rule plus the quarter-hour an
+    # exporter's points can be late, so a late export alone never warns.
+    assert _health(tmp_path, _spool_facts(
+        oldest_point=_iso(PROBE_NOW - live_checks.SPOOL_BEHIND_WARN + 60))).status is Status.OK
+
+
+def test_refused_writes_fail_while_they_are_recent(tmp_path):
+    res = _health(tmp_path, _spool_facts(refused_writes=41, held_bytes=1 << 30,
+                                   last_refused=_iso(PROBE_NOW - 600)))
+    assert res.status is Status.FAIL
+    msg = res.findings[0].message
+    assert "the spool refused 41 write(s)" in msg
+    assert "its size limit or its disk is short (1073741824 of 1073741824 bytes held)" in msg
+    assert "rrd2influx exports its window again" in msg and "disk-free" in msg
+    # The count is never reset: an old refusal is named, not warned about.
+    old = _iso(PROBE_NOW - live_checks.SPOOL_REFUSED_RECENT - 3600)
+    res = _health(tmp_path, _spool_facts(refused_writes=41, last_refused=old))
+    assert res.status is Status.OK
+    assert f"41 write(s) refused, the last at {old}" in res.summary
+
+
+def test_dead_letters_warn_with_the_command_that_shows_them(tmp_path):
+    res = _health(tmp_path, _spool_facts(dead_rows=2, dead_lines=7, dead_hours=3,
+                                   oldest_dead_point=_iso(PROBE_NOW - 90000)))
+    assert res.status is Status.WARN
+    msg = res.findings[0].message
+    assert "7 line(s) in 2 row(s) are dead letters" in msg
+    assert f"the oldest point from {_iso(PROBE_NOW - 90000)}, 3 hour(s)" in msg
+    assert "smoking-pi fleet dead-letters" in msg and "--requeue" in msg
+    assert "never sent again" in msg
+
+
+def test_an_unreadable_spool_fails_on_a_probe_that_has_nothing_else(tmp_path):
+    error = "the spool cannot be read (error id 3f9c2a1b7d4e6f80)"
+    res = _health(tmp_path, {"path": "/spool/measurements.db", "error": error})
+    assert res.status is Status.FAIL
+    msg = res.findings[0].message
+    assert error in msg and "keeps no database" in msg
+    assert "whether anything at all is being stored cannot be said" in msg
+
+
+def test_an_unreadable_leftover_spool_only_warns(tmp_path):
+    error = "the spool cannot be read (error id 3f9c2a1b7d4e6f80)"
+    facts = {"path": "/spool/measurements.db", "error": error, "leftover": True}
+    res = _health(tmp_path, facts, sink="influxdb")
+    assert res.status is Status.WARN
+    msg = res.findings[0].message
+    assert msg.startswith(f"the spool left over from an earlier no-store period: {error}.")
+    assert "that file holds the points it still carries" in msg
+    # The flag is enough on a host whose sink still says spool.
+    assert _health(tmp_path, facts).status is Status.WARN
+
+
+def test_a_leftover_spool_is_named_and_given_a_day(tmp_path):
+    facts = _spool_facts(leftover=True, oldest_point=_iso(PROBE_NOW - 7200))
+    res = _health(tmp_path, facts, sink="influxdb")
+    assert res.status is Status.OK
+    assert res.summary.endswith("; left over from an earlier no-store period, still being sent")
+    # Two hours is an ordinary transition; a day is not.
+    stuck = _spool_facts(leftover=True,
+                   oldest_point=_iso(PROBE_NOW - live_checks.SPOOL_LEFTOVER_WARN - 3600))
+    res = _health(tmp_path, stuck, sink="influxdb")
+    assert res.status is Status.WARN
+    msg = res.findings[0].message
+    assert "measured while this host kept no database have not reached the lead" in msg
+    assert "that file is the only copy" in msg
+
+
+def test_spool_health_skips_where_there_is_no_spool(tmp_path):
+    # A host that stores its own measurements: the agent reports no spool.
+    res = _health(tmp_path, None, sink="influxdb")
+    assert res.status is Status.SKIP
+    assert res.summary.startswith("no measurement spool here")
+    # No agent, and no docker.
+    for docker in (FakeDocker({}), FakeDocker({}, present=False)):
+        res = live_checks.check_spool_health(_no_store_repo(tmp_path), docker, environ={},
+                                             now=lambda: PROBE_NOW)
+        assert res.status is Status.SKIP
+    # An agent whose status cannot be read is not "nothing to say".
+    docker = FakeDocker({PS_FLEET_AGENT: (0, "pro-fleet-agent-1\n"), CAT_AGENT: (1, "")})
+    res = live_checks.check_spool_health(_no_store_repo(tmp_path), docker, environ={},
+                                         now=lambda: PROBE_NOW)
+    assert res.status is Status.WARN
+    assert "could not read the fleet agent's status" in res.findings[0].message
+
+
+# -- spool-shared ------------------------------------------------------------------
+
+
+def _identity(path="/spool/measurements.db", folder="dir 42:17", file="file 42:23"):
+    return f"{path}\n{folder}\n{file}\n"
+
+
+def _shared_docker(answers: dict, rc: dict | None = None):
+    """`answers` maps a spool service to its three-line identity answer."""
+    rc = rc or {}
+    responses = {}
+    for service, answer in answers.items():
+        responses[_ps_filter(service)] = (0, f"pro-{service}-1\n")
+        responses[f"exec pro-{service}-1 sh -c p="] = (rc.get(service, 0), answer)
+    return FakeDocker(responses)
+
+
+def _shared(tmp_path, answers, rc=None, sink="spool"):
+    return live_checks.check_spool_shared(_no_store_repo(tmp_path, sink=sink),
+                                          _shared_docker(answers, rc), environ={})
+
+
+def test_every_writer_and_the_agent_on_one_spool_passes(tmp_path):
+    res = _shared(tmp_path, {s: _identity() for s in live_checks.SPOOL_SERVICES})
+    assert res.status is Status.OK
+    assert res.summary == ("smokeping, netmeter, pathmeter, fleet-agent all open "
+                           "/spool/measurements.db (dir 42:17, file 42:23)")
+
+
+def test_a_writer_on_a_spool_of_its_own_fails_and_is_named(tmp_path):
+    answers = {s: _identity() for s in live_checks.SPOOL_SERVICES}
+    answers["netmeter"] = _identity(folder="dir 42:99", file="file 42:101")
+    res = _shared(tmp_path, answers)
+    assert res.status is Status.FAIL
+    msg = res.findings[0].message
+    assert msg.startswith("netmeter opens a different spool from smokeping, pathmeter, "
+                          "fleet-agent: /spool/measurements.db (dir 42:99, file 42:101) "
+                          "against /spool/measurements.db (dir 42:17, file 42:23)")
+    assert "nothing ships it" in msg
+    # A SPOOL_PATH of its own is the same failure, caught by the path.
+    answers["netmeter"] = _identity(path="/spool/other.db", file="file 42:31")
+    res = _shared(tmp_path, answers)
+    assert res.status is Status.FAIL
+    assert "/spool/other.db (dir 42:17, file 42:31)" in res.findings[0].message
+
+
+def test_a_service_without_the_volume_names_the_volume(tmp_path):
+    answers = {s: _identity() for s in live_checks.SPOOL_SERVICES}
+    answers["pathmeter"] = _identity(folder="dir none", file="file none")
+    res = _shared(tmp_path, answers)
+    assert res.status is Status.FAIL
+    msg = res.findings[0].message
+    assert msg.startswith("pathmeter cannot see the spool at all: "
+                          "/spool/measurements.db's directory does not exist there")
+    assert "`spool` volume is not mounted in it" in msg
+    assert "the fleet agent never looks" in msg
+    # The three that share it are not a second difference.
+    assert len(res.findings) == 1
+
+
+def test_a_file_one_service_has_not_seen_yet_is_not_a_difference(tmp_path):
+    """The first writer creates the file; a service asked a second earlier
+    sees only the directory, which is the same volume."""
+    answers = {s: _identity() for s in live_checks.SPOOL_SERVICES}
+    answers["fleet-agent"] = _identity(file="file none")
+    res = _shared(tmp_path, answers)
+    assert res.status is Status.OK
+    assert res.summary.endswith("all open /spool/measurements.db (dir 42:17)")
+
+
+def test_a_service_that_cannot_be_asked_warns_rather_than_failing(tmp_path):
+    answers = {s: _identity() for s in live_checks.SPOOL_SERVICES}
+    res = _shared(tmp_path, answers, rc={"smokeping": 1})
+    assert res.status is Status.WARN
+    msg = res.findings[0].message
+    assert "could not read the spool's identity in smokeping" in msg
+    assert "cannot be said" in msg
+    # A truncated answer is just as unreadable as a failed one.
+    answers["smokeping"] = "/spool/measurements.db\n"
+    assert _shared(tmp_path, answers).status is Status.WARN
+
+
+def test_spool_shared_skips_where_there_is_nothing_to_compare(tmp_path):
+    # Not a probe with no store: these writers write this host's database.
+    res = _shared(tmp_path, {s: _identity() for s in live_checks.SPOOL_SERVICES},
+                  sink="influxdb")
+    assert res.status is Status.SKIP
+    assert res.summary.startswith("no spool here")
+    # One service alone, none at all, and no docker.
+    res = _shared(tmp_path, {"fleet-agent": _identity()})
+    assert res.status is Status.SKIP
+    assert res.summary == ("only fleet-agent of the spool's services runs here: nothing to "
+                           "compare")
+    assert _shared(tmp_path, {}).status is Status.SKIP
+    assert live_checks.check_spool_shared(
+        _no_store_repo(tmp_path), FakeDocker({}, present=False), environ={}).status is Status.SKIP
+
+
+def test_the_identity_command_runs_in_every_image(tmp_path):
+    """One `sh -c` per service, reading each one's own SPOOL_PATH. `stat -c`
+    is in all four images (coreutils in the python:slim ones, busybox in
+    smokeping's Alpine) and prints the same device and inode in each."""
+    docker = _shared_docker({s: _identity() for s in live_checks.SPOOL_SERVICES})
+    live_checks.check_spool_shared(_no_store_repo(tmp_path), docker, environ={})
+    execs = [c for c in docker.calls if " sh -c " in c]
+    assert len(execs) == 4
+    for call in execs:
+        assert call.endswith(live_checks.SPOOL_IDENTITY)
+        assert '${SPOOL_PATH:-/spool/measurements.db}' in call
+        assert 'stat -c "dir %d:%i"' in call and 'stat -c "file %d:%i"' in call
+
+
+# -- pathmeter-targets -------------------------------------------------------------
+
+EXEC_PATHMETER = "exec pro-pathmeter-1 cat /var/lib/pathmeter/status.json"
+
+
+def _pathmeter(cycle, rc=0):
+    return FakeDocker({_ps_filter("pathmeter"): (0, "pro-pathmeter-1\n"),
+                       EXEC_PATHMETER: (rc, json.dumps(cycle) if rc == 0 else "")})
+
+
+def _targets(tmp_path, cycle, rc=0, sink="spool"):
+    return live_checks.check_pathmeter_targets(_no_store_repo(tmp_path, sink=sink),
+                                               _pathmeter(cycle, rc), environ={})
+
+
+def test_a_path_meter_with_no_destinations_warns_and_names_the_targets_file(tmp_path):
+    res = _targets(tmp_path, {"at": int(PROBE_NOW), "destinations": 0, "targets": 0,
+                              "no_targets": "/config/Targets"})
+    assert res.status is Status.WARN
+    msg = res.findings[0].message
+    assert "no destination to trace" in msg
+    assert "SmokePing's Targets (/config/Targets) and found no target in it" in msg
+    assert "does not carry the generated target list" in msg
+    assert "smoking-pi logs pathmeter" in msg
+
+
+def test_a_path_meter_tracing_its_targets_passes(tmp_path):
+    res = _targets(tmp_path, {"at": int(PROBE_NOW), "destinations": 14, "targets": 21})
+    assert res.status is Status.OK
+    assert res.summary == ("14 destination(s) for 21 target(s), from SmokePing's Targets")
+
+
+def test_pathmeter_targets_skips_where_it_cannot_answer(tmp_path):
+    # A host with its own database: the path meter asks it, and no_targets
+    # is never written there.
+    assert _targets(tmp_path, {"destinations": 0, "targets": 0, "no_targets": "/config/Targets"},
+                    sink="influxdb").status is Status.SKIP
+    # No path meter (its profile is off by default), no status yet, the
+    # first cycle unfinished, an idle meter, and no docker.
+    res = live_checks.check_pathmeter_targets(
+        _no_store_repo(tmp_path), FakeDocker({_ps_filter("pathmeter"): (0, "")}), environ={})
+    assert res.status is Status.SKIP
+    assert res.summary.startswith("no path meter runs here")
+    assert _targets(tmp_path, {}, rc=1).status is Status.SKIP
+    res = _targets(tmp_path, {"starting": int(PROBE_NOW), "interval": 3600})
+    assert res.status is Status.SKIP
+    assert res.summary == "the path meter has not finished its first cycle"
+    res = _targets(tmp_path, {"idle": "pathmeter needs InfluxDB (TSDB_TYPE=influxdb)"})
+    assert res.status is Status.SKIP
+    assert res.summary.startswith("the path meter is idle")
+    assert live_checks.check_pathmeter_targets(
+        _no_store_repo(tmp_path), FakeDocker({}, present=False),
+        environ={}).status is Status.SKIP
+
+
+def test_the_spools_own_field_names_are_read_too(tmp_path):
+    """The agent reports the shipper's `facts()`; the same figures also
+    travel under the spool's own names (common/spool.py Stats), with times
+    in Unix seconds. Reading only one naming would report a depth of
+    nothing for ever, which is the silence these checks exist to end."""
+    stats = {"batches": 3, "lines": 120, "bytes": 40960, "pending_bytes": 9000,
+             "oldest_point": int(PROBE_NOW - live_checks.SPOOL_BEHIND_WARN - 600),
+             "refused_writes": 0, "last_refused": None, "dead_batches": 2, "dead_lines": 7,
+             "oldest_dead_point": int(PROBE_NOW - 90000), "dead_hours": 3}
+    res = _health(tmp_path, stats)
+    assert res.status is Status.WARN
+    text = " ".join(f.message for f in res.findings)
+    assert "9000 bytes (120 line(s) in 3 row(s)) waiting" in text
+    assert "is not judged by the lead at all" in text
+    assert "7 line(s) in 2 row(s) are dead letters" in text
+    assert "3 hour(s) of the lead's copy" in text
+    # A time in Unix seconds is printed, not dropped.
+    assert "2025-12-06" in text
+
+
+def test_a_spool_on_a_host_with_its_own_database_is_read_as_leftover(tmp_path):
+    """Nothing but an earlier no-store period leaves a spool on a host that
+    stores its own measurements, whether or not the agent flags it."""
+    stuck = _spool_facts(oldest_point=_iso(PROBE_NOW - live_checks.SPOOL_LEFTOVER_WARN - 60))
+    res = _health(tmp_path, stuck, sink="influxdb")
+    assert res.status is Status.WARN
+    assert "that file is the only copy" in res.findings[0].message
+    # Under a day, and the summary still says what that spool is.
+    res = _health(tmp_path, _spool_facts(), sink="influxdb")
+    assert res.status is Status.OK
+    assert "left over from an earlier no-store period" in res.summary
+
+
+def test_a_leftover_spool_on_a_storing_host_leaves_the_replication_the_subject():
+    """`role probe --store --leave-unsent`: the host replicates again, and
+    the agent also ships a leftover spool (`leftover: true`). This check
+    speaks of the replication queue, in its own words; spool-health reads
+    the leftover."""
+    data = {"spool": {"pending_bytes": 4890, "leftover": True},
+            "replication": {"remaining_bytes": 0, "latest_response_code": 204,
+                            "stalled_since": None}}
+    report = {"role": "node", "state": "enrolled", "data": data}
+    docker = FakeDocker({PS_AGENT: (0, "pro-fleet-agent-1\n"),
+                         EXEC_AGENT: (0, json.dumps(report))})
+    res = live_checks.check_fleet_probe_sending(docker)
+    assert res.status == Status.OK
+    assert res.summary == "the replication queue moves (0 bytes waiting)"
+    unreadable = dict(report, data=dict(data, spool={"error": "malformed", "leftover": True}))
+    docker = FakeDocker({PS_AGENT: (0, "pro-fleet-agent-1\n"),
+                         EXEC_AGENT: (0, json.dumps(unreadable))})
+    assert live_checks.check_fleet_probe_sending(docker).status == Status.OK
