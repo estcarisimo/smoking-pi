@@ -164,6 +164,26 @@ version gets a matching GitHub release and git tag.
   runs no alerter.
   ([alerting](alerting.md#a-fleets-lead-alerts-for-probes-that-cannot))
 
+- **`smoking-pi role probe --no-store`: a probe that keeps no database
+  (fifth step).** The four steps before it built a spool, writers that
+  use it, a shipper and alerts from the lead, but nothing turned them on.
+  A probe still had to run InfluxDB, its largest memory user, to keep
+  data its lead already has. The new mode, on top of a light probe,
+  removes InfluxDB and the alerter (`docker-compose.role-probe-no-store.yml`).
+  The writers and the fleet agent get `MEASUREMENT_SINK=spool` and the
+  `spool` volume, and the path meter reads SmokePing's Targets.
+
+  It is refused on a lead or standby, on ClickHouse, and unless the host
+  is an enrolled probe that sends. Nothing is lost either way: measuring
+  pauses while the replication queue (going) or the spool (coming back
+  with `--store` or `role all`) reaches the lead, at most `--wait` seconds.
+  Otherwise nothing changes. InfluxDB's volume is never removed.
+  `upgrade` keeps the mode. `config set MEASUREMENT_SINK` is refused (the
+  role owns it). The spool's file and folder are now writable by the
+  fleet agent, which runs as `nobody`, while the writers run as root;
+  before this the agent could not have deleted what the lead acknowledged.
+  ([fleet](fleet.md#a-probe-with-no-store))
+
 ### Security
 
 - **A lead on a host with a public address can listen on its tailnet

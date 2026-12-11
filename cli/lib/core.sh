@@ -28,6 +28,17 @@ profiles() {
     [ -f "$ENV_FILE" ] && sed -n 's/^COMPOSE_PROFILES=//p' "$ENV_FILE" | tail -1 || true
 }
 
+# Where this host's measurements go (MEASUREMENT_SINK): spool only on a
+# light probe that keeps no store (cli/lib/role.sh); influxdb otherwise,
+# whatever the file says.
+probe_sink() {
+    [ "$(host_role)" = probe ] || { echo influxdb; return 0; }
+    case "$(env_value MEASUREMENT_SINK)" in
+        spool) echo spool ;;
+        *) echo influxdb ;;
+    esac
+}
+
 host_role() {
     # What this installation is for (cli/lib/role.sh): all (the default,
     # and every edition but Pro), lead or probe. Any other value is printed
@@ -101,6 +112,12 @@ compose_exec() {
     # only with that role, like the lead's.
     if [ "$(host_role)" = probe ] && [ -f "$EDITION_DIR/docker-compose.role-probe.yml" ]; then
         extra+=(-f docker-compose.role-probe.yml)
+        # A light probe with no store (MEASUREMENT_SINK=spool, `role probe
+        # --no-store`): no InfluxDB or alerter here, the writers spool and
+        # the agent ships. Only on a light probe, after its overlay.
+        if [ "$(probe_sink)" = spool ] && [ -f "$EDITION_DIR/docker-compose.role-probe-no-store.yml" ]; then
+            extra+=(-f docker-compose.role-probe-no-store.yml)
+        fi
     fi
     # A fleet lead's Grafana shows the Fleet folder (docs/fleet.md, "Seeing
     # the fleet"); without the fleet-lead profile the file is not read, so a

@@ -765,6 +765,48 @@ inference`). A light probe does not become a lead in one step: `role
 all` first, and `fleet leave` if it should stop being a probe, then
 `role lead`.
 
+## A probe with no store
+
+A light probe still runs InfluxDB, its largest memory user, to keep data
+its lead already has. A probe with no store runs no database at all:
+every measurement goes into a spool, a file that keeps each point until
+the lead has it, and the fleet agent sends the spool to the lead. The
+lead alerts for it.
+
+```bash
+smoking-pi role probe --no-store
+```
+
+On top of what a light probe removes, it removes InfluxDB and the
+alerter. InfluxDB's volume is kept, with everything this host stored
+before. SmokePing, the web admin, the traffic meter and the path meter
+keep running, and write to the spool.
+
+What it needs:
+
+- It is refused on a lead or a standby lead (a lead keeps the fleet's
+  store), on ClickHouse, and unless the host is an enrolled probe whose
+  data reaches its lead (`smoking-pi fleet status`).
+- The lead must be on release 2.68 or later to alert for it. An older
+  lead stores its measurements but sends no alert about it.
+
+Nothing is lost on the way. Measuring pauses while what this host already
+measured reaches the lead: the replication queue going to no store, the
+spool coming back. It waits at most 600 seconds (`--wait SECONDS`). If
+not everything is there by then, measuring starts again and nothing
+changes.
+
+Going back:
+
+```bash
+smoking-pi role probe --store
+```
+
+InfluxDB runs again over its kept volume once the spool has reached the
+lead. `smoking-pi role all` does the same and brings back Grafana as
+well. The alerter stays off until you turn it on again
+(`smoking-pi enable alerts`).
+
 ## Joining a fleet
 
 Adding a probe takes two steps: the lead prints a join string, and you

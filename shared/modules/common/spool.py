@@ -69,6 +69,9 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 
 DEFAULT_PATH = "/spool/measurements.db"
+#: Modes of the spool's file and directory (_shared).
+SHARED_FILE_MODE = 0o666
+SHARED_DIR_MODE = 0o777
 #: What the spool may hold, live rows and SQLite's overhead. Staging's whole
 #: probe writes about 13 MB of line protocol a day (9.4 MB/day measured for
 #: rrd2influx, wifi_link, dns_wizard, measurement_budget and uplink_traffic,
@@ -144,6 +147,27 @@ class Stats:
     dead_hours: int = 0
 
 
+def _shared(path: str) -> None:
+    """The spool's directory and file, writable by every container that
+    opens them: the writers run as root, the fleet agent that ships and
+    deletes as ``nobody`` (fleet/Dockerfile), and SQLite needs to write the
+    file and create its ``-wal``/``-shm`` beside it (with the file's mode).
+    The volume holds measurements only, never a secret. Done by whoever
+    owns each; a failure is left for SQLite to say."""
+    folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
+    for target, mode in ((folder, SHARED_DIR_MODE), (path, SHARED_FILE_MODE)):
+        try:
+            if target == path and not os.path.exists(path):
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+                os.close(fd)
+            info = os.stat(target)
+            if info.st_uid == os.geteuid() and info.st_mode & 0o777 != mode:
+                os.chmod(target, mode)
+        except OSError:
+            pass
+
+
 class Spool:
     def __init__(self, path: str, max_bytes: int = MAX_BYTES,
                  min_free: int = MIN_FREE_BYTES):
@@ -157,7 +181,7 @@ class Spool:
         # One connection per Spool, used from the thread that opened it:
         # every exporter writes from its main thread.
         if self._db is None:
-            os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+            _shared(self.path)
             db = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT)
             # Writers opening a new file at once: switching it to WAL can
             # answer "locked" at once instead of waiting, so wait here.

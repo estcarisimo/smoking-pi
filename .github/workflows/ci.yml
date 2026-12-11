@@ -241,6 +241,28 @@ jobs:
             case "$svc" in alerter|web-admin) b=$(echo "$b" | jq -S "$drop") ;; esac
             [ "$a" = "$b" ] || { echo "the light probe changes $svc"; diff <(echo "$a") <(echo "$b"); exit 1; }
           done
+      - name: Validate the probe with no store (pro only)
+        if: matrix.edition == 'pro'
+        working-directory: editions/pro
+        run: |
+          # docs/fleet.md, "A probe with no store" (`role probe --no-store`):
+          # on top of a light probe it removes InfluxDB and the alerter, and
+          # every writer and the agent get the sink and the spool volume.
+          all=influxdb,mcp,alerts,dns,inference,pathmeter,fleet
+          probe="docker compose -f docker-compose.yml -f docker-compose.role-probe.yml"
+          light=$(COMPOSE_PROFILES=$all $probe config --services | sort)
+          none=$(COMPOSE_PROFILES=$all $probe -f docker-compose.role-probe-no-store.yml config --services | sort)
+          gone=$(comm -23 <(echo "$light") <(echo "$none") | paste -sd' ' -)
+          [ "$gone" = "alerter influxdb" ] || { echo "no store removes: $gone"; exit 1; }
+          [ -z "$(comm -13 <(echo "$light") <(echo "$none"))" ] || { echo "no store adds a service"; exit 1; }
+          json=$(COMPOSE_PROFILES=$all $probe -f docker-compose.role-probe-no-store.yml config --format json)
+          for svc in smokeping netmeter pathmeter fleet-agent; do
+            echo "$json" | jq -e --arg s "$svc" '.services[$s].environment.MEASUREMENT_SINK == "spool"
+              and ([.services[$s].volumes[] | select(.source == "spool" and .target == "/spool")] | length == 1)' >/dev/null \
+              || { echo "$svc has no spool"; exit 1; }
+          done
+          echo "$json" | jq -e '[.services.pathmeter.volumes[] | select((.target == "/config" or .target == "/config/generated") and .read_only)] | length == 2' >/dev/null \
+            || { echo "pathmeter cannot read SmokePing's Targets"; exit 1; }
       - name: The listen address binds every published port, and unset changes nothing (pro only)
         if: matrix.edition == 'pro'
         working-directory: editions/pro

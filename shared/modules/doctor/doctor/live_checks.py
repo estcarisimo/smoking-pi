@@ -991,11 +991,59 @@ def probe_excused(name: str) -> CheckResult:
     return skipped(name, f"absent by design on a light probe ({PROBE_ABSENT[name]})")
 
 
+#: Where this host's measurements go (common/spool.py). ``smoking-pi
+#: doctor`` passes it in the environment; run by hand, the env file says it.
+SINK_ENV = "MEASUREMENT_SINK"
+
+
+def measurement_sink(repo=None, environ=os.environ) -> str:
+    """Where this host's measurements go, as the command decides it
+    (cli/lib/core.sh ``probe_sink``): ``spool`` on a light probe that asked
+    for no store, ``influxdb`` everywhere else.
+
+    The role too, not the setting alone, because only a light probe's
+    compose overlay leaves InfluxDB out: anywhere else the container runs
+    whatever the file says, and the checks that read it hold. Anything but
+    ``spool`` is ``influxdb``, so every host that never set this is
+    unchanged.
+    """
+    if host_role(repo, environ) != "probe":
+        return "influxdb"
+    value = environ.get(SINK_ENV, "").strip()
+    if not value:
+        try:
+            env = dashboard_queries.read_env_file(
+                dashboard_queries._env_path(repo, environ))
+        except (OSError, ValueError):
+            env = {}
+        value = env.get(SINK_ENV, "").strip()
+    return "spool" if value == "spool" else "influxdb"
+
+
+#: On a probe that keeps no database (``MEASUREMENT_SINK=spool``: no
+#: InfluxDB container and no alerter, docs/fleet.md), the checks that ask the
+#: local InfluxDB, and why each is absent: skipped with that reason, never
+#: failed or warned. The measurements they would read are in this host's
+#: spool and on its lead, where `fleet-probe-sending` and `light-probe` say
+#: whether they arrive and where to look at them.
+NO_STORE_ABSENT = {
+    "silent-series": "no InfluxDB here: the series are in this host's spool and on its lead",
+    "targets-in-tsdb": "no InfluxDB here: the measurements go to the spool, and "
+                       "fleet-probe-sending says whether the lead gets them",
+    "monitor-radio": "no InfluxDB here: the Wi-Fi samples are in the spool and on the lead",
+    "influxdb-query-limits": "no InfluxDB here to limit",
+}
+
+
+def no_store_excused(name: str) -> CheckResult:
+    return skipped(name, f"absent by design on a probe with no store ({NO_STORE_ABSENT[name]})")
+
+
 #: A light probe that has not reached its lead for this long warns: its data
-#: is safe here (InfluxDB, and the replication queue), but no dashboard shows
-#: any of it, since it has none of its own. Six hours: longer than an
-#: ordinary outage or a night's ISP maintenance, short enough to act the
-#: same day.
+#: is safe here (its InfluxDB and replication queue, or its spool), but no
+#: dashboard shows any of it, since it has none of its own. Six hours: longer
+#: than an ordinary outage or a night's ISP maintenance, short enough to act
+#: the same day.
 LIGHT_PROBE_SILENT = 6 * 3600
 LIGHT_PROBE = "light-probe"
 _NODE_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
@@ -1030,6 +1078,8 @@ def check_light_probe(repo, docker: Docker | None = None, environ=os.environ,
     """
     if host_role(repo, environ) != "probe":
         return skipped(LIGHT_PROBE, "not a light probe: this host's own Grafana shows it")
+    kept = ("in its spool, which the agent ships to the lead"
+            if measurement_sink(repo, environ) == "spool" else "here and queued for the lead")
     env = _probe_env(repo, environ)
     view = lead_view_url(env)
     where = (f"on its lead: {view}" if view else
@@ -1059,7 +1109,7 @@ def check_light_probe(repo, docker: Docker | None = None, environ=os.environ,
                      else "since the agent started")
             findings.append(Finding(
                 f"this light probe has not reached its lead {since}: its measurements are "
-                "kept here and queued for the lead, nothing is lost, but nothing shows "
+                f"kept {kept}, nothing is lost, but nothing shows "
                 "them -- this host has no dashboard, and the lead's are behind "
                 "(smoking-pi fleet status says why)"))
     if findings:
@@ -1075,32 +1125,35 @@ def check_light_probe(repo, docker: Docker | None = None, environ=os.environ,
 def run_all(repo, docker: Docker | None = None, environ=os.environ) -> list[CheckResult]:
     docker = docker or Docker()
     role = host_role(repo, environ)
-    lead = role == "lead"
-    probe = role == "probe"
+    no_store = measurement_sink(repo, environ) == "spool"
     listen = listen_address(repo, environ)
 
-    def unless_lead(name, check, *args):
-        return lead_excused(name) if lead else check(*args)
-
-    def unless_probe(name, check, *args):
-        return probe_excused(name) if probe else check(*args)
+    def unless_absent(name, check, *args):
+        """The check, unless this host does not run what it asks about."""
+        if role == "lead" and name in LEAD_ABSENT:
+            return lead_excused(name)
+        if role == "probe" and name in PROBE_ABSENT:
+            return probe_excused(name)
+        if no_store and name in NO_STORE_ABSENT:
+            return no_store_excused(name)
+        return check(*args)
 
     return [
         check_deployed_code_current(repo, docker),
         check_container_dns_fresh(repo, docker),
-        unless_lead("config-manager-database", check_config_manager_database, docker),
-        unless_lead("targets-measured", check_targets_measured, docker, repo),
-        unless_lead("targets-labeled", check_targets_labeled, docker),
-        unless_lead("silent-series", check_silent_series, docker),
-        unless_lead("targets-in-tsdb", check_targets_in_tsdb, docker, repo),
-        unless_lead("monitor-radio", check_monitor_radio, docker, repo),
+        unless_absent("config-manager-database", check_config_manager_database, docker),
+        unless_absent("targets-measured", check_targets_measured, docker, repo),
+        unless_absent("targets-labeled", check_targets_labeled, docker),
+        unless_absent("silent-series", check_silent_series, docker),
+        unless_absent("targets-in-tsdb", check_targets_in_tsdb, docker, repo),
+        unless_absent("monitor-radio", check_monitor_radio, docker, repo),
         check_uplink_interface(),
         check_public_address(listen=listen),
         check_listen_address(listen, docker),
-        unless_lead("uplink-counters", check_uplink_counters, docker),
+        unless_absent("uplink-counters", check_uplink_counters, docker),
         check_avahi_host_name(),
         check_disk_free(docker),
-        check_influxdb_query_limits(docker),
+        unless_absent("influxdb-query-limits", check_influxdb_query_limits, docker),
         check_fleet_lead_role(docker),
         check_fleet_lead_credential(docker),
         check_fleet_probe_sending(docker),
@@ -1108,8 +1161,8 @@ def run_all(repo, docker: Docker | None = None, environ=os.environ) -> list[Chec
         check_fleet_probe_renewal(docker),
         check_fleet_node_certificates(docker),
         check_light_probe(repo, docker, environ),
-        unless_probe("dashboard-queries-run", dashboard_queries.check_dashboard_queries_run,
-                     repo, docker),
+        unless_absent("dashboard-queries-run",
+                      dashboard_queries.check_dashboard_queries_run, repo, docker),
     ]
 
 
@@ -1167,15 +1220,32 @@ def check_fleet_probe_sending(docker: Docker | None = None) -> CheckResult:
                                      "smoking-pi logs fleet-agent")], "", status=Status.WARN)
     if report.get("state") != "enrolled":
         return skipped(name, f"this node is not sending to a fleet ({report.get('state')})")
-    rep = (report.get("data") or {}).get("replication")
+    data = report.get("data") or {}
+    # A probe with no store: its queue IS the spool, and the agent reports it
+    # where a replicating node reports its replication (fleet/agent.py
+    # data_report), so the same reading answers for both. One it cannot read
+    # is not "nothing to say": then nobody knows whether anything reaches the
+    # lead, which is the silence this check exists to end.
+    spool = data.get("spool") if isinstance(data.get("spool"), dict) else None
+    if spool is not None and spool.get("error"):
+        return result(name, [Finding(
+            f"this probe keeps no database and its spool cannot be read "
+            f"({spool['error']}): whether its measurements reach the lead is unknown, and "
+            "the exporters write that same spool (smoking-pi fleet status; smoking-pi logs "
+            "fleet-agent)")], "", status=Status.WARN)
+    rep = data.get("replication")
     if not isinstance(rep, dict):
         return skipped(name, "this node does not replicate (no store yet, or not InfluxDB)")
+    # The same reading under other words: what moves, where the bytes wait,
+    # and who last answered. The thresholds do not change with the sink.
+    queue, waiting, answerer = (("spool", "spool", "the lead") if spool is not None
+                                else ("queue", "replication queue", "InfluxDB"))
     if rep.get("stalled_since"):
         why = ("the lead does not answer this node" if report.get("lead_link") == "failing"
-               else "the lead answers this node's reports, but the queue does not move")
+               else f"the lead answers this node's reports, but the {queue} does not move")
         return result(name, [Finding(
             f"{why}: nothing has reached the lead since {rep.get('stalled_since')} while "
-            f"{rep.get('remaining_bytes')} bytes wait in the replication queue (InfluxDB's "
+            f"{rep.get('remaining_bytes')} bytes wait in the {waiting} ({answerer}'s "
             f"last answer {rep.get('latest_response_code')}: "
             f"{(rep.get('latest_error') or 'none')[:160]}). This node's own data is complete; "
             "the lead's copy is behind (docs/fleet.md, \"A probe sends nothing\")")], "",
@@ -1183,7 +1253,7 @@ def check_fleet_probe_sending(docker: Docker | None = None) -> CheckResult:
     if "stalled_since" not in rep:
         return skipped(name, "this agent does not report whether its queue moves (an older "
                              "release)")
-    return result(name, [], f"the replication queue moves ({rep.get('remaining_bytes')} "
+    return result(name, [], f"the {waiting} moves ({rep.get('remaining_bytes')} "
                             "bytes waiting)")
 
 
@@ -1200,6 +1270,11 @@ def check_fleet_probe_verified(docker: Docker | None = None, now=time.time) -> C
     replication re-created). The agent counts each hour on both sides and
     sends the missing ones again (fleet/reconcile.py); this warns when an
     hour has stayed missing for a day, or could not be repaired at all.
+
+    A probe with no store answers from its spool instead (fleet/shipper.py
+    SpoolVerifier): no row leaves the spool before the lead acknowledges it,
+    so nothing is merely missing there, and the hours the lead will not get
+    are the dead letters.
     """
     name = "fleet-probe-verified"
     docker = docker or Docker()
@@ -1222,6 +1297,19 @@ def check_fleet_probe_verified(docker: Docker | None = None, now=time.time) -> C
                              "release never does)")
     look = (" smoking-pi fleet status says where it stands; smoking-pi logs fleet-agent "
             "names each hour (docs/fleet.md, \"The doctor's Fleet warnings\")")
+    # No repair retries a dead letter, so the replicating text below would
+    # promise three repairs and a daily attempt that never happen.
+    if rec.get("spool"):
+        if rec.get("error"):
+            return skipped(name, f"{rec['error']}, so how much of this probe's data the "
+                                 "lead has cannot be said (fleet-probe-sending says so too)")
+        if rec.get("unrepairable"):
+            return result(name, [Finding(
+                f"{rec['unrepairable']} hour(s) of this probe's data will not reach the lead: "
+                f"the lead's InfluxDB refused those lines for good (the oldest from "
+                f"{rec.get('oldest_hole')}), so they are the spool's dead letters. They are "
+                "kept on this node and never deleted, and the agent does not send them "
+                "again." + look)], "", status=Status.WARN)
     if rec.get("unrepairable"):
         return result(name, [Finding(
             f"{rec['unrepairable']} hour(s) of this probe's data are still missing on the lead "
