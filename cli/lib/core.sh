@@ -459,6 +459,28 @@ project() {
 }
 
 volumes() {
+    # With --kept / --kept-all, also the spool of a probe with no store
+    # (`role probe --no-store`): only its overlay declares it, so after
+    # `role probe --store` or `role all` no active service mounts it, and
+    # what it may still hold must not be left behind by `purge`, nor out of
+    # a `backup`. Listed when it exists (always with --kept-all).
+    case "${1:-}" in
+        --kept|--kept-all)
+            local listed proj err
+            listed="$(volumes_listed "$1")" || return
+            [ -z "$listed" ] || echo "$listed"
+            grep -q '^spool ' <<<"$listed" && return 0
+            proj="$(project 2>/dev/null)" || proj=""
+            [ -n "$proj" ] || return 0
+            if [ "$1" = --kept-all ] || docker volume inspect "${proj}_spool" >/dev/null 2>&1; then
+                echo "spool ${proj}_spool"
+            fi
+            return 0 ;;
+    esac
+    volumes_listed "$@"
+}
+
+volumes_listed() {
     # --kept: also the volumes of the services this host's role leaves out
     # (a dedicated lead's SmokePing and PostgreSQL, a light probe's
     # Grafana), when they exist: what `backup` copies and `purge` deletes,

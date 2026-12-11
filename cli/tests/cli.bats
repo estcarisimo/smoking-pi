@@ -201,6 +201,8 @@ case "$*" in
     *"exec -T postgres pg_dumpall"*) echo "-- dump" ;;
     # The SmokePing data volume: there (this host has measured) when
     # STUB_MEASURED is set, its creation time; else no such volume.
+    # A no-store probe's spool volume (STUB_SPOOL_VOLUME; unset = none).
+    *"volume inspect pro_spool"*) [ -n "${STUB_SPOOL_VOLUME:-}" ] || { echo "Error response from daemon: get pro_spool: no such volume" >&2; exit 1; } ;;
     *"volume inspect -f {{.CreatedAt}} pro_smokeping-data"*) [ -n "${STUB_MEASURED:-}" ] || exit 1; echo "$STUB_MEASURED" ;;
     # Quick tunnels: labeled ones as "page name" (STUB_TUNNELS), every
     # container name (STUB_NAMES), and a log with two hostnames, the
@@ -9427,6 +9429,19 @@ no_store_ready() {
     got="$(bash -c ". '$REPO/cli/lib/role.sh'; echo \"\$ROLE_NO_STORE_EXCLUDED_SERVICES\"" | tr ' ' '\n' | sort | paste -sd' ' -)"
     [ "$want" = "alerter influxdb" ]
     [ "$want" = "$got" ]
+}
+
+@test "role probe --store: purge and backup still take the spool volume, which only the no-store overlay declares" {
+    probe_set
+    printf 'MEASUREMENT_SINK=influxdb\n' >> "$SMOKING_PI_ENV_FILE"
+    run bash -c "echo pro | '$CLI' purge"
+    [ "$status" -eq 0 ]
+    if grep 'volume rm' "$DOCKER_LOG" | grep -q pro_spool; then false; fi
+    : > "$DOCKER_LOG"
+    export STUB_SPOOL_VOLUME=1
+    run bash -c "echo pro | '$CLI' purge"
+    [ "$status" -eq 0 ]
+    grep 'volume rm' "$DOCKER_LOG" | grep -q 'pro_spool'
 }
 
 @test "links --lead-grafana: written, checked, recreates the readers only on a light probe" {

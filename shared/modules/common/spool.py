@@ -297,8 +297,17 @@ class Spool:
         self._kept[key] = row[0]
         return value
 
+    def _not_yet(self) -> bool:
+        """No file yet, and none opened: nothing was ever spooled here. The
+        agent (``nobody``) may start before the first writer (root) has
+        created the file in a folder only root can write to; that is an
+        empty spool, not an unreadable one."""
+        return self._db is None and not os.path.exists(self.path)
+
     def peek(self, max_bytes: int) -> list[Batch]:
         """The oldest rows, in order, up to ``max_bytes`` of body (at least one)."""
+        if self._not_yet():
+            return []
         out: list[Batch] = []
         total = 0
         for row in self._conn().execute(
@@ -347,6 +356,8 @@ class Spool:
             db.executemany("DELETE FROM batch WHERE id = ?", [(i,) for i in ids])
 
     def stats(self) -> Stats:
+        if self._not_yet():
+            return Stats(0, 0, 0, None, None, 0, None)
         db = self._conn()
         batches, lines, oldest_point, oldest_appended, pending = db.execute(
             "SELECT count(*), coalesce(sum(lines), 0), min(first_ts), min(appended),"

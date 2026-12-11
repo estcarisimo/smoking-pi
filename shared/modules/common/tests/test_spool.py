@@ -261,3 +261,12 @@ def test_the_writers_and_the_agent_share_the_spool(tmp_path):
     assert stat.S_IMODE(os.stat(path).st_mode) == spool_mod.SHARED_FILE_MODE
     assert stat.S_IMODE(os.stat(folder).st_mode) == spool_mod.SHARED_DIR_MODE
     s.close()
+
+
+def test_a_spool_no_writer_has_created_yet_is_empty_not_unreadable(tmp_path):
+    """The agent can start before the first writer: no file, and a folder
+    it may not write to. Reading must not create (or fail to create) it."""
+    path = tmp_path / "spool" / "measurements.db"
+    s = Spool(str(path))
+    assert s.peek(1000) == [] and s.stats().pending_bytes == 0
+    assert not path.exists()

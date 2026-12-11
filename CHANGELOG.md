@@ -182,6 +182,9 @@ version gets a matching GitHub release and git tag.
   role owns it). The spool's file and folder are now writable by the
   fleet agent, which runs as `nobody`, while the writers run as root;
   before this the agent could not have deleted what the lead acknowledged.
+  A spool no writer has created yet reads as empty, not unreadable.
+  `backup` and `purge` include the spool volume even after going back to
+  a store, so its unsent rows are never left behind or out.
   ([fleet](fleet.md#a-probe-with-no-store))
 
 ### Security
