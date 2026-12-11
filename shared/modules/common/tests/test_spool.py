@@ -214,3 +214,19 @@ def test_a_damaged_kept_value_reads_as_none(path):
     with s._conn() as db:
         db.execute("INSERT INTO meta VALUES ('state:k', '{not json')")
     assert s.recall("k") is None
+
+
+def test_a_dead_letter_leaves_the_order_and_stays_on_disk(path):
+    s = Spool(path)
+    api = SpoolWriteApi(s)
+    for i in (1, 2, 3):
+        api.write(bucket="b", record=FakePoint(f"m x={i} {1700000000 + i}"))
+    first = s.peek(1)[0]
+    assert s.dead_letter([first.id], 400) == 1
+    assert [b.body for b in s.peek(1 << 20)] == [b"m x=2 1700000002", b"m x=3 1700000003"]
+    st = s.stats()
+    assert (st.batches, st.dead_batches, st.dead_lines, st.oldest_dead_point) == (2, 1, 1,
+                                                                                  1700000001)
+    assert st.pending_bytes == len(b"m x=2 1700000002") * 2
+    row = s._conn().execute("SELECT body, status FROM dead").fetchone()
+    assert row == (b"m x=1 1700000001", 400)

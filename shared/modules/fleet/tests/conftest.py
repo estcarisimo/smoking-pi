@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # shared/modules: `common`
 
 SCRUB_ENV_VARS = [
     "FLEET_NODE_ID",
@@ -27,6 +28,9 @@ SCRUB_ENV_VARS = [
     "FLEET_STORE_SEED_DAYS",
     # The node's data plane (fleet/settings.py load_data).
     "FLEET_SEED_KIBPS",
+    # A probe with no store (fleet/shipper.py).
+    "MEASUREMENT_SINK",
+    "SPOOL_PATH",
     "COMPOSE_PROFILES",
     # The release a heartbeat reports, and the lead's own row (admin.lead_view).
     "SMOKING_PI_VERSION",

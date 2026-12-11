@@ -36,6 +36,14 @@ refusing, and since when; what a writer did about it is the writer's.
 The bounds are checked and the rows inserted under one write lock
 (``BEGIN IMMEDIATE``), so concurrent writers cannot overshoot them together.
 
+**A row the lead refuses as content is kept, apart.** When the lead's
+InfluxDB answers a row 400 (its points are invalid), sending it again can
+never succeed, and holding it at the head would stop every later row. The
+shipper moves it to ``dead`` (:meth:`Spool.dead_letter`): out of the
+sending order, still on the disk and counted in :meth:`Spool.stats`,
+never deleted here. It is a hole in the lead's copy that only a person can
+explain.
+
 **Last values survive a restart.** A few exporters mark a change against
 the last value they wrote (``public_ip``'s address, ``resolver_identity``'s
 owners, ``wifi_link``'s uplink) and read that value back from InfluxDB when
@@ -87,6 +95,16 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value
 );
+CREATE TABLE IF NOT EXISTS dead (
+    id INTEGER PRIMARY KEY,
+    precision TEXT NOT NULL,
+    lines INTEGER NOT NULL,
+    first_ts INTEGER NOT NULL,
+    appended REAL NOT NULL,
+    body BLOB NOT NULL,
+    status INTEGER NOT NULL,
+    dead_at REAL NOT NULL
+);
 """
 
 
@@ -115,6 +133,13 @@ class Stats:
     #: write() calls refused for want of room (each retry counts again).
     refused_writes: int
     last_refused: float | None
+    #: Body bytes waiting to be sent (not the file's size: see ``bytes``).
+    pending_bytes: int = 0
+    #: Rows the lead refused as content, kept apart (:meth:`Spool.dead_letter`).
+    dead_batches: int = 0
+    dead_lines: int = 0
+    #: The oldest point among them, Unix seconds; None when there is none.
+    oldest_dead_point: int | None = None
 
 
 class Spool:
@@ -265,16 +290,33 @@ class Spool:
             cur = db.executemany("DELETE FROM batch WHERE id = ?", [(i,) for i in ids])
         return cur.rowcount
 
+    def dead_letter(self, ids: Iterable[int], status: int) -> int:
+        """Move rows the lead refused as content out of the sending order,
+        keeping them (see the module docstring). Returns how many moved."""
+        ids = list(ids)
+        db = self._conn()
+        now = time.time()
+        with db:
+            db.executemany(
+                "INSERT OR IGNORE INTO dead SELECT id, precision, lines, first_ts, appended,"
+                " body, ?, ? FROM batch WHERE id = ?", [(status, now, i) for i in ids])
+            cur = db.executemany("DELETE FROM batch WHERE id = ?", [(i,) for i in ids])
+        return cur.rowcount
+
     def stats(self) -> Stats:
         db = self._conn()
-        batches, lines, oldest_point, oldest_appended = db.execute(
-            "SELECT count(*), coalesce(sum(lines), 0), min(first_ts), min(appended)"
-            " FROM batch").fetchone()
+        batches, lines, oldest_point, oldest_appended, pending = db.execute(
+            "SELECT count(*), coalesce(sum(lines), 0), min(first_ts), min(appended),"
+            " coalesce(sum(length(body)), 0) FROM batch").fetchone()
+        dead_batches, dead_lines, oldest_dead = db.execute(
+            "SELECT count(*), coalesce(sum(lines), 0), min(first_ts) FROM dead").fetchone()
         meta = dict(db.execute("SELECT key, value FROM meta WHERE key NOT LIKE 'state:%'"))
         return Stats(batches=batches, lines=lines, bytes=self.held_bytes(),
                      oldest_point=oldest_point, oldest_appended=oldest_appended,
                      refused_writes=int(meta.get("refused_writes", 0)),
-                     last_refused=meta.get("last_refused"))
+                     last_refused=meta.get("last_refused"), pending_bytes=pending,
+                     dead_batches=dead_batches, dead_lines=dead_lines,
+                     oldest_dead_point=oldest_dead)
 
 
 class SpoolWriteApi:

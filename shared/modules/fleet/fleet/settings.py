@@ -141,6 +141,14 @@ class DataSettings:
     seed_bytes_per_second: int
     why_not: str | None = None
     problems: tuple[str, ...] = field(default=())
+    #: Set on a probe with no store (``MEASUREMENT_SINK=spool``): the
+    #: spool the exporters write, which the agent ships (fleet/shipper.py)
+    #: instead of setting up a replication. The InfluxDB fields are empty.
+    spool_path: str | None = None
+
+    @property
+    def spool(self) -> bool:
+        return self.spool_path is not None
 
 
 def _int_setting(env, name: str, default: int, low: int, high: int,
@@ -158,6 +166,19 @@ def load_data(env: dict[str, str] | None = None) -> DataSettings:
     env = os.environ if env is None else env
     problems: list[str] = []
     seed_kib = _int_setting(env, "FLEET_SEED_KIBPS", DEFAULT_SEED_KIBPS, 8, 1 << 20, problems)
+    sink = (env.get("MEASUREMENT_SINK") or "").strip()
+    if sink == "spool":
+        from common.spool import DEFAULT_PATH
+        return DataSettings(capable=True, influx_url="", org="", bucket="", token=Secret(""),
+                            queue_bytes=DEFAULT_QUEUE_MB << 20,
+                            seed_bytes_per_second=seed_kib << 10, problems=tuple(problems),
+                            spool_path=(env.get("SPOOL_PATH") or "").strip() or DEFAULT_PATH)
+    if sink not in ("", "influxdb"):
+        return DataSettings(capable=False, influx_url="", org="", bucket="", token=Secret(""),
+                            queue_bytes=DEFAULT_QUEUE_MB << 20,
+                            seed_bytes_per_second=seed_kib << 10,
+                            why_not="MEASUREMENT_SINK is neither influxdb nor spool",
+                            problems=tuple(problems))
     url = (env.get("INFLUX_URL") or "").strip() or DEFAULT_INFLUX_URL
     org = (env.get("INFLUX_ORG") or "").strip()
     bucket = (env.get("INFLUX_BUCKET") or "").strip()

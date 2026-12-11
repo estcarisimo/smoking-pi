@@ -23,6 +23,10 @@ stopped (so the two never write the same files).
 
 The node's measurements are never touched. Output: sentences on stderr,
 ``{"dropped": bool}`` on stdout. Exit 0 dropped (or no store), 1 refused.
+
+A probe with no store (``MEASUREMENT_SINK=spool``) cannot become a lead: a
+lead keeps its fleet's data in its own InfluxDB, which such a probe does not
+run. It is refused, and nothing is touched.
 """
 
 from __future__ import annotations
@@ -113,6 +117,11 @@ def main(argv: list[str] | None = None, *, stdout=None, stderr=None,
 
     data = settings.load_data()
     plane = None
+    if data.capable and data.spool:
+        say("This node keeps no store of its own (MEASUREMENT_SINK=spool): it cannot become "
+            "a lead, so its store stays. Nothing was changed.")
+        print(json.dumps({"dropped": False}), file=stdout)
+        return 1
     if data.capable:
         influx = Influx(data.influx_url, data.token, data.org, data.bucket, influx_http)
         plane = dataplane.DataPlane(data, influx, time.time)
