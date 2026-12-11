@@ -74,6 +74,9 @@ def kind_of(payload: dict) -> str:
         return "outbox_summary"
     if kind == "alert" and rule == "watchdog":
         return "watchdog"
+    if rule == "node":
+        # A fleet lead's probe stopped sending, or sends again (fleet_nodes.py).
+        return "recovery" if payload.get("kind") == "node_back" else "monitor"
     if rule == "pattern":
         # A recurring window appearing or gone (policy.patterns_said).
         return "pattern"

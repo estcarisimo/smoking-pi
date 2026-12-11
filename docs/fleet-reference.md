@@ -2886,7 +2886,7 @@ What the node is, sent with every heartbeat.
 | `version` | string | yes | Smoking Pi version. |
 | `edition` | token | yes | Edition. (known: `basic`, `standard`, `pro`) |
 | `profiles` | list of token | yes | Compose profiles enabled. (0..64 items) |
-| `capabilities` | list of token | yes | What the node can do (open vocabulary). (0..64 items; known: `influxdb`, `clickhouse`, `replication`, `seed`, `reconcile`) |
+| `capabilities` | list of token | yes | What the node can do (open vocabulary). (0..64 items; known: `influxdb`, `clickhouse`, `replication`, `seed`, `reconcile`, `alerts_by_lead`) |
 | `doctor` | `DoctorSummary` | no | Last doctor run. |
 | `measuring` | `Freshness` | no | Measurement freshness. |
 | `uplink` | `Uplink` | no | Uplink interface. |

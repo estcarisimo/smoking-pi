@@ -135,6 +135,35 @@ version gets a matching GitHub release and git tag.
   replication waits. Re-run with a 77 s outage, the lead showed
   "replicating".
 
+- **A fleet's lead alerts for the probes that keep no database (fourth
+  step of a probe with no database).** A probe with `MEASUREMENT_SINK=spool`
+  runs no InfluxDB, so it cannot run an alerter: an outage there was charted
+  on the lead and told to nobody. That is the alerting the probe exists for.
+  Its fleet agent now says `alerts_by_lead` in every heartbeat, and the lead
+  writes that to its directory (`fleet_node.alerts_by_lead`). The lead's
+  alerter (profile `fleet-lead`) then runs the same pipeline for each such
+  probe, as a child process, on the probe's bucket, with a state file of
+  its own. Every message starts with `📍 Probe <name · site>`, and a
+  webhook body carries `node`. Only nodes that say so are alerted for. A
+  node with its own alerter, and any node or lead of an older release,
+  changes nothing, so no probe is alerted for twice and a fleet without
+  such a probe sends what it sent before.
+
+  Late data is not news: a probe whose newest point on the lead is more
+  than 15 minutes old is not judged, so loss that arrives hours later,
+  after an outage, is not alerted. A probe whose points stop for 30
+  minutes is told once ("no measurements since …"), and its return is told
+  once, quietly. Only the serving lead writes the directory and only rows
+  under 150 s old count, so a standby, or a lead that handed the role over,
+  alerts for no probe. A probe's run is a child the lead's own cycle never
+  waits for, and is never killed mid-delivery (an agent turn takes
+  minutes; killed, it would send the same opening again).
+
+  Not here: a probe's weekly summary, incident history and its own mutes
+  (mutes stay by target name, shared). A dedicated lead (`role lead`) still
+  runs no alerter.
+  ([alerting](alerting.md#a-fleets-lead-alerts-for-probes-that-cannot))
+
 ### Security
 
 - **A lead on a host with a public address can listen on its tailnet

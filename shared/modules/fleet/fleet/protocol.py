@@ -730,7 +730,7 @@ class Inventory:
     capabilities: tuple = spec("list", "What the node can do (open vocabulary).",
                                of=Spec("token", ""), max=64,
                                values=("influxdb", "clickhouse", "replication", "seed",
-                                       "reconcile"))
+                                       "reconcile", "alerts_by_lead"))
     doctor: DoctorSummary | None = spec("object", "Last doctor run.", of=DoctorSummary,
                                         required=False)
     measuring: Freshness | None = spec("object", "Measurement freshness.", of=Freshness,

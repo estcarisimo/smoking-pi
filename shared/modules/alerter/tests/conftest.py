@@ -15,6 +15,12 @@ sys.path.insert(0, str(MODULE_ROOT))
 
 SCRUB_ENV_VARS = [
     "MEASUREMENT_SINK",
+    # A fleet lead's runs for its probes (fleet_nodes.py).
+    "COMPOSE_PROFILES",
+    "ALERT_NODE_LABEL",
+    "SMOKING_PI_ROLE",
+    "FLEET_NODE_ID",
+    "FLEET_LEAD_GRAFANA_URL",
     "SPOOL_PATH",
     "INFLUX_URL",
     "INFLUX_TOKEN",

@@ -309,6 +309,8 @@ def test_an_agent_with_a_spool_ships_and_reports_the_spool_as_its_queue(tmp_path
     first = lead.to("/fleet/heartbeat")[0].body
     assert set(first["inventory"]["capabilities"]) >= {"replication", "reconcile"}
     assert "seed" not in first["inventory"]["capabilities"]
+    # No InfluxDB here, so no alerter of its own: the lead alerts for it.
+    assert "alerts_by_lead" in first["inventory"]["capabilities"]
     assert enrollment(paths)["store"]["applied"] is True
     clock.advance(61)
     a.step()
@@ -332,6 +334,7 @@ def test_an_unset_sink_builds_no_shipper(tmp_path):
                                           "INFLUX_TOKEN": "T" * 20, **STORE_ENV})
     assert a.shipper is None and a.plane is not None and a.seeder is not None
     assert "seed" in a.inventory().capabilities
+    assert "alerts_by_lead" not in a.inventory().capabilities  # it alerts for itself
 
 
 def test_a_refusal_for_want_of_room_is_told_until_a_heartbeat_is_answered(tmp_path):

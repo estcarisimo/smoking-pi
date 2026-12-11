@@ -192,8 +192,24 @@ def _link_line(links: dict | None) -> str:
     return " · ".join(parts)
 
 
+def node_label() -> str:
+    """The probe a fleet lead alerts for (alerter/fleet_nodes.py): its name,
+    in that node's run; empty in this installation's own."""
+    return (os.environ.get("ALERT_NODE_LABEL") or "").strip()
+
+
 def format_message(event: dict, limit: int = TG_TEXT_LIMIT) -> str:
-    """Render one event to the text that will be delivered."""
+    """Render one event to the text that will be delivered: on a lead's run
+    for a probe, the probe's name first, a line of its own that is never
+    dropped."""
+    label = node_label()
+    if not label:
+        return _format_message(event, limit)
+    head = f"📍 {esc('Probe ' + label[:64])}\n"
+    return head + _format_message(event, limit - len(head))
+
+
+def _format_message(event: dict, limit: int) -> str:
     if event.get("type") in ("undelivered", "held"):
         # Pre-rendered: an outbox summary by outbox.build, a quiet-hours one
         # by quiet.build (already escaped for the markup).
@@ -773,6 +789,13 @@ def agent_message(event: dict, noted: bool = False) -> str:
     lines = ["Smoking Pi, the network monitor on this home's Raspberry Pi, "
              "decided the person should hear this.",
              f"Kind: {_AGENT_KINDS.get(kind, kind or 'notification')}"]
+    if node_label():
+        # Not this home: one of the fleet's probes, wherever it is.
+        lines[0] = ("Smoking Pi, the network monitor of this fleet, decided the person "
+                    "should hear this about one of its probes.")
+        lines[1] = lines[1].replace("the home's Internet", "the Internet at that probe")
+        lines.append(f"Probe: {node_label()} (another site of this fleet; measured "
+                     "there, judged by this lead)")
     record, context = event.get("episode"), event.get("render")
     rendered = render(event)
     if rendered is not None:

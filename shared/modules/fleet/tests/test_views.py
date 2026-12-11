@@ -1193,3 +1193,23 @@ def test_the_traffic_panels_say_their_two_figures_need_not_nest():
         description = panels[pid]["description"]
         assert "every physical interface unless NETMETER_INTERFACES" in description, pid
         assert "Internet only can exceed the total" in description, pid
+
+
+def test_the_directory_says_which_nodes_the_leads_alerter_answers_for():
+    """alerter/fleet_nodes.py reads fleet_node.alerts_by_lead: true only for a
+    node whose last heartbeat listed the capability (a probe with no store)."""
+    import json as _json
+
+    from fleet import admin
+    view = {"node_id": "n", "node_name": "Pi", "site_name": "Home", "state": "active",
+            "is_lead": False}
+    assert directory.node_point(dict(view, alerts_by_lead=True), None).fields[
+        "alerts_by_lead"] is True
+    assert directory.node_point(view, None).fields["alerts_by_lead"] is False
+
+    def node(caps):
+        return {"last_heartbeat": _json.dumps({"inventory": {"capabilities": caps}})}
+
+    assert admin._capable(node(["replication", "alerts_by_lead"]), "alerts_by_lead")
+    assert not admin._capable(node(["replication", "seed"]), "alerts_by_lead")
+    assert not admin._capable({}, "alerts_by_lead")  # no heartbeat yet: never assumed

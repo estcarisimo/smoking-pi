@@ -355,6 +355,8 @@ def node_point(view: dict, freshness: int | None) -> Point:
             .field("state", state_word(view))
             .field("state_text", state_text(view))
             .field("is_lead", bool(view.get("is_lead")))
+            # The lead's alerter alerts for this node (alerter/fleet_nodes.py).
+            .field("alerts_by_lead", bool(view.get("alerts_by_lead")))
             .field("last_seen", _epoch(view.get("last_seen")))
             .field("version", view.get("version") or None)
             .field("data_state", str(data.get("state") or "none"))

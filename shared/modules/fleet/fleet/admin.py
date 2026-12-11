@@ -228,6 +228,14 @@ def _replicates(node: dict) -> bool:
     return not isinstance(caps, list) or "replication" in caps
 
 
+def _capable(node: dict, capability: str) -> bool:
+    """Whether the node's last heartbeat here listed ``capability`` (False
+    when this lead has none from it yet)."""
+    last = _report(node.get("last_heartbeat"))
+    caps = ((last or {}).get("inventory") or {}).get("capabilities")
+    return isinstance(caps, list) and capability in caps
+
+
 def data_state(node: dict, row: dict | None, store_id: str | None,
                serving: bool = False, store_ready: bool = True) -> str:
     """Where the node's data stands on this lead, one word (docs/fleet-reference.md,
@@ -285,6 +293,9 @@ def node_view(node: dict, now: float, row: dict | None = None,
         "is_lead": False,
         "enrolled_at": _rfc(node["enrolled_at"]), "last_seen": _rfc(node.get("last_seen")),
         "version": node.get("version"), "edition": node.get("edition"),
+        # Whether the lead alerts for this node (alerter/fleet_nodes.py):
+        # only when its last heartbeat said so (a probe with no store).
+        "alerts_by_lead": _capable(node, "alerts_by_lead"),
         "lead_epoch": node.get("lead_epoch"),
         "cert_not_after": _rfc(node.get("cert_not_after")),
         "instance_id": node["instance_id"], "last_heartbeat": last,

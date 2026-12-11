@@ -796,6 +796,63 @@ checks in once per iteration, so set the check's period to match.
 |---|---|---|
 | `ALERT_DEADMAN_URL` | *(unset)* | The check-in URL; empty = off. A secret |
 
+## A fleet's lead alerts for probes that cannot
+
+A probe that keeps no database of its own (`MEASUREMENT_SINK=spool`) runs
+no alerter: its measurements reach the lead through its spool. Its fleet
+agent says so in every heartbeat (capability `alerts_by_lead`). The lead's
+alerter, on an installation with the `fleet-lead` profile, then alerts for
+it as well as for its own measurements.
+
+- **Which probes.** Only those that say `alerts_by_lead`. A probe with its
+  own alerter (role `all` or `probe`) never says it, so it is never alerted
+  for twice. A probe or lead of a release before this one changes nothing.
+  The lead never alerts for itself through this path.
+- **The same verdict.** Each such probe gets the whole pipeline of this
+  page (rules, episodes, policy, quiet hours, outbox, ledger) run on its
+  own bucket, with its own state (`nodes/<id>/state.json` beside the
+  lead's). Every message starts with `📍 Probe <name · site>`, and a
+  webhook body carries `node: {id, label}`. The alerter sets
+  `ALERT_NODE_LABEL` for that run; it is not a setting. Links open the
+  lead's per-node Fleet dashboards. With `OPENCLAW_PUSH=agent`, a probe's
+  openings go to the agent like the lead's, and the agent is told which
+  probe.
+- **Late data is not news.** A probe whose newest point on the lead is more
+  than 15 minutes old is not judged. Its points arrive behind its shipper
+  (seconds normally, hours after an outage), and an empty window there is
+  shipping, not loss. The rules read their last minutes only, so loss from
+  hours ago that arrives later is not alerted. It is in the probe's charts
+  on the lead.
+- **A probe that stops sending is the alert.** After 30 minutes with no new
+  points from it, the lead says so once (`🟠 Probe …: no measurements
+  since …`; "since never" for a probe that joined and never sent any).
+  When its points are current again, it says that once, quietly. Both
+  times are the probe's own clock: one that is more than 15 minutes off
+  (the fleet agent logs it) reads as behind, or never behind.
+- **Two leads alert for no probe twice.** Only the serving lead writes the
+  directory, and a probe is alerted for only from a row written in the
+  last 150 seconds. A standby never alerts for a probe, and a lead that
+  hands the role over stops within that time. A probe's alerting state
+  (its open episodes) stays on the lead that alerted: after a failover, an
+  episode open across the move is opened again by the new lead, once.
+- **The lead's own alerts never wait for a probe's.** Each probe's run
+  starts after the lead's own cycle and is not waited for, so a slow
+  probe bucket or a long agent turn delays nothing. A probe whose run is
+  still going is not started again, two run at once at most, and a run
+  past 10 minutes is stopped. Only the running service alerts for probes:
+  `main.py --once` by hand on a lead judges the lead alone.
+- **Where a probe's history is.** Its notification ledger, outbox and
+  episodes are under `nodes/<id>/` beside the lead's state, not in the
+  lead's own ledger, so the web admin and the MCP "what was I told" answer
+  for the lead alone. `ALERT_MAX_PER_HOUR` counts per probe.
+
+Not done yet:
+- A probe's weekly summary, incident history and mutes of its own. Mutes are
+  by target name and shared, so a mute on a target mutes it for every probe
+  the lead alerts for.
+- A dedicated lead (`role lead`) runs no alerter, so it alerts for no
+  probe.
+
 ## Environment reference
 
 | Variable | Default | Purpose |
@@ -818,6 +875,7 @@ checks in once per iteration, so set the check's period to match.
 | `ALERT_RESOLVE_AFTER` | `900` | Seconds without evidence before an episode closes (and its end is told, if it was told at all), and a signal record is dropped. Never less than three steps of the slowest probe |
 | `ALERT_MAX_PER_HOUR` | `6` | Hard ceiling on alerts and updates per rolling hour, across every episode: a blast-radius limit, unreachable when the policy works; `0` disables |
 | `ALERT_STATE_FILE` | `/var/lib/alerter/state.json` | Episodes, signal records, outbox, quiet-hours box (atomic writes) |
+| `ALERT_NODE_LABEL` | — | Not a setting: set by a fleet lead's alerter on the run it makes for one probe, whose name starts every message ([A fleet's lead alerts for probes that cannot](#a-fleets-lead-alerts-for-probes-that-cannot)) |
 | `DOWN_WINDOW` | `1200` | `target_down` window (seconds). SmokePing probes on a 300 s step by default and `DOWN_MIN_POINTS` is 3, so this must span **strictly more** than 3 steps — at exactly 3 the rule stops matching whenever jitter costs it one point, and the incident flaps. See [Flap damping](#flap-damping). A probe on a slower step raises it to four of that probe's steps by itself (see [Probe cadence](#probe-cadence)) |
 | `STALE_WINDOW` | `1200` | `exporter_stale` window (seconds); same step arithmetic as `DOWN_WINDOW`, raised the same way |
 | `HIGH_LOSS_PCT` | `20` | `high_loss` threshold (percent) |
