@@ -131,6 +131,12 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
   fleet delete-data NODE [--yes]
                      On the lead: delete everything a revoked or departed
                      node sent (its bucket). Asks for the node's name first.
+  fleet dead-letters [--json] [--requeue --all | --requeue --hour HOUR...]
+                     On a probe: the lines its lead refused as content, held
+                     apart in its spool (never deleted, never sent again by
+                     themselves), by hour, with why and since when.
+                     --requeue puts them back in the sending order; a line
+                     refused again is held apart again, its refusals counted.
   fleet ca status | offline-root FILE | restore-root FILE|-
                      On the lead: the fleet CA; move the root key to FILE (0600)
                      and off the lead once the copy is checked, or put it back

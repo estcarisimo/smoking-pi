@@ -9,7 +9,7 @@ line protocol, to a SQLite file at ``SPOOL_PATH``.
 
 The data shape, one row per ``write()`` call and precision::
 
-    batch(id, precision, lines, first_ts, appended, body)
+    batch(id, precision, lines, first_ts, appended, body, tries)
 
 ``id`` is the order to ship in and the handle an acknowledgment names;
 ``precision`` is the line protocol's (``s``, ``ms``, ``us``, ``ns``), as
@@ -18,7 +18,9 @@ time in Unix seconds; ``body`` is the lines, newline-joined, as the
 exporter's client would have sent them. Every line carries its timestamp
 (one is added at append if a point has none), so sending a row twice
 stores each point once: InfluxDB keeps one value per series, field and
-timestamp.
+timestamp. ``tries`` is how many times the lead has already refused these
+lines as content: 0 for a row an exporter just appended, and the dead
+letter's count for a row :meth:`Spool.requeue` put back.
 
 **Nothing is dropped unacknowledged.** Rows leave only through
 :meth:`Spool.ack`, which the shipper calls for rows the lead answered 204.
@@ -39,10 +41,21 @@ The bounds are checked and the rows inserted under one write lock
 **A row the lead refuses as content is kept, apart.** When the lead's
 InfluxDB answers a row 400 (its points are invalid), sending it again can
 never succeed, and holding it at the head would stop every later row. The
-shipper moves it to ``dead`` (:meth:`Spool.dead_letter`): out of the
-sending order, still on the disk and counted in :meth:`Spool.stats`,
-never deleted here. It is a hole in the lead's copy that only a person can
-explain.
+shipper moves it to ``dead`` (:meth:`Spool.settle`, one row per refused
+line): out of the sending order, still on the disk and counted in
+:meth:`Spool.stats`, never deleted here. It is a hole in the lead's copy
+that only a person can explain.
+
+**A dead letter is sent again only by hand.** ``python -m
+fleet.deadletters list`` shows the dead letters by the hour their points
+start in and the status the lead gave (:meth:`Spool.dead_groups`), and
+``requeue`` puts those rows back at the end of the sending order, carrying
+the count of refusals they already have (:meth:`Spool.requeue`). The two
+tables hold the same bodies: a row moves between them, and neither path
+deletes one. Refused once more, it returns to ``dead`` with ``tries`` one
+higher, the new status and a new ``dead_at``, and nothing requeues it on
+its own: a line the lead can never store would otherwise cost the same
+requests forever.
 
 **Last values survive a restart.** A few exporters mark a change against
 the last value they wrote (``public_ip``'s address, ``resolver_identity``'s
@@ -92,7 +105,8 @@ CREATE TABLE IF NOT EXISTS batch (
     lines INTEGER NOT NULL,
     first_ts INTEGER NOT NULL,
     appended REAL NOT NULL,
-    body BLOB NOT NULL
+    body BLOB NOT NULL,
+    tries INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -106,9 +120,18 @@ CREATE TABLE IF NOT EXISTS dead (
     appended REAL NOT NULL,
     body BLOB NOT NULL,
     status INTEGER NOT NULL,
-    dead_at REAL NOT NULL
+    dead_at REAL NOT NULL,
+    tries INTEGER NOT NULL DEFAULT 1
 );
 """
+
+#: ``tries`` by table, for a spool a release before it created: every row
+#: of ``batch`` has been refused no times, every row of ``dead`` once (the
+#: refusal that put it there). Both are the count those rows would carry
+#: had the column always been here, so no row is read differently for
+#: having been written by an older agent.
+_ADDED_COLUMNS = (("batch", "tries", "INTEGER NOT NULL DEFAULT 0"),
+                  ("dead", "tries", "INTEGER NOT NULL DEFAULT 1"))
 
 
 class SpoolFull(Exception):
@@ -122,6 +145,23 @@ class Batch:
     lines: int
     first_ts: int
     body: bytes
+
+
+@dataclass(frozen=True)
+class DeadGroup:
+    """Dead letters that start in the same hour and were refused with the
+    same status: what a person decides about together."""
+
+    #: The hour (UTC) the group's points start in, Unix seconds.
+    hour: int
+    #: The status the lead's InfluxDB (or the route) gave them.
+    status: int
+    lines: int
+    bytes: int
+    #: The oldest refusal in the group, Unix seconds: since when they wait.
+    held_since: float
+    #: The most refusals any row in the group carries (1 after the first).
+    tries: int
 
 
 @dataclass(frozen=True)
@@ -171,6 +211,22 @@ def _shared(path: str) -> None:
             pass
 
 
+def _migrate(db: sqlite3.Connection) -> None:
+    """Add the columns a spool made by an earlier release lacks, keeping
+    every row it holds. Only ``ALTER TABLE ... ADD COLUMN``: a spool is
+    measurements nobody else has yet, so nothing here rewrites or drops a
+    table. Two processes opening the same old file at once both try; the
+    loser reads its own column as a duplicate and goes on."""
+    for table, column, kind in _ADDED_COLUMNS:
+        if column in {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:
+            continue
+        try:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc):
+                raise
+
+
 class Spool:
     def __init__(self, path: str, max_bytes: int = MAX_BYTES,
                  min_free: int = MIN_FREE_BYTES):
@@ -194,6 +250,7 @@ class Spool:
                     db.execute("PRAGMA journal_mode=WAL")
                     db.execute("PRAGMA synchronous=NORMAL")
                     db.executescript(_SCHEMA)
+                    _migrate(db)
                     break
                 except sqlite3.OperationalError as exc:
                     # The primary code: under WAL it can come extended
@@ -336,27 +393,97 @@ class Spool:
         now = time.time()
         with db:
             db.executemany(
-                "INSERT OR IGNORE INTO dead SELECT id, precision, lines, first_ts, appended,"
-                " body, ?, ? FROM batch WHERE id = ?", [(status, now, i) for i in ids])
+                "INSERT OR IGNORE INTO dead (id, precision, lines, first_ts, appended, body,"
+                " status, dead_at, tries) SELECT id, precision, lines, first_ts, appended,"
+                " body, ?, ?, tries + 1 FROM batch WHERE id = ?",
+                [(status, now, i) for i in ids])
             cur = db.executemany("DELETE FROM batch WHERE id = ?", [(i,) for i in ids])
         return cur.rowcount
+
+    def _tries_of(self, ids: list[int]) -> dict[bytes, int]:
+        """How many times each line of rows ``ids`` has been refused, for
+        the rows that carry a count at all (only ones :meth:`requeue` put
+        back, so usually none and no rows to read)."""
+        if not ids:
+            return {}
+        marks = ",".join("?" * len(ids))
+        out: dict[bytes, int] = {}
+        for body, tries in self._conn().execute(
+                f"SELECT body, tries FROM batch WHERE tries > 0 AND id IN ({marks})", ids):
+            for line in body.split(b"\n"):
+                out[line] = max(out.get(line, 0), tries)
+        return out
 
     def settle(self, ids: Iterable[int], precision: str,
                refused: Iterable[tuple[bytes, int]]) -> None:
         """The lead stored every line of rows ``ids`` but ``refused`` (each
         a line and the status it was refused with): in one transaction the
         rows leave the sending order and each refused line is kept in
-        ``dead``, one row per line, never deleted here."""
+        ``dead``, one row per line, never deleted here. A line that had
+        been refused before (requeued by hand) is kept with one more try to
+        its name, so ``fleet.deadletters`` shows how often the lead has
+        turned it down."""
         ids = list(ids)
+        refused = list(refused)
         now = time.time()
+        tried = self._tries_of(ids) if refused else {}
         dead = [(precision, 1, int(line.rpartition(b" ")[2]) // _DIVISORS[precision], now,
-                 line, status, now) for line, status in refused]
+                 line, status, now, tried.get(line, 0) + 1) for line, status in refused]
         db = self._conn()
         with db:
             db.executemany(
-                "INSERT INTO dead (precision, lines, first_ts, appended, body, status, dead_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)", dead)
+                "INSERT INTO dead (precision, lines, first_ts, appended, body, status,"
+                " dead_at, tries) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", dead)
             db.executemany("DELETE FROM batch WHERE id = ?", [(i,) for i in ids])
+
+    def dead_groups(self) -> list[DeadGroup]:
+        """The dead letters, grouped by the hour their points start in and
+        the status the lead gave them, oldest hour first. Each group is a
+        hole in the lead's copy that a person can look at and, once the
+        reason is gone, requeue."""
+        if self._not_yet():
+            return []
+        return [DeadGroup(*row) for row in self._conn().execute(
+            "SELECT first_ts / 3600 * 3600, status, coalesce(sum(lines), 0),"
+            " coalesce(sum(length(body)), 0), min(dead_at), max(tries) FROM dead"
+            " GROUP BY first_ts / 3600, status ORDER BY 1, 2")]
+
+    def requeue(self, hours: Iterable[int] | None = None) -> tuple[int, int, list[int]]:
+        """Put dead letters back in the sending order: all of them, or the
+        ones whose points start in one of ``hours`` (any second within the
+        hour). The bodies, their precision and their refusal count move
+        unchanged; the rows go to the end of the order, so what is waiting
+        now is sent first. One transaction: a row is in exactly one of the
+        two tables at every moment, and none is deleted.
+
+        Returns ``(lines, bytes, hours moved)``. Nothing resends them by
+        itself afterwards: refused again, they come back here."""
+        if self._not_yet():
+            return 0, 0, []  # no file: nothing to move, and none is created
+        db = self._conn()
+        where, params = "", ()
+        if hours is not None:
+            wanted = sorted({int(h) // 3600 for h in hours})
+            if not wanted:
+                return 0, 0, []
+            marks = ",".join("?" * len(wanted))
+            where = f" WHERE first_ts / 3600 IN ({marks})"
+            params = tuple(wanted)
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            rows = db.execute("SELECT id, precision, lines, first_ts, appended, body, tries"
+                              " FROM dead" + where, params).fetchall()
+            if rows:
+                db.executemany(
+                    "INSERT INTO batch (precision, lines, first_ts, appended, body, tries)"
+                    " VALUES (?, ?, ?, ?, ?, ?)", [row[1:] for row in rows])
+                db.executemany("DELETE FROM dead WHERE id = ?", [(row[0],) for row in rows])
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        return (sum(row[2] for row in rows), sum(len(row[5]) for row in rows),
+                sorted({row[3] // 3600 * 3600 for row in rows}))
 
     def stats(self) -> Stats:
         if self._not_yet():

@@ -1760,6 +1760,25 @@ Two InfluxDB habits worth knowing:
   (the `queue:` line) counts what is waiting; an empty queue still
   leaves an 8-byte file on disk.
 
+### A probe with no store: the spool
+
+On a probe with no store (`SMOKING_PI_ROLE=probe` and
+`MEASUREMENT_SINK=spool`, set by `smoking-pi role probe --no-store`;
+[the guide](probe-no-store.md)), the spool replaces the replication.
+
+| | |
+|---|---|
+| **Where** | `/spool/measurements.db` (`SPOOL_PATH`), SQLite in WAL mode, on the compose volume `spool`. Mounted by SmokePing, the traffic meter and the path meter (the writers) only in this mode (`docker-compose.role-probe-no-store.yml`, applied after packaged mode), and by the fleet agent always. The writers run as root and the agent as `nobody`, so the file is mode 0666 and its folder 0777; the volume holds measurements, never a secret |
+| **What it holds** | Each write as one row: its line protocol, its precision, its line count and its first timestamp, in arrival order. A row leaves only once the lead stored it (2xx) |
+| **Size** | At most 1 GiB, and never takes the disk below 512 MiB. A write past either is refused at the writer (counted: `refused_writes`, `last_refused`). About 13 MB a day of line protocol on a full probe: about 80 days of an unreachable lead |
+| **How it travels** | The fleet agent's shipper sends the oldest rows first, about 1 MiB of line protocol per request (gzip), through the same forwarder and store route the replication uses. The lead needs nothing new. Answers: 2xx acknowledged; 400/422/413 bisected down to the single lines refused, which become dead letters; 429/503 and network failures kept and retried after `Retry-After` or a backoff of 5 to 600 s; no route (not enrolled, no store yet) kept, looked at every minute |
+| **Dead letters** | Table `dead`: one row per refused line, with the HTTP status, when it was refused, and `tries` (how many times). Never deleted, never sent again by itself. `smoking-pi fleet dead-letters` (agent: `python -m fleet.deadletters list`) groups them by UTC hour and status. `--requeue --all` or `--hour HOUR` moves them back into the sending order with their count. A line refused again returns to `dead` with `tries + 1` |
+| **A leftover in store mode** | After `role probe --store --leave-unsent`, the rows left behind are sent by a second shipper beside the replication, until the spool is empty. It then looks every 300 s and never creates the file. The two share the forwarder's four slots |
+| **Status** | `python -m fleet.status`, `data.spool`: batches, lines, bytes, pending bytes, oldest unsent point, refusals, dead letters (rows, lines, oldest, hours), the lead's last answer and why the spool waits, `leftover: true` in store mode. `data.replication` carries the same reading in a replicating node's words, so `fleet status` and the doctor read both alike |
+| **Switching** | `fleet.drain` (what `role` waits for) waits for the replication queue in store mode and for the spool in spool mode. A leftover spool does not block a switch |
+| **Marks** | A switch writes measurement `upgrade` (`phase=start\|end`, `result=ok\|failed`, `change=no_store\|store`) where the points go at that moment: InfluxDB before going to no store, the spool after it, and the reverse coming back |
+| **Whether the lead alerts** | The heartbeat answer's `lead_alerts` (below): true when the lead's role is not `lead`, its `alerts` profile is on and its store is InfluxDB. An older lead omits it, which a probe reads as false. The agent keeps the last answer in `enrollment.json` and reports it (`fleet status`: `lead alerts:`) |
+
 ### The history seed
 
 Replication only carries what is written after it exists. For what the

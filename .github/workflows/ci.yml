@@ -172,6 +172,10 @@ jobs:
             # A light probe (docs/fleet.md, "A light probe"): the same, over what it keeps.
             COMPOSE_PROFILES=influxdb,mcp,alerts,dns,inference,pathmeter,fleet python3 ../../packaging/check-packaged-override.py . \
               --overlay docker-compose.role-probe.yml
+            # A probe with no store: its overlay comes after packaged mode (which
+            # replaces SmokePing's volumes whole), so its spool mounts survive.
+            MEASUREMENT_SINK=spool COMPOSE_PROFILES=influxdb,mcp,alerts,dns,inference,pathmeter,fleet python3 ../../packaging/check-packaged-override.py . \
+              --overlay docker-compose.role-probe.yml --after docker-compose.role-probe-no-store.yml
           fi
       - name: Images agree across compose, Dockerfiles and the release matrix (pro only)
         if: matrix.edition == 'pro'

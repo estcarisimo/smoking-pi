@@ -106,6 +106,10 @@ case "$*" in
         # The line is the last argument (POSIX: this stub runs under dash on CI).
         for last; do :; done
         printf '%s\n' "$last" >> "$DOCKER_LOG.spool" ;;
+    # The spool's dead letters (STUB_DEAD_LIST / STUB_DEAD_REQUEUE; exit
+    # STUB_DEAD_RC, unset = 0).
+    *"exec -T fleet-agent python -m fleet.deadletters list"*) printf '%s\n' "${STUB_DEAD_LIST:-}"; exit "${STUB_DEAD_RC:-0}" ;;
+    *"exec -T fleet-agent python -m fleet.deadletters requeue"*) printf '%s\n' "${STUB_DEAD_REQUEUE:-}"; exit "${STUB_DEAD_RC:-0}" ;;
     *"exec -T fleet-agent python -m fleet.drain"*)
         echo "  1.0 MiB still to send" >&2
         printf '%s\n' "${STUB_FLEET_DRAIN:-}"
@@ -5486,7 +5490,7 @@ assert d["fleet_id"] == "0b1e2f3a-0000-4000-8000-000000000001", d
 @test "fleet: Pro only, every subcommand known, help reads nothing" {
     run "$CLI" fleet promote
     [ "$status" -eq 2 ]
-    [[ "$output" == *"unknown fleet command: promote (one of: status, join, leave, init, token, nodes, label, revoke, delete-data, ca, lead, doc-images)"* ]]
+    [[ "$output" == *"unknown fleet command: promote (one of: status, join, leave, init, token, nodes, label, revoke, delete-data, dead-letters, ca, lead, doc-images)"* ]]
     run "$CLI" fleet
     [ "$status" -eq 0 ]
     [[ "$output" == *"fleet status [--json]"* ]]
@@ -9481,6 +9485,16 @@ no_store_ready() {
     [[ "$output" == *"enable alerts turns them on"* ]]
 }
 
+@test "role probe --no-store in packaged mode: its overlay comes after packaged mode, so the spool survives SmokePing's !override" {
+    no_store_ready
+    printf 'MEASUREMENT_SINK=spool\n' >> "$SMOKING_PI_ENV_FILE"
+    cp "$REPO/editions/pro/docker-compose.packaged.yml" "$STUB_HOME/editions/pro/"
+    SMOKING_PI_PACKAGED=1 run "$CLI" up
+    [ "$status" -eq 0 ]
+    run compose_calls
+    [[ "$output" == *"-f docker-compose.role-probe.yml -f docker-compose.packaged.yml -f docker-compose.role-probe-no-store.yml up -d"* ]]
+}
+
 @test "fleet status: says whether the lead alerts for this probe, as role probe --no-store reads it" {
     no_store_ready
     run "$CLI" fleet status --json
@@ -9664,4 +9678,64 @@ no_store_ready() {
     [[ "$output" == *"a light probe"* ]]
     run "$CLI" links --help
     [[ "$output" == *"--lead-grafana"* ]]
+}
+
+
+# --- fleet dead-letters ------------------------------------------------------
+
+DEAD_LIST='{"groups": [{"hour": "2026-01-31T05:00:00Z", "status": 400, "lines": 12, "bytes": 1300, "held_since": "2026-01-31T05:07:00Z", "tries": 1}, {"hour": "2026-01-31T06:00:00Z", "status": 422, "lines": 3, "bytes": 200, "held_since": "2026-01-31T06:02:00Z", "tries": 2}], "lines": 15, "bytes": 1500}'
+
+@test "fleet dead-letters: lists what the lead refused, by hour, with why, since when and how often" {
+    no_store_ready
+    export STUB_DEAD_LIST="$DEAD_LIST"
+    run "$CLI" fleet dead-letters
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Held apart, never deleted: 15 lines"* ]]
+    [[ "$output" == *"2026-01-31T05:00:00Z  12 lines (1.3 KiB)  HTTP 400: the lead could not read them"* ]]
+    [[ "$output" == *"held since 2026-01-31T05:07:00Z"* ]]
+    [[ "$output" == *"refused 2 times"* ]]
+    [[ "$output" == *"fleet dead-letters --requeue --all"* ]]
+    run "$CLI" fleet dead-letters --json
+    [ "$status" -eq 0 ]
+    [ "$output" = "$DEAD_LIST" ]
+    export STUB_DEAD_LIST='{"groups": [], "lines": 0, "bytes": 0}'
+    run "$CLI" fleet dead-letters
+    [[ "$output" == *"No dead letters"* ]]
+    if grep -q 'volume rm\|delete' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet dead-letters --requeue: all or by hour, through the agent; never deletes; says what a second refusal does" {
+    no_store_ready
+    export STUB_DEAD_REQUEUE='{"requeued_lines": 12, "requeued_bytes": 1300, "hours": ["2026-01-31T05:00:00Z"]}'
+    run "$CLI" fleet dead-letters --requeue --hour 2026-01-31T05:00:00Z --hour 2026-01-31T06:00:00Z
+    [ "$status" -eq 0 ]
+    compose_calls | grep -q 'fleet.deadletters requeue --hour 2026-01-31T05:00:00Z --hour 2026-01-31T06:00:00Z'
+    [[ "$output" == *"Put back in the sending order: 12 lines (1.3 KiB), hours 2026-01-31T05:00:00Z"* ]]
+    [[ "$output" == *"refuses again is held apart again"* ]]
+    run "$CLI" fleet dead-letters --requeue --all
+    [ "$status" -eq 0 ]
+    compose_calls | grep -q 'fleet.deadletters requeue --all'
+    # Wrong uses: exit 2, nothing asked of the agent.
+    : > "$DOCKER_LOG"
+    run "$CLI" fleet dead-letters --requeue
+    [ "$status" -eq 2 ]
+    run "$CLI" fleet dead-letters --all
+    [ "$status" -eq 2 ]
+    run "$CLI" fleet dead-letters --requeue --all --hour 2026-01-31T05:00:00Z
+    [ "$status" -eq 2 ]
+    run "$CLI" fleet dead-letters --requeue --hour yesterday
+    [ "$status" -eq 2 ]
+    if grep -q 'fleet.deadletters' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet dead-letters: no agent running, or a spool it cannot read, says so" {
+    no_store_ready
+    export STUB_FLEET_AGENT_ID=""
+    run "$CLI" fleet dead-letters
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"fleet agent is not running"* ]]
+    export STUB_FLEET_AGENT_ID=abc123 STUB_DEAD_LIST='{"error": "database disk image is malformed"}' STUB_DEAD_RC=1
+    run "$CLI" fleet dead-letters
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"The spool could not be read (database disk image is malformed)"* ]]
 }

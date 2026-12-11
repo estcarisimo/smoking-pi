@@ -57,6 +57,7 @@ nav:
       - Release acceptance on a Pi: release-acceptance.md
   - Several Pis:
       - Fleet: fleet.md
+      - A probe with no store: probe-no-store.md
       - Fleet reference: fleet-reference.md
   - Changelog: changelog.md
 

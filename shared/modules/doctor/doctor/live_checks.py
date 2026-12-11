@@ -1160,6 +1160,9 @@ def run_all(repo, docker: Docker | None = None, environ=os.environ) -> list[Chec
         check_fleet_probe_verified(docker),
         check_fleet_probe_renewal(docker),
         check_fleet_node_certificates(docker),
+        check_spool_health(repo, docker, environ),
+        check_spool_shared(repo, docker, environ),
+        check_pathmeter_targets(repo, docker, environ),
         check_light_probe(repo, docker, environ),
         unless_absent("dashboard-queries-run",
                       dashboard_queries.check_dashboard_queries_run, repo, docker),
@@ -1227,6 +1230,11 @@ def check_fleet_probe_sending(docker: Docker | None = None) -> CheckResult:
     # is not "nothing to say": then nobody knows whether anything reaches the
     # lead, which is the silence this check exists to end.
     spool = data.get("spool") if isinstance(data.get("spool"), dict) else None
+    # A leftover spool on a host that stores again (`role probe --store
+    # --leave-unsent`) is shipped beside the replication, which stays this
+    # check's subject; spool-health reads the leftover.
+    if spool is not None and spool.get("leftover"):
+        spool = None
     if spool is not None and spool.get("error"):
         return result(name, [Finding(
             f"this probe keeps no database and its spool cannot be read "
@@ -1816,6 +1824,308 @@ def check_fleet_lead_role(docker: Docker | None = None, now=time.time) -> CheckR
                   + (f"; adoption of the old lead's certificates {adoption.get('state')} "
                      f"({adoption.get('why')}; until {adoption.get('until')} at the latest)"
                      if isinstance(adoption, dict) and lead.get("unplanned") else ""))
+
+
+#: The lead does not judge a node whose newest point is older than this
+#: (alerter/fleet_nodes.py BEHIND_S, three 300 s steps). Rows leave the
+#: spool in order, so with the oldest unsent point older than this nothing
+#: newer has reached the lead either: the lead alerts for nothing on this
+#: node while that lasts.
+SPOOL_BEHIND_S = 900
+#: The doctor waits a quarter-hour longer than the lead's rule before it
+#: warns: an exporter writes a cycle's points up to that late
+#: (fleet/reconcile.py SETTLE_SECONDS), so a point can already be that old
+#: the moment it is appended, with everything working.
+SPOOL_BEHIND_WARN = SPOOL_BEHIND_S + 900
+#: A spool left over from an earlier no-store period is given a day: it is
+#: not in the measurement path any more (this host stores its own points
+#: again), but nothing except that file holds what it still carries.
+SPOOL_LEFTOVER_WARN = 24 * 3600
+#: Writes the spool refused this recently fail the check: it is at its size
+#: limit or its disk is short, and measurements are not being stored.
+#: Older refusals are named in the summary instead -- the count is never
+#: reset, so a spool that filled up once must not warn for ever.
+SPOOL_REFUSED_RECENT = 24 * 3600
+
+
+def _spool_number(spool: dict, *names) -> int:
+    """A count in the agent's spool report, under any of the names it has
+    carried. The shipper's report (fleet/shipper.py ``facts()``) and the
+    spool's own figures (common/spool.py ``Stats``) name the counters
+    differently (``pending_rows`` / ``batches``), and reading the one that
+    is not there would report a depth of nothing for ever."""
+    for key in names:
+        value = spool.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return int(value)
+    return 0
+
+
+def _spool_time(value) -> tuple[float | None, str]:
+    """A time in that report, as epoch seconds and as the text to print:
+    the shipper prints RFC 3339, the spool's own figures keep Unix
+    seconds."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value), _utc(float(value))
+    return _epoch(value or ""), str(value or "an unknown time")
+
+
+def check_spool_health(repo, docker: Docker | None = None, environ=os.environ,
+                       now=time.time) -> CheckResult:
+    """The spool holds what the lead has not taken yet, and no more.
+
+    On a probe with no store the spool *is* the measurement: a point exists
+    in that one file and nowhere else until the lead answers 204. So its
+    depth and the age of its oldest unsent point are how far behind the
+    lead's copy is, and three things no other check can see say that
+    measurements are being lost: writes the spool refused for want of room,
+    rows the lead refused as content (the dead letters), and a spool that
+    cannot be read at all.
+
+    It reads the fleet agent's status (``data.spool``, fleet/shipper.py
+    ``facts()``), so it answers wherever that is reported: on a probe with
+    no store, and on a host whose own database is back while rows from an
+    earlier no-store period are still being sent (``leftover``).
+    """
+    name = "spool-health"
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, "docker is not available here")
+    container, report = _fleet_status(docker, "fleet-agent")
+    if not container:
+        return skipped(name, "no fleet agent runs here")
+    if report is None:
+        return result(name, [Finding("could not read the fleet agent's status; see "
+                                     "smoking-pi logs fleet-agent")], "", status=Status.WARN)
+    spool = (report.get("data") or {}).get("spool")
+    if not isinstance(spool, dict):
+        return skipped(name, "no measurement spool here: this host stores its own "
+                             "measurements, and the fleet agent reports no spool")
+    # ``leftover`` says the spool is no longer in the measurement path; the
+    # sink answers for a probe that has nothing else.
+    leftover = bool(spool.get("leftover")) or measurement_sink(repo, environ) != "spool"
+    if spool.get("error"):
+        if leftover:
+            return result(name, [Finding(
+                f"the spool left over from an earlier no-store period: {spool['error']}. "
+                "Nothing but that file holds the points it still carries, so what is left "
+                "to send cannot be said (smoking-pi logs fleet-agent; the file is on the "
+                "`spool` volume)")], "", status=Status.WARN)
+        return result(name, [Finding(
+            f"this host keeps no database and {spool['error']}: every measurement taken "
+            "here is written to that one file and nowhere else, so whether anything at all "
+            "is being stored cannot be said, and the writers go on writing to it "
+            "(smoking-pi logs fleet-agent; smoking-pi fleet status)")], "")
+    pending = _spool_number(spool, "pending_bytes")
+    size = (f"{pending} bytes ({_spool_number(spool, 'pending_lines', 'lines')} line(s) in "
+            f"{_spool_number(spool, 'pending_rows', 'batches')} row(s))")
+    oldest, oldest_at = _spool_time(spool.get("oldest_point"))
+    findings: list[Finding] = []
+    failed = False
+    age = None if oldest is None else now() - oldest
+    if age is not None and age > (SPOOL_LEFTOVER_WARN if leftover else SPOOL_BEHIND_WARN):
+        if leftover:
+            findings.append(Finding(
+                f"{size} measured while this host kept no database have not reached the lead "
+                f"since {oldest_at} ({age / 3600:.0f} h): they were never in this host's own "
+                "database either, so that file is the only copy. The fleet agent is still "
+                "sending it (smoking-pi fleet status; fleet-probe-sending says whether it "
+                "moves)"))
+        else:
+            findings.append(Finding(
+                f"the oldest measurement waiting for the lead is from {oldest_at} "
+                f"({age / 60:.0f} min), with {size} waiting: this host keeps no database, so "
+                "the lead's copy of it is that far behind too. A node whose newest point is "
+                f"older than {SPOOL_BEHIND_S // 60} minutes is not judged by the lead at "
+                "all, so nothing alerts for this host while that lasts (fleet-probe-sending "
+                "says whether the spool moves)"))
+    refused = _spool_number(spool, "refused_writes")
+    refused_last, refused_at = _spool_time(spool.get("last_refused"))
+    recent = bool(refused and refused_last is not None
+                  and now() - refused_last <= SPOOL_REFUSED_RECENT)
+    if recent:
+        failed = True
+        findings.append(Finding(
+            f"the spool refused {refused} write(s), the last at {refused_at}: it is at its "
+            f"size limit or its disk is short ({_spool_number(spool, 'held_bytes', 'bytes')} "
+            f"of {_spool_number(spool, 'max_bytes')} bytes held), so a writer could not "
+            "store its points. rrd2influx exports its window again once there is room; "
+            "every other writer's cycle is gone. Make room: the disk-free check above, and "
+            "smoking-pi fleet status (whether the lead is taking the spool)"))
+    dead_rows = _spool_number(spool, "dead_rows", "dead_batches")
+    if dead_rows:
+        _, dead_at = _spool_time(spool.get("oldest_dead_point"))
+        findings.append(Finding(
+            f"{_spool_number(spool, 'dead_lines')} line(s) in {dead_rows} row(s) are dead "
+            "letters: the lead's InfluxDB refused those measurements as invalid, so they are "
+            "kept here, out of the sending order, and never sent again (the oldest point "
+            f"from {dead_at}, {_spool_number(spool, 'dead_hours')} hour(s) of the lead's "
+            "copy). smoking-pi fleet dead-letters shows them, and --requeue sends them again "
+            "once what made the lead refuse them is fixed (fleet-probe-verified counts the "
+            "hours they leave missing)"))
+    waiting = (f"{size} waiting for the lead, the oldest point from {oldest_at}" if pending
+               else "nothing waiting: the lead has every point in the spool")
+    return result(name, findings, waiting
+                  + ("; left over from an earlier no-store period, still being sent"
+                     if leftover else "")
+                  + (f"; {refused} write(s) refused, the last at {refused_at}"
+                     if refused and not recent else ""),
+                  status=Status.FAIL if failed else Status.WARN)
+
+
+#: Every service that opens the spool on a probe with no store: the three
+#: writers and the agent that ships it
+#: (editions/pro/docker-compose.role-probe-no-store.yml).
+SPOOL_SERVICES = ("smokeping", "netmeter", "pathmeter", "fleet-agent")
+
+#: What each container answers with: the spool path it would use (every
+#: writer and the agent read ``SPOOL_PATH``, common/spool.py), then the
+#: device and inode of that file's directory and of the file itself.
+#: ``stat -c`` is in all four images and prints the same numbers in each --
+#: GNU coreutils in the python:slim ones, busybox in smokeping's Alpine
+#: (measured). A file that does not exist yet is not a difference: the
+#: directory is the volume, and whichever writer comes first creates the
+#: file in it.
+SPOOL_IDENTITY = (
+    'p="${SPOOL_PATH:-/spool/measurements.db}"; echo "$p"; '
+    'stat -c "dir %d:%i" "${p%/*}" 2>/dev/null || echo "dir none"; '
+    'stat -c "file %d:%i" "$p" 2>/dev/null || echo "file none"'
+)
+NO_DIR = "dir none"
+NO_FILE = "file none"
+
+
+def _spool_identity(docker: Docker, container: str) -> tuple[str, str, str] | None:
+    """(the spool path, its directory, the file) as one container sees them,
+    or None when the answer could not be read."""
+    code, out = docker.run(["exec", container, "sh", "-c", SPOOL_IDENTITY])
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    if code != 0 or len(lines) != 3:
+        return None
+    path, folder, file = lines
+    return path, folder, file
+
+
+def _spool_where(key: tuple[str, ...]) -> str:
+    return f"{key[0]} ({', '.join(key[1:])})"
+
+
+def check_spool_shared(repo, docker: Docker | None = None,
+                       environ=os.environ) -> CheckResult:
+    """Every writer and the fleet agent open the same spool.
+
+    A writer whose ``/spool`` is not the shared volume keeps writing: the
+    directory is created inside its own container, SQLite takes every point,
+    and nothing fails. The agent ships a spool those points are not in, the
+    lead never sees them, and no acknowledgment is ever missing, because
+    nothing asked for one. Comparing the file's device and inode across the
+    four services is the only thing that notices.
+    """
+    name = "spool-shared"
+    if measurement_sink(repo, environ) != "spool":
+        return skipped(name, "no spool here: the writers on this host write its own database")
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, "docker is not available here")
+    answers = {}
+    for service in SPOOL_SERVICES:
+        container = docker.container_for_service(service)
+        if container:
+            answers[service] = _spool_identity(docker, container)
+    seen = {s: a for s, a in answers.items() if a is not None}
+    if len(answers) < 2:
+        return skipped(name, f"only {', '.join(answers) or 'none'} of the spool's services "
+                             "runs here: nothing to compare")
+    findings: list[Finding] = []
+    status = Status.WARN
+    blind = [s for s, a in seen.items() if a[1] == NO_DIR]
+    if blind:
+        status = Status.FAIL
+        findings.append(Finding(
+            f"{', '.join(blind)} cannot see the spool at all: {seen[blind[0]][0]}'s "
+            "directory does not exist there, so the `spool` volume is not mounted in it. A "
+            "writer makes that directory inside its own container and spools every point "
+            "into it, where the fleet agent never looks and the lead never gets them (the "
+            "volume belongs at /spool in all of "
+            "editions/pro/docker-compose.role-probe-no-store.yml's services)"))
+    rest = {s: a for s, a in seen.items() if s not in blind}
+    # The file joins the comparison only when every one of them reports it:
+    # the first writer creates it, and a service asked a second earlier must
+    # not read as a spool of its own.
+    whole = bool(rest) and all(a[2] != NO_FILE for a in rest.values())
+    keys = {s: (a[0], a[1]) + ((a[2],) if whole else ()) for s, a in rest.items()}
+    groups: dict[tuple[str, ...], list[str]] = {}
+    for service, key in keys.items():
+        groups.setdefault(key, []).append(service)
+    if len(groups) > 1:
+        status = Status.FAIL
+        main = max(groups.items(), key=lambda kv: len(kv[1]))
+        for key, services in groups.items():
+            if key == main[0]:
+                continue
+            findings.append(Finding(
+                f"{', '.join(services)} open{'s' if len(services) == 1 else ''} a different "
+                f"spool from {', '.join(main[1])}: {_spool_where(key)} against "
+                f"{_spool_where(main[0])}. Whatever the odd one measures is written where "
+                "nothing ships it, and nothing else says so: its writes succeed and the "
+                "lead is simply never offered those points"))
+    unreadable = [s for s, a in answers.items() if a is None]
+    if unreadable:
+        findings.append(Finding(
+            f"could not read the spool's identity in {', '.join(unreadable)} (the service is "
+            "restarting, or that image has no stat): whether it opens the same spool as the "
+            "others cannot be said"))
+    shared = _spool_where(next(iter(groups))) if len(groups) == 1 else "no shared spool"
+    return result(name, findings, f"{', '.join(rest)} all open {shared}", status=status)
+
+
+#: The path meter's last cycle, in its own volume (pathmeter/status.py).
+PATHMETER_STATUS = "/var/lib/pathmeter/status.json"
+
+
+def check_pathmeter_targets(repo, docker: Docker | None = None,
+                            environ=os.environ) -> CheckResult:
+    """The path meter has destinations to trace.
+
+    With no database here it cannot ask which targets are measured, so it
+    reads SmokePing's own ``Targets`` instead (pathmeter/targets.py, the
+    smokeping-config volume at ``/config``). A file that is not mounted, or
+    mounted without the generated target list it points at, reads as no
+    targets at all: the meter starts, logs, writes its status every hour and
+    traces nothing, which looks exactly like a host with no paths to show.
+    """
+    name = "pathmeter-targets"
+    if measurement_sink(repo, environ) != "spool":
+        return skipped(name, "this host has its own database: the path meter takes its "
+                             "destinations from there, and says nothing about Targets")
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, "docker is not available here")
+    container = docker.container_for_service("pathmeter")
+    if not container:
+        return skipped(name, "no path meter runs here (its profile is off by default)")
+    code, out = docker.run(["exec", container, "cat", PATHMETER_STATUS])
+    try:
+        cycle = json.loads(out) if code == 0 else None
+    except ValueError:
+        cycle = None
+    if not isinstance(cycle, dict):
+        return skipped(name, "no path meter status yet (it writes one every hour)")
+    if cycle.get("idle"):
+        return skipped(name, f"the path meter is idle: {cycle['idle']}")
+    if cycle.get("no_targets"):
+        return result(name, [Finding(
+            "the path meter has no destination to trace: with no database here it reads "
+            f"SmokePing's Targets ({cycle['no_targets']}) and found no target in it. The "
+            "file is not mounted, or does not carry the generated target list it includes, "
+            "so no path is traced and this node's Path row on the lead stays empty "
+            "(smoking-pi logs pathmeter; the smokeping-config volume and the output "
+            "directory belong at /config in "
+            "editions/pro/docker-compose.role-probe-no-store.yml)")], "", status=Status.WARN)
+    if "destinations" not in cycle:
+        return skipped(name, "the path meter has not finished its first cycle")
+    return result(name, [], f"{cycle.get('destinations')} destination(s) for "
+                            f"{cycle.get('targets')} target(s), from SmokePing's Targets")
 
 
 PROC_ROUTE = pathlib.Path("/proc/net/route")

@@ -10,8 +10,9 @@
 <p class="text-muted">
     Each probe measures all of its targets on one cycle: how often
     (the step) and how many pings per measurement. Changing either starts a
-    new SmokePing history for every target of that probe; Grafana keeps the
-    full history.
+    new SmokePing history for every target of that probe;
+    {% if no_store %}this probe's fleet lead keeps the full history{% else %}Grafana keeps the
+    full history{% endif %}.
 </p>
 
 {% if probes %}

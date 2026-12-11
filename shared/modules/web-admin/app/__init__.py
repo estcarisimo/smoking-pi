@@ -200,6 +200,15 @@ def create_app(config_name='production'):
         return {'grafana_here': False,
                 'grafana_lead_home': links.grafana_url('smoking-pi-overview-v1')}
 
+    @app.context_processor
+    def no_store_notice():
+        """Where this host's history is, for the pages that would show a
+        graph of it. Only a probe that keeps no database has one
+        (app/services/store.py); everywhere else `no_store` is None and the
+        pages render exactly as before."""
+        from app.services import store
+        return {'no_store': store.notice()}
+
     # Add login requirement to all routes except auth, health and static files
     @app.before_request
     def require_login():

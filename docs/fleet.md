@@ -769,74 +769,17 @@ all` first, and `fleet leave` if it should stop being a probe, then
 
 A light probe still runs InfluxDB, its largest memory user, to keep data
 its lead already has. A probe with no store runs no database at all:
-every measurement goes into a spool, a file that keeps each point until
-the lead has it, and the fleet agent sends the spool to the lead. Its
-lead alerts for it, if that lead alerts for its probes.
+every point goes through a spool to the lead, which keeps the history and
+alerts for it.
 
 ```bash
-smoking-pi role probe --no-store
+smoking-pi role probe --no-store     # and back: smoking-pi role probe --store
 ```
 
-On top of what a light probe removes, it removes InfluxDB and the
-alerter. InfluxDB's volume is kept, with everything this host stored
-before. SmokePing, the web admin, the traffic meter and the path meter
-keep running, and write to the spool.
-
-`smoking-pi doctor --live` skips the checks that read the local InfluxDB:
-`silent-series`, `targets-in-tsdb`, `monitor-radio` and
-`influxdb-query-limits`. Each says it is absent by design. Its fleet
-checks read the spool instead.
-
-What it needs:
-
-- It is refused on a lead or a standby lead (a lead keeps the fleet's
-  store), on ClickHouse, and unless the host is an enrolled probe whose
-  data reaches its lead (`smoking-pi fleet status`).
-- Its alerter goes with InfluxDB, so its lead is what alerts for it.
-  Each lead tells its probes whether it alerts for them: a dedicated lead
-  (no alerter), a lead with alerts off, or one too old to say does not.
-  If this host's alerts are on and its lead does not say it alerts for
-  it, the command is refused: nothing would alert for this host. To go
-  anyway, knowing it, add `--without-alerts`.
-
-Nothing is lost on the way. Measuring pauses while what this host already
-measured reaches the lead: the replication queue going to no store, the
-spool coming back. It waits at most 600 seconds (`--wait SECONDS`). If
-not everything is there by then, or you press Ctrl-C, measuring starts
-again and nothing changes.
-
-The pause is recorded the way an upgrade's window is (measurement
-`upgrade`, tag `change=no_store` or `change=store`), where the host's
-points go at that moment, so it reaches the lead with them. The lead's
-alerter and the charts read it as a pause, not as loss.
-
-Going back:
-
-```bash
-smoking-pi role probe --store
-```
-
-InfluxDB runs again over its kept volume once the spool has reached the
-lead. `smoking-pi role all` does the same and brings back Grafana as
-well. If no store turned this host's alerts off, they come back on.
-
-The local InfluxDB has nothing for the period with no store: those
-points are on the lead only. The verification of the lead's copy reads
-that as the lead holding more than the probe, never as a repair to make,
-and the host's charts show a gap between the two switches' marks, not
-loss.
-
-If the lead is gone for good, or down longer than you can wait, the way
-back would wait for it forever. `--leave-unsent` goes back without
-waiting:
-
-```bash
-smoking-pi role probe --store --leave-unsent
-```
-
-It says how much was not sent. Nothing is deleted: those points stay in
-the spool volume (`backup` and `purge` include it), and are sent if this
-host keeps no store again under a lead that takes them.
+It saves about 280 MiB more than a light probe. Nothing is lost in either
+direction. It is refused where nothing would alert for the host. See
+[A probe with no store](probe-no-store.md): what it saves and costs, who
+alerts, a lead that is gone, dead letters, and the doctor's checks.
 
 ## Joining a fleet
 
@@ -1207,6 +1150,8 @@ Every command below runs on the Pi named in the first column.
 | probe | `smoking-pi fleet join [--yes]` | Joins a fleet |
 | lead | `smoking-pi fleet join --self` | This lead's own agent joins the fleet it leads, so its measurements follow the lead role if it moves ([The old lead's own probe](#the-old-leads-own-probe)); `fleet init` and `fleet lead promote` run it |
 | probe | `smoking-pi fleet leave [--wait SECONDS] [--force]` | Leaves it ([Leaving a fleet](#leaving-a-fleet)) |
+| probe | `smoking-pi fleet dead-letters [--requeue --all \| --requeue --hour HOUR]` | The lines its lead refused as content, held apart in its spool; `--requeue` sends them again ([Dead letters](probe-no-store.md#dead-letters)) |
+| probe | `smoking-pi role probe --no-store` / `--store [--leave-unsent]` | Keeps no database, or one again ([A probe with no store](probe-no-store.md)) |
 
 `NODE` is a probe's id, 8 or more of its first characters, or its exact
 name, as `fleet nodes` shows them.

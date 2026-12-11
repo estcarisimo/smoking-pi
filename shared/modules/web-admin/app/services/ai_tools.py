@@ -34,6 +34,7 @@ import re
 from datetime import datetime
 from typing import Any
 
+from app.services import store
 from app.services.config_api import ConfigAPIGateway, over_budget_message
 from common import (
     cadence,
@@ -91,7 +92,15 @@ def _get_query_api():
 
 
 def query_influx(flux: str) -> list:
-    """Run a Flux query and return a flat list of record dicts."""
+    """Run a Flux query and return a flat list of record dicts.
+
+    Never reached on a host that keeps no database: ``execute_tool`` answers
+    every tool that would come here before it runs (TSDB_TOOLS). The guard
+    is repeated as a refusal rather than a 60 s timeout against a container
+    that is not there, in case a new tool is added without its name.
+    """
+    if store.no_store():
+        raise RuntimeError("no InfluxDB on this host: it keeps no store")
     tables = _get_query_api().query(flux)
     rows = []
     for table in tables:
@@ -808,6 +817,19 @@ def _get_microcut_stats(tool_input: dict) -> dict:
     return result
 
 
+#: The tools that answer from InfluxDB. On a probe that keeps no database
+#: there is none here, so each says where this host's history is instead of
+#: querying (app/services/store.py). A new tool that reads the time series
+#: belongs in this set.
+TSDB_TOOLS = {
+    "get_latency_stats",
+    "get_loss_events",
+    "diagnose_loss",
+    "get_incident_history",
+    "get_microcut_stats",
+}
+
+
 _DISPATCH = {
     "list_targets": _list_targets,
     "add_target": _add_target,
@@ -832,6 +854,10 @@ def execute_tool(name: str, tool_input: dict | None) -> dict:
     handler = _DISPATCH.get(name)
     if handler is None:
         return {"error": f"Unknown tool '{name}'."}
+    # A probe that keeps no database: not an error, an answer that says
+    # where the measurements are. No query is made from such a host.
+    if name in TSDB_TOOLS and store.no_store():
+        return store.tool_answer()
     try:
         return handler(tool_input or {})
     except Exception as exc:  # backend/network errors become tool errors

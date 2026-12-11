@@ -201,6 +201,34 @@ version gets a matching GitHub release and git tag.
   a store, so its unsent rows are never left behind or out.
   ([fleet](fleet.md#a-probe-with-no-store))
 
+- **A probe with no store, finished (sixth step).** `role probe
+  --no-store` shipped with four gaps.
+  - **A leftover spool waited for a role change.** After `--store
+    --leave-unsent`, its rows stayed in the spool and the lead kept a hole
+    until the host went no-store again, which nothing promised it would.
+    Measured on a test fleet. The fleet agent now mounts the spool always,
+    and in store mode ships a leftover until it is empty.
+  - **Dead letters had no way out.** Lines the lead refused as content
+    were kept but could not be sent again. `smoking-pi fleet dead-letters`
+    lists them by hour with why, since when and how often. `--requeue
+    --all` or `--hour HOUR` puts them back in the sending order. A line
+    refused again returns to them, its count one higher. Nothing is
+    deleted.
+  - **The doctor could not see the spool.** New checks: `spool-health`
+    (depth, the age of the oldest unsent point against the lead's
+    15-minute rule, refused writes, dead letters, an unreadable spool, a
+    leftover), `spool-shared` (every writer and the agent open the same
+    file), and `pathmeter-targets`.
+  - **The web admin showed empty answers.** On such a probe the dashboard
+    and the assistant say the history is on the lead, link to the probe's
+    view there when the lead's Grafana is known, and query nothing.
+
+  Also fixed: in packaged mode (every `.deb` install), the packaged
+  override replaced SmokePing's volumes whole and dropped the spool, so a
+  no-store probe's exporters could not write. The no-store overlay now
+  comes after it, and CI checks that combination. Docs: [A probe with no
+  store](probe-no-store.md).
+
 ### Security
 
 - **A lead on a host with a public address can listen on its tailnet

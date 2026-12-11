@@ -112,12 +112,6 @@ compose_exec() {
     # only with that role, like the lead's.
     if [ "$(host_role)" = probe ] && [ -f "$EDITION_DIR/docker-compose.role-probe.yml" ]; then
         extra+=(-f docker-compose.role-probe.yml)
-        # A light probe with no store (MEASUREMENT_SINK=spool, `role probe
-        # --no-store`): no InfluxDB or alerter here, the writers spool and
-        # the agent ships. Only on a light probe, after its overlay.
-        if [ "$(probe_sink)" = spool ] && [ -f "$EDITION_DIR/docker-compose.role-probe-no-store.yml" ]; then
-            extra+=(-f docker-compose.role-probe-no-store.yml)
-        fi
     fi
     # A fleet lead's Grafana shows the Fleet folder (docs/fleet.md, "Seeing
     # the fleet"); without the fleet-lead profile the file is not read, so a
@@ -139,6 +133,15 @@ compose_exec() {
     # mode"). Last, so its !override wins over the ClickHouse overlay.
     if [ "${SMOKING_PI_PACKAGED:-0}" = 1 ] && [ -f "$EDITION_DIR/docker-compose.packaged.yml" ]; then
         extra+=(-f docker-compose.packaged.yml)
+    fi
+    # A light probe with no store (MEASUREMENT_SINK=spool, `role probe
+    # --no-store`): no InfluxDB or alerter here, the writers spool and the
+    # agent ships. Only on a light probe, and after packaged mode: that
+    # file replaces SmokePing's volumes whole (!override), which dropped
+    # the spool from it on every packaged install.
+    if [ "$(host_role)" = probe ] && [ "$(probe_sink)" = spool ] \
+            && [ -f "$EDITION_DIR/docker-compose.role-probe-no-store.yml" ]; then
+        extra+=(-f docker-compose.role-probe-no-store.yml)
     fi
     # 9<&-: the lock is this command's, not something a child could keep.
     ( cd "$EDITION_DIR" && COMPOSE_PROFILES="$p" docker compose "${extra[@]}" "$@" 9<&- )

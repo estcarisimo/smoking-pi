@@ -731,6 +731,112 @@ nodes`, CERTIFICATE UNTIL); the check reads it through `fleet nodes
 A probe renews 30 days before; one with less than 14 days left has failed
 to for over two weeks. `fleet-probe-renewal` on that probe says why.
 
+### `spool-health`
+
+On a host whose fleet agent reports a measurement spool: whether the spool
+holds what the lead has not taken yet, and no more. On [a probe with no
+store](fleet.md#a-probe-with-no-store) the spool *is* the measurement — a
+point sits in that one SQLite file and nowhere else until the lead answers
+204 — so the check reads the agent's status and says how much waits and
+from when:
+
+```text
+[ok  ] spool-health       9000 bytes (120 line(s) in 3 row(s)) waiting for the lead, the oldest point from 2026-12-06T05:44:40Z
+```
+
+It **warns** when the oldest measurement still waiting is older than half
+an hour. The lead does not judge a node whose newest point is older than
+15 minutes, and rows leave the spool in order, so nothing newer has
+reached the lead either: while that lasts nothing alerts for this host at
+all. The half hour is that rule plus the quarter-hour an exporter's points
+can be late, so a late export alone never warns:
+
+```text
+[warn] spool-health       1 problem
+          - the oldest measurement waiting for the lead is from 2026-12-06T04:31:40Z (75 min), with 712105 bytes (9400 line(s) in 188 row(s)) waiting: this host keeps no database, so the lead's copy of it is that far behind too. A node whose newest point is older than 15 minutes is not judged by the lead at all, so nothing alerts for this host while that lasts (fleet-probe-sending says whether the spool moves)
+```
+
+It **fails** when the spool refused writes within the last day: it is at
+its size limit or its disk is short, so a writer could not store its
+points (`rrd2influx` exports its window again once there is room; another
+writer's cycle is gone). Older refusals are named on the passing line
+instead — the count is never reset, so one full disk must not warn for
+ever. It also **fails** when the spool cannot be read at all on a probe
+that keeps no database, since then nothing can say whether anything is
+being stored:
+
+```text
+[FAIL] spool-health       1 problem
+          - the spool refused 41 write(s), the last at 2026-12-06T05:36:40Z: it is at its size limit or its disk is short (1073741824 of 1073741824 bytes held), so a writer could not store its points. rrd2influx exports its window again once there is room; every other writer's cycle is gone. Make room: the disk-free check above, and smoking-pi fleet status (whether the lead is taking the spool)
+```
+
+It **warns** for dead letters — rows whose points the lead's InfluxDB
+refused as invalid, kept here out of the sending order and never sent
+again — with how many, the oldest, and the command that shows them:
+
+```text
+[warn] spool-health       1 problem
+          - 7 line(s) in 2 row(s) are dead letters: the lead's InfluxDB refused those measurements as invalid, so they are kept here, out of the sending order, and never sent again (the oldest point from 2026-12-05T04:46:40Z, 3 hour(s) of the lead's copy). smoking-pi fleet dead-letters shows them, and --requeue sends them again once what made the lead refuse them is fixed (fleet-probe-verified counts the hours they leave missing)
+```
+
+A host that stores its own measurements again, with rows left over from an
+earlier no-store period still being sent, says so on the passing line and
+is given a day before it warns: nothing but that file holds those points,
+because they were never in this host's own database. An unreadable spool
+there only warns. The check skips where no fleet agent runs and where the
+agent reports no spool, which is every ordinary host.
+
+### `spool-shared`
+
+On [a probe with no store](fleet.md#a-probe-with-no-store) only: whether
+every writer and the fleet agent open the same spool. It asks each running
+service of `smokeping`, `netmeter`, `pathmeter` and `fleet-agent` for the
+device and inode of the spool's file, and of its directory, as that
+container sees them (each reads `SPOOL_PATH`, so the path is compared too)
+and **fails** when they do not all agree:
+
+```text
+[FAIL] spool-shared       1 problem
+          - netmeter opens a different spool from smokeping, pathmeter, fleet-agent: /spool/measurements.db (dir 42:99, file 42:101) against /spool/measurements.db (dir 42:17, file 42:23). Whatever the odd one measures is written where nothing ships it, and nothing else says so: its writes succeed and the lead is simply never offered those points
+```
+
+This is the failure that looks healthiest of all. A writer whose `/spool`
+is not the shared volume creates the directory inside its own container,
+SQLite takes every point, and nothing fails anywhere: the agent ships a
+spool those points are not in, and no acknowledgment is ever missing
+because nothing asked for one. A service with no `/spool` directory at all
+is named with the volume it is missing. A file one service has not seen
+yet is not a difference — the first writer creates it, and the directory
+is the volume. It **warns** for a service that could not be asked, and
+skips on every other host, without Docker, and where fewer than two of
+those services run:
+
+```text
+[ok  ] spool-shared       smokeping, netmeter, pathmeter, fleet-agent all open /spool/measurements.db (dir 42:17, file 42:23)
+```
+
+### `pathmeter-targets`
+
+On [a probe with no store](fleet.md#a-probe-with-no-store) running the
+path meter: whether it has destinations to trace. With no database here it
+cannot ask which targets are measured, so it reads SmokePing's own
+`Targets` instead (the `smokeping-config` volume at `/config`). A file
+that is not mounted, or mounted without the generated target list it
+includes, reads as no targets at all: the meter starts, logs, writes its
+status every hour and traces nothing, which looks exactly like a host with
+no paths to show. The check reads the meter's status and **warns** when it
+reports having found none:
+
+```text
+[warn] pathmeter-targets  1 problem
+          - the path meter has no destination to trace: with no database here it reads SmokePing's Targets (/config/Targets) and found no target in it. The file is not mounted, or does not carry the generated target list it includes, so no path is traced and this node's Path row on the lead stays empty (smoking-pi logs pathmeter; the smokeping-config volume and the output directory belong at /config in editions/pro/docker-compose.role-probe-no-store.yml)
+```
+
+It passes with `14 destination(s) for 21 target(s), from SmokePing's
+Targets`, and skips on a host with its own database (there the meter asks
+it, and says nothing about `Targets`), where the path meter does not run
+(its profile is off by default), and before its first cycle.
+
 ### What each live check covers, by edition and backend
 
 | Check | Basic | Standard | Pro, InfluxDB | Pro, ClickHouse |
@@ -756,6 +862,9 @@ to for over two weeks. `fleet-probe-renewal` on that probe says why.
 | `fleet-probe-verified` | skips (no Fleet) | skips (no Fleet) | on a fleet probe | skips (no data sent) |
 | `fleet-probe-renewal` | skips (no Fleet) | skips (no Fleet) | on a fleet probe | on a fleet probe |
 | `fleet-node-certificates` | skips (no Fleet) | skips (no Fleet) | on the active fleet lead | on the active fleet lead |
+| `spool-health` | skips (no Fleet) | skips (no Fleet) | where the agent reports a spool | skips (no spool) |
+| `spool-shared` | skips (no Fleet) | skips (no Fleet) | on a probe with no store | skips (no spool) |
+| `pathmeter-targets` | skips (no Fleet) | skips (no Fleet) | on a probe with no store | skips (no spool) |
 | `dashboard-queries-run` | skips (no Grafana) | skips (no Grafana) | yes | yes, the ClickHouse tree |
 
 The three checks that read the TSDB read InfluxDB only: on ClickHouse they
