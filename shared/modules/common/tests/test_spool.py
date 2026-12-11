@@ -97,7 +97,7 @@ def test_a_full_spool_refuses_writes_nothing_and_counts_it(path):
     with pytest.raises(SpoolFull):
         SpoolWriteApi(s).write(bucket="b", record=[FakePoint("m x=1 1"), FakePoint("m x=2 2")])
     stats = s.stats()
-    assert (stats.batches, stats.refused_lines) == (0, 2)
+    assert (stats.batches, stats.refused_writes) == (0, 1)
     assert stats.last_refused is not None
 
 
@@ -105,7 +105,7 @@ def test_a_short_disk_refuses_before_filling_it(path):
     s = Spool(path, min_free=1 << 62)
     with pytest.raises(SpoolFull):
         SpoolWriteApi(s).write(bucket="b", record=FakePoint("m x=1 1"))
-    assert s.stats().refused_lines == 1
+    assert s.stats().refused_writes == 1
 
 
 def test_stats_report_depth_and_age(path, monkeypatch):
@@ -148,6 +148,20 @@ def test_the_spool_sink_writes_where_spool_path_says(path):
     api = spool.write_api(None, env={"MEASUREMENT_SINK": "spool", "SPOOL_PATH": path})
     api.write(bucket="b", record=FakePoint("m x=1 1"))
     assert Spool(path).stats().lines == 1
+
+
+def test_the_spool_sink_makes_its_directory(tmp_path):
+    path = tmp_path / "spool" / "measurements.db"
+    spool.write_api(None, env={"MEASUREMENT_SINK": "spool", "SPOOL_PATH": str(path)})
+    assert path.exists()
+
+
+def test_a_spool_that_cannot_be_written_fails_at_start(tmp_path):
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("")
+    with pytest.raises(OSError):
+        spool.write_api(None, env={"MEASUREMENT_SINK": "spool",
+                                   "SPOOL_PATH": str(blocker / "measurements.db")})
 
 
 def test_an_unknown_sink_is_an_error_not_a_default():

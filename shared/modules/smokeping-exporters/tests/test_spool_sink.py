@@ -47,4 +47,4 @@ def test_a_full_spool_leaves_rrd2influx_state_behind(tmp_path, monkeypatch):
     # Not taken: the same window is read from the RRD again next cycle.
     assert (up, written) == (False, 0)
     assert state == {"a.rrd": 1_764_999_700}
-    assert api.spool.stats().refused_lines == rrd2influx.WRITE_RETRIES
+    assert api.spool.stats().refused_writes == rrd2influx.WRITE_RETRIES

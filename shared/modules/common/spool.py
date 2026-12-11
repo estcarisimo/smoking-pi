@@ -26,8 +26,15 @@ When the spool holds :data:`MAX_BYTES`, or its disk has less than
 :data:`MIN_FREE_BYTES` free, :meth:`Spool.append` raises
 :class:`SpoolFull` instead of writing. The exporter sees a failed write,
 as when InfluxDB is down (``rrd2influx`` keeps its RRD state and exports
-the window again), and the refusal is counted in ``meta``, which
-:meth:`Spool.stats` reports.
+the window again). Each refused ``write()`` is counted in ``meta``
+(``refused_writes``, ``last_refused``), which :meth:`Spool.stats` reports.
+That is a count of refused write attempts, not of points lost: a writer
+that retries counts every attempt, and ``rrd2influx`` loses nothing at all
+(it exports the window again once there is room). It says the spool is
+refusing, and since when; what a writer did about it is the writer's.
+
+The bounds are checked and the rows inserted under one write lock
+(``BEGIN IMMEDIATE``), so concurrent writers cannot overshoot them together.
 
 SQLite in WAL mode with ``synchronous=NORMAL``: each append is one
 transaction and no fsync; the WAL is synced at checkpoints. A power cut can
@@ -45,8 +52,10 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 DEFAULT_PATH = "/spool/measurements.db"
-#: What the spool may hold, live rows and SQLite's overhead (≈ 6 months of
-#: a Pi's measurements: 5.4 MB of line protocol a day, measured on staging).
+#: What the spool may hold, live rows and SQLite's overhead. Staging's whole
+#: probe writes about 13 MB of line protocol a day (9.4 MB/day measured for
+#: rrd2influx, wifi_link, dns_wizard, measurement_budget and uplink_traffic,
+#: scaled by InfluxDB's points counter), so ≈ 80 days of an unreachable lead.
 MAX_BYTES = 1 << 30
 #: The spool never takes the disk below this: SmokePing's RRDs and the
 #: rest of the host share it.
@@ -94,7 +103,8 @@ class Stats:
     oldest_point: int | None
     #: When the oldest unacknowledged row was appended; None when empty.
     oldest_appended: float | None
-    refused_lines: int
+    #: write() calls refused for want of room (each retry counts again).
+    refused_writes: int
     last_refused: float | None
 
 
@@ -107,7 +117,10 @@ class Spool:
         self._db: sqlite3.Connection | None = None
 
     def _conn(self) -> sqlite3.Connection:
+        # One connection per Spool, used from the thread that opened it:
+        # every exporter writes from its main thread.
         if self._db is None:
+            os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
             db = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT)
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=NORMAL")
@@ -150,22 +163,32 @@ class Spool:
         if not rows:
             return
         db = self._conn()
-        if not self._room(sum(len(r[3]) for r in rows)):
-            self._refused(sum(r[1] for r in rows))
+        # The write lock first, so that no other writer fills the room
+        # between the check and the insert.
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            room = self._room(sum(len(r[3]) for r in rows))
+            if room:
+                now = time.time()
+                db.executemany(
+                    "INSERT INTO batch (precision, lines, first_ts, appended, body)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    [(p, n, first, now, body) for p, n, first, body in rows])
+                db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        if not room:
+            db.rollback()
+            self._refused()
             raise SpoolFull(f"spool {self.path} is full or its disk is short")
-        now = time.time()
-        with db:
-            db.executemany(
-                "INSERT INTO batch (precision, lines, first_ts, appended, body)"
-                " VALUES (?, ?, ?, ?, ?)",
-                [(p, n, first, now, body) for p, n, first, body in rows])
 
-    def _refused(self, lines: int) -> None:
+    def _refused(self) -> None:
         db = self._conn()
         try:
             with db:
-                db.execute("INSERT INTO meta VALUES ('refused_lines', ?) ON CONFLICT(key)"
-                           " DO UPDATE SET value = value + excluded.value", (lines,))
+                db.execute("INSERT INTO meta VALUES ('refused_writes', 1) ON CONFLICT(key)"
+                           " DO UPDATE SET value = value + 1")
                 db.execute("INSERT OR REPLACE INTO meta VALUES ('last_refused', ?)",
                            (time.time(),))
         except sqlite3.OperationalError:
@@ -198,7 +221,7 @@ class Spool:
         meta = dict(db.execute("SELECT key, value FROM meta"))
         return Stats(batches=batches, lines=lines, bytes=self.held_bytes(),
                      oldest_point=oldest_point, oldest_appended=oldest_appended,
-                     refused_lines=int(meta.get("refused_lines", 0)),
+                     refused_writes=int(meta.get("refused_writes", 0)),
                      last_refused=meta.get("last_refused"))
 
 
@@ -221,7 +244,7 @@ class SpoolWriteApi:
             if not line:
                 continue  # a point with no fields, which InfluxDB would not store either
             precision = str(point.write_precision)
-            if not line.rpartition(" ")[2].isdigit():
+            if not line.rpartition(" ")[2].lstrip("-").isdigit():
                 # No timestamp: InfluxDB would stamp it on arrival; stamp it
                 # here so a resend stores the same point, not a second one.
                 line, precision = f"{line} {now_ns}", "ns"
@@ -236,5 +259,9 @@ def write_api(client, env: Mapping[str, str] = os.environ):
         from influxdb_client.client.write_api import SYNCHRONOUS
         return client.write_api(write_options=SYNCHRONOUS)
     if sink == "spool":
-        return SpoolWriteApi(Spool(env.get("SPOOL_PATH") or DEFAULT_PATH))
+        # Opened now, so that a spool that cannot be written stops the
+        # exporter at start instead of failing every write like a down lead.
+        store = Spool(env.get("SPOOL_PATH") or DEFAULT_PATH)
+        store._conn()
+        return SpoolWriteApi(store)
     raise ValueError(f"MEASUREMENT_SINK must be influxdb or spool, not {sink!r}")
