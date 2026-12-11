@@ -160,7 +160,10 @@ def _shared(path: str) -> None:
         try:
             if target == path and not os.path.exists(path):
                 fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
-                os.close(fd)
+                try:
+                    os.fchmod(fd, mode)  # the umask trimmed os.open's mode
+                finally:
+                    os.close(fd)
             info = os.stat(target)
             if info.st_uid == os.geteuid() and info.st_mode & 0o777 != mode:
                 os.chmod(target, mode)

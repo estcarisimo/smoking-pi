@@ -1109,6 +1109,10 @@ class HeartbeatResponse:
         "node measures. One without a usable `id` is dropped and logged by the agent "
         "(the lead never sends one); the others still apply.",
         of=Spec("object", "", of=dict), required=False, max=32)
+    lead_alerts: bool | None = spec(
+        "bool", "Whether this lead's alerter runs and alerts for the probes that keep no "
+        "store (the ones whose inventory says `alerts_by_lead`); absent from a lead older "
+        "than this field, which a probe reads as no.", required=False)
     # Local only (no Spec, never sent): directives from_wire() dropped.
     malformed: tuple = field(default=())
 
@@ -1131,6 +1135,7 @@ class HeartbeatResponse:
         decoded = [decode_directive(d, i) for i, d in enumerate(raw)]
         return cls(protocol=envelope.protocol, server_time=envelope.server_time,
                    next_heartbeat=envelope.next_heartbeat,
+                   lead_alerts=envelope.lead_alerts,
                    directives=tuple(d for d in decoded
                                     if not isinstance(d, MalformedDirective)),
                    malformed=tuple(d for d in decoded if isinstance(d, MalformedDirective)))
@@ -1152,6 +1157,7 @@ class _HeartbeatEnvelope:
     protocol: int = spec("int", "", min=1, max=65535)
     server_time: str = spec("time", "")
     next_heartbeat: int = spec("int", "", min=HEARTBEAT_MIN, max=HEARTBEAT_MAX)
+    lead_alerts: bool | None = spec("bool", "", required=False)
 
 
 @dataclass(frozen=True, kw_only=True)

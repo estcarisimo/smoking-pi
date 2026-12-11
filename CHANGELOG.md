@@ -183,6 +183,20 @@ version gets a matching GitHub release and git tag.
   fleet agent, which runs as `nobody`, while the writers run as root;
   before this the agent could not have deleted what the lead acknowledged.
   A spool no writer has created yet reads as empty, not unreadable.
+
+  Leaving no store must not leave a host that nobody alerts for, or a hole
+  that reads as loss. The way back turns on again the alerts that no store
+  turned off (`NO_STORE_RESTORE_ALERTS`). A lead now tells its probes
+  whether it alerts for them (`lead_alerts` in the heartbeat answer; an
+  older lead says nothing, which reads as no). With this host's alerts on
+  and a lead that does not say it alerts, `--no-store` is refused unless
+  `--without-alerts`. The pause is written as an `upgrade` window
+  (`change=no_store|store`) where the points go: InfluxDB before, the
+  spool after, and the reverse on the way back. `upgrade` on such a probe
+  writes its own window into the spool, and `restart` no longer waits for
+  an InfluxDB it does not run. Ctrl-C during the wait measures again. A
+  failed apply resumes the paused writers. `--leave-unsent` goes back
+  from a lead that is gone, keeping what was not sent in the spool volume.
   `backup` and `purge` include the spool volume even after going back to
   a store, so its unsent rows are never left behind or out.
   ([fleet](fleet.md#a-probe-with-no-store))

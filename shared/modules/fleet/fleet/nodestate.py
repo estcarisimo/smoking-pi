@@ -16,6 +16,9 @@ up to date, and ``fleet leave`` removes. Paths are :mod:`fleet.layout`'s.
   so nothing was set up)
 * ``seed_requested``: the last ``start_seed`` received (its progress is in
   ``seed.json``, fleet/seed.py)
+* ``lead_alerts``: the last answer of a lead to whether it alerts for this
+  probe while it keeps no store (``HeartbeatResponse.lead_alerts``); absent
+  until a heartbeat was answered
 * ``revoked``: ``{"at", "reason"}`` once the lead said so; only a new join
   (after ``fleet leave``) undoes it
 

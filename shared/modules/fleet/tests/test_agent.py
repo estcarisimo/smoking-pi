@@ -210,6 +210,58 @@ def test_a_stop_answer_stops_sending_and_shows_in_status(paths, code):
     assert len(lead.to("/fleet/heartbeat")) == 2 and a.report()["state"] == "enrolled"
 
 
+def test_whether_the_lead_alerts_for_this_probe_is_kept_across_a_restart(paths, caplog):
+    """`fleet status`' ``lead_alerts``: what the last answer said, so a
+    probe knows before it gives up alerting locally. Not known until a
+    heartbeat is answered, and kept over a restart of the agent."""
+    lead = enrolled(paths)
+    lead.serve_heartbeat(lead_alerts=True)
+    clock = Clock()
+    a = make(paths, lead, clock)
+    assert a.report()["lead_alerts"] is None  # nothing answered yet
+    with caplog.at_level(logging.INFO, logger="fleet"):
+        a.step()
+    assert a.report()["lead_alerts"] is True
+    assert enrollment(paths)["lead_alerts"] is True
+    assert "the lead alerts for this probe" in caplog.text
+    # A restart reads it back; the same answer again writes nothing.
+    assert make(paths, lead, Clock()).report()["lead_alerts"] is True
+    before = paths.enrollment.read_bytes()
+    clock.advance(61)
+    a.step()
+    assert paths.enrollment.read_bytes() == before
+    # The lead's alerter stopped: the next answer replaces it.
+    lead.serve_heartbeat(lead_alerts=False)
+    clock.advance(61)
+    a.step()
+    assert a.report()["lead_alerts"] is False
+    assert enrollment(paths)["lead_alerts"] is False
+
+
+def test_a_lead_that_says_nothing_about_alerting_is_read_as_a_no(paths):
+    """A lead older than the field (production's 2.67.1) leaves it out. The
+    probe reads that as "nobody alerts for me", never as unknown."""
+    lead = enrolled(paths)  # serve_all: an answer without the field
+    a = make(paths, lead, Clock())
+    a.step()
+    assert a.report()["lead_alerts"] is False
+    assert enrollment(paths)["lead_alerts"] is False
+
+
+def test_the_lead_that_answers_says_whether_it_alerts_after_a_failover(paths):
+    lead = enrolled(paths, None, LEAD, LEAD2)
+    lead.serve_heartbeat(LEAD, lead_alerts=True)
+    lead.serve_heartbeat(LEAD2, lead_alerts=False)
+    clock = Clock()
+    a = make(paths, lead, clock)
+    a.step()
+    assert a.in_use == LEAD and a.report()["lead_alerts"] is True
+    lead.down.add(LEAD)
+    clock.advance(61)
+    a.step()
+    assert a.in_use == LEAD2 and a.report()["lead_alerts"] is False
+
+
 # -- directives ----------------------------------------------------------------
 
 
@@ -283,7 +335,9 @@ def test_a_repeated_store_or_seed_directive_writes_nothing(paths, monkeypatch):
     clock = Clock()
     a = make(paths, lead, clock)
     a.step()
-    assert sorted(writes) == ["enrollment.json", "enrollment.json", "store-token"]
+    # The store, the seed, and the first answer's lead_alerts (recorded
+    # once, then only when it changes).
+    assert sorted(writes) == ["enrollment.json"] * 3 + ["store-token"]
     writes.clear()
     for _ in range(2):
         clock.advance(61)
@@ -387,13 +441,20 @@ def test_a_failed_renewal_keeps_the_old_pair(paths, how):
     else:
         from cryptography.hazmat.primitives.asymmetric import ec
         lead.serve_renew(public_key=ec.generate_private_key(ec.SECP256R1()).public_key())
-    old = paths.key.read_text(), paths.chain.read_text(), paths.enrollment.read_text()
+
+    def kept():
+        # The enrollment without what the heartbeat of the same turn
+        # records (lead_alerts): a failed renewal leaves the key, the
+        # chain and the enrollment's own facts as they were.
+        return (paths.key.read_text(), paths.chain.read_text(),
+                {k: v for k, v in enrollment(paths).items() if k != "lead_alerts"})
+
+    old = kept()
     clock = Clock(61 * 86400)
     a = make(paths, lead, clock)
     a.step()
     assert len(lead.to("/fleet/renew")) == 1
-    assert (paths.key.read_text(), paths.chain.read_text(),
-            paths.enrollment.read_text()) == old
+    assert kept() == old
     report = a.report()
     assert report["state"] == "enrolled"
     # What the doctor names: when, the error id the log line carries, what.

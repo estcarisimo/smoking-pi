@@ -104,6 +104,29 @@ def load(env: dict[str, str] | None = None) -> Settings:
     return Settings(node_id, node_name, site_name, tuple(urls), mode, tuple(problems))
 
 
+def lead_alerts(env: dict[str, str] | None = None) -> bool:
+    """Whether this lead alerts for the probes of its fleet that keep no
+    store (``HeartbeatResponse.lead_alerts``).
+
+    Such a probe runs no InfluxDB, so no alerter of its own; this lead's
+    alerter judges its points instead (alerter/fleet_nodes.py). A probe is
+    told in every heartbeat, so it can see before it gives up alerting
+    locally whether anyone alerts for it at all.
+
+    Three settings of this host decide it, each fixed while the container
+    runs (a change recreates it): the alerter runs only with the ``alerts``
+    profile, and not at all on a dedicated lead (SMOKING_PI_ROLE=lead:
+    docker-compose.role-lead.yml leaves the alerter out whatever the
+    profiles say); and a probe's points reach the alerter only through this
+    lead's store, which a ClickHouse install does not have (fleet/store.py,
+    state ``off``)."""
+    env = os.environ if env is None else env
+    role = (env.get("SMOKING_PI_ROLE") or "").strip().lower()
+    profiles = {p.strip() for p in (env.get("COMPOSE_PROFILES") or "").split(",")}
+    backend = (env.get("TSDB_TYPE") or "").strip().lower() or "influxdb"
+    return role != "lead" and "alerts" in profiles and backend == "influxdb"
+
+
 # ---------------------------------------------------------------------------
 # The data plane (docs/fleet-reference.md, "Data: what a node sends")
 # ---------------------------------------------------------------------------

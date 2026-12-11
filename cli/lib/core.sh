@@ -466,7 +466,7 @@ volumes() {
     # a `backup`. Listed when it exists (always with --kept-all).
     case "${1:-}" in
         --kept|--kept-all)
-            local listed proj err
+            local listed proj
             listed="$(volumes_listed "$1")" || return
             [ -z "$listed" ] || echo "$listed"
             grep -q '^spool ' <<<"$listed" && return 0

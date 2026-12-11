@@ -12,7 +12,8 @@ cmd_restart() {
     # command, only shared/scripts/manage-containers.sh did it. A corrected
     # token is applied here, never by the script (see below).
     compose restart "$@"
-    if [ $# -eq 0 ] && [ -x "$EDITION_DIR/sync-influx-token.sh" ] && profile_on influxdb; then
+    # A probe with no store runs no InfluxDB to ask.
+    if [ $# -eq 0 ] && [ -x "$EDITION_DIR/sync-influx-token.sh" ] && profile_on influxdb && [ "$(probe_sink)" != spool ]; then
         # `restart` returns once the containers run, not once influxd
         # answers; asked too early, the script reads "no usable token".
         local i
@@ -283,9 +284,10 @@ bounded() {
 }
 
 influx_container() {
-    # "id image" of this stack's InfluxDB container, running; empty when none.
+    # "id image" of this stack's InfluxDB container (or of the service $1),
+    # running; empty when none.
     bounded 5 docker ps --filter "label=com.docker.compose.project.working_dir=$EDITION_DIR" \
-        --filter label=com.docker.compose.service=influxdb --format '{{.ID}} {{.Image}}' 2>/dev/null | head -1 || true
+        --filter "label=com.docker.compose.service=${1:-influxdb}" --format '{{.ID}} {{.Image}}' 2>/dev/null | head -1 || true
 }
 
 mark_tag() {
@@ -302,6 +304,19 @@ mark_now() {
     printf '%s' "$n"
 }
 
+# A mark (an upgrade's or a role switch's window) where this host's points
+# go now: InfluxDB with a store, the spool (through the fleet agent, which
+# ships it to the lead) on a probe with none. Status: whether it was taken.
+mark_write_line() {
+    if [ "$(probe_sink)" = spool ]; then
+        compose exec -T fleet-agent python -c 'import os, sys
+from common.spool import DEFAULT_PATH, Spool
+Spool(os.environ.get("SPOOL_PATH") or DEFAULT_PATH).append({"ns": [sys.argv[1]]})' "$1" >/dev/null 2>&1
+    else
+        influx_write_line "$1"
+    fi
+}
+
 influx_write_line() {
     # $1: one line of line protocol. Status: whether InfluxDB took it.
     local c; c="$(influx_container)"
@@ -316,7 +331,8 @@ upgrade_mark_start() {
     # The version running now: the tag of InfluxDB's image (every image of
     # a release carries the release's tag; a clone's own build is "dev").
     local c from to line
-    c="$(influx_container)"
+    # A probe with no store: the agent's image carries the release as well.
+    if [ "$(probe_sink)" = spool ]; then c="$(influx_container fleet-agent)"; else c="$(influx_container)"; fi
     from="${c#* }"; from="${from##*/}"
     # name:tag gives the tag; a name@sha256:... digest or a bare id, nothing.
     case "$from" in *@*) from="" ;; *:*) from="${from##*:}" ;; *) from="" ;; esac
@@ -324,7 +340,7 @@ upgrade_mark_start() {
     line="$(printf 'upgrade,phase=start,from_version=%s,to_version=%s value=1 %s' "$from" "$to" "$(mark_now)")"
     # One try: InfluxDB is running before the upgrade or it is not, and the
     # upgrade does not wait for it.
-    if influx_write_line "$line"; then
+    if mark_write_line "$line"; then
         UPGRADE_MARK="$from $to"
         trap 'upgrade_mark_end failed' EXIT
         trap 'exit 130' INT
@@ -345,7 +361,7 @@ upgrade_mark_end() {
     local from="${UPGRADE_MARK% *}" to="${UPGRADE_MARK#* }" line try=1 deadline=$((SECONDS + UPGRADE_MARK_WAIT))
     UPGRADE_MARK=""
     line="$(printf 'upgrade,phase=end,from_version=%s,to_version=%s,result=%s value=1 %s' "$from" "$to" "$1" "$(mark_now)")"
-    until influx_write_line "$line"; do
+    until mark_write_line "$line"; do
         if [ "$try" -ge "$UPGRADE_MARK_TRIES" ] || [ "$SECONDS" -ge "$deadline" ]; then
             echo "InfluxDB did not take the upgrade's end point within a minute; its window shows no end (docs/upgrades.md)." >&2
             return 0
