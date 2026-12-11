@@ -39,6 +39,35 @@ node (a mute of ``google`` mutes it on every probe the lead alerts for);
 
 Nothing runs unless this installation is a lead (profile ``fleet-lead``):
 on any other, not even the query.
+
+**Two leads.** A fleet has an active lead and may have a standby, both
+with the profile and both running an alerter. The gate between them is the
+directory: only a *serving* lead writes ``fleet_node`` rows
+(fleet/lead.py ``directory_loop`` stops the moment it no longer serves;
+fleet/tests/test_directory.py pins it), and a node is alerted for only
+from a row written in the last :data:`DIRECTORY_FRESH_S`. So a standby
+never alerts for a probe, and after a failover the lead that handed the
+role over stops within that bound, not after the 15 minutes its last rows
+stay readable. What a failover does not carry: a node's alerting state
+(its open episodes) lives on the lead that alerted. The new lead starts it
+empty, so an episode open across the move is opened again there, once,
+and the old lead never sends its end.
+
+**The lead's own cycle never waits for a probe's.** The node runs are
+started after this installation's own cycle and not waited for: each is a
+child process left to finish its delivery (an ``OPENCLAW_PUSH=agent`` turn
+takes minutes, and a child killed after the hand-over but before its state
+is saved would send the same opening again next cycle). A node whose
+previous run is still going is not started again; at most
+:data:`MAX_RUNNING` run at once (the nodes waiting longest first); a run
+past :data:`HARD_LIMIT_S`, longer than any delivery's own timeouts, is
+stopped and logged. What the lead's own next cycle can wait for is one
+directory query and starting the children: milliseconds, never a probe's
+bucket or delivery.
+
+Only the running service does this (``main.py`` without ``--once``): a
+one-off ``--once`` by hand on a lead judges the lead alone, so it never
+races the service's runs on a node's state file.
 """
 
 from __future__ import annotations
@@ -65,11 +94,23 @@ DIRECTORY_BUCKET = "fleet"
 BEHIND_S = 900
 #: Behind this long is told: the lead's "no new data" (DATA_SILENT_SECONDS).
 SILENT_ALERT_S = 1800
-#: How far back the directory is read: it is written every minute.
-DIRECTORY_LOOKBACK = "-15m"
-#: One node's run, at most (a cycle takes seconds).
-RUN_TIMEOUT_S = 50
+#: How far back the directory is read (it is written every minute).
+DIRECTORY_LOOKBACK = "-5m"
+#: A node row older than this was written by a lead that no longer serves
+#: (or not at all lately): its node is not alerted for here. Two and a half
+#: of the directory's minute rounds: one failed write is not a failover.
+DIRECTORY_FRESH_S = 150
+#: Node runs at once, at most (each a Python process on a small machine).
+MAX_RUNNING = 2
+#: A node's run is stopped past this: longer than any delivery can take
+#: (notifier.py: the agent's turn, 150 s, and its HTTP timeout, 180 s).
+HARD_LIMIT_S = 600
+#: A node's record kept this long after its node stopped being listed (a
+#: directory hiccup must not make it forget a "stopped" already told).
+FORGET_S = 3600
 NODE_ENV = "ALERT_NODE_LABEL"
+#: Longest probe name on a message (templates.node_label).
+LABEL_MAX = 64
 _NODE_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _FIELDS = ("alerts_by_lead", "bucket", "label", "state", "is_lead", "newest_point")
 
@@ -85,7 +126,7 @@ def directory_flux() -> str:
     return (f'from(bucket: {flux.flux_str(DIRECTORY_BUCKET)}) '
             f'|> range(start: {DIRECTORY_LOOKBACK}) '
             f'|> filter(fn: (r) => r._measurement == "fleet_node" and ({fields})) '
-            '|> last() |> keep(columns: ["node_id", "_field", "_value"])')
+            '|> last() |> keep(columns: ["node_id", "_field", "_value", "_time"])')
 
 
 def by_node(rows: list[dict]) -> list[dict]:
@@ -96,22 +137,29 @@ def by_node(rows: list[dict]) -> list[dict]:
         node = nodes.setdefault(str(row.get("node_id") or ""), {"node_id": row.get("node_id")})
         if "_field" in row:
             node[row["_field"]] = row.get("_value")
+            at = row.get("_time")
+            at = at.timestamp() if hasattr(at, "timestamp") else at
+            if isinstance(at, (int, float)):
+                node["written_at"] = max(at, node.get("written_at") or 0)
         else:
             node.update(row)
     return list(nodes.values())
 
 
-def eligible(rows: list[dict]) -> list[dict]:
-    """The nodes this lead alerts for, from the directory's rows."""
+def eligible(rows: list[dict], now: float) -> list[dict]:
+    """The nodes this lead alerts for, from the directory's rows: only rows
+    this lead wrote while serving (see "Two leads")."""
     out = []
     for row in rows:
         node_id = str(row.get("node_id") or "")
-        if (row.get("alerts_by_lead") is True and row.get("is_lead") is not True
+        written = row.get("written_at")
+        if (isinstance(written, (int, float)) and now - written <= DIRECTORY_FRESH_S
+                and row.get("alerts_by_lead") is True and row.get("is_lead") is not True
                 and _NODE_ID.match(node_id) and row.get("bucket") == f"node-{node_id}"
                 and row.get("state") in ("active", "silent")):
             newest = row.get("newest_point")
             out.append({"node_id": node_id, "bucket": row["bucket"],
-                        "label": str(row.get("label") or node_id[:8]),
+                        "label": str(row.get("label") or node_id[:8])[:LABEL_MAX],
                         "newest": float(newest) if isinstance(newest, (int, float))
                         and not isinstance(newest, bool) else None})
     return sorted(out, key=lambda n: n["node_id"])
@@ -141,21 +189,33 @@ def node_env(node: dict, env=os.environ, grafana_base: str | None = None) -> dic
     return out
 
 
-def run_node(node: dict, env: dict) -> bool:
-    """One cycle of the pipeline for ``node``, in a child process."""
+def spawn_node(node: dict, env: dict) -> subprocess.Popen:
+    """Start one cycle of the pipeline for ``node``, in a child process."""
     Path(env["ALERT_STATE_FILE"]).parent.mkdir(parents=True, exist_ok=True)
     main = Path(__file__).resolve().parent / "main.py"
-    try:
-        done = subprocess.run([sys.executable, str(main), "--once", "--node"], env=env,
-                              timeout=RUN_TIMEOUT_S, check=False)
-    except subprocess.TimeoutExpired:
-        log.error("the alerting cycle for node %s took over %d s; stopped", node["label"],
-                  RUN_TIMEOUT_S)
-        return False
-    if done.returncode != 0:
-        log.error("the alerting cycle for node %s failed (exit %d)", node["label"],
-                  done.returncode)
-    return done.returncode == 0
+    return subprocess.Popen([sys.executable, str(main), "--once", "--node"], env=env)
+
+
+#: node id -> (its running child, its label, when it started): this
+#: process's own, so only the running service has any.
+_running: dict[str, tuple] = {}
+
+
+def reap(elapsed: Callable[[], float] = time.monotonic) -> None:
+    """Forget the node runs that ended (a failed one logged); stop one past
+    HARD_LIMIT_S."""
+    for node_id, (proc, label, started) in list(_running.items()):
+        code = proc.poll()
+        if code is None and elapsed() - started > HARD_LIMIT_S:
+            proc.kill()
+            proc.wait()
+            log.error("the alerting cycle for node %s ran over %d s; stopped", label,
+                      HARD_LIMIT_S)
+        elif code is None:
+            continue
+        elif code != 0:
+            log.error("the alerting cycle for node %s failed (exit %d)", label, code)
+        del _running[node_id]
 
 
 def silent_payload(node: dict, since: float | None, now: float) -> dict:
@@ -202,31 +262,55 @@ def track(current: dict, nodes: list[dict], now: float,
                 deliver(back_payload(node, rec.get("since"), now))
             book[node["node_id"]] = {}
     for node_id in list(book):
-        if node_id not in seen:
-            del book[node_id]  # left, revoked, or no longer asking: nothing to say
+        if node_id in seen:
+            book[node_id].pop("absent_at", None)
+            continue
+        # Left, revoked, no longer asking, or its lead stopped serving:
+        # nothing to say. Forgotten once absent for an hour, not at once.
+        absent = book[node_id].setdefault("absent_at", now)
+        if now - absent >= FORGET_S:
+            del book[node_id]
 
 
 def step(query: Callable[[str], list[dict]], deliver: Callable[[dict, dict], None],
          now: float | None = None, env=os.environ,
-         run: Callable[[dict, dict], bool] | None = None,
-         grafana_base: Callable[[], str | None] | None = None) -> list[dict]:
-    """After this installation's own cycle: the nodes' runs and the record
-    of who is behind. Returns the nodes this lead alerts for."""
+         spawn: Callable[[dict, dict], subprocess.Popen] | None = None,
+         grafana_base: Callable[[], str | None] | None = None,
+         elapsed: Callable[[], float] = time.monotonic) -> list[dict]:
+    """After this installation's own cycle: the record of who is behind, and
+    the nodes' runs started (not waited for). Returns the nodes this lead
+    alerts for."""
     if not is_lead(env):
         return []
     now = time.time() if now is None else now
-    nodes = eligible(by_node(query(directory_flux())))
-    if not nodes:
-        return []
+    reap(elapsed)
+    nodes = eligible(by_node(query(directory_flux())), now)
     current = state.load_state()
+    if not nodes and not current.get("fleet_nodes"):
+        return []  # nothing to alert for, nothing recorded: nothing written
     track(current, nodes, now, lambda payload: deliver(current, payload))
-    state.save_state(current)
+    ran = current.setdefault("fleet_runs", {})
+    listed = {n["node_id"] for n in nodes}
+    for node_id in list(ran):
+        if node_id not in listed:
+            del ran[node_id]
     base = grafana_base() if grafana_base else None
-    for node in nodes:
+    # The node waiting longest first: one MAX_RUNNING left out goes next.
+    for node in sorted(nodes, key=lambda n: (ran.get(n["node_id"], 0.0), n["node_id"])):
         if behind(node, now):
             log.info("node %s is behind its shipper (newest point %s): not judged",
                      node["label"], clock.at(node["newest"], now) if node["newest"] else
                      "none")
             continue
-        (run or run_node)(node, node_env(node, env, base))
+        if node["node_id"] in _running:
+            log.info("node %s: its previous cycle is still running", node["label"])
+            continue
+        if len(_running) >= MAX_RUNNING:
+            log.info("node %s waits for the next cycle (%d probe cycles running)",
+                     node["label"], len(_running))
+            continue
+        proc = (spawn or spawn_node)(node, node_env(node, env, base))
+        _running[node["node_id"]] = (proc, node["label"], elapsed())
+        ran[node["node_id"]] = now
+    state.save_state(current)
     return nodes

@@ -825,7 +825,26 @@ it as well as for its own measurements.
   on the lead.
 - **A probe that stops sending is the alert.** After 30 minutes with no new
   points from it, the lead says so once (`🟠 Probe …: no measurements
-  since …`). When its points are current again, it says that once, quietly.
+  since …`; "since never" for a probe that joined and never sent any).
+  When its points are current again, it says that once, quietly. Both
+  times are the probe's own clock: one that is more than 15 minutes off
+  (the fleet agent logs it) reads as behind, or never behind.
+- **Two leads alert for no probe twice.** Only the serving lead writes the
+  directory, and a probe is alerted for only from a row written in the
+  last 150 seconds. A standby never alerts for a probe, and a lead that
+  hands the role over stops within that time. A probe's alerting state
+  (its open episodes) stays on the lead that alerted: after a failover, an
+  episode open across the move is opened again by the new lead, once.
+- **The lead's own alerts never wait for a probe's.** Each probe's run
+  starts after the lead's own cycle and is not waited for, so a slow
+  probe bucket or a long agent turn delays nothing. A probe whose run is
+  still going is not started again, two run at once at most, and a run
+  past 10 minutes is stopped. Only the running service alerts for probes:
+  `main.py --once` by hand on a lead judges the lead alone.
+- **Where a probe's history is.** Its notification ledger, outbox and
+  episodes are under `nodes/<id>/` beside the lead's state, not in the
+  lead's own ledger, so the web admin and the MCP "what was I told" answer
+  for the lead alone. `ALERT_MAX_PER_HOUR` counts per probe.
 
 Not done yet:
 - A probe's weekly summary, incident history and mutes of its own. Mutes are

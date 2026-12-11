@@ -410,8 +410,9 @@ def run_iteration(node: bool = False) -> None:
 
 def fleet_iteration() -> None:
     """On a fleet's lead, after its own cycle: the probes it alerts for
-    (fleet_nodes.py). Nothing on any other installation. Never raises: a
-    node's trouble never costs this installation's alerts."""
+    (fleet_nodes.py), started and not waited for. The running service's
+    only, never a ``--once``. Nothing on any other installation. Never
+    raises: a node's trouble never costs this installation's alerts."""
     try:
         fleet_nodes.step(evaluator._query, _deliver, grafana_base=links.grafana_base)
     except Exception:  # noqa: BLE001
@@ -456,7 +457,9 @@ def main(argv: list[str] | None = None) -> int:
         os.environ.get("INFLUX_URL", flux.DEFAULT_INFLUX_URL),
         state.state_file(),
     )
-    delivery_ok = notifier.preflight()
+    # A lead's run for one probe (fleet_nodes.py) uses the delivery the lead
+    # checked when it started: no check of the endpoint every minute per probe.
+    delivery_ok = True if args.node else notifier.preflight()
 
     if args.test:
         if not delivery_ok:
@@ -472,8 +475,6 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             log.exception("Iteration failed")
             return 1
-        if not args.node:
-            fleet_iteration()
         return 0
 
     while True:

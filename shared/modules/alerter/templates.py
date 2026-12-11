@@ -203,8 +203,10 @@ def format_message(event: dict, limit: int = TG_TEXT_LIMIT) -> str:
     for a probe, the probe's name first, a line of its own that is never
     dropped."""
     label = node_label()
-    text = _format_message(event, limit - (len(label) + 16 if label else 0))
-    return f"📍 {esc('Probe ' + label)}\n{text}" if label else text
+    if not label:
+        return _format_message(event, limit)
+    head = f"📍 {esc('Probe ' + label[:64])}\n"
+    return head + _format_message(event, limit - len(head))
 
 
 def _format_message(event: dict, limit: int) -> str:
@@ -788,6 +790,10 @@ def agent_message(event: dict, noted: bool = False) -> str:
              "decided the person should hear this.",
              f"Kind: {_AGENT_KINDS.get(kind, kind or 'notification')}"]
     if node_label():
+        # Not this home: one of the fleet's probes, wherever it is.
+        lines[0] = ("Smoking Pi, the network monitor of this fleet, decided the person "
+                    "should hear this about one of its probes.")
+        lines[1] = lines[1].replace("the home's Internet", "the Internet at that probe")
         lines.append(f"Probe: {node_label()} (another site of this fleet; measured "
                      "there, judged by this lead)")
     record, context = event.get("episode"), event.get("render")

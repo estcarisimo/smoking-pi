@@ -527,3 +527,23 @@ def test_a_failing_query_is_warned_once_with_an_error_id_and_shown_in_status(lea
         d.tick()
     assert "works again" in caplog.text
     assert service.store.facts()["directory"]["state"] == "ok"
+
+
+def test_only_a_serving_lead_writes_the_directory_the_alerter_reads(lead):
+    """alerter/fleet_nodes.py alerts for a probe only from fresh fleet_node
+    rows, so a lead that does not serve (a standby, one that handed the role
+    over) must write none: that is what keeps two leads from alerting for
+    the same probe."""
+    import threading
+
+    from fleet import lead as lead_mod
+
+    clock, paths, service, fake = lead
+    join_node(service, paths, NODE)
+    d = make_directory(service, fake, clock)
+    stop = threading.Event()
+    stop.set()  # one round
+    lead_mod.directory_loop(d, service.store, stop, tick=0, serving=lambda: False)
+    assert not points(fake, "fleet_node")
+    lead_mod.directory_loop(d, service.store, stop, tick=0, serving=lambda: True)
+    assert points(fake, "fleet_node")

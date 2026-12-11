@@ -153,7 +153,11 @@ version gets a matching GitHub release and git tag.
   than 15 minutes old is not judged, so loss that arrives hours later,
   after an outage, is not alerted. A probe whose points stop for 30
   minutes is told once ("no measurements since …"), and its return is told
-  once, quietly.
+  once, quietly. Only the serving lead writes the directory and only rows
+  under 150 s old count, so a standby, or a lead that handed the role over,
+  alerts for no probe. A probe's run is a child the lead's own cycle never
+  waits for, and is never killed mid-delivery (an agent turn takes
+  minutes; killed, it would send the same opening again).
 
   Not here: a probe's weekly summary, incident history and its own mutes
   (mutes stay by target name, shared). A dedicated lead (`role lead`) still
