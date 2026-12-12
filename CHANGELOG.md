@@ -9,7 +9,7 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
-## [2.68.0] — 2026-12-11
+## [2.68.0] — 2026-12-12
 
 A probe that keeps no database. A fleet's light probe can now measure
 without running InfluxDB: `smoking-pi role probe --no-store` sends every
@@ -19,8 +19,8 @@ spool keeps each point until the lead has stored it, so a lead that is
 away costs nothing but disk (about 13 MB a day, estimated from a Pi's
 measured writes, bounded at 1 GiB). On that Pi the mode frees the memory
 of InfluxDB and the alerter (231 MiB and 52 MiB, measured). Nothing turns
-it on: every install keeps its store and its alerts until that command is run, and
-the command refuses where it would leave nobody alerting. See
+it on: every install keeps its store and its alerts until that command is
+run, and the command refuses where it would leave nobody alerting. See
 [A probe with no store](probe-no-store.md).
 
 For every install: an upgrade now replaces the DNS observer first and
@@ -305,8 +305,8 @@ only once the lead itself runs this release.
   pull-request CI was taught to leave it empty when the setting came; the
   package check, which only a release runs, was not. It now leaves it empty
   too, and renders Pro once more with a numeric address to check the port
-  is published on that address alone. No install was affected: the failure was in the test, before any
-  package was attached.
+  is published on that address alone. No install was affected: the
+  failure was in the test, before any package was attached.
 
 - **An upgrade no longer makes the house's DNS wait for every other
   container to stop.** Every release replaces the `dns-observer` container

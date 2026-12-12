@@ -218,8 +218,9 @@ PY
 done
 
 # 4b. Pro with a listen address set (`smoking-pi fleet lead listen`): the
-# port is published on that address and no other. 192.0.2.10 is a
-# documentation address (RFC 5737); nothing is started.
+# port is published on that address and no other in these two files (a
+# real lead also loads docker-compose.listen.yml, which adds loopback).
+# 192.0.2.10 is a documentation address (RFC 5737); nothing is started.
 sed -e 's/^SMOKING_PI_LISTEN_ADDRESS=$/SMOKING_PI_LISTEN_ADDRESS=192.0.2.10/' \
     -e 's/^\([A-Z_]*\)=$/\1=dummy/' /opt/smoking-pi/editions/pro/.env.template > /tmp/check-package.env
 # shellcheck disable=SC1091
