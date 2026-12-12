@@ -16,18 +16,18 @@ without running InfluxDB: `smoking-pi role probe --no-store` sends every
 point through a spool on its disk to the fleet's lead, which keeps the
 history and alerts for the probe, and `role probe --store` goes back. The
 spool keeps each point until the lead has stored it, so a lead that is
-away costs nothing but disk (about 13 MB a day on the Pi it was
-measured on, bounded at 1 GiB). There the mode frees the memory of
-InfluxDB and the alerter (231 MiB and 52 MiB). Nothing turns it on: every
-install keeps its store and its alerts until that command is run, and
+away costs nothing but disk (about 13 MB a day, estimated from a Pi's
+measured writes, bounded at 1 GiB). On that Pi the mode frees the memory
+of InfluxDB and the alerter (231 MiB and 52 MiB, measured). Nothing turns
+it on: every install keeps its store and its alerts until that command is run, and
 the command refuses where it would leave nobody alerting. See
 [A probe with no store](probe-no-store.md).
 
 For every install: an upgrade now replaces the DNS observer first and
 alone, so the house's DNS waits only for the observer's own restart and
-no longer for every other container to stop; and a lead on a host with a
-public address can listen on its tailnet address alone. A fleet node
-gains one empty volume, `<project>_spool`, which `backup` copies and
+no longer for every other container to stop. For a fleet: a lead on a
+host with a public address can listen on its tailnet address alone, and
+every node gains one empty volume, `<project>_spool`, which `backup` copies and
 `purge` removes. A lead of this release serves probes of earlier ones
 unchanged, and the reverse; the lead alerts for a probe with no store
 only once the lead itself runs this release.
