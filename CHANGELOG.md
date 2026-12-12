@@ -296,6 +296,17 @@ only once the lead itself runs this release.
 
 ### Fixed
 
+- **The release's package check renders Pro again.** The candidate
+  `v2.68.0-rc.1` built every image and the `.deb`, then failed on every
+  host of the install matrix: `invalid IP address: dummy`. The check fills
+  each empty setting of the template with `dummy` before rendering the
+  compose files, and `SMOKING_PI_LISTEN_ADDRESS` (the lead's listen
+  address, new in this release) is an address a port is published on. The
+  pull-request CI was taught to leave it empty when the setting came; the
+  package check, which only a release runs, was not. It now leaves it empty
+  too. No install was affected: the failure was in the test, before any
+  package was attached.
+
 - **An upgrade no longer makes the house's DNS wait for every other
   container to stop.** Every release replaces the `dns-observer` container
   (its image tag is the version), and `upgrade` replaced it inside one
