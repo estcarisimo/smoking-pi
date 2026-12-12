@@ -304,7 +304,8 @@ only once the lead itself runs this release.
   address, new in this release) is an address a port is published on. The
   pull-request CI was taught to leave it empty when the setting came; the
   package check, which only a release runs, was not. It now leaves it empty
-  too. No install was affected: the failure was in the test, before any
+  too, and renders Pro once more with a numeric address to check the port
+  is published on that address alone. No install was affected: the failure was in the test, before any
   package was attached.
 
 - **An upgrade no longer makes the house's DNS wait for every other

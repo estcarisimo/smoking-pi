@@ -217,6 +217,26 @@ print(f"compose config {ed}: OK, {len(cfg['services'])} services")
 PY
 done
 
+# 4b. Pro with a listen address set (`smoking-pi fleet lead listen`): the
+# port is published on that address and no other. 192.0.2.10 is a
+# documentation address (RFC 5737); nothing is started.
+sed -e 's/^SMOKING_PI_LISTEN_ADDRESS=$/SMOKING_PI_LISTEN_ADDRESS=192.0.2.10/' \
+    -e 's/^\([A-Z_]*\)=$/\1=dummy/' /opt/smoking-pi/editions/pro/.env.template > /tmp/check-package.env
+# shellcheck disable=SC1091
+( cd /opt/smoking-pi/editions/pro && set -a && . /etc/default/smoking-pi && set +a \
+    && docker compose --env-file /tmp/check-package.env -f docker-compose.yml -f docker-compose.packaged.yml \
+        config --format json ) > /tmp/check-package.cfg.json \
+    || fail "compose config failed for pro with a listen address"
+python3 - <<'PY' || exit 1
+import json, sys
+cfg = json.load(open("/tmp/check-package.cfg.json"))
+on = sorted({p.get("host_ip") for s in cfg["services"].values() for p in s.get("ports", [])
+             if str(p.get("published")) == "8080"})
+if on != ["192.0.2.10"]:
+    sys.exit(f"FAIL: with SMOKING_PI_LISTEN_ADDRESS=192.0.2.10, port 8080 is published on {on}")
+print("compose config pro with a listen address: OK, 8080 on 192.0.2.10")
+PY
+
 # 5. `install` refuses to run over an existing env file -- the guard that
 # stops a reinstall from rotating live secrets.
 if [ -f /etc/smoking-pi/env ]; then
