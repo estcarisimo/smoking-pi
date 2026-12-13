@@ -293,12 +293,14 @@ def test_allowed_hosts_add_the_public_name_only():
 
 
 @pytest.fixture()
-def app(state, monkeypatch):
+def app(state, monkeypatch, request):
     import backends
     import server
 
     monkeypatch.setenv("MCP_PUBLIC_URL", PUBLIC)
     monkeypatch.setenv("MCP_API_TOKEN", "local-secret")
+    if getattr(request, "param", False):
+        monkeypatch.setenv("MCP_INCIDENT_FEED", "true")
     module = importlib.reload(server)
     monkeypatch.setattr(module, "query_influx", lambda flux: [])
     monkeypatch.setattr(backends, "query_influx", lambda flux: [])
@@ -310,6 +312,7 @@ def app(state, monkeypatch):
                                          allowed_hosts=connector.allowed_hosts())
     yield module, connector.wrap(module.mcp.streamable_http_app(transport_security=security))
     monkeypatch.delenv("MCP_PUBLIC_URL")
+    monkeypatch.delenv("MCP_INCIDENT_FEED", raising=False)
     monkeypatch.delenv("MCP_API_TOKEN")
     importlib.reload(server)
 
@@ -669,3 +672,27 @@ def test_the_docs_list_every_assistant_the_cli_has_steps_for():
     doc = (Path(__file__).resolve().parents[4] / "docs" / "remote-connector.md").read_text()
     for a in assistants.ASSISTANTS:
         assert f"| `{a.key}` | {a.name} |" in doc, a.key
+
+
+@pytest.mark.parametrize("app", [False, True], indirect=True, ids=["off", "on"])
+def test_incident_feed_with_read_scope(app, state, tmp_path, monkeypatch):
+    import os
+
+    _, asgi = app
+    record = tmp_path / "state.json"
+    record.write_text('{"episodes": {}}')
+    monkeypatch.setenv("ALERT_STATE_FILE", str(record))
+    code = connector.new_pairing("journal")
+    with TestClient(asgi, base_url=PUBLIC) as client:
+        client_id, verifier, _, done = _sign_in(client, code)
+        token = _token(client, client_id, verifier, done)
+        assert token["scope"] == "read"
+        result = _call(client, token["access_token"], "get_incident_events", {})
+        if not os.getenv("MCP_INCIDENT_FEED"):
+            assert result["result"]["isError"]
+            return
+        assert json.loads(_text(result)) == {
+            "detector": "fresh", "events": [], "next_cursor": "start",
+            "has_more": False, "unreadable_lines": 0,
+        }
+        assert connector.check("journal")[0]

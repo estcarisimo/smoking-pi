@@ -34,6 +34,10 @@ Each assistant has its own tokens: one-hour access tokens and a refresh
 token that is replaced every time it is used. `sudo smoking-pi disconnect
 NAME` cuts one off; the others keep working.
 
+For a scheduled reader, see [An incident journal for external agents](external-agents.md).
+The optional feed limits the fields in its response. A paired client
+can still use the other read tools.
+
 ## Turning it on
 
 You need an HTTPS address that reaches this Pi's MCP server: a **tunnel**

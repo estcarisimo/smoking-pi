@@ -358,6 +358,7 @@ Everything under `docs/` is published at **[estcarisimo.github.io/smoking-pi](ht
 | [SECURITY.md](SECURITY.md) | Vulnerability reporting, scope, and what this stack assumes about your network |
 | [docs/alerting.md](docs/alerting.md) | Rules, episodes and the push policy, materiality, quiet hours, the weekly summary, muting, delivery |
 | [docs/mcp-server.md](docs/mcp-server.md) | MCP tools, deep links, on-request charts |
+| [docs/external-agents.md](docs/external-agents.md) | Optional read-only incident feed, private alerts, and an example journal workflow |
 | [docs/openclaw-integration.md](docs/openclaw-integration.md) | Registering the MCP server and installing the skill for a chat assistant |
 | [docs/remote-openclaw.md](docs/remote-openclaw.md) | OpenClaw on another machine: SSH tunnel, Tailscale/WireGuard, or Cloudflare Access — ranked by exposure |
 | [docs/wifi.md](docs/wifi.md) | Wi-Fi uplink stats: what is recorded, from where, and how to query it |

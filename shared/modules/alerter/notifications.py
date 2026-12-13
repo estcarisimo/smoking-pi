@@ -180,6 +180,13 @@ def record(payload: dict, outcome: str, now: float | None = None,
             "delivered_at": now if outcome in ("sent", "handed") else None,
             "diagnosis": _diagnosis(payload),
         }
+        # Capture the scope at decision time. The open episode may change
+        # or close before a reader polls, and the message contains names.
+        episode = payload.get("episode")
+        if entry["rule"] == "episode" and isinstance(episode, dict):
+            for name in ("affected", "reporting", "loss_pct"):
+                if episode.get(name) is not None:
+                    entry[name] = episode[name]
         if payload.get("items"):
             entry["carries"] = carried_ids(payload["items"])
         _append(entry)

@@ -403,3 +403,14 @@ def test_an_episode_closed_unsaid_is_recorded_with_why(state_file, monkeypatch):
     assert entry["targets"] == ["UBA"]
     assert "not material: breadth, magnitude" in entry["text"]
     assert policy.recorded(ep)["type"] == "episode"
+
+
+def test_only_aggregate_scope_is_copied_from_episode():
+    payload = _alert(key="episode:7", rule="episode")
+    payload["episode"] = {"affected": 4, "reporting": 8, "loss_pct": 0.0,
+                          "sites": ["example.invalid"], "cause": "private detail"}
+    notifications.record(payload, "sent", NOON, {"text": "example"})
+    [entry] = _entries()
+    assert (entry["affected"], entry["reporting"], entry["loss_pct"]) == (4, 8, 0.0)
+    assert "example.invalid" not in json.dumps(entry)
+    assert "private detail" not in json.dumps(entry)
