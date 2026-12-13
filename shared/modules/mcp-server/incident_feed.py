@@ -57,9 +57,12 @@ def _event(row: dict) -> dict | None:
 def page(cursor: str | None) -> dict:
     """Start at the tail by default. A cursor is exclusive and per reader."""
     state_file = os.environ.get("ALERT_STATE_FILE") or ledger.DEFAULT_STATE_FILE
-    age = time.time() - os.stat(state_file).st_mtime
+    now = time.time()
+    age = now - os.stat(state_file).st_mtime
     interval = int(os.environ.get("ALERT_INTERVAL") or 60)
-    entries, skipped = ledger.read()
+    entries, skipped = ledger.read_in_append_order()
+    # Compaction runs on writes. A quiet ledger can still hold older entries.
+    entries = ledger.select(entries, ledger.RETAIN_DAYS, now=now)
     events = [event for row in entries if (event := _event(row)) is not None]
     if cursor is None:
         offset = len(events)

@@ -9,10 +9,15 @@ import incident_feed
 from incident_feed import page
 
 
+NOW = 1704067500
+
+
 @pytest.fixture
 def ledger(tmp_path, monkeypatch):
     state = tmp_path / "state.json"
     state.write_text('{"episodes": {}}')
+    os.utime(state, (NOW, NOW))
+    monkeypatch.setattr(incident_feed.time, "time", lambda: NOW)
     monkeypatch.setenv("ALERT_STATE_FILE", str(state))
     return tmp_path / "ledger.jsonl"
 
@@ -87,6 +92,28 @@ def test_outbox_and_receipts_do_not_repeat_decisions(ledger):
     events = page("start")["events"]
     assert [e["silent"] for e in events] == [False, True, False, True, False]
     assert [e["event_id"] for e in events] == [decision(i)["id"] for i in range(1, 6)]
+
+
+def test_clock_rollback_does_not_hide_a_new_decision(ledger):
+    opening = decision(1, decided_at=NOW)
+    write(ledger, opening)
+    cursor = page(None)["next_cursor"]
+    update = decision(2, kind="update", decided_at=NOW - 300)
+    write(ledger, opening, update)
+    assert [e["event_id"] for e in page(cursor)["events"]] == [update["id"]]
+    assert page(None)["next_cursor"] == update["id"]
+
+
+def test_replay_expires_old_entries_without_another_write(ledger):
+    cutoff = NOW - 30 * 86400
+    old = decision(1, decided_at=cutoff - 1)
+    write(ledger, old)
+    assert page(None)["next_cursor"] == "start"
+    assert page("start")["events"] == []
+    assert page(old["id"])["reason"] == "cursor_not_found"
+    boundary = decision(2, decided_at=cutoff)
+    write(ledger, old, boundary)
+    assert [e["event_id"] for e in page("start")["events"]] == [boundary["id"]]
 
 
 def test_bounded_pages_and_gaps(ledger):

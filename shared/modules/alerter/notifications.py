@@ -249,7 +249,7 @@ def compact(now: float | None = None) -> int:
         now = time.time()
     path = ledger_file()
     try:
-        entries, skipped = notification_ledger.read(path)
+        entries, skipped = notification_ledger.read_in_append_order(path)
         kept = notification_ledger.select(entries, RETAIN_DAYS, now=now)[-MAX_ENTRIES:]
         lines = [json.dumps(e, default=str, ensure_ascii=False) + "\n" for e in kept]
         # And by size: the oldest go until it is well under MAX_BYTES, so

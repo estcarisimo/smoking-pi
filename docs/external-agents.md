@@ -195,8 +195,10 @@ For example, one fictional row could evolve as follows.
   is longer, or when its clock is over a minute ahead.
 - If a cursor expires, the tool returns `cursor_not_found`. Flag the gap.
   To reconcile, use `cursor="start"` to read retained events, deduplicating
-  against saved IDs with chat delivery paused. The ledger retains up to
-  30 days and can compact sooner. Use a new source alias after resetting
+  against saved IDs with chat delivery paused. The feed filters out
+  decisions older than 30 days on every read. Size limits can shorten
+  that window. Follow the cursor in write order even if a clock adjustment
+  moves a decision's timestamp backward. Use a new source alias after resetting
   the alerter's state because episode numbers can repeat.
 
 ## Turn it off

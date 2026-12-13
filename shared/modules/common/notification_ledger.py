@@ -84,13 +84,18 @@ def parse(lines) -> tuple[list[dict], int]:
     return list(entries.values()), skipped
 
 
-def read(ledger_file: str | None = None) -> tuple[list[dict], int]:
-    """Every entry in the file, oldest first; ([], 0) when there is none."""
+def read_in_append_order(ledger_file: str | None = None) -> tuple[list[dict], int]:
+    """Keep cursor positions stable across clock corrections and compaction."""
     try:
         with open(ledger_file or path(), encoding="utf-8", errors="replace") as fh:
-            entries, skipped = parse(fh)
+            return parse(fh)
     except FileNotFoundError:
         return [], 0
+
+
+def read(ledger_file: str | None = None) -> tuple[list[dict], int]:
+    """Every entry in the file, oldest first; ([], 0) when there is none."""
+    entries, skipped = read_in_append_order(ledger_file)
     entries.sort(key=lambda e: float(e.get("decided_at") or 0))
     return entries, skipped
 
