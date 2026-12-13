@@ -998,6 +998,11 @@ notification the alerter decides on is one entry in a ledger, kept 30 days.
   assistants, through the `get_notification_history` MCP tool and the web
   admin's chat.
 
+For an external journal, the optional [incident feed](external-agents.md)
+returns a page of decisions with stable event and episode IDs. The ledger
+also keeps aggregate counts and loss, when available, as they stood at
+each decision.
+
 Recording never changes what is sent or when, and a ledger that cannot be
 written costs nothing but its own warning in the log.
 

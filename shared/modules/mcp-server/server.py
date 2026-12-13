@@ -31,6 +31,7 @@ import auth
 import backends
 import connector
 import guide
+import incident_feed
 import links
 from backends import ConfigAPIError, flux_str, influx_bucket, query_influx
 from common import (
@@ -1223,6 +1224,37 @@ def get_notification_history(days: int = 7, kind: str | None = None) -> dict:
         return notification_ledger.answer(days, kind)
     except OSError as exc:
         return _tool_error("The notification ledger could not be read", exc)
+
+
+def _incident_feed_enabled() -> bool:
+    if os.environ.get("MCP_INCIDENT_FEED", "").strip().lower() not in ("true", "1"):
+        return False
+    # Do not expose the feed on the legacy unauthenticated HTTP transport.
+    transport = os.environ.get("MCP_TRANSPORT", "stdio").strip().lower()
+    return transport in ("", "stdio") or connector.enabled() or auth.auth_enabled()
+
+
+if _incident_feed_enabled():
+    @mcp.tool()
+    @logged_tool
+    def get_incident_events(cursor: str | None = None) -> dict:
+        """Poll episode decisions for a private incident journal. Read only.
+
+        Omit cursor to start now without replay. Pass next_cursor on each
+        subsequent call, or "start" for retained history. Drain has_more pages
+        in order. Deduplicate by event_id and group by episode_id per source.
+        Store the cursor only after saving the events. Keep it on errors.
+        A stale detector, unreadable_lines, or a failed read means
+        visibility is uncertain.
+        A decision is not a delivery receipt. Respect silent and avoid sending
+        an alert twice to the same recipient.
+        """
+        if not isinstance(_read_alerter_state().get("episodes"), dict):
+            return {"error": "The alerter's episode record is unavailable."}
+        try:
+            return incident_feed.page(cursor)
+        except (OSError, ValueError, TypeError, OverflowError, KeyError) as exc:
+            return _tool_error("The incident feed could not be read", exc)
 
 
 def _service_lookup():

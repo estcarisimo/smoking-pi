@@ -9,6 +9,16 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Added
+
+- **An optional incident feed for external agents (Pro).** A scheduled
+  reader had to parse full notification text and could repeat a message
+  after a retry. Enable `MCP_INCIDENT_FEED` to read structured decisions
+  with a cursor, event IDs for deduplication, and episode IDs for keeping
+  one journal entry through recovery. The feed omits names and message
+  text. The existing connector's read permissions stay the same.
+  See [An incident journal for external agents](external-agents.md).
+
 ## [2.68.0] — 2026-12-12
 
 A probe that keeps no database. A fleet's light probe can now measure

@@ -13,7 +13,8 @@ import pytest
 
 # Before server is imported: it builds its MCP app from these, and a
 # developer's exported value would turn connector sign-in on for every test.
-for _name in ("MCP_PUBLIC_URL", "MCP_CONNECTOR_STATE", "MCP_API_TOKEN"):
+for _name in ("MCP_PUBLIC_URL", "MCP_CONNECTOR_STATE", "MCP_API_TOKEN",
+              "MCP_INCIDENT_FEED", "MCP_TRANSPORT"):
     os.environ.pop(_name, None)
 
 import backends  # noqa: E402
@@ -34,6 +35,7 @@ def no_wifi_influx(monkeypatch):
     # The alerter's state file and the notification ledger beside it: an
     # exported value would read a real ledger.
     monkeypatch.delenv("ALERT_STATE_FILE", raising=False)
+    monkeypatch.delenv("ALERT_INTERVAL", raising=False)
     # The messages' zone and the weekly's day: get_updates_since and
     # get_weekly_summary print times in it and pick weeks by it.
     for name in ("DIGEST_TZ", "TZ", "WEEKLY_DAY"):

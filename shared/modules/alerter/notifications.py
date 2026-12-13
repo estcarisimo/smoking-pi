@@ -180,6 +180,13 @@ def record(payload: dict, outcome: str, now: float | None = None,
             "delivered_at": now if outcome in ("sent", "handed") else None,
             "diagnosis": _diagnosis(payload),
         }
+        # Capture the scope at decision time. The open episode may change
+        # or close before a reader polls, and the message contains names.
+        episode = payload.get("episode")
+        if entry["rule"] == "episode" and isinstance(episode, dict):
+            for name in ("affected", "reporting", "loss_pct"):
+                if episode.get(name) is not None:
+                    entry[name] = episode[name]
         if payload.get("items"):
             entry["carries"] = carried_ids(payload["items"])
         _append(entry)
@@ -242,7 +249,7 @@ def compact(now: float | None = None) -> int:
         now = time.time()
     path = ledger_file()
     try:
-        entries, skipped = notification_ledger.read(path)
+        entries, skipped = notification_ledger.read_in_append_order(path)
         kept = notification_ledger.select(entries, RETAIN_DAYS, now=now)[-MAX_ENTRIES:]
         lines = [json.dumps(e, default=str, ensure_ascii=False) + "\n" for e in kept]
         # And by size: the oldest go until it is well under MAX_BYTES, so

@@ -2591,6 +2591,20 @@ config_setup() {
     grep -qx 'WIFI_WEAK_DBM=-70.5' "$SMOKING_PI_ENV_FILE"
 }
 
+@test "config: the incident feed is opt-in and only recreates the MCP server" {
+    config_setup
+    export STUB_SERVICES='alerter\nmcp-server\n'
+    run "$CLI" config set MCP_INCIDENT_FEED maybe
+    [ "$status" -eq 2 ]
+    run "$CLI" config set MCP_INCIDENT_FEED true
+    [ "$status" -eq 0 ]
+    grep -qx 'MCP_INCIDENT_FEED=true' "$SMOKING_PI_ENV_FILE"
+    grep -q 'up -d mcp-server$' "$DOCKER_LOG"
+    run "$CLI" config unset MCP_INCIDENT_FEED
+    [ "$status" -eq 0 ]
+    if grep -q '^MCP_INCIDENT_FEED=true' "$SMOKING_PI_ENV_FILE"; then false; fi
+}
+
 @test "config set writes the key and recreates only the enabled services that read it" {
     config_setup
     run "$CLI" config set WIFI_INTERFACE wlan0

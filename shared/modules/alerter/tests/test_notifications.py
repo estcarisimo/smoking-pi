@@ -83,6 +83,16 @@ def test_a_corrupt_line_is_skipped_and_a_torn_one_does_not_swallow_the_next():
     assert notification_ledger.read(path)[1] == 0
 
 
+def test_compaction_preserves_append_order_when_the_clock_moves_back():
+    first = notifications.record(_alert(), "sent", NOON)
+    second = notifications.record(_alert(), "sent", NOON - 300)
+    assert notifications.compact(NOON) == 2
+    with open(notifications.ledger_file(), encoding="utf-8") as fh:
+        assert [json.loads(line)["id"] for line in fh] == [first, second]
+    # Existing history consumers still see chronological order.
+    assert [entry["id"] for entry in _entries()] == [second, first]
+
+
 def test_pruned_to_thirty_days_with_updates_folded_in():
     old = notifications.record(_alert(key="old"), "sent", NOON - 31 * 86400)
     kept = notifications.record(_alert(key="kept"), "queued", NOON - 29 * 86400)
@@ -403,3 +413,14 @@ def test_an_episode_closed_unsaid_is_recorded_with_why(state_file, monkeypatch):
     assert entry["targets"] == ["UBA"]
     assert "not material: breadth, magnitude" in entry["text"]
     assert policy.recorded(ep)["type"] == "episode"
+
+
+def test_only_aggregate_scope_is_copied_from_episode():
+    payload = _alert(key="episode:7", rule="episode")
+    payload["episode"] = {"affected": 4, "reporting": 8, "loss_pct": 0.0,
+                          "sites": ["example.invalid"], "cause": "private detail"}
+    notifications.record(payload, "sent", NOON, {"text": "example"})
+    [entry] = _entries()
+    assert (entry["affected"], entry["reporting"], entry["loss_pct"]) == (4, 8, 0.0)
+    assert "example.invalid" not in json.dumps(entry)
+    assert "private detail" not in json.dumps(entry)

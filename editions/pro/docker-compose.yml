@@ -426,6 +426,8 @@ services:
       # before). The port is bound to 127.0.0.1, so this guards against other
       # processes on the host. See docs/openclaw-integration.md
       - MCP_API_TOKEN=${MCP_API_TOKEN:-}
+      - MCP_INCIDENT_FEED=${MCP_INCIDENT_FEED:-false}
+      - ALERT_INTERVAL=${ALERT_INTERVAL:-60}
       # Remote connectors (Claude, ChatGPT, Grok...): the HTTPS address a
       # tunnel publishes this server at. Empty = off, and nothing below
       # changes. On: OAuth sign-in with a pairing code from
