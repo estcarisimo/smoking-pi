@@ -1,0 +1,122 @@
+"""Test helpers for a fleet whose lead role moves: two real leads, each on
+its own fake InfluxDB, and the real node agent of a probe (with no store, or
+with one) that joins, heartbeats, follows the lead list and ships its spool
+to whichever lead it is told. In process, no socket; time is one shared
+clock."""
+
+from __future__ import annotations
+
+import gzip
+import time
+
+from common.spool import Spool, SpoolWriteApi
+from fakeinflux import FakeInflux
+from leadkit import LEAD_URL, NODE, Clock, attach_store, make_lead
+from test_agent_lead import join_string, node_cfg
+from test_data_joint import _WsgiConn
+from test_standby import STANDBY_URL, Wsgi, run_join, standby_cfg, token
+
+from fleet import admin, join, lead, promote
+from fleet.agent import Agent
+from fleet.layout import node_paths
+
+HOUR = 3600
+
+
+def iso(ts: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(ts)))
+
+
+class _Line:
+    write_precision = "s"
+
+    def __init__(self, line: str):
+        self.line = line
+
+    def to_line_protocol(self) -> str:
+        return self.line
+
+
+class _Upstream:
+    """The forwarder's connection to a lead's store route, by base URL, under
+    the certificate the probe holds at that moment."""
+
+    def __init__(self, leads: dict, paths):
+        self.leads, self.paths = leads, paths
+
+    def connect(self, base_url, tls):
+        base = next(b for b in self.leads if base_url.startswith(b))
+        return _WsgiConn(self.leads[base], self.paths.chain.read_text()), base_url[len(base):]
+
+
+class Home:
+    """The fleet: ``old`` leads, ``new`` is its standby, one probe."""
+
+    node_id = NODE
+
+    def __init__(self, tmp_path):
+        self.clock = Clock()
+        apaths, l1 = make_lead(tmp_path / "active", clock=self.clock)
+        self.fakes = {LEAD_URL: FakeInflux(), STANDBY_URL: FakeInflux()}
+        attach_store(l1, self.fakes[LEAD_URL], clock=self.clock).check(force=True)
+        spaths, *_ = run_join(tmp_path, apaths, l1, token(apaths))
+        self.paths = {LEAD_URL: apaths, STANDBY_URL: spaths}
+        self.leads = {LEAD_URL: l1}
+        self.npaths = node_paths(tmp_path / "node")
+        join.enroll(join_string(l1), node_cfg(), self.npaths, Wsgi(**self.leads))
+        self.joined_at = int(self.clock())
+        self.spool = Spool(str(tmp_path / "s.db"))
+        self.env = {"SMOKING_PI_VERSION": "2.69.0", "SPOOL_PATH": str(tmp_path / "s.db"),
+                    "COMPOSE_PROFILES": "fleet", "MEASUREMENT_SINK": "spool"}
+        self.start_agent()
+
+    def start_agent(self) -> None:
+        self.agent = Agent(node_cfg(), self.npaths, Wsgi(**self.leads), clock=self.clock,
+                           env=self.env, upstream=_Upstream(self.leads, self.npaths))
+        self.agent.transport.leads = self.leads
+
+    def measure(self, hours: float = 0, every: int = 900) -> None:
+        """The probe measures and reports in for this long, shipping as it goes."""
+        end = self.clock() + hours * HOUR
+        while True:
+            SpoolWriteApi(self.spool).write(
+                bucket="b", record=_Line(f"latency,target=a loss=0 {int(self.clock())}"))
+            self.agent.step()
+            self.agent.shipper.step()
+            if self.clock() >= end:
+                return
+            self.clock.advance(every)
+
+    def start_lead(self, url: str):
+        """The lead's service started after a promote, as its restart does."""
+        service, *_ = lead.build(standby_cfg((url,)), self.paths[url])
+        service.clock = service.registry.clock = self.clock
+        since = getattr(service.store, "active_since", None)
+        store = attach_store(service, self.fakes[url], clock=self.clock)
+        store.active_since = since
+        store.check(force=True)
+        self.leads[url] = service
+        return service
+
+    def move(self, to: str, start: bool = True):
+        """`fleet lead promote` on ``to``, then its service started."""
+        said: list[str] = []
+        others = {u: s for u, s in self.leads.items() if u != to}
+        out = promote.promote(standby_cfg((to,)), self.paths[to], Wsgi(**others), said.append,
+                              now=self.clock)
+        assert out["promoted"] and not out["already"]
+        return self.start_lead(to) if start else out
+
+    def view(self, url: str) -> dict:
+        service = self.leads[url]
+        views = admin.node_views(service.registry, standby_cfg((url,)), service.store,
+                                 serving=True)
+        return next(v for v in views if v["node_id"] == NODE)
+
+    def stored(self, url: str) -> list[int]:
+        """The times of the points the lead at ``url`` holds of the probe."""
+        fake = self.fakes[url]
+        bucket, _ = fake.bucket_named(f"node-{NODE}") or ("", None)
+        return sorted({int(line.rsplit(b" ", 1)[1])
+                       for w in fake.writes if w["query"].get("bucket") == bucket
+                       for line in gzip.decompress(w["body"]).splitlines()})
