@@ -45,6 +45,7 @@ from . import pki, protocol, roster, settings, statefile
 from . import store as store_mod
 from .layout import LeadPaths, lead_paths
 from .lead import open_state, read_fleet
+from .registry import keeps_history
 from .standby import SNAPSHOT_MAX_BYTES, StandbyFailed, valid_snapshot
 from .transport import NO_ANSWER_KINDS, HttpsTransport, Tls, Transport, TransportError
 
@@ -212,6 +213,81 @@ def promote(cfg: settings.Settings, paths: LeadPaths, transport: Transport,
     return {"promoted": True, "already": False, "epoch": new_list.epoch, "lead_id": me,
             "urls": list(mine_now["urls"]), "nodes": count,
             "old_lead": roster.lead_about(dict(old, lead_id=old_id))}
+
+
+# ---------------------------------------------------------------------------
+# The history that does not follow the role
+# ---------------------------------------------------------------------------
+
+
+def _named(probes: list[dict], more: int = 0) -> str:
+    return (", ".join(f"{p['node_name']} ({p['node_id'][:8]})" for p in probes)
+            + (f" and {more} more" if more else ""))
+
+
+def history_left(nodes: list[dict], where: str, more: int = 0) -> tuple[list[str], list[str]]:
+    """Whose history would stay at ``where`` (each ``nodes`` entry an active
+    probe of that lead, with its ``keeps_history``): what is known, about
+    those that keep no measurements, and what that lead cannot tell."""
+    gone = [n for n in nodes if n.get("keeps_history") is False]
+    unsure = [n for n in nodes if n.get("keeps_history") is None]
+    # ``more`` is the tail of a list sorted with the known ones first.
+    more, more_unsure = (0, more) if unsure else (more, 0)
+    known, unknown = [], []
+    if gone:
+        known.append(f"{len(gone) + more} probe(s) keep no measurements of their own: "
+                     f"{_named(gone, more)}. What they sent to {where} is only there, and stays "
+                     "there: this Pi gets what they measure from the move on. Nothing is "
+                     "deleted: keep that lead's InfluxDB and its disk.")
+    if unsure:
+        unknown.append(f"{where} has had no report yet from {_named(unsure, more_unsure)}: if one keeps no "
+                       "measurements of its own (a probe with no store), its history stays there "
+                       "too.")
+    return known, unknown
+
+
+def plan(paths: LeadPaths, transport: Transport) -> dict:
+    """What the planned move would leave behind, asked of the active lead
+    (``POST /fleet/lead/state``, which changes nothing) before it is asked to
+    hand over. ``risks``: to be accepted first. ``notes``: said only, when
+    it cannot be known, and once that lead has already retired (a move being
+    finished). Raises StandbyFailed only for an unusable state here."""
+    from .stepdown import _ask, _request
+    fleet = read_fleet(paths)
+    try:
+        leads = roster.roster_of(fleet) if isinstance(fleet, dict) else None
+        held = roster._held_list(fleet) if leads else None
+    except roster.RosterError:
+        leads = held = None
+    if not leads or held is None:
+        raise StandbyFailed("corrupt", "This Pi's fleet.json is unusable.")
+    me = str(fleet.get("lead_id", ""))
+    old = next((e for e in leads if e["role"] == "active" and e["lead_id"] != me), None)
+    out: dict = {"risks": [], "notes": [], "old_lead": roster.lead_about(old) if old else None}
+    if old is None:
+        return out
+    ca, _registry, problem = open_state(paths)
+    if problem is not None:
+        raise StandbyFailed("ca_broken", f"This Pi's lead state is broken ({problem}).")
+    pki.ensure_lead_client(paths, ca, me)
+    tls = Tls(root=paths.root_cert, chain=paths.lead_client, key=paths.lead_client,
+              pins=tuple(e["intermediate_sha256"] for e in leads))
+    state = roster.LeadState(lead_id=me, role="standby", endpoints=held)
+    about = roster.lead_described(old)
+    answer = next((a for u in old["urls"]
+                   if (a := _ask(transport, u, tls, _request(state))) is not None), None)
+    if answer is None or answer.no_store_probes is None:
+        out["notes"] = [(f"{about} did not answer which" if answer is None else
+                         f"{about} runs a release that does not say which")
+                        + " probes keep no measurements of their own. If one does (smoking-pi "
+                          "role probe --no-store on it), its history up to the move stays on "
+                          "that lead: keep that lead's InfluxDB and its disk."]
+        return out
+    known, unknown = history_left([protocol.encode(p) for p in answer.no_store_probes],
+                                  about, answer.no_store_probes_not_listed or 0)
+    if answer.role == "active":
+        return dict(out, risks=known, notes=unknown)
+    return dict(out, notes=known + unknown)
 
 
 # ---------------------------------------------------------------------------
@@ -505,6 +581,19 @@ def promote_unplanned(cfg: settings.Settings, paths: LeadPaths, transport: Trans
         risks.append(f"the records this Pi would lead from are {_age_text(age)} (more than "
                      f"{OLD_RECORDS_SECONDS // 60} minutes): enrollments, labels and "
                      "revocations made on the old lead since then are not on this Pi.")
+    # Not a risk: the case this command is for, and refusing would not bring
+    # that history back.
+    records = snap["registry"]["nodes"] if snap is not None else [
+        dict(n, keeps_history=keeps_history(n)) for n in registry.nodes()]
+    where = roster.lead_described(gone)
+    if any("keeps_history" not in n for n in records):
+        notes.append(f"this Pi's copy does not say which probes keep no measurements of their "
+                     f"own (an older release on {where}). If one does, what it measured is "
+                     "only on that lead: keep its disk.")
+    else:
+        known, unknown = history_left([n for n in records if n["state"] == "active"
+                                       and n["node_id"] != cfg.node_id], where)
+        notes += known + unknown
     about = {"fleet_name": str(fleet.get("name") or ""), "role": entry["role"],
              "as_of": as_of or None, "age_seconds": age, "age_text": _age_text(age),
              "nodes": nodes, "known_epoch": held.epoch, "risks": risks, "notes": notes,

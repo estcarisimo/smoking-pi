@@ -39,7 +39,9 @@ It costs:
   (`smoking-pi links --lead-grafana URL`).
 - **No alerts of its own.** Its lead alerts for it, if that lead alerts
   for its probes (see [Who alerts](#who-alerts)).
-- **The lead holds the only copy.** Back up the lead.
+- **The lead holds the only copy.** Back up the lead. If the lead role
+  moves, the history stays on the old lead
+  ([below](#when-the-lead-role-moves)).
 
 ## Switching to it
 
@@ -202,6 +204,29 @@ lead came back. Nothing was missing on the lead.
 The spool is capped at 1 GiB, about 80 days of an unreachable lead, and
 never takes the disk below 512 MiB. Past either limit, new points are
 refused at the writer, and the doctor says so (`spool-health`).
+
+## When the lead role moves
+
+A probe sends each point once, to the lead of that moment, and keeps none.
+So when [the lead role moves](fleet.md#moving-the-lead), a probe with no
+store has no history to copy to the new lead:
+
+- **What it measured before the move** stays on the old lead, and only
+  there. Nothing deletes it. The old lead's Grafana still shows it.
+- **What it measures from then on**, and what was waiting in the spool,
+  goes to the new lead.
+
+`smoking-pi fleet lead promote` names these probes before it changes
+anything, and asks you to accept it. Afterwards the new lead says from
+when it has each one, and `fleet status` on the probe counts the verified
+copy from there, never from before. Keep the old lead's InfluxDB and its
+disk. The details, and what moving back does: [Probes with no
+store](fleet.md#probes-with-no-store).
+
+**After coming back to a store**, the weeks without one are still only on
+the lead that led then. If the role moves later, the probe copies the
+history it has, and nothing names those weeks: note them yourself before
+the move.
 
 ## Dead letters
 
