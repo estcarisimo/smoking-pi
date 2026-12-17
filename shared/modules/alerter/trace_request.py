@@ -36,14 +36,14 @@ import logging
 import os
 from typing import Callable
 
-from common import cadence, loss_events, tsdb
+from common import cadence, definitions, loss_events, tsdb
 
 import fleet_nodes
 
 log = logging.getLogger("alerter.trace_request")
 
 #: The rules a widespread loss is told with (evaluator.rule_widespread).
-WIDESPREAD_RULES = frozenset({"outage", "uplink_down", "internet_down", "monitor_dns"})
+WIDESPREAD_RULES = frozenset({"outage", *definitions.TOTAL_RULES})
 #: In a node's state: the last row written asked for traces.
 ASKED = "trace_asked"
 

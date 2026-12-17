@@ -151,7 +151,8 @@ measurements. A probe with no store has none to read, so its lead finds it
 and tells the probe.
 
 1. The lead's alerter applies the same rule to the probe's measurements,
-   once a minute.
+   once a minute, while its own check finds loss on most of the probe's
+   destinations. With the lead's alerter stopped, nobody tells the probe.
 2. The lead's answer to the probe's next heartbeat says when the episode
    began. That is all it says.
 3. The probe's path meter looks for that every minute and starts a round.

@@ -1010,8 +1010,8 @@ class LeadService:
     def _loss_episode(self, req: protocol.HeartbeatRequest) -> protocol.LossEpisode | None:
         """Only to a probe this lead's alerter judges; said even when there
         is none, so the probe can tell a lead that watches from one that
-        does not know how to."""
-        if (self.episodes is None or not self.lead_alerts
+        does not know how to, or has not read them yet since it started."""
+        if (self.episodes is None or not self.episodes.ready or not self.lead_alerts
                 or "alerts_by_lead" not in req.inventory.capabilities):
             return None
         return protocol.LossEpisode(since=self.episodes.since(req.node_id))

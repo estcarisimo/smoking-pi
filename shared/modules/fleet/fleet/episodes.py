@@ -44,8 +44,12 @@ class Episodes:
     influx: Influx | None
     clock: Callable[[], float] = time.time
     _next: float = 0.0
-    #: node id -> (start, until). Replaced whole, read by the heartbeats.
-    _open: dict[str, tuple[int, int]] = field(default_factory=dict)
+    #: node id -> (start as protocol time, until). Replaced whole, read by
+    #: the heartbeats.
+    _open: dict[str, tuple[str, int]] = field(default_factory=dict)
+    #: Whether a reading has worked. Until one has, this lead does not know
+    #: (service.py says nothing), which is not "no episode".
+    ready: bool = False
     _failing: bool = False
 
     def tick(self) -> None:
@@ -66,15 +70,23 @@ class Episodes:
         for row in rows:
             try:
                 found.setdefault(row["node_id"], {})[row["_field"]] = int(row["_value"])
-            except (KeyError, ValueError):
+            except (KeyError, TypeError, ValueError):
                 continue
-        self._open = {node: (f["start"], f["until"]) for node, f in found.items()
-                      if f.get("start", 0) > 0 and "until" in f}
+        under_way = {}
+        for node, f in found.items():
+            if f.get("start", 0) > 0 and "until" in f:
+                # Here and not in since(): a start that is no time must not
+                # cost that probe its heartbeat's answer.
+                try:
+                    start = dt.datetime.fromtimestamp(f["start"], dt.timezone.utc)
+                except (OverflowError, OSError, ValueError):
+                    continue
+                under_way[node] = (pki.rfc3339(start), f["until"])
+        self._open = under_way
+        self.ready = True
 
     def since(self, node_id: str) -> str | None:
         """When the episode under way on this probe began (protocol time),
         or None when there is none."""
-        start, until = self._open.get(node_id, (0, 0))
-        if self.clock() >= until:
-            return None
-        return pki.rfc3339(dt.datetime.fromtimestamp(start, dt.timezone.utc))
+        start, until = self._open.get(node_id, (None, 0))
+        return start if self.clock() < until else None

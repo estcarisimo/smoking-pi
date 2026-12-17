@@ -19,8 +19,22 @@ def test_each_answer_of_the_lead_reads_back(tmp_path):
     assert get(path) == (True, None)
     episode_request.put(path, True, T - 900, T)
     assert get(path) == (True, T - 900)
+    episode_request.put(path, True, None, T)  # over
+    assert get(path) == (True, None)
     episode_request.put(path, False, None, T)  # a lead that does not say
     assert get(path) == (False, None)
+
+
+def test_a_lead_that_does_not_say_lets_an_episode_run_out(tmp_path):
+    """A lead that just restarted knows of no episode yet."""
+    path = str(tmp_path / "s.db")
+    Spool(path).remember("a-writer", 1)
+    episode_request.put(path, True, T - 900, T)
+    episode_request.put(path, False, None, T + 60)
+    assert get(path, T + 60) == (True, T - 900)
+    late = T + episode_request.FRESH_S + 1
+    episode_request.put(path, False, None, late)
+    assert get(path, late) == (False, None)
 
 
 def test_an_episode_lasts_only_while_it_is_told(tmp_path):

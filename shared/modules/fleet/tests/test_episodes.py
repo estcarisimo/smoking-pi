@@ -82,6 +82,16 @@ def test_it_reads_on_its_own_pace_and_an_influx_away_is_said_once(book, caplog):
     assert episodes.since(NODE)  # what was read still stands, until it ends
 
 
+def test_a_row_that_makes_no_sense_costs_no_other_probe_its_episode(book):
+    _clock, influx, episodes = book
+    influx.episode(T - 600, T + 900)
+    influx.rows += [{"node_id": "huge", "_field": "start", "_value": str(10**18)},
+                    {"node_id": "huge", "_field": "until", "_value": str(10**18)},
+                    {"node_id": "empty", "_field": "start", "_value": None}]
+    episodes.tick()
+    assert episodes.since(NODE) and episodes.since("huge") is None
+
+
 # -- the answer ---------------------------------------------------------------------
 
 
@@ -96,12 +106,17 @@ def test_only_a_probe_with_no_store_of_a_lead_that_alerts_is_told(tmp_path, monk
     monkeypatch.setenv("COMPOSE_PROFILES", "influxdb,alerts,fleet-lead")
     _clock, influx, episodes = book
     influx.episode(T - 600, T + 900)
-    episodes.tick()
     paths, service = make_lead(tmp_path)
     _key, resp = enroll(service, paths)
     no_store = ["replication", "reconcile", "alerts_by_lead"]
     assert beat(service, resp, no_store) == "absent"  # nothing reads the episodes
     service.episodes = episodes
+    influx.down = True
+    episodes.tick()
+    assert beat(service, resp, no_store) == "absent"  # not read yet is not "none"
+    influx.down = False
+    _clock["t"] += READ_SECONDS
+    episodes.tick()
     assert beat(service, resp, no_store) == {"since": "2025-12-06T05:36:40Z"}
     assert beat(service, resp, ["influxdb", "replication"]) == "absent"  # it sees its own
     influx.episode(0, 0)
@@ -140,6 +155,8 @@ def test_the_agent_leaves_each_answer_for_the_path_meter(tmp_path):
     assert answer(loss_episode={}) == (True, None)
     assert answer(loss_episode={"since": "2025-12-06T05:36:40Z"}) == (True, T - 600)
     assert agent.report()["episodes_told"] is True
+    assert answer() == (True, T - 600)  # it does not say: the episode runs out by itself
+    assert answer(loss_episode={}) == (True, None)
     assert answer() == (False, None)  # the role moved to an older lead
 
 

@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -357,6 +358,54 @@ def test_a_new_episode_is_traced_at_the_next_look_not_five_minutes_later(no_stor
     assert episodes.due(START + 120, quiet)
     traced = look(net, START + 120, quiet)
     assert traced["traces"] and not episodes.due(START + 180, traced)
+
+
+def run_loop(monkeypatch, until, at=lambda now: None):
+    """main's loop on a fake clock: the seconds (from START) of its cycles
+    and of its rounds. ``at(seconds)`` runs after each sleep."""
+    clock = {"t": float(START)}
+    cycles, rounds = [], []
+
+    class Over(Exception):
+        pass
+
+    def sleep(seconds):
+        clock["t"] += seconds
+        if clock["t"] >= START + until:
+            raise Over
+        at(clock["t"] - START)
+
+    def round_(now, **kw):
+        rounds.append(now - START)
+        return {"at": now, "episode": (episodes.detect(now) or {}).get("start")}
+    monkeypatch.setattr(main, "time", SimpleNamespace(time=lambda: clock["t"], sleep=sleep))
+    monkeypatch.setattr(episodes, "time", SimpleNamespace(time=lambda: clock["t"]))
+    monkeypatch.setattr(main.lookup, "use_table",
+                        lambda path: SimpleNamespace(refresh=lambda: None))
+    monkeypatch.setattr(main, "cycle", lambda now: cycles.append(now - START))
+    monkeypatch.setattr(episodes, "round_", round_)
+    with pytest.raises(Over):
+        main.main()
+    return cycles, rounds
+
+
+def test_the_loop_looks_every_minute_with_no_store(no_store, monkeypatch):
+    def lead(seconds):
+        told = START + 600 if 600 <= seconds < 1300 else None
+        no_store(True, told, START + int(seconds))
+    cycles, rounds = run_loop(monkeypatch, 3000, lead)
+    assert cycles == [main.START_DELAY]
+    quiet = [r for r in rounds if r < 600]
+    assert rounds[len(quiet)] - 600 <= 60  # at once, not at the next 300 s
+    told = rounds[len(quiet):]
+    assert all(b - a >= 300 for a, b in zip(told, told[1:]))
+
+
+def test_the_loop_checks_every_five_minutes_with_a_store(monkeypatch):
+    monkeypatch.setattr(episodes, "detect", lambda now: None)
+    cycles, rounds = run_loop(monkeypatch, main.START_DELAY + 1000)
+    assert cycles == [main.START_DELAY]
+    assert rounds == [main.START_DELAY + 300 * n for n in (1, 2, 3)]
 
 
 def test_an_episode_last_told_long_ago_is_over(no_store):

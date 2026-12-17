@@ -32,18 +32,34 @@ FRESH_S = 600
 
 
 def put(path: str, watched: bool, since: float | None, now: float) -> None:
-    """Keep what the lead just answered. Never creates the spool: with none
-    yet, no path meter writes here either. Raises OSError or sqlite3.Error."""
+    """Keep what the lead just answered. An answer that does not say
+    (``watched`` false: a lead that just restarted, or an older one) leaves an
+    episode told in the last FRESH_S to run out by itself. Never creates the
+    spool: with none yet, no path meter writes here either. Raises OSError or
+    sqlite3.Error."""
     if not os.path.exists(path):
         return
     value = None if not watched else {"since": None} if since is None else {
         "since": int(since), "at": int(now)}
     spool = Spool(path)
     try:
-        if spool.recall(KEY) != value:
+        kept = spool.recall(KEY)
+        if not watched and _under_way(kept, now) is not None:
+            return
+        if kept != value:
             spool.remember(KEY, value)
     finally:
         spool.close()
+
+
+def _under_way(value, now: float) -> float | None:
+    """The start of the episode a row tells of, while it is fresh."""
+    if not isinstance(value, dict):
+        return None
+    since, at = value.get("since"), value.get("at")
+    if not isinstance(since, int) or not isinstance(at, int) or not 0 <= now - at <= FRESH_S:
+        return None
+    return float(since)
 
 
 def get(now: float, env=os.environ) -> tuple[bool, float | None]:
@@ -59,9 +75,4 @@ def get(now: float, env=os.environ) -> tuple[bool, float | None]:
         return False, None
     finally:
         spool.close()
-    if not isinstance(value, dict):
-        return False, None
-    since, at = value.get("since"), value.get("at")
-    if not isinstance(since, int) or not isinstance(at, int) or not 0 <= now - at <= FRESH_S:
-        return True, None
-    return True, float(since)
+    return isinstance(value, dict), _under_way(value, now)
