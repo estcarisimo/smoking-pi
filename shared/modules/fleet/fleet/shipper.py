@@ -485,11 +485,18 @@ class SpoolVerifier:
     asks (directive ``reconcile``) as it asks a replicating node, and the
     answer is the spool's watermark, with no hour to count (module
     docstring, "Verified through"). Dead letters are holes the lead lacks
-    for good (``unrepairable``), counted in hours as the lead reads them."""
+    for good (``unrepairable``), counted in hours as the lead reads them.
 
-    def __init__(self, stats: Callable[[], Stats], clock: Callable[[], float] = time.time):
+    ``unmet``: up to when a store asked for history this probe did not have
+    (nodestate.unmet_until). A lead older than v2.69.0 puts the scope's start
+    before that all the same; it gets its scope back as it sent it, and
+    `fleet status` here claims nothing from before."""
+
+    def __init__(self, stats: Callable[[], Stats], clock: Callable[[], float] = time.time,
+                 unmet: Callable[[str], str | None] = lambda _store_id: None):
         self._stats = stats
         self.clock = clock
+        self._unmet = unmet
         self.scope: tuple[str, int] | None = None  # (store id, since)
 
     def configure(self, d: protocol.Reconcile, applied_store_id: str | None) -> bool:
@@ -531,10 +538,14 @@ class SpoolVerifier:
             digests=())
 
     def facts(self) -> dict | None:
-        """The ``verified:`` line of `fleet status`, in the ledger's keys."""
+        """The ``verified:`` line of `fleet status`, in the ledger's keys;
+        ``verified_through`` null until the first hour of the scope settles."""
         if self.scope is None:
             return None
         store_id, since = self.scope
+        unmet = self._unmet(store_id)
+        if unmet is not None:
+            since = max(since, reconcile.hour_ceil(protocol.parse_time(unmet).timestamp()))
         out = {"store_id": store_id, "since": _iso(since), "spool": True,
                "as_of": _iso(self.clock()), "counted_through": None, "missing": 0}
         try:
@@ -543,7 +554,8 @@ class SpoolVerifier:
             out.update(verified_through=None, unrepairable=0,
                        error="the spool cannot be read")
             return out
-        out.update(verified_through=_iso(self.watermark(st, since)),
+        through = self.watermark(st, since)
+        out.update(verified_through=_iso(through) if through > since else None,
                    unrepairable=st.dead_hours,
                    oldest_hole=(_iso(reconcile.hour_floor(st.oldest_dead_point))
                                 if st.oldest_dead_point is not None else None))

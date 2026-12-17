@@ -38,6 +38,7 @@ store directive; nothing else changes, and a later heartbeat catches up.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
@@ -366,7 +367,10 @@ class Store:
             if created or row is None:
                 fields.update(seed_wanted=int(self.cfg.seed_days > 0), seed_since=horizon,
                               seed_until=None, seed_directive=None, seed_sent_at=None,
-                              seed_result=None)
+                              seed_result=None, gaps=None)
+                if hint is not None:
+                    # What came before is on the lead that handed over.
+                    fields.update(gap_since=hint)
             self.registry.update_store(node_id, **fields)
         elif row["closed_at"] is not None:
             # Joining again: the bucket kept what came before; seed the gap.
@@ -543,6 +547,10 @@ class Store:
             log.warning("store for node %s not ready: InfluxDB failed (%s); retried at its "
                         "next heartbeat", node_id, type(err).__name__)
             return []
+        if "seed" not in req.inventory.capabilities:
+            row = self._settle_gap(node_id, row, now)
+        elif row.get("gap_since") is not None:
+            self.registry.update_store(node_id, gap_since=None)  # the seed copies it
         return self._seed(node_id, row, now, new_id) + self._reconcile(node_id, row, req,
                                                                       now, new_id)
 
@@ -552,6 +560,48 @@ class Store:
                 self.registry.update_store(node_id, repoint_result=r.status)
             if row.get("seed_directive") and r.id == row["seed_directive"]:
                 self.registry.update_store(node_id, seed_result=r.status)
+
+    @staticmethod
+    def _unsettled(row: dict) -> bool:
+        return (row.get("gap_since") is not None or row["seed_result"] == "ignored"
+                or bool(row["seed_wanted"] and row["seed_sent_at"] is None))
+
+    def _settle_gap(self, node_id: str, row: dict, now: int) -> dict:
+        """A probe that keeps no measurements (it cannot seed) sends here
+        now, so nothing is asked of it. What it sent to another lead stays
+        there: that period is recorded (``gaps``), and this lead's copy is
+        verified from its end on. The end is this heartbeat, not the move:
+        points still in the spool at the move may be here from a little
+        before it, and are never claimed to be complete. The row, as it is
+        after."""
+        if not self._unsettled(row):
+            return row
+        with self._lock:
+            row = self.registry.node_store(node_id)
+            if not self._unsettled(row):
+                return row
+            since, until = row["gap_since"], now
+            if row["seed_result"] == "ignored":
+                # v2.68.0 asked such a probe for its history and left it at
+                # the answer. It was elsewhere only if it joined before this
+                # lead took the role.
+                until = int(row["seed_until"])
+                node = self.registry.node(node_id)
+                if self.active_since and node["enrolled_at"] < self.active_since:
+                    since = row["seed_since"]
+            fields: dict[str, Any] = dict(
+                gap_since=None, seed_wanted=0, seed_until=None, seed_directive=None,
+                seed_sent_at=None, seed_result=None)
+            if since is None:  # it joined here
+                fields["seed_since"] = max(int(row["seed_since"]), int(row["created_at"]))
+            else:
+                fields.update(seed_since=until,
+                              gaps=json.dumps(gaps_of(row) + [[int(since), until]]))
+                log.warning("node %s keeps no measurements of its own: what it measured from %s "
+                            "to %s is on the lead that led then, not here", node_id,
+                            _rfc(int(since)), _rfc(until))
+            self.registry.update_store(node_id, **fields)
+            return self.registry.node_store(node_id)
 
     def _seed(self, node_id: str, row: dict, now: int, new_id) -> list:
         """The node replicates here: ask once for the history before that."""
@@ -745,6 +795,11 @@ class Store:
         except InfluxError:
             return None
         return bucket.id if bucket else None
+
+
+def gaps_of(row: dict) -> list[list[int]]:
+    """The periods of a probe's history this lead does not hold, oldest first."""
+    return json.loads(row.get("gaps") or "[]")
 
 
 def _rfc(ts: int) -> str:

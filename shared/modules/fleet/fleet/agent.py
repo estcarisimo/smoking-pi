@@ -363,7 +363,9 @@ class Agent:
             from .shipper import Shipper, SpoolVerifier
             self.shipper = Shipper(self.data.spool_path, self.forwarder,
                                    self.paths.store_token, clock)
-            self.reconciler = SpoolVerifier(self.shipper.stats, clock)
+            self.reconciler = SpoolVerifier(
+                self.shipper.stats, clock,
+                lambda store_id: nodestate.unmet_until(self.local.enrollment, store_id))
         elif self.data.capable:
             from .shipper import Shipper
             self.leftover = Shipper(self.data.spool_path, self.forwarder,
@@ -858,8 +860,9 @@ class Agent:
                 self.token_refused = None  # a new token: writes resume
             self._result(d.id, "done" if ok else "failed", error_id)
         elif isinstance(d, protocol.StartSeed):
-            kept = nodestate.save_seed(local.enrollment, protocol.encode(d),
-                                       iso(self.clock()))
+            kept = nodestate.save_seed(
+                local.enrollment, protocol.encode(d), iso(self.clock()),
+                unmet_by=self._replicating_to() if self.shipper is not None else None)
             if kept is not local.enrollment:
                 local.enrollment = kept
                 nodestate.write_enrollment(self.paths, kept)
@@ -1182,7 +1185,14 @@ class Agent:
             out["seed"]["as_of"] = iso(self.clock())
         # Verifying the lead's copy: None until a lead asked for it (a lead
         # of an older release never does).
-        out["reconcile"] = self.reconciler.facts() if self.reconciler is not None else None
+        rec = out["reconcile"] = (self.reconciler.facts() if self.reconciler is not None
+                                  else None)
+        if rec is not None and rec.get("spool") and self.local is not None:
+            # The lead's copy starts after this probe joined: another lead
+            # led then, and has what came before.
+            joined = protocol.parse_time(self.local.enrollment["enrolled_at"])
+            started = protocol.parse_time(rec["since"])
+            rec["starts_late"] = (started - joined).total_seconds() > reconcile.WINDOW_SECONDS
         return out
 
     # -- renewal -----------------------------------------------------------------

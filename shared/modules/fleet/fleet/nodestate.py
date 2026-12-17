@@ -150,11 +150,23 @@ def save_store(paths: NodePaths, enrollment: dict, store: protocol.StoreDescript
     return dict(enrollment, store=data)
 
 
-def save_seed(enrollment: dict, seed: dict, received_at: str) -> dict:
-    """The same for a ``start_seed`` request (no secret in it)."""
+def save_seed(enrollment: dict, seed: dict, received_at: str,
+              unmet_by: str | None = None) -> dict:
+    """The same for a ``start_seed`` request (no secret in it). ``unmet_by``:
+    this node keeps no history to send, and the store id it was asked for is
+    kept with it (:func:`unmet_until`)."""
+    if unmet_by:
+        seed = dict(seed, unmet_by=unmet_by)
     if _same(enrollment.get("seed_requested"), seed):
         return enrollment
     return dict(enrollment, seed_requested=dict(seed, received_at=received_at))
+
+
+def unmet_until(enrollment: dict, store_id: str) -> str | None:
+    """Up to when the lead with this store asked for history this node did
+    not have to send: its copy there starts no earlier."""
+    seed = enrollment.get("seed_requested") or {}
+    return seed.get("until") if seed.get("unmet_by") == store_id else None
 
 
 def write_enrollment(paths: NodePaths, enrollment: dict) -> None:

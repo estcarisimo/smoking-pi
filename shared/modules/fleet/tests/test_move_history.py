@@ -4,16 +4,31 @@ of that moment: what it sent to the lead that handed over stays there, and
 no lead may say otherwise. Driven with the real agent and two real leads
 (tests/movekit.py)."""
 
-import pytest
-from leadkit import LEAD_URL
-from movekit import Home
-from test_standby import STANDBY_URL
+import json
+import sqlite3
 
-from fleet import directory, protocol
+import pytest
+from fakeinflux import FakeInflux
+from leadkit import LEAD_URL, NODE, attach_store, call, heartbeat_body
+from movekit import HOUR, Home
+from test_move import fleet2  # noqa: F401 (a fixture)
+from test_standby import STANDBY_URL, Wsgi, standby_cfg
+
+from fleet import admin, directory, lead, promote, protocol, registry, standby
+from fleet import store as store_mod
+from fleet.influx import Influx
+
+STORING = ["influxdb", "replication", "seed", "reconcile"]
 
 
 def ts(text: str) -> int:
     return int(protocol.parse_time(text).timestamp())
+
+
+def store_beat(service, resp, epoch, capabilities, store_id=None):
+    body = heartbeat_body(epoch=epoch, capabilities=capabilities)
+    body["store_id"] = store_id
+    return call(service, "POST", "/fleet/heartbeat", body, cert_pem=resp.cert_chain[0])[1]
 
 
 @pytest.fixture
@@ -45,3 +60,248 @@ def test_the_new_lead_says_the_history_here_starts_at_the_move(moved):
 
 def test_the_probe_does_not_call_the_copy_complete_from_before_the_move(moved):
     assert ts(moved.agent.data_report()["reconcile"]["since"]) >= moved.moved_at
+
+
+# -- the state the move leaves --------------------------------------------------------
+
+
+def test_every_view_says_where_the_history_here_starts(moved):
+    view = moved.view(STANDBY_URL)
+    starts = view["history"]["starts"]
+    assert moved.moved_at <= ts(starts) <= moved.moved_at + HOUR
+    assert view["history"]["missing"] == [] and view["keeps_history"] is False
+    said = f"replicating, history here starts {starts[:16].replace('T', ' ')}"
+    assert directory.data_text(view) == said
+    text = admin.nodes_text([view], moved.clock())
+    assert said in text and "History not here: Kitchen Pi" in text
+    assert '"Probes with no store"' in text
+    # The lead that handed over still has every point, and says no gap.
+    assert moved.view(LEAD_URL)["history"] is None
+    assert min(moved.stored(LEAD_URL)) == moved.joined_at
+
+
+def test_the_directory_and_the_agent_say_it_too(moved):
+    service = moved.leads[STANDBY_URL]
+    writer = directory.Directory(service.store, views=lambda: [moved.view(STANDBY_URL)],
+                                 influx=Influx(moved.fakes[STANDBY_URL].send),
+                                 clock=moved.clock)
+    writer.tick()
+    [entry] = writer.facts()["history"]
+    assert entry["node_name"] == "Kitchen Pi" and ts(entry["starts"]) >= moved.moved_at
+    assert moved.agent.data_report()["reconcile"]["starts_late"] is True
+
+
+def test_nothing_is_verified_before_the_first_hour_settles(tmp_path):
+    home = Home(tmp_path)
+    home.measure(hours=48)
+    home.move(STANDBY_URL)
+    home.measure(hours=0.3)
+    assert directory.verified_through(home.view(STANDBY_URL)) is None
+    facts = home.agent.data_report()["reconcile"]
+    assert facts is None or facts["verified_through"] is None
+
+
+def test_moving_back_says_which_period_is_missing_and_moving_again_adds_one(moved):
+    left_second = int(moved.clock())
+    moved.move(LEAD_URL)
+    moved.measure(hours=30)
+    view = moved.view(LEAD_URL)
+    [gap] = view["history"]["missing"]
+    assert view["history"]["starts"] is None
+    assert ts(gap["since"]) <= moved.moved_at <= ts(gap["since"]) + HOUR
+    assert left_second <= ts(gap["until"]) <= left_second + HOUR
+    stored = moved.stored(LEAD_URL)
+    assert min(stored) == moved.joined_at
+    assert not [t for t in stored if ts(gap["since"]) + HOUR < t < left_second - HOUR]
+    assert ts(view["reconcile"]["since"]) >= left_second
+    assert ", lacks " in directory.data_text(view)
+
+    third = int(moved.clock())
+    moved.move(STANDBY_URL)
+    moved.measure(hours=3)
+    history = moved.view(STANDBY_URL)["history"]
+    assert moved.moved_at <= ts(history["starts"]) < left_second
+    [gap] = history["missing"]
+    assert ts(gap["since"]) <= left_second and third <= ts(gap["until"]) <= third + HOUR
+
+
+def test_a_probe_with_no_store_that_never_saw_a_move_has_no_gap(tmp_path):
+    home = Home(tmp_path)
+    home.measure(hours=30)
+    view = home.view(LEAD_URL)
+    assert view["history"] is None and directory.data_text(view) == "replicating"
+    row = home.leads[LEAD_URL].registry.node_store(home.node_id)
+    assert row["seed_sent_at"] is None and not row["seed_wanted"]
+    assert home.agent.data_report()["reconcile"]["starts_late"] is False
+
+
+def test_a_probe_with_a_store_is_asked_for_its_history_as_before(fleet2):
+    _ap, active, spaths, _res, resp, clock = fleet2
+    attach_store(active, FakeInflux(), clock=clock).check(force=True)
+    store_beat(active, resp, 1, STORING)
+    assert promote.plan(spaths, Wsgi(**{LEAD_URL: active})) == {
+        "risks": [], "notes": [], "old_lead": promote.plan(
+            spaths, Wsgi(**{LEAD_URL: active}))["old_lead"]}
+    promote.promote(standby_cfg(), spaths, Wsgi(**{LEAD_URL: active}), lambda _s: None)
+    service, *_ = lead.build(standby_cfg(), spaths)
+    service.clock = service.registry.clock = clock
+    store = attach_store(service, FakeInflux(), clock=clock)
+    store.check(force=True)
+    store_beat(service, resp, 3, STORING)
+    out = store_beat(service, resp, 3, STORING, store_id=service.registry.store_id())
+    assert "start_seed" in [d["type"] for d in out["directives"]]
+    row = service.registry.node_store(NODE)
+    assert row["gap_since"] is None and row["gaps"] is None
+
+
+# -- mixed versions -------------------------------------------------------------------
+
+
+def test_a_row_v2_68_0_left_at_ignored_is_mended_after_the_upgrade(moved):
+    reg = moved.leads[STANDBY_URL].registry
+    reg.update_store(moved.node_id, gaps=None, gap_since=None, seed_wanted=1,
+                     seed_since=moved.joined_at - 30 * 24 * HOUR, seed_until=moved.moved_at,
+                     seed_sent_at=moved.moved_at, seed_directive="d", seed_result="ignored")
+    moved.measure(hours=2)
+    assert ts(moved.view(STANDBY_URL)["history"]["starts"]) == moved.moved_at
+    assert ts(moved.view(STANDBY_URL)["reconcile"]["since"]) >= moved.moved_at
+
+
+def test_a_v2_68_0_lead_asks_and_the_probe_claims_nothing_from_before(tmp_path, monkeypatch):
+    """That lead asks a probe with no store for its history and puts the
+    verified scope's start before it."""
+    home = Home(tmp_path)
+    home.measure(hours=48)
+    monkeypatch.setattr(store_mod.Store, "_settle_gap", lambda _self, _id, row, _now: row)
+    moved_at = int(home.clock())
+    home.move(STANDBY_URL)
+    home.measure(hours=6)
+    assert home.leads[STANDBY_URL].registry.node_store(NODE)["seed_result"] == "ignored"
+    facts = home.agent.data_report()["reconcile"]
+    assert ts(facts["since"]) >= moved_at and facts["starts_late"] is True
+    # What the lead gets is its own scope, as it sent it.
+    assert ts(home.view(STANDBY_URL)["reconcile"]["since"]) < moved_at
+    home.start_agent()  # kept across a restart
+    home.measure(hours=0.5)
+    assert ts(home.agent.data_report()["reconcile"]["since"]) >= moved_at
+
+
+def test_a_registry_of_v2_68_0_gains_the_columns_and_stays_readable_there(tmp_path):
+    reg = registry.Registry(tmp_path / "r.db")
+    reg.create()
+    with sqlite3.connect(tmp_path / "r.db") as conn:
+        conn.execute("ALTER TABLE node_stores DROP COLUMN gaps")
+        conn.execute("ALTER TABLE node_stores DROP COLUMN gap_since")
+        before = conn.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
+    reg.migrate()
+    reg.migrate()
+    with sqlite3.connect(tmp_path / "r.db") as conn:
+        have = {r[1] for r in conn.execute("PRAGMA table_info(node_stores)")}
+        assert {"gaps", "gap_since"} <= have
+        assert conn.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone() == before
+
+
+# -- before the move ------------------------------------------------------------------
+
+
+def _plan(home, to=STANDBY_URL, **wsgi):
+    others = {u: s for u, s in home.leads.items() if u != to}
+    return promote.plan(home.paths[to], Wsgi(**others, **wsgi))
+
+
+def test_the_plan_names_the_probe_and_says_where_its_history_stays(tmp_path):
+    home = Home(tmp_path)
+    home.measure(hours=2)
+    before = (home.paths[LEAD_URL].fleet.read_bytes(),
+              home.paths[STANDBY_URL].fleet.read_bytes())
+    out = _plan(home)
+    [risk] = out["risks"]
+    assert f"Kitchen Pi ({NODE[:8]})" in risk and LEAD_URL in risk
+    assert "only there" in risk and "Nothing is deleted" in risk
+    assert out["notes"] == []
+    assert before == (home.paths[LEAD_URL].fleet.read_bytes(),
+                      home.paths[STANDBY_URL].fleet.read_bytes())
+
+
+def test_a_move_being_finished_is_not_asked_to_accept_what_already_happened(tmp_path,
+                                                                            monkeypatch):
+    home = Home(tmp_path)
+    home.measure(hours=2)
+    def stopped(*_a, **_k):
+        raise OSError("power cut")
+
+    with monkeypatch.context() as m, pytest.raises(OSError):
+        m.setattr(registry.Registry, "import_snapshot", stopped)
+        home.move(STANDBY_URL, start=False)
+    out = _plan(home)
+    assert out["risks"] == [] and "Kitchen Pi" in out["notes"][0]
+
+
+def test_the_lead_that_moves_back_asks_the_lead_of_now(moved):
+    [risk] = _plan(moved, LEAD_URL)["risks"]
+    assert "Kitchen Pi" in risk and STANDBY_URL in risk
+
+
+def test_a_probe_that_never_reported_is_a_note(fleet2):
+    _ap, active, spaths, *_ = fleet2
+    out = promote.plan(spaths, Wsgi(**{LEAD_URL: active}))
+    assert out["risks"] == []
+    assert "no report yet from" in out["notes"][0] and NODE[:8] in out["notes"][0]
+
+
+def test_an_older_lead_and_a_silent_one_are_notes(tmp_path, monkeypatch):
+    home = Home(tmp_path)
+    home.measure(hours=2)
+    out = promote.plan(home.paths[STANDBY_URL], Wsgi())
+    assert out["risks"] == [] and "did not answer which" in out["notes"][0]
+    monkeypatch.setattr(type(home.leads[LEAD_URL]), "_left_behind", lambda _self: None)
+    out = _plan(home)
+    assert out["risks"] == [] and "a release that does not say which" in out["notes"][0]
+
+
+def test_more_probes_than_the_answer_holds_are_counted():
+    nodes = [{"node_id": f"{i:08x}-x", "node_name": f"p{i}", "keeps_history": False}
+             for i in range(3)]
+    [said], unknown = promote.history_left(nodes, "Home", 4)
+    assert unknown == []
+    assert said.startswith("7 probe(s)") and "p2 (00000002) and 4 more" in said
+
+
+def test_promote_plan_prints_one_json_object(tmp_path, monkeypatch, capsys):
+    home = Home(tmp_path)
+    home.measure(hours=2)
+    monkeypatch.setattr("fleet.transport.HttpsTransport", lambda **_k: Wsgi(**home.leads))
+    monkeypatch.setattr(admin, "lead_paths", lambda *_a, **_k: home.paths[STANDBY_URL])
+    assert admin.main(["promote-plan"]) == 0
+    assert "Kitchen Pi" in json.loads(capsys.readouterr().out)["risks"][0]
+
+
+# -- without the old lead -------------------------------------------------------------
+
+
+def _copied(home):
+    """The standby's registry copy, as its copy loop takes it."""
+    paths = home.paths[STANDBY_URL]
+    service, *_ = lead.build(standby_cfg(), paths)
+    copy = standby.CopyState()
+    standby.copy_once(paths, service.lead, service.fleet.fleet_id, service.ca,
+                      Wsgi(**home.leads), copy, (STANDBY_URL,))
+    assert copy.state == "ok", copy.last_error
+
+
+def test_old_lead_gone_names_the_probe_as_a_note(tmp_path):
+    home = Home(tmp_path)
+    home.measure(hours=2)
+    _copied(home)
+    about = promote.promote_unplanned(standby_cfg(), home.paths[STANDBY_URL], Wsgi(),
+                                      lambda _s: None, None, now=home.clock)
+    assert about["risks"] == []
+    assert any("Kitchen Pi" in n and "only there" in n for n in about["notes"])
+    # A copy taken from a lead of v2.68.0 does not say.
+    snap = json.loads(home.paths[STANDBY_URL].snapshot.read_text())
+    for node in snap["registry"]["nodes"]:
+        del node["keeps_history"]
+    home.paths[STANDBY_URL].snapshot.write_text(json.dumps(snap))
+    about = promote.promote_unplanned(standby_cfg(), home.paths[STANDBY_URL], Wsgi(),
+                                      lambda _s: None, None, now=home.clock)
+    assert any("does not say which probes keep no measurements" in n for n in about["notes"])

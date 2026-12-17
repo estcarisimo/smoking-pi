@@ -654,7 +654,7 @@ standby; its `fleet status` and the doctor show why:
 | `lead_list` | the list as published (`LeadEndpoints`) |
 | `leads` | the roster |
 | `registry.sites` | `site_id`, `name`, `created_at` |
-| `registry.nodes` | `node_id`, `node_name`, `name_by_operator`, `site_id`, `site_by_operator`, `state`, `state_reason`, `state_at`, `enrolled_at`, `last_seen`, `instance_id`, `version`, `edition`, `lead_epoch` |
+| `registry.nodes` | `node_id`, `node_name`, `name_by_operator`, `site_id`, `site_by_operator`, `state`, `state_reason`, `state_at`, `enrolled_at`, `last_seen`, `instance_id`, `version`, `edition`, `lead_epoch`, `keeps_history` (false: a [probe with no store](fleet.md#probes-with-no-store); null: no heartbeat from it yet; absent from an older release) |
 | `registry.certs` | `fingerprint`, `node_id`, `serial`, `issuer` (the issuing intermediate's SHA-256), `issued_at`, `not_after`, `revoked` |
 | `registry.instances` | `node_id`, `instance_id`, `replaced_at` |
 
@@ -940,6 +940,39 @@ each probe's bucket is reopened and the gap since then is copied
 The registry gains a `seed_hints` table, added like `lead_requests`
 without changing the schema number.
 
+### The history that does not follow the role
+
+The history copy asks each probe for what it still has. A probe with no
+store (capability `replication` without `seed`) has nothing: each point
+left its spool when the old lead acknowledged it. The leads do not copy
+from each other; that is the way this will be solved, and it is not built.
+
+- **Before the move:** `fleet.admin promote-plan` asks the active lead
+  (`POST /fleet/lead/state`, which changes nothing) for its
+  `no_store_probes`, and prints `risks` and `notes`. The command shows
+  both, and goes ahead with a risk only when it is accepted
+  (`--accept-risk`, or typed). A risk: the active lead names such probes.
+  A note: it has no heartbeat from a probe, does not answer, is an older
+  release, or has already retired.
+- **The gap:** at the import (or `unretire`), a probe's store row gets
+  `gap_since`: when the old lead's seed hint starts, or, on a lead that
+  held the role before, when this lead last heard from the probe. The
+  probe's first heartbeat that reports this store settles it. With `seed`,
+  the mark goes and the history copy is asked for as always. Without, no
+  `start_seed` is sent, the period goes into `gaps`, and the scope of
+  [`reconcile`](#verifying-the-leads-copy) starts at that heartbeat. `gaps`
+  and `gap_since` are two columns added without changing the schema number:
+  v2.68.0 opens the registry and ignores them.
+- **A row that v2.68.0 left** (it asked such a probe, which answered
+  `ignored`, and said `replicating` from then on) is mended at the probe's
+  next heartbeat after the upgrade.
+- **A probe of this release on a v2.68.0 lead** still gets the
+  `start_seed`, still answers `ignored`, and keeps `until` from it: its own
+  `fleet status` counts the verified copy from there. The lead gets its
+  scope back as it sent it.
+- **A v2.68.0 probe** needs nothing new: the lead reads the two
+  capabilities it already sends.
+
 ## Taking the role without the old lead
 
 The guide's [When the lead is lost](fleet.md#when-the-lead-is-lost) has
@@ -1029,7 +1062,9 @@ this lead's service stopped. In order, each refusal changing nothing:
      where something not this fleet's lead answers or nothing can be told;
      `needs_ack` when there is any;
    - `notes`: one sentence for each URL whose connection attempt timed
-     out (above).
+     out (above), and one naming the probes that keep no measurements,
+     whose history was only on the old lead
+     ([The history that does not follow the role](#the-history-that-does-not-follow-the-role)).
 
    With `--confirm`, the name must be the fleet's, and with `needs_ack`,
    `--accept-risk` must be given too (code `risk_not_accepted` otherwise;
@@ -2231,6 +2266,7 @@ The **DATA** column:
 | `no_new_data` (`no new data`) | the node reports in, but this lead has had no new point from it for 30 minutes: its data does not arrive, or it measures nothing |
 | `unchecked` (`replicating (not checked)`) | `fleet nodes` while the lead's service is not running: its view of the data is not available |
 | `-` | no data on this lead (no store, or its data was deleted) |
+| `…, history here starts DATE` / `…, lacks DATE to DATE` | after any of the above: part of this node's history is on another lead (`history` below) |
 
 ### `fleet nodes --json` {#fleet-nodes-json}
 
@@ -2250,6 +2286,8 @@ joined its fleet, which is listed all the same), `last_seen`, `version`,
 | `replication` | the replication state the node last reported (bytes queued, last response code and error, whether its queue overflowed) with `reported_at` |
 | `seed` | the history copy's progress as the node last reported it, with `reported_at` |
 | `seed_requested` | what the lead asked for: `since`, `until`, `sent_at`, and the node's `result` |
+| `keeps_history` | `false`: a probe with no store, whose history is only where it sent it; `null`: no heartbeat from it yet |
+| `history` | null, or what this lead's copy lacks because another lead led then: `starts` (nothing from before it is here; null on a lead that led before too) and `missing`, a list of `since`/`until` periods |
 
 ### Revoking and deleting, in detail
 
@@ -3268,6 +3306,18 @@ What the answering lead knows: its role, whether it serves, the lead list it hol
 | `active_since_epoch` | integer | no | Sent by an active lead that knows it: the lead list epoch at which its current term as the active lead began (its first setup, the planned move to it, or its `fleet lead promote --old-lead-gone`). Two active leads that each list the other retired compare it: the one whose term began lower (then, at equal epochs, the lower lead id) steps down. Absent: the comparison is not made (a lead of an older release, or whose term began before this field existed). Added without a version bump. (1..9007199254740992) |
 | `stepped_down_confirmed` | boolean | no | Answering a request with stepped_down: true when this lead took the role from the caller without it and now holds its step-down as confirmed (now or earlier); false when it does not (it was not waiting for the caller). Absent from an older release, which says nothing either way. Added without a version bump. |
 | `registry_kept` | boolean | no | With stepped_down_confirmed: whether this lead compared the caller's registry digest and keeps what differs (`fleet status`, DIFFERS). Added without a version bump. |
+| `no_store_probes` | list of `NoStoreProbe` | no | From a lead that leads or led: its active probes whose history would not follow the lead role, since they keep no measurements to send again. `fleet lead promote` names them before it asks for the handover. Empty: none. Absent: an older release, which does not say. Added without a version bump. (0..64 items) |
+| `no_store_probes_not_listed` | integer | no | How many more there are, when the list is full. (1..2147483648) |
+
+#### NoStoreProbe
+
+A probe that cannot send its history to another lead.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `node_id` | UUID | yes | The probe. |
+| `node_name` | name | yes | Its name on the answering lead. |
+| `keeps_history` | boolean | no | False: it keeps no measurements (capability `replication` without `seed`). Absent: the answering lead has no heartbeat from it and cannot tell. |
 
 #### ErrorResponse
 

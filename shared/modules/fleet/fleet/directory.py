@@ -277,11 +277,39 @@ def holes_text(view: dict) -> str:
                                        if isinstance(bad, int) and bad > 0 else "")
 
 
+def history_text(view: dict) -> str:
+    """", history here starts 2027-01-15 08:50" for a probe with no store
+    whose earlier history is on another lead; ", lacks 2027-01-10 08:00 to
+    2027-01-15 08:50" when this lead led before too; else ""."""
+    history = view.get("history") or {}
+    starts, missing = history.get("starts"), history.get("missing") or []
+    text = f", history here starts {_minute(starts)}" if starts else ""
+    if missing:
+        text += f", lacks {_minute(missing[0]['since'])} to {_minute(missing[0]['until'])}"
+        text += f" and {len(missing) - 1} more" if len(missing) > 1 else ""
+    return text
+
+
+def verified_through(view: dict) -> str | None:
+    """Up to when this lead's copy is verified. A probe with no store
+    reports where its scope starts until an hour of it is settled: nothing
+    is verified yet."""
+    rec = view.get("reconcile") or {}
+    through = rec.get("verified_through")
+    if view.get("keeps_history") is False and through == rec.get("since"):
+        return None
+    return through
+
+
+def _minute(text: str) -> str:
+    return text[:16].replace("T", " ")
+
+
 def data_text(view: dict) -> str:
     """The DATA column in one phrase: a full queue and a history copy in
-    progress say so before the data state does; hours this lead lacks are
-    added to it."""
-    return _data_phrase(view) + holes_text(view)
+    progress say so before the data state does; hours this lead lacks, and
+    history that is on another lead, are added to it."""
+    return _data_phrase(view) + holes_text(view) + history_text(view)
 
 
 def _data_phrase(view: dict) -> str:
@@ -370,7 +398,7 @@ def node_point(view: dict, freshness: int | None) -> Point:
             .field("seed_progress", seed_progress(seed))
             .field("newest_point", freshness)
             # Verifying the copy (fleet/reconcile.py): what the probe last reported.
-            .field("verified_through", _rfc_epoch(rec.get("verified_through")))
+            .field("verified_through", _rfc_epoch(verified_through(view)))
             .field("holes", _int(rec.get("holes"))))
 
 
@@ -483,6 +511,7 @@ class Directory:
     _silent: dict = field(default_factory=dict)
     #: node id -> what it reports of the hours this lead lacks.
     _holes: dict = field(default_factory=dict)
+    _history: dict = field(default_factory=dict)
 
     def __post_init__(self):
         if self.influx is None and self.store.configured:
@@ -517,6 +546,8 @@ class Directory:
                 "no_new_data": [dict(v, node_id=k) for k, v in sorted(self._silent.items())],
                 # Probes that report hours this lead lacks (fleet/reconcile.py).
                 "holes": [dict(v, node_id=k) for k, v in sorted(self._holes.items())],
+                # Probes part of whose history is on another lead (history_text).
+                "history": [dict(v, node_id=k) for k, v in sorted(self._history.items())],
                 "failing": failing,
                 "nodes_failing": len({n for _r, n in self._failing if n != "-"}),
                 "error_ids": sorted(set(self._failing.values())),
@@ -594,6 +625,9 @@ class Directory:
                         "holes", "unrepairable", "oldest_hole", "hole_found_at",
                         "verified_through")}}
                 for view in views if holes_text(view)}
+            self._history = {
+                view["node_id"]: dict(view["history"], node_name=view["node_name"])
+                for view in views if view.get("history")}
             self.influx.write_lines(org_id, BUCKET, lines)
             for schedule, node_id, due in done:
                 schedule[node_id] = due
