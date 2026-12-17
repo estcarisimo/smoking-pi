@@ -1777,6 +1777,7 @@ On a probe with no store (`SMOKING_PI_ROLE=probe` and
 | **Status** | `python -m fleet.status`, `data.spool`: batches, lines, bytes, pending bytes, oldest unsent point, refusals, dead letters (rows, lines, oldest, hours), the lead's last answer and why the spool waits, `leftover: true` in store mode. `data.replication` carries the same reading in a replicating node's words, so `fleet status` and the doctor read both alike |
 | **Switching** | `fleet.drain` (what `role` waits for) waits for the replication queue in store mode and for the spool in spool mode. A leftover spool does not block a switch |
 | **Marks** | A switch writes measurement `upgrade` (`phase=start\|end`, `result=ok\|failed`, `change=no_store\|store`) where the points go at that moment: InfluxDB before going to no store, the spool after it, and the reverse coming back |
+| **Loss episodes, for the path meter** | The probe cannot see a shared loss episode, so the lead tells it. The lead's alerter, in its run for that probe, applies pathmeter's rule (`common/loss_events.py`, `detect`) to `node-<id>` and writes `fleet_episode` into the `fleet` bucket; the lead reads that every 30 s (`fleet/episodes.py`) and puts the start in `loss_episode`, in its answer to that probe (below). The agent keeps the answer in the spool's `meta` table (`state:loss_episode`, `common/episode_request.py`) and the path meter reads it every 60 s. An episode last told more than 600 s ago is over. Only the start crosses: destinations (the probe's `Targets`), the 5-minute spacing and the hourly cap are the path meter's own. `fleet.status` carries `episodes_told` (`fleet status`: `episode traces:`): true, false (a lead that omits the field), null (a host with a store, no path meter, or no answer yet) |
 | **Whether the lead alerts** | The heartbeat answer's `lead_alerts` (below): true when the lead's role is not `lead`, its `alerts` profile is on and its store is InfluxDB. An older lead omits it, which a probe reads as false. The agent keeps the last answer in `enrollment.json` and reports it (`fleet status`: `lead alerts:`) |
 
 ### The history seed
@@ -2391,6 +2392,7 @@ own, `fleet`, on its InfluxDB, every minute:
 | `fleet_quality` | every 5 minutes per node with data here (every minute while it has none in the last 30 minutes) | the headline: median latency across its ICMP targets, mean loss, how many targets |
 | `fleet_category` | with it | the same per category of targets |
 | `fleet_target` | every hour per node (every 5 minutes while it has none) | which targets each node measures, per layer (`layer` is the measurement: `latency`, `tcp_latency`, `http_latency`, `dns_latency`), with the probe step when known |
+| `fleet_episode` | by the lead's alerter, every minute while a [probe with no store](#a-probe-with-no-store-the-spool) is in a shared loss episode, and once when it ends | `start`, and `until`: when the episode ends unless another lossy cycle arrives (both Unix seconds; 0 and 0 once over) |
 
 Every point is tagged with the node id only: a name is a field, so renaming
 a node never starts a new series, and the views show the new name within a
@@ -3023,6 +3025,15 @@ What the agent did with a directive of the previous response.
 | `next_heartbeat` | integer | yes | Seconds until the next heartbeat. (10..3600) |
 | `directives` | list of object | no | Instructions, applied in order (types below); `revoked` overrides the rest. Read-only toward the node's configuration: none changes what or how the node measures. One without a usable `id` is dropped and logged by the agent (the lead never sends one); the others still apply. (0..32 items) |
 | `lead_alerts` | boolean | no | Whether this lead's alerter runs and alerts for the probes that keep no store (the ones whose inventory says `alerts_by_lead`); absent from a lead older than this field, which a probe reads as no. |
+| `loss_episode` | `LossEpisode` | no | The shared loss episode under way on this probe, for its path meter; only to a probe that says `alerts_by_lead`, from a lead whose alerter runs. Absent from a lead older than this field: the probe then traces no episode. |
+
+#### LossEpisode
+
+What the lead knows of a shared loss episode on a probe that keeps no store, whose loss only the lead holds. A fact, not an order: the probe's path meter decides whether it traces, what (its own targets) and how much (its own hourly cap). Present without `since`, the lead watches and sees none now.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `since` | time | no | When the episode under way began; absent when there is none. |
 
 #### Revoked — directive `revoked`
 

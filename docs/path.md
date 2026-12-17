@@ -91,7 +91,9 @@ five minutes.
   across two missing ones). A run the rule reads as this host's own uplink
   down, or its own DNS, is not traced: nothing past a dead uplink answers,
   and a DNS failure is not on the path. The check itself is the last hour's
-  loss-event queries every five minutes, a fraction of a second each.
+  loss-event queries every five minutes, a fraction of a second each. On a
+  [probe with no store](probe-no-store.md#traces-during-a-loss-episode) the
+  fleet's lead applies the rule and tells the probe.
 - **What a round traces.** The destinations with a loss event in the
   episode first, then the others, each in turn (the one traced longest ago
   first), so a long episode covers all of them. One of each round's traces

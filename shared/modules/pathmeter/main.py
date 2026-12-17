@@ -13,7 +13,8 @@ IPv4 only: the reference Pi has no global IPv6, and the targets gate it out
 the same way (``IPV6_MODE``). Reads and writes InfluxDB: with
 ``TSDB_TYPE=clickhouse`` it idles and says so in its status. On a probe
 with no store (``MEASUREMENT_SINK=spool``) it writes the spool, reads its
-destinations from the Targets file, and runs no episode rounds.
+destinations from the Targets file, and learns of a loss episode from its
+fleet's lead (episodes.py).
 
 What it costs is in ``status.json`` (``probes_per_hour``), which
 ``smoking-pi budget`` counts with the rest of the measurements.
@@ -42,6 +43,7 @@ import store
 import targets
 import trace
 from common import asn as lookup
+from common import spool
 from common.tsdb import query_influx, write_points
 
 log = logging.getLogger("pathmeter")
@@ -134,7 +136,7 @@ def cycle(now: int, query=query_influx, run=trace.run, resolve=lookup.addresses,
     report = {"at": now, "interval": every, "destinations": len(by_ip), "targets": len(wanted),
               "traces": 0, "probes": 0, "failed": 0, "full_traces": 0, "waiting": 0,
               "prefix_moved": False, "access_moved": False}
-    if not wanted and episodes.off_reason():
+    if not wanted and spool.sink() == "spool":
         report["no_targets"] = os.environ.get("PATHMETER_TARGETS") or targets.DEFAULT_TARGETS
 
     traced: dict[str, trace.Trace] = {}
@@ -305,6 +307,7 @@ def main() -> None:
     # Before the table answered every hop, owners.py kept its own /24 cache.
     (store.state_dir() / "asn.json").unlink(missing_ok=True)
     due = time.time()
+    last_round = None
     while True:
         begun = time.time()
         if begun >= due:
@@ -317,13 +320,16 @@ def main() -> None:
             except Exception:  # noqa: BLE001 -- one bad cycle must not stop the next
                 log.exception("path cycle failed")
             due = begun + max(60.0, every)
-        else:
+        elif episodes.due(begun, last_round):
             try:
-                episodes.round_(int(begun), rate=pps(), hourly_state=STATE,
-                                full_per_cycle=FULL_PER_CYCLE)
+                last_round = episodes.round_(int(begun), rate=pps(), hourly_state=STATE,
+                                             full_per_cycle=FULL_PER_CYCLE)
             except Exception:  # noqa: BLE001 -- one bad round must not stop the cycles
                 log.exception("episode round failed")
-        wake = due if episodes.cap() == 0 else min(due, time.time() + episodes.EVERY)
+                # Counted as a round all the same: the next one is EVERY away.
+                last_round = {"at": int(begun), "episode": ""}
+        look = episodes.look_every()
+        wake = due if look is None else min(due, time.time() + look)
         time.sleep(max(60.0, wake - time.time()))
 
 

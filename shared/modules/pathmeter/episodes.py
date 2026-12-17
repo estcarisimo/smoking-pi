@@ -37,18 +37,23 @@ hop-1 trace runs. Rounds run in the same loop as the hourly cycle, never
 beside it, so ``PATHMETER_PPS`` holds over both; while a cycle runs (about
 two minutes for 76 destinations) the rounds wait.
 
-**Not on a probe with no store** (``MEASUREMENT_SINK=spool``): the
-rounds are off there (:func:`cap` is 0), and the hourly cycle says so in
-its status. The episode is a reading of the last hour of every target's
-loss, a step or two old at most; on such a probe that history is on the
-lead, behind the shipper's delay, and the node has no way to ask the lead
-for it. Where it belongs is the lead telling the node to trace, once the
-lead reads each node's widespread episodes as the alerter does here today
-(the lead's alerting, the next step for a probe with no store).
+**On a probe with no store the lead says so** (``MEASUREMENT_SINK=spool``).
+The loss is on the lead there, so the lead applies the same rule to it
+(alerter/trace_request.py) and its answer to a heartbeat carries when the
+episode began; the fleet agent leaves that in the spool
+(common/episode_request.py), looked at every :data:`ASK_EVERY` seconds. It
+is a hint that an episode is under way, nothing more: the spacing, the cap
+and its ledger, the turns and the destinations (this host's own Targets)
+are the ones above, and nothing the lead says changes them. The lead names
+no target, so every destination counts as affected and they take turns.
+With a lead that does not say (an older one, or one that does not alert for
+this probe) the rounds are off (:func:`cap` is 0), and the hourly cycle
+says why in its status.
 
 **What the check costs.** Every five minutes, the loss-event query of the
 last hour (``loss_events.answer``: five Flux queries, a fraction of a
-second each on the reference Pi) and the targets' cadence.
+second each on the reference Pi) and the targets' cadence. With no store,
+one read of the spool a minute.
 
 **Kept apart.** Round traces are tagged ``trigger=episode`` on
 ``path_trace`` and ``path_hop`` (the hourly ones carry no such tag, so
@@ -69,7 +74,7 @@ import logging
 import math
 import os
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 import names as names_mod
 import owners as owners_mod
@@ -79,8 +84,7 @@ import store
 import targets
 import trace
 from common import asn as lookup
-from common import cadence, loss_events, spool
-from common.links import target_base_name
+from common import episode_request, loss_events, spool
 from common.tsdb import query_influx, write_points
 
 log = logging.getLogger("pathmeter.episodes")
@@ -89,19 +93,11 @@ EVERY = 300  # seconds between rounds while an episode lasts
 DEFAULT_CAP = 60  # traces per hour
 MAX_CAP = 1200
 HOUR = 3600
-# Runs whose loss is this host's own, where a trace shows nothing.
-NOT_ON_THE_PATH = ("uplink_down", "monitor_dns")
+ASK_EVERY = 60  # seconds between looks at what the lead says (no store)
 DAY = 86400
 # The traces of a round that start at hop 1. main.FULL_PER_CYCLE is the
 # limit per cycle; one is enough to see the access network hop by hop.
 FULL_PER_ROUND = 1
-# An episode whose last lossy step is no older than this many steps is
-# under way (one for the exporter's lag, GAP_STEPS for the gaps a run
-# carries across).
-ONGOING_STEPS = 1 + loss_events.GAP_STEPS
-# The window asked about every round: enough for ONGOING_STEPS of the
-# slowest step and a run's start; a longer run keeps the id it was given.
-WINDOW_HOURS = 1
 # Probes per trace assumed until a round has measured them: an hourly
 # trace's median is 13 from hop 1 (docs/path.md), and a trace past the
 # prefix stops at the destination or after trace.GAP_LIMIT silent hops.
@@ -112,14 +108,18 @@ STATE = "episodes.json"
 
 def off_reason(env=os.environ) -> str | None:
     """Why the rounds cannot run here, or None."""
-    if spool.sink(env) == "spool":
-        return "no local store: the episode check needs the last hour of loss (on the lead)"
+    if spool.sink(env) == "spool" and not episode_request.get(time.time(), env)[0]:
+        return ("no local store, and the lead does not say when a loss episode is under way "
+                "(no answer yet, a lead of an older release, or one that does not alert for "
+                "this probe)")
     return None
 
 
 def cap() -> int:
-    if off_reason():
-        return 0
+    return 0 if off_reason() else configured_cap()
+
+
+def configured_cap() -> int:
     try:
         value = int(os.environ.get("PATHMETER_EPISODE_TRACES_PER_HOUR", "")
                     or DEFAULT_CAP)
@@ -133,40 +133,38 @@ def per_round(limit: int) -> int:
     return math.ceil(limit * EVERY / HOUR)
 
 
-def _epoch(value) -> float | None:
-    try:
-        return datetime.fromisoformat(str(value)).timestamp()
-    except ValueError:
-        return None
+def look_every(env=os.environ) -> int | None:
+    """Seconds between looks for an episode; None with the rounds off."""
+    if spool.sink(env) == "spool":
+        return ASK_EVERY if configured_cap() > 0 else None
+    return EVERY if cap() > 0 else None
 
 
-def under_way(answer: dict, now: float, step_s: int) -> dict | None:
-    """The widespread run of ``answer`` (loss_events.answer) still going
-    at ``now``: ``{"start", "targets"}``, the targets being
-    the base names with a loss event since it began; None when there is
-    none."""
-    newest = next(iter(answer.get("widespread") or []), None)
-    if not newest or newest.get("reading") in NOT_ON_THE_PATH:
-        return None
-    start, end = _epoch(newest.get("start")), _epoch(newest.get("end"))
-    if start is None or end is None or now - end > ONGOING_STEPS * step_s:
-        return None
-    hit = set()
-    for event in answer.get("by_target") or []:
-        last = _epoch(event.get("last_time"))
-        if event.get("target") and last is not None and last >= start:
-            hit.add(target_base_name(str(event["target"])))
-    return {"start": newest["start"], "targets": hit}
+def due(now: float, last: dict | None, env=os.environ) -> bool:
+    """Whether :func:`round_` is due at a look (``last``: its last report).
+    With a store every look is a round's, EVERY apart. With none, looks are
+    a minute apart: a round EVERY seconds, or at once when the lead tells of
+    an episode the last round did not see."""
+    if spool.sink(env) != "spool":
+        return True
+    if cap() == 0:
+        return False
+    if last is None or now - last["at"] >= EVERY:
+        return True
+    return last["episode"] is None and episode_request.get(now, env)[1] is not None
 
 
-def detect(now: float, query=query_influx) -> dict | None:
-    """The episode under way, if any, by the alerter's widespread rule."""
-    try:
-        cadences = cadence.by_target(query(cadence.cadence_flux()))
-    except Exception:  # noqa: BLE001 -- the cadence refines the rule, never stops it
-        cadences = {}
-    answer = loss_events.answer(query, WINDOW_HOURS, cadences=cadences)
-    return under_way(answer, now, cadence.longest_step(cadences))
+def detect(now: float, query=query_influx, env=os.environ) -> dict | None:
+    """The episode under way, if any, by the alerter's widespread rule: read
+    here (common.loss_events.detect), or by the lead for a probe with no
+    store (``targets`` None: the lead names none)."""
+    if spool.sink(env) == "spool":
+        since = episode_request.get(now, env)[1]
+        if since is None:
+            return None
+        return {"start": datetime.fromtimestamp(since, timezone.utc).isoformat(),
+                "targets": None}
+    return loss_events.detect(now, query)
 
 
 def _turn(ip: str, at: dict) -> tuple:
@@ -216,7 +214,8 @@ def round_(now: int, query=query_influx, run=trace.run, write=write_points,
         # One id per episode: a run longer than the window it is read
         # from keeps the start it had when its rounds began.
         last = mine.get("episode") or {}
-        if last.get("id") and now - float(last.get("at") or 0) <= ONGOING_STEPS * EVERY:
+        recent = loss_events.ONGOING_STEPS * EVERY
+        if last.get("id") and now - float(last.get("at") or 0) <= recent:
             episode["start"] = last["id"]
         mine["episode"] = {"id": episode["start"], "at": now}
         report["episode"] = episode["start"]
@@ -232,8 +231,9 @@ def round_(now: int, query=query_influx, run=trace.run, write=write_points,
         for base, ip in sorted(dst.items()):
             if ip and ip not in prefix:
                 by_ip.setdefault(ip, []).append(base)
+        hit = episode["targets"]
         affected = sorted(ip for ip, bases in by_ip.items()
-                          if set(bases) & episode["targets"])
+                          if hit is None or set(bases) & hit)
         others = sorted(ip for ip in by_ip if ip not in affected)
         used = sum(r[1] for r in rounds if now - r[0] < HOUR)
         room = max(0, min(per_round(limit), limit - used))
@@ -309,5 +309,6 @@ def round_(now: int, query=query_influx, run=trace.run, write=write_points,
                                   else PROBES_PER_TRACE)
     current = status.read()
     current["episodes"] = report
+    current.pop("episodes_off", None)
     status.write(current)
     return report

@@ -142,6 +142,56 @@ After a failover, a lead alerts for a probe only from its own fleet
 directory, written in the last 150 seconds. A standby never alerts for a
 probe, and two leads never both do.
 
+## Traces during a loss episode
+
+With the path meter on (`smoking-pi enable pathmeter`), a host with its own
+database also traces its destinations [while a shared loss episode
+lasts](path.md#during-a-loss-episode). It finds the episode in its own
+measurements. A probe with no store has none to read, so its lead finds it
+and tells the probe.
+
+1. The lead's alerter applies the same rule to the probe's measurements,
+   once a minute, while its own check finds loss on most of the probe's
+   destinations. With the lead's alerter stopped, nobody tells the probe.
+2. The lead's answer to the probe's next heartbeat says when the episode
+   began. That is all it says.
+3. The probe's path meter looks for that every minute and starts a round.
+   A round every 5 minutes follows while the episode lasts.
+
+The probe decides the rest. It traces its own targets only, under its own
+cap (`PATHMETER_EPISODE_TRACES_PER_HOUR`, 60 traces in any hour by
+default; 0 turns the rounds off). No lead can raise the cap, name a
+destination or ask for a round sooner.
+
+Two differences from a host with its own database:
+
+- **When it starts.** The first round comes at most about 4 minutes after
+  the measurements that show the episode reach the lead, against at most 5
+  on a host with its own database. Measurements held up in the spool delay
+  it, and a probe more than 15 minutes behind is not judged, so it is not
+  traced either.
+- **Which destinations go first.** The lead names none, so all of the
+  probe's destinations take turns. A host with its own database traces the
+  affected ones first.
+
+When heartbeats stop getting through, the rounds go on for at most 10
+minutes after the lead last told of the episode.
+
+The traces are in the probe's views on the lead like any other: **Target
+Detail**'s Path row shows them.
+
+`smoking-pi fleet status` on the probe says which case it is in, under
+`episode traces:` (shown once its lead has answered, when the path meter is
+on):
+
+| It says | Meaning |
+|---|---|
+| `yes` | The lead tells this probe of loss episodes |
+| `no` | It does not: it alerts for no probe (see [Who alerts](#who-alerts)), or its release is too old to say. The probe makes its hourly traces only |
+
+A probe whose own release is too old to listen shows no such line, and
+also makes its hourly traces only.
+
 ## When the lead is away
 
 The spool keeps every point. It sends the oldest first and forgets a point
@@ -199,7 +249,7 @@ of refusals one higher. Nothing sends it again by itself.
 
 `smoking-pi fleet status` shows the spool: how much waits, since when, the
 lead's last answer, dead letters, and whether the lead alerts for this
-probe.
+probe and tells it of loss episodes.
 
 ## Limits
 

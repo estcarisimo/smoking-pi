@@ -18,6 +18,20 @@ version gets a matching GitHub release and git tag.
   one journal entry through recovery. The feed omits names and message
   text. The existing connector's read permissions stay the same.
   See [An incident journal for external agents](external-agents.md).
+- **A probe with no store traces during a loss episode again.** The path
+  meter adds a round of traces every 5 minutes while most destinations lose
+  packets at once, and it found such an episode in the local InfluxDB. A
+  probe with no store has none, so its rounds were off. The cost was the
+  evidence of where the packets were lost: such a probe had only its hourly
+  traces, most of them taken in quiet minutes. Now its lead, which already
+  judges that probe's loss, applies the same rule and says in the answer to
+  a heartbeat when the episode began. The probe still decides everything
+  else: its own targets, a round every 5 minutes at most, and its own
+  hourly cap. Nothing changes on a host with its own database. Both the
+  lead and the probe need this release; with either one older, the probe
+  makes its hourly traces as before, and `smoking-pi fleet status` on the
+  probe says whether its lead tells it. See [Traces during a loss
+  episode](probe-no-store.md#traces-during-a-loss-episode).
 
 ## [2.68.0] — 2026-12-12
 

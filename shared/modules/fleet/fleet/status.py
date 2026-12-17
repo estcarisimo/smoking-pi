@@ -34,6 +34,10 @@ FIELDS = ("role", "state", "detail", "node_id", "node_name", "site_name", "lead_
           # Whether the lead alerts for this probe while it keeps no store
           # (the last answer; null until one answered): fleet/agent.py.
           "lead_alerts",
+          # Whether the lead says when a loss episode is under way here, for
+          # the path meter's episode traces (null: with a store, or no path
+          # meter, or no answer yet): fleet/agent.py.
+          "episodes_told",
           # The data plane (fleet/agent.py data_report): the store as
           # applied, the replication's queue, the forwarder, the seed.
           "data",

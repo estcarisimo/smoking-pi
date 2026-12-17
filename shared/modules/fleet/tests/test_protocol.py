@@ -347,6 +347,29 @@ def test_whether_the_lead_alerts_round_trips_and_is_absent_when_unknown():
                                        "next_heartbeat": 60, "lead_alerts": "yes"})
 
 
+def test_a_loss_episode_round_trips_and_absent_is_not_none_now():
+    """Three answers a probe tells apart: the lead does not say (older, or
+    it does not alert), it watches and sees none, one is under way."""
+    def told(episode):
+        out = p.HeartbeatResponse(protocol=1, server_time=T0, next_heartbeat=60,
+                                  loss_episode=episode)
+        wire = json.loads(p.encode_json(out))
+        assert p.decode(p.HeartbeatResponse, wire) == out
+        return wire.get("loss_episode", "absent")
+    assert told(None) == "absent"
+    assert told(p.LossEpisode()) == {}
+    assert told(p.LossEpisode(since=T0)) == {"since": T0}
+
+
+def test_a_loss_episode_carries_nothing_to_trace():
+    """Whatever else a lead puts there is not read: what is traced, and how
+    much, is the probe's."""
+    out = p.decode(p.HeartbeatResponse, {
+        "protocol": 1, "server_time": T0, "next_heartbeat": 60,
+        "loss_episode": {"since": T0, "targets": ["192.0.2.1"], "count": 9999}})
+    assert out.loss_episode == p.LossEpisode(since=T0)
+
+
 def test_heartbeat_interval_is_bounded():
     for n in (p.HEARTBEAT_MIN - 1, p.HEARTBEAT_MAX + 1):
         with pytest.raises(p.ValidationError):
