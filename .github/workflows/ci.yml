@@ -546,8 +546,16 @@ jobs:
           push: false
           # One cache scope per image and architecture, so an unchanged
           # image rebuilds from cache in seconds rather than minutes.
+          # That scope names the cache index only. Layer blobs are keyed by
+          # digest and shared by every job, and mode=max exports the
+          # intermediate layers, so the matrix writes the same blob at
+          # once. GitHub's cache service answers `not_found` when the
+          # commit of a blob it just accepted is not visible yet, or when
+          # another job is writing that digest. The image is already
+          # built by then. ignore-error leaves that export as a warning; a
+          # later run writes the index. release.yml does not use this cache.
           cache-from: type=gha,scope=${{ matrix.service }}-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.service }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}-${{ matrix.arch }},ignore-error=true
 
   # dig-usec in the image it ships in: built and run (amd64) against a fake
   # DNS server on loopback. No external traffic.
