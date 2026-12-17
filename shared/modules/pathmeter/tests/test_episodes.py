@@ -10,6 +10,9 @@ import store
 from fakes import PREFIX, Network, query_for
 from test_main import FAR, IPS, TARGETS, routes, run_cycle
 
+from common import episode_request, loss_events
+from common.spool import Spool
+
 START = 100_000
 
 
@@ -57,7 +60,7 @@ def answer(start, end, by_target):
 
 def test_a_run_whose_last_step_is_recent_is_under_way():
     now = START + 1800
-    found = episodes.under_way(answer(START, now - 300, [("D0_tcp443", now - 300),
+    found = loss_events.under_way(answer(START, now - 300, [("D0_tcp443", now - 300),
                                                          ("D1", START - 600)]), now, 300)
     # Its targets are base names with an event since it began.
     assert found["start"] == iso(START) and found["targets"] == {"D0"}
@@ -65,9 +68,9 @@ def test_a_run_whose_last_step_is_recent_is_under_way():
 
 def test_a_run_that_ended_is_not():
     now = START + 3600
-    stale = now - (episodes.ONGOING_STEPS + 1) * 300
-    assert episodes.under_way(answer(START, stale, [("D0", stale)]), now, 300) is None
-    assert episodes.under_way({"widespread": []}, now, 300) is None
+    stale = now - (loss_events.ONGOING_STEPS + 1) * 300
+    assert loss_events.under_way(answer(START, stale, [("D0", stale)]), now, 300) is None
+    assert loss_events.under_way({"widespread": []}, now, 300) is None
 
 
 def test_detect_asks_the_shared_loss_events(monkeypatch):
@@ -76,9 +79,9 @@ def test_detect_asks_the_shared_loss_events(monkeypatch):
     def fake(query, hours, threshold=None, cadences=None):
         seen["hours"] = hours
         return answer(START, START + 600, [("D2", START + 600)])
-    monkeypatch.setattr(episodes.loss_events, "answer", fake)
+    monkeypatch.setattr(loss_events, "answer", fake)
     found = episodes.detect(START + 900, query=lambda flux: [])
-    assert seen["hours"] == episodes.WINDOW_HOURS and found["targets"] == {"D2"}
+    assert seen["hours"] == loss_events.DETECT_HOURS and found["targets"] == {"D2"}
 
 
 # --- the rounds ----------------------------------------------------------------
@@ -224,13 +227,13 @@ def test_cap_from_the_environment(monkeypatch):
 
 def test_the_hosts_own_uplink_or_dns_is_not_traced():
     now = START + 900
-    for reading in episodes.NOT_ON_THE_PATH:
+    for reading in loss_events.NOT_ON_THE_PATH:
         run = answer(START, now - 300, [("D0", now - 300)])
         run["widespread"][0]["reading"] = reading
-        assert episodes.under_way(run, now, 300) is None
+        assert loss_events.under_way(run, now, 300) is None
     run = answer(START, now - 300, [("D0", now - 300)])
     run["widespread"][0]["reading"] = "internet_down"
-    assert episodes.under_way(run, now, 300)["targets"] == {"D0"}
+    assert loss_events.under_way(run, now, 300)["targets"] == {"D0"}
 
 
 def test_a_failed_run_still_counts_against_the_cap():
@@ -267,15 +270,118 @@ def test_a_cap_that_is_not_a_multiple_of_twelve_holds_over_any_hour():
     assert all(sum(traced[n:n + 12]) <= 7 for n in range(30)) and sum(traced[:12]) == 7
 
 
-def test_with_no_store_the_rounds_are_off_and_the_cycle_says_why(monkeypatch, tmp_path):
-    """The episode check reads the last hour of loss, which a probe with no
-    store does not keep: no rounds, and the status says so."""
-    monkeypatch.setenv("PATHMETER_EPISODE_TRACES_PER_HOUR", "60")
-    assert episodes.off_reason() is None and episodes.cap() == 60
+# --- a probe with no store: the lead says when -----------------------------------
+
+@pytest.fixture
+def no_store(monkeypatch, tmp_path):
+    """A probe with no store whose spool exists; tell(...) is its fleet
+    agent keeping what the lead answered."""
+    path = str(tmp_path / "s.db")
+    Spool(path).remember("a-writer", 1)
     monkeypatch.setenv("MEASUREMENT_SINK", "spool")
+    monkeypatch.setenv("SPOOL_PATH", path)
     monkeypatch.setenv("PATHMETER_TARGETS", str(tmp_path / "Targets"))
-    assert episodes.cap() == 0
-    report = run_cycle(Network(routes()), 1_000_000, [])
-    assert report["episodes_off"] == episodes.off_reason()
+    (tmp_path / "Targets").write_text("")
+    monkeypatch.setattr(episodes.targets, "wanted",
+                        lambda query=None: episodes.targets.by_base(
+                            (name, "custom", host) for name, host in TARGETS.items()))
+    return lambda watched, since=None, at=START: episode_request.put(path, watched, since, at)
+
+
+def look(net, now, last):
+    """One look of main's loop with no store: the round's report, or ``last``."""
+    if not episodes.due(now, last):
+        return last
+    return episodes.round_(now, query=None, run=net, write=lambda points: None,
+                           owners=owners.Owners(table=None), rate=20,
+                           full_per_cycle=main.FULL_PER_CYCLE)
+
+
+def test_a_lead_that_does_not_say_leaves_the_rounds_off_and_the_cycle_says_why(no_store):
+    for tell in (lambda: None, lambda: no_store(False)):
+        tell()
+        assert episodes.cap() == 0 and "lead does not say" in episodes.off_reason()
+        assert not episodes.due(START, None)
+    # Looked at all the same: a lead upgraded meanwhile turns them on.
+    assert episodes.look_every() == episodes.ASK_EVERY
+    run_cycle(Network(routes()), 1_000_000, [])
     assert status.read()["episodes_off"] == episodes.off_reason()
+    no_store(True)
+    assert episodes.off_reason() is None and episodes.cap() == episodes.DEFAULT_CAP
+    look(Network(routes()), START, None)
+    assert "episodes_off" not in status.read() and "episodes" in status.read()
+
+
+def test_an_episode_the_lead_tells_of_is_traced_like_one_read_here(no_store):
+    net, written = Network(routes()), []
+    learned(net)
+    no_store(True, START - 600, START)
+    report = episodes.round_(START, query=None, run=net, write=written.extend,
+                             owners=owners.Owners(table=None), rate=20,
+                             full_per_cycle=main.FULL_PER_CYCLE)
+    assert report["traces"] == 5 and report["full_traces"] == 1
+    traces = [line for line in lines(written) if line.startswith("path_trace")]
+    assert traces and all(",trigger=episode" in line and f'episode="{iso(START - 600)}"' in line
+                          for line in traces)
+    # Every destination counts as affected: the lead names none.
+    assert report["capped"] == len(FAR) - 5
+
+
+def test_the_lead_telling_every_minute_gets_no_more_than_a_round_every_five_and_the_cap(
+        no_store, monkeypatch):
+    monkeypatch.setenv("PATHMETER_EPISODE_TRACES_PER_HOUR", "24")
+    net = Network(routes())
+    learned(net)
+    last, rounds, traces = None, [], 0
+    for minute in range(120):
+        now = START + 60 * minute
+        # Told, withdrawn and told again, as often as a heartbeat allows.
+        no_store(True, START if minute % 2 else None, now)
+        new = look(net, now, last)
+        if new is not last and new["traces"]:
+            rounds.append(now)
+            traces += new["traces"]
+        last = new
+    assert all(b - a >= episodes.EVERY for a, b in zip(rounds, rounds[1:]))
+    assert rounds and traces <= 2 * 24
+    assert all(len(dsts) <= episodes.FULL_PER_ROUND for dsts, first in net.calls if first == 1)
+
+
+def test_a_new_episode_is_traced_at_the_next_look_not_five_minutes_later(no_store):
+    net = Network(routes())
+    learned(net)
+    no_store(True)
+    quiet = look(net, START, None)
+    assert quiet["episode"] is None and not episodes.due(START + 60, quiet)
+    no_store(True, START, START + 100)
+    assert episodes.due(START + 120, quiet)
+    traced = look(net, START + 120, quiet)
+    assert traced["traces"] and not episodes.due(START + 180, traced)
+
+
+def test_an_episode_last_told_long_ago_is_over(no_store):
+    no_store(True, START, START)
+    assert episodes.detect(START + episode_request.FRESH_S)["start"] == iso(START)
+    assert episodes.detect(START + episode_request.FRESH_S + 1) is None
+    assert episodes.detect(START - 60) is None  # a clock set back
+
+
+def test_turned_off_here_the_lead_turns_nothing_on(no_store, monkeypatch):
+    monkeypatch.setenv("PATHMETER_EPISODE_TRACES_PER_HOUR", "0")
+    no_store(True, START, START)
+    assert episodes.cap() == 0 and not episodes.due(START, None)
+    assert episodes.look_every() is None
+
+
+def test_with_a_store_nothing_is_read_from_the_spool(monkeypatch):
+    monkeypatch.setattr(episode_request, "get", lambda *a: pytest.fail("read the spool"))
+    assert episodes.off_reason() is None and episodes.due(START, {"at": START, "episode": None})
+    assert episodes.look_every() == episodes.EVERY
+
+
+def test_with_no_store_and_no_targets_the_cycle_says_so(monkeypatch, tmp_path):
+    monkeypatch.setenv("MEASUREMENT_SINK", "spool")
+    monkeypatch.setenv("SPOOL_PATH", str(tmp_path / "s.db"))
+    monkeypatch.setenv("PATHMETER_TARGETS", str(tmp_path / "Targets"))
+    report = run_cycle(Network(routes()), 1_000_000, [])
     assert report["no_targets"] == str(tmp_path / "Targets")  # none there: said

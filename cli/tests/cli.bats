@@ -9521,6 +9521,19 @@ no_store_ready() {
     [ "$(echo "$output" | python3 -c 'import json,sys; print(json.load(sys.stdin)["lead_alerts"])')" = None ]
     run "$CLI" fleet status
     [[ "$output" == *"lead alerts: not known yet"* ]]
+    [[ "$output" != *"episode traces:"* ]]
+}
+
+@test "fleet status: on a probe with no store and a path meter, says whether the lead tells of loss episodes" {
+    no_store_ready
+    export STUB_FLEET_AGENT='{"state":"enrolled","enrolled":true,"lead_alerts":true,"episodes_told":true,"data":{"capable":true,"route":null}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"episode traces: yes"* ]]
+    run "$CLI" fleet status --json
+    [ "$(echo "$output" | python3 -c 'import json,sys; print(json.load(sys.stdin)["episodes_told"])')" = True ]
+    export STUB_FLEET_AGENT='{"state":"enrolled","enrolled":true,"lead_alerts":true,"episodes_told":false,"data":{"capable":true,"route":null}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"episode traces: no (the lead does not say"* ]]
 }
 
 @test "role probe --store and role all: the alerts no store turned off come back on" {

@@ -343,16 +343,19 @@ DIRECTORY_TICK_SECONDS = 5
 
 def directory_loop(directory: Directory, store: store_mod.Store, stop: threading.Event,
                    tick: float = DIRECTORY_TICK_SECONDS,
-                   serving=lambda: True) -> None:
+                   serving=lambda: True, episodes=None) -> None:
     """The node directory the lead's Grafana reads (fleet/directory.py),
     on its own thread: its first round runs as the lead starts (creating
     the ``fleet`` bucket), then whatever is due. It stops writing once this
     lead no longer serves (it handed the role over: its views stay as they
-    were at the move). Never raises."""
+    were at the move). ``episodes`` (fleet/episodes.py) reads its rows from
+    the same bucket, on the same thread. Never raises."""
     while True:
         try:
             if serving() and store.configured and store.check() == "ready":
                 directory.tick()
+                if episodes is not None:
+                    episodes.tick()
         except Exception as err:  # the directory must never stop the lead
             log.warning("node directory failed (%s)", type(err).__name__)
         if stop.wait(tick):
@@ -472,8 +475,11 @@ def start_workers(service, paths: LeadPaths, cfg: settings.Settings, fleet, ca: 
         # The node directory the Fleet views read: a serving lead's only.
         directory = Directory(store, views=lambda: node_views(
             registry, cfg, store, serving=service.lead.serving))
+        if service.lead_alerts:
+            from .episodes import Episodes
+            service.episodes = Episodes(store, directory.influx)
         run("fleet-directory", directory_loop, (directory, store, threading.Event()),
-            {"serving": lambda: service.lead.serving})
+            {"serving": lambda: service.lead.serving, "episodes": service.episodes})
         # Verifying the probes' copies (fleet/audit.py): beside it, on its own.
         from .audit import Auditor, audit_loop
         run("fleet-reconcile", audit_loop, (Auditor(store, registry), store, threading.Event()),

@@ -46,6 +46,7 @@ import policy
 import quiet
 import state
 import templates
+import trace_request
 import watchdog_events
 import weekly
 from common import links, patterns
@@ -362,6 +363,12 @@ def run_iteration(node: bool = False) -> None:
     state.track(current, incidents, now=now,
                 min_resolve_after=evaluator.MEAN_STEPS * step,
                 judged=context.get("judged"))
+    if node:
+        try:
+            trace_request.tell(current, incidents, context.get("cadences"), now,
+                               evaluator._query)
+        except Exception:  # noqa: BLE001 - a trace must never cost an alert
+            log.exception("Asking this probe for episode traces failed")
     # What the host's watchdog did since the last look (a reload, a reboot,
     # a SmokePing restart): signals, and spans the monitor could not hear.
     watched = watchdog_events.collect(current, evaluator._query, now)

@@ -63,13 +63,15 @@ def _get_query_api():
     return _influx_client.query_api()
 
 
-def write_points(points: list) -> None:
-    """Write ``influxdb_client.Point`` objects to the bucket, synchronously.
+def write_points(points: list, bucket: str | None = None) -> None:
+    """Write ``influxdb_client.Point`` objects to ``bucket`` (INFLUX_BUCKET
+    when None), synchronously.
     Raises on failure: the caller decides whether that costs anything.
 
     Nearly everything here reads; the exporters write the measurements.
     The writers through this helper are the alerter's incident history
-    (``loss_incident``, alerter/incident_history.py) and pathmeter. With
+    (``loss_incident``, alerter/incident_history.py), a fleet lead's trace
+    requests (alerter/trace_request.py) and pathmeter. With
     ``MEASUREMENT_SINK=spool`` the points go to the spool (common/spool.py)
     instead, as the exporters' do."""
     if not points:
@@ -80,13 +82,13 @@ def write_points(points: list) -> None:
         global _spool_api
         if _spool_api is None:
             _spool_api = spool.write_api(None)
-        _spool_api.write(bucket=influx_bucket(), record=points)
+        _spool_api.write(bucket=bucket or influx_bucket(), record=points)
         return
     from influxdb_client.client.write_api import SYNCHRONOUS
 
     _get_query_api()  # constructs the shared client
     with _influx_client.write_api(write_options=SYNCHRONOUS) as write_api:
-        write_api.write(bucket=influx_bucket(), record=points)
+        write_api.write(bucket=bucket or influx_bucket(), record=points)
 
 
 def query_influx(flux: str) -> list[dict]:

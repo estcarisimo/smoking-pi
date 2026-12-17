@@ -239,6 +239,9 @@ class LeadService:
         #: for the probes that keep no store (settings.lead_alerts). Read
         #: from the environment once: a change of it recreates the container.
         self.lead_alerts = settings.lead_alerts(env)
+        #: The loss episodes of those probes (fleet/episodes.py), set by the
+        #: worker that reads them; None answers nothing about them.
+        self.episodes: Any = None
         self.routes = {
             ("GET", "/fleet/root"): self.root,
             ("POST", "/fleet/enroll"): self.enroll,
@@ -1002,7 +1005,16 @@ class LeadService:
         return 200, protocol.HeartbeatResponse(
             protocol=version, server_time=self._server_time(),
             next_heartbeat=self.heartbeat_interval, lead_alerts=self.lead_alerts,
-            directives=tuple(directives))
+            loss_episode=self._loss_episode(req), directives=tuple(directives))
+
+    def _loss_episode(self, req: protocol.HeartbeatRequest) -> protocol.LossEpisode | None:
+        """Only to a probe this lead's alerter judges; said even when there
+        is none, so the probe can tell a lead that watches from one that
+        does not know how to."""
+        if (self.episodes is None or not self.lead_alerts
+                or "alerts_by_lead" not in req.inventory.capabilities):
+            return None
+        return protocol.LossEpisode(since=self.episodes.since(req.node_id))
 
     def renew(self, environ: dict):
         req, version = self._request(environ, protocol.RenewRequest)

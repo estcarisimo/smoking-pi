@@ -185,14 +185,18 @@ class FakeLead:
         self.routes[("POST", base + "/fleet/enroll")] = enroll
 
     def serve_heartbeat(self, base: str = LEAD, next_heartbeat: int = 60,
-                        lead_alerts: bool | None = None) -> None:
+                        lead_alerts: bool | None = None,
+                        loss_episode: dict | None = None) -> None:
         """Each answer carries the next list queued in ``directives``.
-        ``lead_alerts`` None leaves the field out, as a lead older than it."""
+        ``lead_alerts`` and ``loss_episode`` None leave the field out, as a
+        lead older than it."""
         def beat(body, tls):
             out = {"protocol": 1, "server_time": protocol.now_rfc3339(),
                    "next_heartbeat": next_heartbeat}
             if lead_alerts is not None:
                 out["lead_alerts"] = lead_alerts
+            if loss_episode is not None:
+                out["loss_episode"] = loss_episode
             if self.directives:
                 out["directives"] = self.directives.pop(0)
             return 200, out

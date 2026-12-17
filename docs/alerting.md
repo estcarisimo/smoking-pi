@@ -841,6 +841,10 @@ it as well as for its own measurements.
   still going is not started again, two run at once at most, and a run
   past 10 minutes is stopped. Only the running service alerts for probes:
   `main.py --once` by hand on a lead judges the lead alone.
+- **It also tells the probe.** While a shared loss episode lasts, the
+  probe's path meter traces its destinations, if it is on. The lead tells
+  it when; the probe decides what and how much ([Traces during a loss
+  episode](probe-no-store.md#traces-during-a-loss-episode)).
 - **Where a probe's history is.** Its notification ledger, outbox and
   episodes are under `nodes/<id>/` beside the lead's state, not in the
   lead's own ledger, so the web admin and the MCP "what was I told" answer

@@ -1098,6 +1098,18 @@ class HeartbeatRequest:
 
 
 @dataclass(frozen=True, kw_only=True)
+class LossEpisode:
+    """What the lead knows of a shared loss episode on a probe that keeps no
+    store, whose loss only the lead holds. A fact, not an order: the probe's
+    path meter decides whether it traces, what (its own targets) and how
+    much (its own hourly cap). Present without `since`, the lead watches and
+    sees none now."""
+
+    since: str | None = spec("time", "When the episode under way began; absent when there "
+                             "is none.", required=False)
+
+
+@dataclass(frozen=True, kw_only=True)
 class HeartbeatResponse:
     protocol: int = spec("int", "Version of this answer.", min=1, max=65535)
     server_time: str = spec("time", "The lead's clock (the agent logs a skew over 60 s).")
@@ -1113,6 +1125,11 @@ class HeartbeatResponse:
         "bool", "Whether this lead's alerter runs and alerts for the probes that keep no "
         "store (the ones whose inventory says `alerts_by_lead`); absent from a lead older "
         "than this field, which a probe reads as no.", required=False)
+    loss_episode: LossEpisode | None = spec(
+        "object", "The shared loss episode under way on this probe, for its path meter; only "
+        "to a probe that says `alerts_by_lead`, from a lead whose alerter runs. Absent from "
+        "a lead older than this field: the probe then traces no episode.",
+        of=LossEpisode, required=False)
     # Local only (no Spec, never sent): directives from_wire() dropped.
     malformed: tuple = field(default=())
 
@@ -1136,6 +1153,7 @@ class HeartbeatResponse:
         return cls(protocol=envelope.protocol, server_time=envelope.server_time,
                    next_heartbeat=envelope.next_heartbeat,
                    lead_alerts=envelope.lead_alerts,
+                   loss_episode=envelope.loss_episode,
                    directives=tuple(d for d in decoded
                                     if not isinstance(d, MalformedDirective)),
                    malformed=tuple(d for d in decoded if isinstance(d, MalformedDirective)))
@@ -1158,6 +1176,7 @@ class _HeartbeatEnvelope:
     server_time: str = spec("time", "")
     next_heartbeat: int = spec("int", "", min=HEARTBEAT_MIN, max=HEARTBEAT_MAX)
     lead_alerts: bool | None = spec("bool", "", required=False)
+    loss_episode: LossEpisode | None = spec("object", "", of=LossEpisode, required=False)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1551,7 +1570,7 @@ REFERENCE: tuple[type, ...] = (
     LeadEndpoints, StoreDescriptor,
     HeartbeatRequest, Inventory, DoctorSummary, Freshness, Uplink, ReplicationState,
     SeedProgress, ReconcileReport, WindowDigest, MeasurementCount, DirectiveResult,
-    HeartbeatResponse,
+    HeartbeatResponse, LossEpisode,
     Revoked, RepointStore, SetLeadEndpoints, RenewNow, StartSeed, Reconcile, WindowVerdict,
     RenewRequest, RenewResponse, LeaveRequest, LeaveResponse,
     LeadJoinString, LeadEnrollRequest, LeadEnrollResponse, RosterEntry,

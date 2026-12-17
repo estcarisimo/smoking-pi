@@ -36,7 +36,10 @@ The heartbeat reports the spool where a replicating node reports its queue
 and its verified hours, so a lead needs nothing new to serve it. Every
 answer says whether that lead alerts for such a probe (``lead_alerts``);
 the agent keeps the last one, and `fleet status` shows it, so nobody gives
-up alerting here on a promise no lead made.
+up alerting here on a promise no lead made. The answer also says when a loss
+episode is under way here, which only the lead can see (``loss_episode``);
+the agent leaves that in the spool for the path meter, which decides what
+it traces (common/episode_request.py).
 
 A host that keeps a store again (``role probe --store``) can still hold
 rows that stint never sent. A second shipper, ``leftover``, sends those
@@ -51,12 +54,15 @@ import logging
 import os
 import random
 import re
+import sqlite3
 import sys
 import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
+
+from common import episode_request
 
 from . import (chain, dataplane, forwarder, nodekeys, nodestate, protocol, reconcile, runner,
                settings, statefile, status)
@@ -349,6 +355,10 @@ class Agent:
         #: and idles once the spool is empty (fleet/shipper.py). None when
         #: this host has no data plane at all.
         self.leftover = None
+        #: Whether the lead says when a loss episode is under way here, as
+        #: its last answer had it (`fleet status`: episode traces). None
+        #: before an answer, with a store, or with no path meter to tell.
+        self.episodes_told: bool | None = None
         if self.data.capable and self.data.spool:
             from .shipper import Shipper, SpoolVerifier
             self.shipper = Shipper(self.data.spool_path, self.forwarder,
@@ -486,6 +496,7 @@ class Agent:
                 failures=self.failures,
                 last_error=self.last_error,
                 renew_error=self.renew_error,
+                episodes_told=self.episodes_told,
                 detail=(f"stopped by the lead's '{self.stop_code}' answer; tries again at "
                         f"{iso(self.stopped_until)} or when the agent restarts"
                         if self.stopped_until else None),
@@ -653,6 +664,7 @@ class Agent:
                 self.shipper.acknowledged()
             self._check_skew(resp.server_time)
             self._keep_lead_alerts(resp)
+            self._tell_pathmeter(resp)
             refused, self.refused = self.refused, None
             self.apply(resp)
             if refused is not None and self.local is not None and (
@@ -726,6 +738,24 @@ class Agent:
         local.enrollment = kept
         log.info("the lead %s for this probe while it keeps no store",
                  "alerts" if answered else "does not alert")
+
+    def _tell_pathmeter(self, resp: protocol.HeartbeatResponse) -> None:
+        """Leave what the lead says of a loss episode here for the path
+        meter, on a probe with no store that runs one. Never a reason to
+        fail a heartbeat: untold, the path meter only makes its hourly
+        traces."""
+        if self.shipper is None or "pathmeter" not in self.profiles:
+            return
+        episode = resp.loss_episode
+        since = (protocol.parse_time(episode.since).timestamp()
+                 if episode is not None and episode.since else None)
+        try:
+            episode_request.put(self.data.spool_path, episode is not None, since, self.clock())
+        except (OSError, sqlite3.Error) as err:
+            self._say("episode-request", "cannot tell the path meter about loss episodes "
+                      "(%s); it keeps its hourly traces", type(err).__name__)
+            return
+        self.episodes_told = episode is not None
 
     def _check_skew(self, server_time: str) -> None:
         try:

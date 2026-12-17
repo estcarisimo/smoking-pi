@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from typing import Callable
 
 from common import breadth, cadence, definitions
+from common.links import target_base_name
 from common.tsdb import (
     CLAMP_LOSS_RATIO,
     base_flux,
@@ -52,6 +53,16 @@ MAX_ROLLUP_ROWS = 5000
 GAP_STEPS = 2
 # Loss in percent (0-100) at which a point lost everything.
 TOTAL_PCT = definitions.LOST_RATIO * 100.0
+
+# A widespread run is under way (:func:`under_way`) while its last lossy
+# step is no older than this many steps: one for the exporter's lag,
+# GAP_STEPS for the gaps a run carries across.
+ONGOING_STEPS = 1 + GAP_STEPS
+# The window :func:`detect` asks about: enough for ONGOING_STEPS of the
+# slowest step and a run's start.
+DETECT_HOURS = 1
+# Runs whose loss is the measuring host's own, where a trace shows nothing.
+NOT_ON_THE_PATH = ("uplink_down", "monitor_dns")
 
 
 def answer(query: Query, hours: int, threshold: float | None = None,
@@ -416,3 +427,40 @@ def widespread_runs(
         run = [step] if step is not None else []
     runs.reverse()
     return runs
+
+
+def under_way(answer: dict, now: float, step_s: int) -> dict | None:
+    """The widespread run of ``answer`` (:func:`answer`) still going at
+    ``now``: ``{"start", "targets", "until"}``, the targets being the base
+    names with a loss event since it began and ``until`` the epoch at which
+    it stops being under way unless another lossy step arrives. None when
+    there is none, or its loss is this host's own (NOT_ON_THE_PATH)."""
+    newest = next(iter(answer.get("widespread") or []), None)
+    if not newest or newest.get("reading") in NOT_ON_THE_PATH:
+        return None
+    start, end = cadence.epoch(newest.get("start")), cadence.epoch(newest.get("end"))
+    if start is None or end is None or now - end > ONGOING_STEPS * step_s:
+        return None
+    hit = set()
+    for event in answer.get("by_target") or []:
+        last = cadence.epoch(event.get("last_time"))
+        if event.get("target") and last is not None and last >= start:
+            hit.add(target_base_name(str(event["target"])))
+    return {"start": newest["start"], "targets": hit,
+            "until": end + ONGOING_STEPS * step_s}
+
+
+def detect(now: float, query: Query,
+           cadences: dict[str, cadence.Cadence] | None = None) -> dict | None:
+    """The shared loss episode under way at ``now``, if any, by the
+    alerter's widespread rule (see :func:`under_way`). One rule for the two
+    that ask: pathmeter on a host with its own database, and a fleet lead's
+    alerter for a probe with none (alerter/trace_request.py).
+    ``cadences``: the targets' when the caller has them, else read here."""
+    if cadences is None:
+        try:
+            cadences = cadence.by_target(query(cadence.cadence_flux()))
+        except Exception:  # noqa: BLE001 -- the cadence refines the rule, never stops it
+            cadences = {}
+    found = answer(query, DETECT_HOURS, cadences=cadences)
+    return under_way(found, now, cadence.longest_step(cadences))

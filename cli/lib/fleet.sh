@@ -191,6 +191,11 @@ out = {
     # say, null: no answer yet). What `role probe --no-store` checks.
     "lead_alerts": (agent.get("lead_alerts") if isinstance(agent.get("lead_alerts"), bool)
                     else None) if enrolled else None,
+    # With no store and a path meter: whether the lead says when a loss
+    # episode is under way here, so the path meter traces it (null: not
+    # such a probe, or no answer yet).
+    "episodes_told": (agent.get("episodes_told") if isinstance(agent.get("episodes_told"), bool)
+                      else None) if enrolled else None,
     # What leaves this node: the store as applied, the replication's
     # queue, the history seed (docs/fleet-reference.md, "Data: what a node sends").
     "data": data if enrolled else None,
@@ -439,6 +444,12 @@ if enrolled:
                                    else "no (a dedicated lead, alerts off there, or a lead "
                                         "too old to say)" if la is False
                                    else "not known yet (no answer from the lead)"))
+        told = out.get("episodes_told")
+        if told is not None:
+            print("  episode traces: " + ("yes, when the lead sees a loss episode here" if told
+                                          else "no (the lead does not say when a loss episode "
+                                               "is under way: it does not alert for this "
+                                               "probe, or is too old to say)"))
         if data.get("error"):
             print(f"  data error: {data['error']}")
         # A probe with no store (MEASUREMENT_SINK=spool): its queue is the
