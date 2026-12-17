@@ -1,35 +1,39 @@
 # Measurement frequency
 
-Every probe measures its targets on a fixed cycle: its **step** (seconds
-between measurements) and its **pings** (packets, queries or fetches per
-measurement). The shipped probes use a 300 s step. FPing and FPing6 send
-10 pings; DNS, HTTP and TCP send 5.
+Every probe measures its targets on a fixed cycle. The **step** is the
+number of seconds between measurements. The **pings** are the packets,
+queries or fetches in one measurement. The shipped probes use a 300 s step.
+FPing and FPing6 send 10 pings, DNS and TCP send 5, and the HTTP probes
+send 3.
 
-The analysis reads each target's real cycle, so none of it assumes 300 s
-and 10 pings. See [Probe cadence](alerting.md#probe-cadence).
+Alerts and the assistant read each target's real cycle, so none of the
+analysis assumes 300 s and 10 pings. See
+[Probe cadence](alerting.md#probe-cadence).
 
 ## Changing a probe
 
-Open **Probes** in the web admin (Pro). It lists each probe with its cycle
-("10 pings every 5 minutes", "5 queries every 5 minutes"), its targets and
-an estimate of its traffic. **Change** opens a form:
+Open **Probes** in the web admin (Pro). It lists each probe with its cycle,
+its targets and an estimate of its traffic. **Change** opens a form:
 
-- **How often:** every minute, 2, 5, 10, 15 or 30 minutes, or every hour.
-- **Pings per measurement:** 3 to 20. At least 3, so a loss event (two or
-  more lost) is not every single loss.
+- **How often**: every minute, every 2, 5, 10, 15 or 30 minutes, or every
+  hour.
+- **Pings per measurement**: 3 to 20. At least 3, so that a loss event,
+  two or more lost, is not every single loss.
 
-The form says what the change does and needs a confirmation. It refuses a
-cycle that could outrun its step when every ping times out, using
-SmokePing's own defaults:
+The form refuses a cycle that could outrun its step when every ping times
+out:
 
-- FPing sends to every target at once, with 1 s between packets to the
-  same target, so 20 pings take up to 20 s.
-- DNS, TCP and HTTP (Curl) give each ping up to its `timeout` (5 s, or
-  10 s for Curl), one after another, and run 5 targets at a time
-  (`forks`). Five DNS queries to 12 resolvers can take 3 batches × 5 × 5 s
-  = 75 s, which doesn't fit a 60 s step.
+- FPing sends to every target at once, with 1 s between packets to one
+  target, so 20 pings take up to 20 s.
+- DNS, TCP and HTTP give each ping up to its `timeout` (5 s, or 10 s for
+  HTTP), one after another, 5 targets at a time (`forks`). For example,
+  5 DNS queries to 12 resolvers can take 3 batches × 5 × 5 s = 75 s, which
+  does not fit a 60 s step.
 
-The same rules apply to the API:
+A change that would cross the measurement budget is refused too. See
+[Admission](measurement-budget.md#admission).
+
+The config API applies the same rules:
 
 ```bash
 curl -X PUT -H "Authorization: Bearer $CONFIG_API_TOKEN" \
@@ -38,111 +42,84 @@ curl -X PUT -H "Authorization: Bearer $CONFIG_API_TOKEN" \
   http://localhost:5000/probes/FPing
 ```
 
-The answer says how many targets the probe has and what the RRD guard
-moved.
+The answer says how many targets the probe has and which RRD files the
+guard moved.
 
 ## Why a change needs care: SmokePing's RRD files
 
 SmokePing keeps each target's recent history in an RRD file under `/data`
-in the SmokePing container. The file is created for one step and one ping
-count, and it cannot change either one later. On every reload SmokePing
-checks each file against its probe. **A mismatch is fatal:** the daemon
-stops with
+in the SmokePing container. The file is made for one step and one ping
+count and cannot change either later. **A mismatch stops SmokePing**, and
+every target stops being measured, not only the one whose file disagrees:
 
 ```text
 Error: RRD parameter mismatch ('Wrong value of step: ... has 300, create string has 60').
 You must delete /data/websites/Google.rrd or fix the configuration parameters.
 ```
 
-and every target stops being measured, not just the one whose file
-disagrees. Three things can cause it:
+Three things cause a mismatch:
 
 - a probe's step or pings changes;
 - a paused target is resumed after its probe changed;
-- a deleted target is added again under the same name. On the reference
-  Pi, `/data` holds about 180 RRDs for 30 targets, most of them left
-  behind by targets deleted long ago.
+- a deleted target is added again under the same name after its probe
+  changed.
 
 ## The RRD guard
 
-Before every reload, config-manager works out what the new configuration
-requires of each RRD. It reads the generated `Targets` and `Probes`,
-SmokePing's `Database` defaults, and the CPE targets, which are not in the
-database. Then it runs `rrd_guard.py` in the SmokePing container. Every
-existing RRD whose step or ping count differs is **moved, not deleted**,
-to:
+Before every reload, config-manager compares each RRD file with what the
+new configuration needs. Every file whose step or ping count differs is
+**moved, not deleted**, to:
 
 ```text
 /data/.archive/<UTC time>/<section>/<target>.rrd
 ```
 
-SmokePing then creates a fresh file and keeps measuring.
-
-The same guard also runs when the SmokePing container starts, before the
-daemon loads (`custom-cont-init.d/06-rrd-guard.sh`), against
-`cadence.json`, which config-manager writes next to `Targets` and `Probes`.
-That covers what a reload cannot: an upgrade that recreates both
-containers and changes a probe's cadence, where SmokePing could otherwise
-start on the new files before config-manager reaches it, and die on every
-restart. The map holds only RRDs whose probe sets its step and pings
-itself; one left to the `Database` defaults, or a CPE target, is not
-touched at start. The container log says what it did (`[rrd-guard] ...`).
-
-The config-manager log says what moved and why:
+SmokePing then creates a fresh file and keeps measuring. The config-manager
+log says what moved and why:
 
 ```text
 Archived websites/Google.rrd (step 300, 10 pings) -> .archive/20260924T150000Z/websites/Google.rrd: the probe now wants step 60, 10 pings
 ```
 
-What this means for history:
+The guard also runs when the SmokePing container starts, before SmokePing
+loads. That covers an upgrade that changes a probe's cycle. The container
+log marks those lines `[rrd-guard]`. A file the guard cannot read stays
+where it is, and the log names it.
 
-- **Grafana keeps everything.** It reads InfluxDB, not the RRDs, and every
-  point there records the step and pings it was measured with.
-- **SmokePing's own graphs start over** for the archived targets. The old
-  file still opens with `rrdtool`:
+What a change means for history:
 
-  ```bash
-  sudo docker exec pro-smokeping-1 rrdtool info /data/.archive/<time>/websites/Google.rrd
-  ```
+- **Grafana keeps everything.** It reads InfluxDB, not the RRD files, and
+  every point there records the step and pings it was measured with.
+- **SmokePing's own graphs start over** for the moved targets. The old file
+  still opens with `rrdtool`:
+
+    ```bash
+    sudo docker exec pro-smokeping-1 rrdtool info /data/.archive/<time>/websites/Google.rrd
+    ```
 
 - **About one measurement is missing at the change.** The cycle that was
-  due when the file moved is never exported. On a test Pi, changing DNS
-  from 5 queries every 5 minutes to 10 every 2 minutes gave points at
-  16:35 (300 s) and then 16:42 (120 s): the 16:40 point is missing.
-- **Switching back does not bring the old file back.** Returning to the
-  previous cycle is a change like any other: the guard archives the file
-  of the new cycle under a second stamp, and SmokePing starts again from
-  empty. The earlier file stays under the first stamp. To see its graphs
-  again, move it back over the new one, then reload by saving anything in
-  the web admin (or `POST /generate`):
+  due when the file moved is never exported.
+- **A faster step keeps less in SmokePing's graphs.** On a 60 s step, the
+  finest archive covers about 17 hours instead of 3.5 days.
+- **Switching back does not bring the old file back.** The guard moves the
+  new cycle's file to a second stamp, and SmokePing starts again from
+  empty. To see the old graphs, move the old file back. Then reload by
+  saving anything in the web admin, or with `POST /generate` on the config
+  API:
 
-  ```bash
-  sudo docker exec pro-smokeping-1 mv \
-    /data/.archive/<first time>/DNS_Resolvers/GoogleDNS.rrd \
-    /data/DNS_Resolvers/GoogleDNS.rrd
-  ```
+    ```bash
+    sudo docker exec pro-smokeping-1 mv \
+      /data/.archive/<first time>/DNS_Resolvers/GoogleDNS.rrd \
+      /data/DNS_Resolvers/GoogleDNS.rrd
+    ```
 
-  Only a file whose step and pings match the probe's current cycle
-  stays. Any other is archived again on that reload, so a wrong move
-  never stops SmokePing, though the file it replaced is gone.
+    The `mv` replaces the current file, so its SmokePing graphs are lost.
+    What it measured stays in InfluxDB. If the old file does not match the
+    probe's current cycle, the guard moves it away again on that reload.
 
-  A file away for longer than its heartbeat, two steps (600 s on a
-  300 s step), resumes with a gap. SmokePing's graphs show no data for
-  that time, and InfluxDB has no points for it. What the replaced file
-  measured in the meantime is still in InfluxDB.
-- The archive is a dot directory, so neither exporter treats it as a
-  target. Nothing prunes it. Remove old stamps by hand when they are no
-  longer wanted:
+- **Nothing prunes the archive.** Neither exporter reads it. Remove old
+  stamps by hand when you no longer want them. To list them:
 
-  ```bash
-  sudo docker exec pro-smokeping-1 sh -c 'ls /data/.archive'
-  ```
-
-A file the guard cannot read is left where it is, and the log names it.
-Moving history away on a guess is worse than a reload that fails loudly.
-If the guard itself cannot run (an image older than the config-manager),
-the reload goes ahead as it always did.
-
-The SmokePing `Database` section also counts its archive sizes (RRAs) in
-steps. On a 60 s step, the finest archive (1008 rows) covers about 17
-hours instead of 3.5 days. This affects SmokePing's own graphs only.
+    ```bash
+    sudo docker exec pro-smokeping-1 ls /data/.archive
+    ```
