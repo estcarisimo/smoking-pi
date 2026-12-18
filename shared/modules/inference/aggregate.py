@@ -18,9 +18,9 @@ queue stayed built up for the whole connection rather than on one route:
    so the relative values need an offset. Since jitterbug-inference 2.7.0
    its BCP standardizes the series first, so the offset no longer changes
    what it finds (a 3 ms step: the same change points at +10, +100 and
-   +1000 ms; before 2.7.0, 2 at +10 ms and none further out). The base is
-   read off the data, not tuned, and only decides how many samples are not
-   positive and dropped. It is constant within a pass, so a voter joining
+   +1000 ms; before 2.7.0, at most one at +10 ms and none further out).
+   The base is read off the data, not tuned, and only decides how many
+   samples are not positive and dropped. It is constant within a pass, so a voter joining
    or leaving moves no step into the stream. Experimental, like the whole
    stream (docs/inference.md).
 3. **The same voters and the same monitor bins as shared.py.** The voters

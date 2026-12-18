@@ -42,9 +42,9 @@ version gets a matching GitHub release and git tag.
   14 days, 7 of 11 targets had fewer than 2 change points (too few for
   Jitterbug to judge anything), the other 4 had 2, and none had a
   congestion period. The cost was a congestion row that stayed empty
-  whatever a destination's evenings looked like. 2.7.0 standardizes the series before the detector:
-  on a synthetic series with four evening steps of 3 ms, 2.6.0 found at most
-  one change point and no congestion at +10, +100 or +1000 ms; 2.7.0 finds
+  whatever a destination's evenings looked like. 2.7.0 standardizes the
+  series before the detector: on a synthetic series with four evening
+  steps of 3 ms, 2.6.0 found at most one change point and no congestion at +10, +100 or +1000 ms; 2.7.0 finds
   the four periods at every offset. The image now requires
   `jitterbug-inference` 2.7 or later. Expect more and shorter periods from
   the next pass on; the periods already stored were found by 2.6.0 and stay
