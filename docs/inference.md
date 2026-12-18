@@ -129,9 +129,11 @@ with its own detector rather than evidence for Jitterbug.
 
 1. Each probe cycle's loss is averaged into 15-minute bins, the bin
    Jitterbug uses for the minimum RTT.
-2. Bayesian change-point detection runs on that series exactly as Jitterbug
-   runs it on the minimum (a constant prior, a Student-t likelihood, a change
-   point where the probability exceeds 0.25).
+2. Bayesian change-point detection runs on that series as Jitterbug runs
+   it on the minimum (a constant prior, a Student-t likelihood, a change
+   point where the probability exceeds 0.25), on the raw percentages: the
+   standardization Jitterbug applies to the minimum RTT since 2.7.0 is not
+   applied to loss.
 3. The bins between two change points are a segment. A segment is degraded
    when it lasts at least 30 minutes and its mean loss is at least 2 %.
    Adjacent degraded segments are reported as one.
@@ -387,42 +389,39 @@ across destinations:
    reads the ten values as the cycle's samples, placed at the distance of a
    typical voter: the median of the voters' floors, one constant per pass
    (`base_ms` in the status; 6.95 ms on the staging Pi). Jitterbug accepts
-   only positive RTTs, and where a series sits is not neutral to its BCP:
-   the Student-t likelihood's prior is centered on 0, and the same 3 ms
-   step measured two change points at +10 ms and none at +100 ms. The base
-   is read off the data, not tuned, so the stream looks like what Jitterbug
-   would see on this connection's typical destination; the offline
-   evaluation below used +10 ms on a connection whose floors are mostly
-   under 15 ms. A sample still not positive (a route that got much
-   shorter) is dropped and counted in the status (`dropped`).
+   only positive RTTs, so the relative values need an offset; since
+   `jitterbug-inference` 2.7.0 the offset does not change what BCP finds
+   (see below). The base is read off the data, not tuned. A sample still
+   not positive (a route that got much shorter) is dropped and counted in
+   the status (`dropped`).
 3. The monitor's bins (the radio deaf, an upgrade, the gateway losing with
    the destinations) are left out, exactly as in the shared degradation
    pass.
 
-### Where the stream sits (experimental; decided 2026-10-20)
+### Where the stream sits (experimental)
 
 The stream stays at the **median voter floor**, about 7 ms on the staging
-Pi, and this is a deliberate choice, not an oversight. Jitterbug's BCP is
-not shift-invariant: its Student-t likelihood has its prior centered on 0,
-so where a series sits changes what it finds. Measured on one
-synthetic series with a 3 ms step, shifted by a constant:
+Pi. Up to `jitterbug-inference` 2.6.0 this was a scale choice: BCP's
+Student-t likelihood had its prior centered on 0, so where a series sat
+changed what it found. Since 2.7.0 Jitterbug standardizes the minimum RTT
+by its median and its noise before BCP, and the offset no longer matters.
+Measured on one synthetic series, four evening steps of 3 ms over four
+days, shifted by a constant:
 
-| Series offset | Change points found |
-| --- | --- |
-| +10 ms | 2 |
-| +100 ms | 0 |
-| +1000 ms | 0 |
+| Series offset | 2.6.0: change points, congested | 2.7.0: change points, congested |
+| --- | --- | --- |
+| +10 ms | 1, 0 | 15, 4 |
+| +100 ms | 0, 0 | 15, 4 |
+| +1000 ms | 0, 0 | 15, 4 |
 
-Any offset is therefore a scale choice. Feeding Jitterbug the relative
-values alone is not possible (it refuses RTTs that are not positive), and a
-large constant would hide steps of a few milliseconds. The median voter
-floor is read off the data, constant within a pass, and makes the stream
-look like what Jitterbug would see on this connection's typical
-destination. Both detectors stay as published; it is the input that is new, and the
-whole row is experimental.
+Feeding Jitterbug the relative values alone is still not possible (it
+refuses RTTs that are not positive). The median voter floor is read off the
+data and constant within a pass; what it decides now is only how many
+samples fall at or below zero and are dropped. Both detectors stay as
+published; it is the input that is new, and the whole row is experimental.
 
 The input is new; the method is not. No parameter is tuned, and loss does
-not feed it: evaluated offline on 52 days of the reference Pi, it found **no** shared
+not feed it: evaluated offline on 52 days of the reference Pi with 2.6.0, it found **no** shared
 persistent congestion. The evenings of shared loss raised the median
 relative floor by 0.25–0.55 ms, less than what Jitterbug calls a jump, so an
 empty row is the expected answer on a connection whose trouble is loss, and
