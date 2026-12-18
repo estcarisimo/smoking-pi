@@ -7,8 +7,10 @@ than feeding Jitterbug's verdict.
 
 Each probe cycle's loss (percent) is averaged into 15-minute bins, the bin
 Jitterbug uses for its minimum RTT. Bayesian change-point detection runs on
-that series exactly as Jitterbug calls it (constant prior p = 1/(n+1),
-Student-t likelihood, a change point where the probability exceeds 0.25).
+that series as Jitterbug calls it (constant prior p = 1/(n+1), Student-t
+likelihood, a change point where the probability exceeds 0.25), on the raw
+percentages: the standardization Jitterbug 2.7.0 added before BCP is for
+the minimum RTT and is not applied to loss.
 The bins between two change points are one segment. A segment is degraded
 when it lasts at least ``INFERENCE_DEGRADATION_MIN_MINUTES`` (30) and its
 mean loss is at least ``INFERENCE_DEGRADATION_LOSS_PCT`` (2 %). With 10 pings

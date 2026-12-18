@@ -33,6 +33,26 @@ version gets a matching GitHub release and git tag.
   probe says whether its lead tells it. See [Traces during a loss
   episode](probe-no-store.md#traces-during-a-loss-episode).
 
+### Changed
+
+- **Persistent congestion runs on Jitterbug 2.7.0 (Pro, experimental).**
+  Jitterbug's Bayesian detector used to read the raw minimum RTT against a
+  prior centered on 0 ms with a noise near 1 ms², so what it found depended
+  on how far away a destination was. On the reference Pi, over the last
+  14 days, 7 of 11 targets had fewer than 2 change points (too few for
+  Jitterbug to judge anything), the other 4 had 2, and none had a
+  congestion period. The cost was a congestion row that stayed empty
+  whatever a destination's evenings looked like. 2.7.0 standardizes the
+  series before the detector: on a synthetic series with four evening
+  steps of 3 ms, 2.6.0 found at most one change point and no congestion at +10, +100 or +1000 ms; 2.7.0 finds
+  the four periods at every offset. The image now requires
+  `jitterbug-inference` 2.7 or later. Expect more and shorter periods from
+  the next pass on; the periods already stored were found by 2.6.0 and stay
+  as they are. Detection takes about 2.4 times the CPU (Jitterbug's own
+  measurement). Loss degradation is unchanged: it runs the same detector on
+  raw loss, without the new standardization. See [Where the stream
+  sits](inference.md#where-the-stream-sits-experimental).
+
 ## [2.68.0] — 2026-12-12
 
 A probe that keeps no database. A fleet's light probe can now measure
