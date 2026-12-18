@@ -9,6 +9,22 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.69.0] — 2026-12-18
+
+Persistent congestion on Jitterbug 2.7.0. Its Bayesian detector now
+standardizes the minimum RTT first, so what it finds no longer depends on
+how far away a destination is: on the reference Pi, 7 of 11 targets had
+too few change points to be judged at all with 2.6.0. Expect more and
+shorter congestion periods on Target Detail from the first pass after the
+upgrade; the periods already stored stay as 2.6.0 found them. The row
+stays experimental and off by default (profile `inference`), and never
+feeds an alert.
+
+For external agents: an optional incident feed (`MCP_INCIDENT_FEED`) with
+a cursor, event IDs and episode IDs. For a fleet: a probe with no store
+traces during a loss episode again, told by its lead; both need this
+release.
+
 ### Added
 
 - **An optional incident feed for external agents (Pro).** A scheduled
