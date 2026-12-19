@@ -9,6 +9,20 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A release no longer goes red because the registry has not served a
+  new tag yet.** On `v2.69.0-rc.1`, four `Publish <service> (multi-arch)`
+  jobs (inference, netmeter, dns-observer, mcp-server) failed with
+  `not found` about half a second after pushing their manifest. The images
+  were complete, and `gh run rerun --failed` passed. A red publish job
+  skips the Ubuntu install tests, `promote` and `attach`, so every release
+  risked a manual re-run. The step that checks both platforms now retries
+  `docker buildx imagetools inspect` with a backoff of 1, 2, 4, 8, 16 and
+  32 seconds, and fails if the tag is still not served after 63 seconds. A
+  manifest that is served without `linux/amd64` or `linux/arm64` still
+  fails at once.
+
 ## [2.69.0] — 2026-12-18
 
 Persistent congestion on Jitterbug 2.7.0. Its Bayesian detector now
