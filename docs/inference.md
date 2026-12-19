@@ -774,9 +774,10 @@ All optional; empty means the default.
 
 ## Cost
 
-Change-point detection grows with the square of the number of bins, which is
-why the windows are bounded. On a laptop, one target costs about 1.5 s for
-Jitterbug over 14 days and under 1 s for the loss over 7 days; expect several
+The time of change-point detection grows with the square of the number of
+bins, which is why the windows are bounded; since `jitterbug-inference`
+2.8.0 its memory no longer does. On a laptop, one target costs about 1 s for
+Jitterbug over 14 days and under half a second for the loss; expect several
 times that on a Raspberry Pi, every hour, for each selected target. The
 service runs at a lower CPU priority and is limited to one core, so the
 measurements always come first. It only reads and writes InfluxDB; it sends
