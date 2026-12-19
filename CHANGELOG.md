@@ -9,6 +9,16 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.69.1] — 2026-12-18
+
+Jitterbug 2.8.0, the same results with a fraction of the CPU. v2.69.0's
+Jitterbug 2.7.0 slowed the hourly inference pass on the reference Pi from
+68 s to 120 s; 2.8.0 computes the same change point probabilities without
+the two tables that grew with the square of the series, and loss
+degradation moves to the same function. Nothing a pass finds changes. The
+release workflow also stops going red when the registry is a moment late
+to serve a new tag.
+
 ### Changed
 
 - **The inference pass is faster again: Jitterbug 2.8.0 (Pro,
