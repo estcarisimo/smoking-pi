@@ -231,7 +231,17 @@ jobs:
           IMAGE: ${{ env.REGISTRY }}/${{ matrix.service }}:${{ needs.version.outputs.version }}
         run: |
           set -e
-          out=$(docker buildx imagetools inspect "$IMAGE")
+          # The registry can answer `not found` for a tag it accepted half
+          # a second earlier (v2.69.0-rc.1, four services). Wait up to about
+          # a minute for it. A manifest that is served without a platform
+          # still fails at once.
+          delay=1
+          until out=$(docker buildx imagetools inspect "$IMAGE"); do
+            [ "$delay" -le 32 ] || { echo "$IMAGE is still not served after 63 s"; exit 1; }
+            echo "$IMAGE is not served yet, retrying in ${delay} s"
+            sleep "$delay"
+            delay=$((delay * 2))
+          done
           echo "$out"
           echo "$out" | grep -q 'linux/amd64' || { echo "amd64 missing"; exit 1; }
           echo "$out" | grep -q 'linux/arm64' || { echo "arm64 missing"; exit 1; }
