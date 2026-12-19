@@ -75,15 +75,15 @@ def bcp_probabilities(values: np.ndarray) -> np.ndarray:
     import bayesian_changepoint_detection.priors as pr
 
     n = len(values)
-    _q, _p, pcp = bm.offline_changepoint_detection(
+    log_marginals = bm.offline_changepoint_marginals(
         values.astype(float),
         lambda k: float(pr.const_prior(k, p=1 / (n + 1))),
         ol.StudentT(device="cpu"),
         device="cpu",
     )
-    if hasattr(pcp, "detach"):
-        pcp = pcp.detach().cpu().numpy()
-    return np.exp(pcp).sum(0)
+    if hasattr(log_marginals, "detach"):
+        log_marginals = log_marginals.detach().cpu().numpy()
+    return np.exp(log_marginals)
 
 
 def bins(loss: pd.DataFrame) -> pd.Series:
