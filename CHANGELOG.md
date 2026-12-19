@@ -9,6 +9,21 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Changed
+
+- **The inference pass is faster again: Jitterbug 2.8.0 (Pro,
+  experimental).** 2.7.0 made the persistent congestion pass on the
+  reference Pi go from 68 s to 120 s, because its Bayesian detector built
+  two tables whose size grows with the square of the series. 2.8.0 reads
+  the same change point probabilities from one backward and one forward
+  pass (`bayesian-changepoint` 1.3.0, `offline_changepoint_marginals`),
+  with the same results. Loss degradation, which makes the same call on
+  its own, moves to the same function. On a synthetic 14-day series on a
+  laptop, congestion goes from 8.0 s to 0.9 s of CPU with the same 14
+  periods, and loss degradation from 6.2 s to 0.4 s with probabilities
+  within 4e-12 and the same change points. The image now requires
+  `jitterbug-inference` 2.8 or later. Nothing a pass finds changes.
+
 ### Fixed
 
 - **A release no longer goes red because the registry has not served a
@@ -74,8 +89,8 @@ release.
   congestion period. The cost was a congestion row that stayed empty
   whatever a destination's evenings looked like. 2.7.0 standardizes the
   series before the detector: on a synthetic series with four evening
-  steps of 3 ms, 2.6.0 found at most one change point and no congestion at +10, +100 or +1000 ms; 2.7.0 finds
-  the four periods at every offset. The image now requires
+  steps of 3 ms, 2.6.0 found at most one change point and no congestion
+  at +10, +100 or +1000 ms; 2.7.0 finds the four periods at every offset. The image now requires
   `jitterbug-inference` 2.7 or later. Expect more and shorter periods from
   the next pass on; the periods already stored were found by 2.6.0 and stay
   as they are. Detection takes about 2.4 times the CPU (Jitterbug's own
