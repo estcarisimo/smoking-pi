@@ -32,7 +32,9 @@ stays at its default.
    queueing noise.
 2. BCP finds the change points of that minimum.
 3. A period is a candidate when its minimum rose over the previous one's by
-   more than 0.5 ms (the latency jump).
+   more than 0.5 ms (the latency jump). A period longer than 48 hours needs
+   more than 2 ms, so that a small level shift does not read as days of
+   congestion (Jitterbug 2.9.0).
 4. The KS test compares the jitter on either side: the distribution of the
    differences between consecutive RTT samples, `rtt[i+1] − rtt[i]`, taken
    from the raw pings, not from the minimums.

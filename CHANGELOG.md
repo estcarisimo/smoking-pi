@@ -9,6 +9,22 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Changed
+
+- **A level shift under 2 ms no longer reads as days of congestion:
+  Jitterbug 2.10.0 (Pro, experimental).** Until now, a period counted as
+  congested when its RTT minimum rose by more than 0.5 ms, however long the
+  period was. Jitterbug's evaluation found a 0.77 ms rise reported as 172
+  hours of congestion. Jitterbug 2.9.0 asks a period longer than 48 hours
+  for a rise of more than 2 ms, and a long congested period with a rise
+  between 2 and 4 ms now has confidence 0.8 instead of 0.9. 2.10.0 adds
+  optional profiles that the image does not use. Run back to back with
+  both versions, the reference Pi's 11 targets give the same 13 periods. The
+  one period longer than 48 hours, 52 hours on `uba_ar` with a rise of
+  2.67 ms, stays congested at confidence 0.8. The staging Pi's 7 targets
+  give the same 10 periods. The image now requires `jitterbug-inference`
+  2.10 or later.
+
 ## [2.69.1] — 2026-12-18
 
 Jitterbug 2.8.0, the same results with a fraction of the CPU. v2.69.0's
