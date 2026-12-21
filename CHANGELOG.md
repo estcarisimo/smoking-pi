@@ -9,6 +9,13 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.70.0] — 2026-12-20
+
+Jitterbug 2.10.0. A congestion period longer than 48 hours now needs its RTT
+minimum to rise by more than 2 ms, not 0.5 ms, so a small level shift no
+longer reads as days of congestion. On the reference Pi's data the same
+periods come out, and one 52-hour period drops from confidence 0.9 to 0.8.
+
 ### Changed
 
 - **A level shift under 2 ms no longer reads as days of congestion:
