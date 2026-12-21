@@ -18,7 +18,7 @@ version gets a matching GitHub release and git tag.
   hours of congestion. Jitterbug 2.9.0 asks a period longer than 48 hours
   for a rise of more than 2 ms, and a long congested period with a rise
   between 2 and 4 ms now has confidence 0.8 instead of 0.9. 2.10.0 adds
-  optional profiles that the image does not use. Run on the same data with
+  optional profiles that the image does not use. Run back to back with
   both versions, the reference Pi's 11 targets give the same 13 periods. The
   one period longer than 48 hours, 52 hours on `uba_ar` with a rise of
   2.67 ms, stays congested at confidence 0.8. The staging Pi's 7 targets
