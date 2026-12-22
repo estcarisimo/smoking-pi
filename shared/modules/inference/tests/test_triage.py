@@ -391,6 +391,34 @@ def test_hopping_needs_half_of_the_hours_to_hold_both_states():
     assert found["hours_mixed"] == 0.25
 
 
+def test_a_spread_rise_under_half_a_millisecond_is_not_a_queue():
+    # 0.2 ms of spread before, 0.26 ms during, on a floor that alternates
+    # by 8 ms: the relative rule alone would call that a queue.
+    found = _shape([i % 2 == 0 for i in range(24)], spread=0.2, during_spread=0.26)
+    assert (found["state"], found["spread"]) == ("hop", "flat")
+    assert found["spread_rise"] == pytest.approx(0.06, abs=0.01)
+
+
+def test_one_raised_block_in_a_period_at_the_base_level_is_not_sustained():
+    # Five neighboring cycles of 48 raised: a tenth of the period.
+    found = _shape([i < 5 for i in range(48)])
+    assert found["state"] == "undecided"
+    assert found["off_base"] == pytest.approx(5 / 48)
+
+
+def test_a_short_raised_period_across_two_clock_hours_is_sustained():
+    # 30 minutes from xx:45: three cycles in each hour, so no hour has
+    # enough cycles to say whether it was mixed.
+    table = _cycles([True] * 6)
+    table.loc[table.index[-6:], "epoch"] += 2700
+    start = S0 + 2700
+    during, base = triage.span_bins(start, start + 6 * STEP), triage.base_bins(S0)
+    layers = triage.Layers(triage.icmp_bins("X", table, NO_LOSS))
+    found = triage.shape(table, triage.rise(layers.get(triage.SPREAD, "X"), during, base),
+                         during, base)
+    assert (found["state"], found["hours_mixed"]) == ("sustained", None)
+
+
 def test_a_period_without_cycles_of_its_own_is_no_data():
     table = _cycles([True] * 24)
     during = triage.span_bins(S0 + DAY, S0 + DAY + 2 * 3600)  # a day with no cycles

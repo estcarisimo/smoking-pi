@@ -606,8 +606,11 @@ is larger. The classes, in the order they are tested:
 
 - **Queue** (`tri_shape` is `queue`): the spread inside the cycles rose, by
   the same rise rule as every layer, on the 15-minute medians of the spread.
-  The pings of one cycle spread out, which a filling queue does and a change
-  of edge does not. Tested first, so it wins over the levels below.
+  The rise must also be at least 0.5 ms, since a quiet destination's own
+  spread is a few hundredths of a millisecond and a farther edge can add
+  that much. The pings of one cycle spread out, which a filling queue does
+  and a change of edge does not. Tested first, so it wins over the levels
+  below.
 - **Hop**: the floor switched between the two states often, and in enough
   of the hours. Both states must be occupied, 10 % to 90 % of the period's
   cycles off the base level. Over the baseline and the period in sequence,
@@ -617,12 +620,15 @@ is larger. The classes, in the order they are tested:
   of the period's clock hours must hold both states, two cycles or more of
   each; an hour with fewer than six cycles of its own says nothing and is
   left out.
-- **Sustained**: the floor switched less than that, and fewer than half of
-  the hours hold both states. A route change, an edge that moved and
+- **Sustained**: at least 90 % of the period's cycles are off the base
+  level, the floor switched less than that, and fewer than half of the
+  hours hold both states (a period too short to fill a clock hour skips
+  the hours test). A route change, an edge that moved and
   stayed, or a queue that fills smoothly all read like this; `tri_path`,
   the breadth and the destination's kind are what tell them apart.
-- **Undecided**: the rest, and a floor that never left the base level,
-  which is what a rise under the tolerance looks like.
+- **Undecided**: the rest. That includes a floor that never left the base
+  level, which is what a rise under the tolerance looks like, and a floor
+  raised for one block of a period that otherwise sat at the base level.
 - **No data**: fewer than 75 % of the period's bins have cycles, or the
   baseline has fewer than 8 bins, as for every other layer.
 

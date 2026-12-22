@@ -373,6 +373,11 @@ MIXED_HOURS = 0.5
 HOUR_CYCLES, HOUR_STATE_CYCLES = 6, 2
 # Fewer cycles than this in the period or the baseline says nothing.
 MIN_CYCLES = 3
+# The spread's rise rule is relative to the baseline's own spread, which on
+# a quiet destination is a few hundredths of a millisecond: a farther edge
+# with 0.06 ms more jitter would pass it. A queue also needs this much, the
+# level tolerance.
+SPREAD_MIN_MS = LEVEL_TOL_MS
 
 
 def base_top(floors: np.ndarray) -> float:
@@ -439,7 +444,8 @@ def shape(cycles: pd.DataFrame | None, spread: dict | None, during: list[int],
     out = {"state": NODATA, "spread": NODATA, "spread_rise": None,
            "off_base": None, "switch_ratio": None, "hours_mixed": None}
     if spread is not None:
-        out["spread"] = UP if spread["rose"] else FLAT
+        out["spread"] = (UP if spread["rose"] and spread["rise"] >= SPREAD_MIN_MS
+                         else FLAT)
         out["spread_rise"] = spread["rise"]
     # No spread means too few bins in the period or the baseline, by the
     # same coverage rule as every layer: the cycles are the same bins.
@@ -467,15 +473,20 @@ def _shape_state(found: dict) -> str:
     off, ratio, mixed = found["off_base"], found["switch_ratio"], found["hours_mixed"]
     if found["spread"] == UP:
         return QUEUE
-    if ratio is None or mixed is None:
-        # One state only (the floor never left the base level, which a rise
-        # under the tolerance looks like), or no hour with enough cycles.
+    if ratio is None:
+        # One state only, in the baseline and the period alike: the floor
+        # never left the base level, which a rise under the tolerance
+        # looks like.
         return UNDECIDED
-    if OFF_LOW <= off <= OFF_HIGH and ratio >= SWITCH_RATIO and mixed >= MIXED_HOURS:
+    if (mixed is not None and OFF_LOW <= off <= OFF_HIGH
+            and ratio >= SWITCH_RATIO and mixed >= MIXED_HOURS):
         return HOPPING
-    # A floor that stayed at the base level held no raised level, whatever
-    # the other two numbers say.
-    if off >= OFF_LOW and ratio < SWITCH_RATIO and mixed < MIXED_HOURS:
+    # "Held one raised level" is a claim about the whole period: nearly
+    # all of its cycles are off the base level. A period too short to hold
+    # a full clock hour (``mixed`` is None) can still say that. One raised
+    # block in a period otherwise at the base level is undecided.
+    if (off >= OFF_HIGH and ratio < SWITCH_RATIO
+            and (mixed is None or mixed < MIXED_HOURS)):
         return SUSTAINED
     return UNDECIDED
 
