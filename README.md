@@ -2,10 +2,13 @@
   <img src="img/logo.jpg" alt="Smoking Pi logo: a steaming raspberry pie" width="200"/>
 </div>
 
-# Smoking Pi
+# 🥧 Smoking Pi
 
 [![CI](https://github.com/estcarisimo/smoking-pi/actions/workflows/ci.yml/badge.svg)](https://github.com/estcarisimo/smoking-pi/actions/workflows/ci.yml)
 [![Docs](https://github.com/estcarisimo/smoking-pi/actions/workflows/docs.yml/badge.svg)](https://estcarisimo.github.io/smoking-pi/)
+[![Python 3.14](https://img.shields.io/badge/python-3.14-blue.svg)](https://www.python.org/downloads/)
+[![Docker Compose](https://img.shields.io/badge/docker-compose-2496ED.svg?logo=docker&logoColor=white)](https://docs.docker.com/compose/)
+[![Raspberry Pi](https://img.shields.io/badge/raspberry%20pi-arm64-C51A4A.svg?logo=raspberrypi&logoColor=white)](https://www.raspberrypi.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 Smoking Pi measures your internet connection all day, every day, from a
@@ -21,14 +24,20 @@ answer "how was my internet last night?" from the recorded history.
   <img src="docs/img/connectivity-quality-window.png" alt="Grafana dashboard: three days of loss and latency by category, with the evening hours marked" width="800"/>
 </div>
 
-## What it does
+## ✨ Features
 
-- Pings every target every 5 minutes and keeps each individual ping, over IPv4 and IPv6.
-- Times DNS lookups, TCP handshakes, and the same site over HTTP/1.1, HTTP/2 and HTTP/3.
-- Watches your provider's first hop for cuts that last seconds, and the Wi-Fi link if the Pi uses one.
-- Sends one message per problem, with the likely cause: your line, your provider, or the Pi itself.
-- Answers questions from OpenClaw, Claude, ChatGPT and other assistants over MCP.
-- Shows several Pis, in one house or in many, on one of them. This is called [Fleet](https://estcarisimo.github.io/smoking-pi/fleet/).
+- 📡 **Continuous measurement**: a ping to every target every 5 minutes, over IPv4 and IPv6, with each individual ping kept for months.
+- 🌐 **DNS, TCP and HTTP**: DNS lookup times, TCP handshakes, and the same site over HTTP/1.1, HTTP/2 and HTTP/3.
+- 📶 **The last mile**: cuts of a few seconds at your provider's first hop, and the Wi-Fi link if the Pi uses one.
+- 📊 **Grafana dashboards**: every target in detail, side-by-side comparisons, and the quality of the whole connection.
+- 🚨 **Alerts only when it matters**: one message per problem, with the likely cause: your line, your provider, or the Pi itself.
+- 🤖 **AI assistants**: OpenClaw, Claude, ChatGPT and others answer from the recorded history over MCP, with links into Grafana.
+- 🖼️ **Charts you can forward**: a PNG of any target for someone with no login here.
+- 🔎 **Measure what your house uses**: point the router's DNS at the Pi, and it proposes the services you really use as targets.
+- 🍿 **Netflix**: finds the Netflix servers that serve your network and tracks them.
+- 🛰️ **Several Pis, one view**: Pis in one house or in many, side by side on one of them. This is [Fleet](https://estcarisimo.github.io/smoking-pi/fleet/).
+- 🩺 **Doctor**: checks that the dashboards, the exporters and the containers agree with each other.
+- 🔐 **Secure defaults**: the install generates every password and token, and the config API and the MCP server listen on loopback only.
 
 ## Choose an edition
 
