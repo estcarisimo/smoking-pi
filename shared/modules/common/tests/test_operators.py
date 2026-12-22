@@ -160,3 +160,15 @@ def test_without_an_addresses_lookup_only_the_first_address_is_known(tmp_path):
     t.refresh(hosts)
     assert t.addresses_of("NYT", hosts) == ["151.101.1.164"]
     assert "ips" not in t.addresses["www.nytimes.com"]
+
+
+def test_an_address_cached_without_its_list_is_looked_up_again(tmp_path):
+    (tmp_path / "ops.json").write_text(json.dumps(
+        {"addresses": {"www.amazon.com": {"ip": "52.94.236.248", "chain": [], "at": 1.0}},
+         "owners": {}}))
+    t = operators.Operators(tmp_path / "ops.json", clock=lambda: 2.0,
+                            resolve_fn=lambda h: ("52.94.236.248", []), origin_fn=lambda ip: None,
+                            addresses_fn=lambda h: ["52.94.236.248", "54.239.28.85"])
+    hosts = {"Amazon": "www.amazon.com"}
+    t.refresh(hosts)
+    assert t.addresses_of("Amazon", hosts) == ["52.94.236.248", "54.239.28.85"]

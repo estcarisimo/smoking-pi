@@ -101,6 +101,9 @@ class Operators:
         def old(entry: dict | None, ttl: int) -> bool:
             if entry is None or blocked(entry.get("ip") or ""):
                 return True
+            # An address cached before the anycast label kept only the first.
+            if self._addresses and entry.get("ip") and "ips" not in entry:
+                return True
             return now - entry.get("at", now) > (FAILED_TTL if entry.get("failed") else ttl)
 
         def safe(fn):

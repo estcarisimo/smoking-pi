@@ -19,7 +19,7 @@ ROWS = [
     ["52.94.236.0/24", "2", "1", "0", "True", "52.94.0.0/16", "16509", "[]"],
     ["8.8.8.0/24", "18", "61", "54", "False", "8.8.8.0/24", "15169", SITES],
 ]
-DISPOSITION = 'attachment; filename="IPv4-2026-12-21.csv.gz"'
+DISPOSITION = {"Content-Disposition": 'attachment; filename="IPv4-2026-12-21.csv.gz"'}
 DAY = 86400.0
 NOW = 1_797_897_600.0  # 2026-12-22 00:00 UTC
 
@@ -111,12 +111,12 @@ def test_ipv6_matches_the_longest_census_prefix(tmp_path):
             ["2001:db8:1::/48", "2", "1", "0", "", "2001:db8::/32", "64501", ""]]
     header = [h for h in HEADER if h != "partial"]   # IPv6 has no partial column
     rows = [[r[0], r[1], r[2], r[3], r[5], r[6], r[7]] for r in rows]
-    c = census(tmp_path, Fetch((export(rows, header), "")), version=6)
+    c = census(tmp_path, Fetch((export(rows, header), {})), version=6)
     assert c.refresh()
     assert c.lookup("2001:db8:1::5").asn == "64501"   # the /48 inside the /40
     assert c.lookup("2001:db8:2::5").asn == "64500"
     assert c.lookup("1.1.1.1") is None
-    assert c.date == ""                              # no date given: none recorded
+    assert c.date == "2026-12-22"                    # no date given: the download's day
 
 
 def test_the_copy_on_disk_is_used_without_a_download(tmp_path):
@@ -131,7 +131,7 @@ def test_a_week_old_copy_is_downloaded_again(tmp_path):
     clock = Clock()
     newer = [["9.9.9.0/24", "20", "40", "30", "False", "9.9.9.0/24", "19281", ""]] + ROWS
     fetch = Fetch((export(ROWS), DISPOSITION),
-                  (export(newer), 'attachment; filename="IPv4-2026-12-28.csv.gz"'))
+                  (export(newer), {"Content-Disposition": 'attachment; filename="IPv4-2026-12-28.csv.gz"'}))
     c = census(tmp_path, fetch, clock)
     c.refresh()
     clock.now += 6 * DAY
@@ -142,8 +142,8 @@ def test_a_week_old_copy_is_downloaded_again(tmp_path):
 
 def test_a_failed_download_keeps_the_old_copy_and_waits_an_hour(tmp_path):
     clock = Clock()
-    fetch = Fetch((export(ROWS), DISPOSITION), OSError("down"), (b"broken", ""),
-                  (export(ROWS), 'attachment; filename="IPv4-2026-12-29.csv.gz"'))
+    fetch = Fetch((export(ROWS), DISPOSITION), OSError("down"), (b"broken", {}),
+                  (export(ROWS), {"Content-Disposition": 'attachment; filename="IPv4-2026-12-29.csv.gz"'}))
     c = census(tmp_path, fetch, clock)
     c.refresh()
     clock.now += 7 * DAY
@@ -207,3 +207,10 @@ def test_no_address_listed_is_absent(loaded):
 
 def test_no_address_is_unknown(loaded):
     assert anycast.label([], loaded).anycast == anycast.UNKNOWN
+
+
+def test_a_mirror_dates_its_copy_by_last_modified():
+    headers = {"Last-Modified": "Sun, 06 Dec 2026 10:00:00 GMT"}
+    assert anycast.census_date(headers, NOW) == "2026-12-06"
+    assert anycast.census_date({"Last-Modified": "garbage"}, NOW) == "2026-12-22"
+    assert anycast.census_date(DISPOSITION | headers, NOW) == "2026-12-21"

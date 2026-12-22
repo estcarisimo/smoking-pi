@@ -23,6 +23,7 @@ with the standard library: no pyarrow.
 from __future__ import annotations
 
 import csv
+import datetime
 import gzip
 import io
 import ipaddress
@@ -31,8 +32,11 @@ import logging
 import os
 import re
 import time
+from collections.abc import Mapping
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import NamedTuple
+from urllib.request import Request, urlopen
 
 log = logging.getLogger("common.anycast")
 
@@ -85,14 +89,25 @@ def enabled(env=os.environ) -> bool:
     return (env.get("ANYCAST_CENSUS") or "").strip().lower() not in ("0", "false", "off", "no")
 
 
-def _fetch(url: str) -> tuple[bytes, str]:
-    """The body and the file name the server gives it (which carries the
-    census date: ``IPv4-2026-12-21.csv.gz`` for ``IPv4-latest.csv.gz``)."""
-    from urllib.request import Request, urlopen
-
+def _fetch(url: str) -> tuple[bytes, Mapping[str, str]]:
+    """The body and the response's headers."""
     request = Request(url, headers={"User-Agent": "smoking-pi (anycast census)"})
     with urlopen(request, timeout=FETCH_TIMEOUT) as response:  # a fixed or configured https URL
-        return response.read(), response.headers.get("Content-Disposition") or ""
+        return response.read(), response.headers
+
+
+def census_date(headers: Mapping[str, str], now: float) -> str:
+    """The census date of a download: the file name manycast.net gives it
+    (``IPv4-2026-12-21.csv.gz`` for ``IPv4-latest.csv.gz``), else the
+    day of its ``Last-Modified`` (a mirror that serves a plain file), else
+    the day it was downloaded."""
+    found = _DATE.search(headers.get("Content-Disposition") or "")
+    if found:
+        return found.group(1)
+    try:
+        return parsedate_to_datetime(headers.get("Last-Modified") or "").date().isoformat()
+    except (TypeError, ValueError):
+        return datetime.datetime.fromtimestamp(now, datetime.UTC).date().isoformat()
 
 
 def parse(data: bytes, version: int) -> dict[str, list]:
@@ -173,17 +188,16 @@ class Census:
         self._lengths = sorted({int(p.rsplit("/", 1)[1]) for p in prefixes}, reverse=True)
 
     def _download(self) -> None:
-        data, disposition = self._fetch(self.url)
+        data, headers = self._fetch(self.url)
         prefixes = parse(data, self.version)
-        found = _DATE.search(disposition)
         now = self._clock()
-        date = found.group(1) if found else ""
+        date = census_date(headers, now)
         self.directory.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps({"date": date, "fetched": now, "source": self.url,
                                    "prefixes": prefixes}, separators=(",", ":")))
         os.replace(tmp, self.path)
-        log.info("anycast census %s: %d prefixes", date or "of unknown date", len(prefixes))
+        log.info("anycast census %s: %d prefixes", date, len(prefixes))
 
     def due(self) -> bool:
         if not self.on or self._clock() - self._failed_at < RETRY:
