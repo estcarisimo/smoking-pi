@@ -128,6 +128,11 @@ The dashboards read the kind when they draw, so the mark follows the
 target's current kind, on older periods too. An anycast address outside a
 CDN, such as a public DNS resolver, is not marked.
 
+The kind says that an edge change is likely on this destination. What the
+floor did in one period is measured apart, as `tri_shape`
+([How the floor moved](#how-the-floor-moved)). Only the kind decides which
+periods get the pale orange row.
+
 ## Loss degradation: change points on packet loss
 
 Loss can come from the radio, a faulty line, an overloaded router or a
@@ -399,8 +404,8 @@ The path's reads `unchanged`, `changed`, `detour` or `nodata`. The triage
 also writes a sentence that names what moved, never a cause:
 
 > ICMP, TCP and HTTP to Facebook rose together (median +10, +10 and
-> +49 ms); DNS, first hop and Wi-Fi did not; no loss; path unchanged; only
-> Facebook rose.
+> +49 ms); DNS, first hop and Wi-Fi did not; no loss; the floor held one
+> raised level; path unchanged; only Facebook rose.
 
 Read that as trouble between the ISP and the destination, or at the
 destination. A congestion period's sentence may say "ICMP's median did not
@@ -410,7 +415,7 @@ the floor and the triage reads medians. Times in the sentence are in UTC.
 Target Detail appends the sentence to the annotation, after *Layers:*.
 Connectivity & Quality appends it to the *Detected episodes* tooltip, and
 its table *Detected episodes: which other layers moved* gives each period a
-colored column per layer.
+colored column per layer and a *Floor* column for the shape.
 
 ![Target Detail: the congestion annotation ends with the layers that moved](img/inference-triage-annotation.png)
 
@@ -427,6 +432,40 @@ with nine quiet evenings as controls. They are not settled:
   past the first hop a queue was.
 - The baseline is the previous 24 hours, not the same hour the day before.
 - Neither the assistant nor the alerts read the triage.
+
+### How the floor moved
+
+A floor that rose and stayed risen is a queue only while the path stays
+put. A CDN that answers from a farther edge raises it the same way, and so
+does a route change. For a congestion period, the triage says which of
+those the floor looks like. It never says why. A degradation has no shape.
+
+For each probe cycle the triage reads the *floor*, the lowest ping, and the
+*spread*, the cycle's median minus its floor. The *base level* is the
+lowest level that holds 5 % of the baseline's floors. A floor is off the
+base level when it sits above it by more than the tolerance, 0.5 ms or 2 %
+of the level. The classes are tested in this order:
+
+| `tri_shape` | The floor in the period | Reads like |
+| --- | --- | --- |
+| `queue` | The spread inside the cycles rose, by at least 0.5 ms | A filling queue. A change of edge does not spread the pings of one cycle. |
+| `hop` | 10 % to 90 % of the cycles are off the base level, the floor switched often, and at least half of the clock hours hold both levels | An edge or a route that alternates |
+| `sustained` | At least 90 % of the cycles are off the base level, with little switching | A route change, an edge that moved and stayed, or a queue that fills smoothly |
+| `undecided` | Anything else, such as a floor that never left the base level | |
+| `nodata` | Fewer than 75 % of the period's bins have cycles, or the baseline has fewer than 8 bins | |
+
+The sentence carries the shape as its last clause before the path, such as
+"the floor switched between levels from cycle to cycle (38 % of cycles off
+the base level)" or "the spread within a cycle rose (+8 ms)".
+
+The shape has limits:
+
+- A queue that builds with no jitter reads `sustained`. The path, the
+  breadth and the destination's kind tell it from a route change.
+- A standing queue toward a destination whose floor hops anyway reads
+  `undecided`.
+- On a destination above 100 ms the tolerance is 2 ms or more, so a rise
+  under about 3 ms reads `undecided`.
 
 ## What a pass corrects and what it keeps
 
@@ -466,7 +505,10 @@ and `category`, and the shared ones have no target tag.
   `tri_http`, `tri_dns`, `tri_hop`, `tri_wifi`, `tri_path`, `tri_others`
   (how many other destinations moved), `icmp_rise_ms`, `tcp_rise_ms`,
   `http_rise_ms`, `dns_rise_ms`, `hop_rise_ms` (each layer's median rise)
-  and `tri_version` (the rules' version).
+  and `tri_version` (the rules' version: 1 is the layers, 2 adds the
+  shape). A congestion period also has `tri_shape`, `tri_spread` (`up`,
+  `flat` or `nodata`) and the four numbers the shape read:
+  `spread_rise_ms`, `off_base_share`, `switch_ratio` and `hours_mixed`.
 - `shared_degradation`: `scope`, `mean_loss_pct`, `coverage`, `voters`,
   `operators`, `lossy_operator_share`, `kinds`, `dominant`,
   `dominant_share`, `by_operator`, `by_kind` and `diverged`.
