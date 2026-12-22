@@ -135,3 +135,28 @@ def test_a_cached_blocked_address_that_still_fails_waits_an_hour(tmp_path):
     now[0] += operators.FAILED_TTL + 1
     t.refresh(hosts)
     assert calls == [("A", "sentry.io"), ("A", "sentry.io")]
+
+
+def test_every_address_is_kept_for_the_anycast_label(tmp_path):
+    every = {"www.amazon.com": ["52.94.236.248", "54.239.28.85", "0.0.0.0"]}
+    t = operators.Operators(tmp_path / "ops.json", clock=lambda: 1.0,
+                            resolve_fn={"www.amazon.com": ("52.94.236.248", []),
+                                        "1.1.1.1": ("1.1.1.1", [])}.get,
+                            origin_fn=lambda ip: None, addresses_fn=lambda h: every.get(h, []))
+    hosts = {"Amazon": "www.amazon.com", "CloudflareDNS": "1.1.1.1", "Gone": "nx.example"}
+    t.refresh(hosts)
+    assert t.addresses_of("Amazon", hosts) == ["52.94.236.248", "54.239.28.85"]  # blocked left out
+    assert t.addresses_of("CloudflareDNS", hosts) == ["1.1.1.1"]  # no list: its first address
+    assert t.addresses_of("Gone", hosts) == []
+    # Read back from the cache, as after a restart.
+    again = operators.Operators(tmp_path / "ops.json", clock=lambda: 1.0)
+    assert again.addresses_of("Amazon", hosts) == ["52.94.236.248", "54.239.28.85"]
+
+
+def test_without_an_addresses_lookup_only_the_first_address_is_known(tmp_path):
+    calls = []
+    t = make(tmp_path, lambda: 1.0, {"www.nytimes.com": ("151.101.1.164", [])}, {}, calls)
+    hosts = {"NYT": "www.nytimes.com"}
+    t.refresh(hosts)
+    assert t.addresses_of("NYT", hosts) == ["151.101.1.164"]
+    assert "ips" not in t.addresses["www.nytimes.com"]

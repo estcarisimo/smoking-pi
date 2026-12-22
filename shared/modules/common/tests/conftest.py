@@ -13,5 +13,5 @@ import pytest  # noqa: E402
 @pytest.fixture(autouse=True)
 def _no_sink_from_the_shell(monkeypatch):
     """Where points go is each test's to say, never the shell's."""
-    for name in ("MEASUREMENT_SINK", "SPOOL_PATH"):
+    for name in ("MEASUREMENT_SINK", "SPOOL_PATH", "ANYCAST_CENSUS", "ANYCAST_CENSUS_URL"):
         monkeypatch.delenv(name, raising=False)

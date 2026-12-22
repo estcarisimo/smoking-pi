@@ -741,6 +741,9 @@ class FakeOperators:
     def owner(self, name, hosts):
         return self.table.get(name, ("unknown", "unknown", 0))
 
+    def addresses_of(self, name, hosts):
+        return [hosts[name]] if hosts.get(name, "").replace(".", "").isdigit() else []
+
 
 class TestDeliveryAxis:
     def test_without_lookups_every_target_is_unknown(self):
@@ -778,7 +781,7 @@ class TestDeliveryAxis:
                                         operators=ops) == 3
         assert ops.asked == [{"Netflix_1_DFW": "45.57.0.1", "YouTube": "www.youtube.com",
                               "home_nas": "192.168.1.10"}]
-        assert known["Netflix_1_DFW"][4:] == ("Netflix", "embedded_cache", 2906)
+        assert known["Netflix_1_DFW"][4:7] == ("Netflix", "embedded_cache", 2906)
 
     def test_failed_lookups_still_write_the_labels(self, monkeypatch, caplog):
         monkeypatch.setattr(rrd2influx, "write_with_retry", lambda *a, **k: True)
@@ -787,7 +790,7 @@ class TestDeliveryAxis:
             assert rrd2influx.record_labels(object(), "b", known, 1000, fetch=lambda: LABELS,
                                             operators=FakeOperators({}, fail=True)) == 3
         assert "delivery lookups failed: TimeoutError" in caplog.text
-        assert all(v[4:] == ("unknown", "unknown", 0) for v in known.values())
+        assert all(v[4:7] == ("unknown", "unknown", 0) for v in known.values())
 
     def test_the_shared_cache_labels_a_lan_host_local(self, tmp_path, monkeypatch):
         monkeypatch.setattr(rrd2influx, "write_with_retry", lambda *a, **k: True)
@@ -800,6 +803,67 @@ class TestDeliveryAxis:
         known = {}
         rrd2influx.record_labels(object(), "b", known, 1000, fetch=lambda: LABELS,
                                  operators=ops)
-        assert known["YouTube"][4:] == ("Google", "content_network", 15169)
-        assert known["Netflix_1_DFW"][4:] == ("Netflix", "embedded_cache", 2906)
-        assert known["home_nas"][4:] == ("local network", "local", 0)
+        assert known["YouTube"][4:7] == ("Google", "content_network", 15169)
+        assert known["Netflix_1_DFW"][4:7] == ("Netflix", "embedded_cache", 2906)
+        assert known["home_nas"][4:7] == ("local network", "local", 0)
+
+
+class TestAnycastLabel:
+    """The census label on target_labels: every target, from every address."""
+
+    def census(self, tmp_path, date="2026-12-21"):
+        directory = tmp_path / "anycast"
+        directory.mkdir(exist_ok=True)
+        (directory / "census-ipv4.json").write_text(json.dumps({
+            "date": date, "fetched": 1000.0,
+            "prefixes": {"142.250.0.0/24": [12, 40, 0, False, 40, "15169"],
+                         "45.57.0.0/24": [2, 1, 0, True, 0, "2906"]}}))
+        c = rrd2influx.anycast.Census(directory, clock=lambda: 2000.0, fetch=None)
+        assert c.refresh()
+        return c
+
+    def ops(self, tmp_path):
+        answers = {"www.youtube.com": ("142.250.0.1", []), "45.57.0.1": ("45.57.0.1", []),
+                   "192.168.1.10": ("192.168.1.10", [])}
+        every = {"www.youtube.com": ["142.250.0.1", "142.250.9.1"]}
+        return rrd2influx.Operators(tmp_path / "ops.json", clock=lambda: 1.0,
+                                    resolve_fn=answers.get, origin_fn=lambda ip: None,
+                                    addresses_fn=lambda h: every.get(h, []))
+
+    def lines(self, monkeypatch, **kwargs):
+        written = []
+        monkeypatch.setattr(rrd2influx, "write_with_retry",
+                            lambda api, bucket, points: written.extend(points) or True)
+        rrd2influx.record_labels(object(), "b", kwargs.pop("known", {}), 1000,
+                                 fetch=lambda: LABELS, **kwargs)
+        return {p.to_line_protocol().split(" ")[0].split("=")[1]: p.to_line_protocol()
+                for p in written}
+
+    def test_each_target_gets_the_label_from_all_its_addresses(self, tmp_path, monkeypatch):
+        lines = self.lines(monkeypatch, operators=self.ops(tmp_path),
+                           census=self.census(tmp_path))
+        youtube = lines["YouTube"]   # one of its two /24s in the census
+        assert 'anycast="mixed"' in youtube and "anycast_addresses=2i" in youtube
+        assert "anycast_listed=1i" in youtube and "anycast_gcd=40i" in youtube
+        assert 'anycast_census="2026-12-21"' in youtube
+        netflix = lines["Netflix_1_DFW"]
+        assert 'anycast="comprehensive"' in netflix and "anycast_partial=true" in netflix
+        nas = lines["home_nas"]
+        assert 'anycast="absent"' in nas and "anycast_ab=0i" in nas
+        assert 'kind="' in nas and 'service="home_nas"' in nas   # the old fields stay
+
+    def test_a_new_census_date_relabels(self, tmp_path, monkeypatch):
+        known = {}
+        ops = self.ops(tmp_path)
+        self.lines(monkeypatch, known=known, operators=ops, census=self.census(tmp_path))
+        assert self.lines(monkeypatch, known=known, operators=ops,
+                          census=self.census(tmp_path)) == {}
+        again = self.lines(monkeypatch, known=known, operators=ops,
+                           census=self.census(tmp_path, "2026-12-28"))
+        assert len(again) == 3 and 'anycast_census="2026-12-28"' in again["YouTube"]
+
+    def test_no_census_is_off_and_no_lookups_unknown(self, tmp_path, monkeypatch):
+        off = self.lines(monkeypatch, operators=self.ops(tmp_path))
+        assert all('anycast="off"' in line for line in off.values())
+        plain = rrd2influx.label_points(LABELS, {}, 1000)
+        assert all('anycast="unknown"' in p.to_line_protocol() for p in plain)
