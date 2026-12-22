@@ -82,7 +82,9 @@ stays at its default.
 2. Bayesian change-point detection (BCP) finds the change points of that
    minimum.
 3. A period is a candidate when its minimum rose more than 0.5 ms over the
-   previous one's. That rise is the latency jump.
+   previous one's. That rise is the latency jump. A period longer than 48
+   hours needs a rise of more than 2 ms, so that a small level shift does
+   not read as days of congestion.
 4. A Kolmogorov-Smirnov (KS) test compares the jitter on either side. The
    jitter is `rtt[i+1] − rtt[i]` over the raw pings, not the minimums.
 5. A period is congested when both say so.
@@ -134,7 +136,8 @@ policer, not only from a full queue. So it has its own detector.
 1. Each probe cycle's loss is averaged into 15-minute bins.
 2. BCP runs on that series as Jitterbug runs it: a constant prior, a
    Student-t likelihood, and a change point where the probability exceeds
-   0.25.
+   0.25. It runs on the raw percentages. Jitterbug standardizes the minimum
+   RTT before BCP, and loss is not standardized.
 3. The bins between two change points form a segment. A segment is
    degraded when it lasts at least 30 minutes and its mean loss is at least
    2 %. Adjacent degraded segments are reported as one.
@@ -331,10 +334,10 @@ from the shared pass's voters:
    sample still not positive is dropped and counted as `dropped`.
 4. The monitor's bins are left out, as in shared degradation.
 
-The base matters because BCP is not shift-invariant. The same 3 ms step
-gave two change points at +10 ms and none at +100 ms. The median voter
-floor is read off the data, not tuned. The input is new and experimental,
-but the method is not.
+The base does not change what BCP finds, because Jitterbug standardizes
+the minimum RTT by its median and its noise first. The base decides only
+how many samples fall at or below zero and are dropped. It is read off the
+data, not tuned. The input is new and experimental, but the method is not.
 
 Expect this result to stay empty on a connection whose trouble is loss. On
 52 days of the reference Pi, it found nothing. The evenings of shared loss
@@ -484,9 +487,10 @@ upgrade, so this measurement is the record of what passes cost.
 
 ## Cost
 
-The cost of change-point detection grows with the square of the number of
-bins, so the windows are bounded. On a laptop, one target costs about 1.5 s
-for Jitterbug over 14 days and under 1 s for the loss over 7 days. Expect
+The time of change-point detection grows with the square of the number of
+bins, so the windows are bounded. Its memory does not. On a laptop, one
+target costs about 1 s for Jitterbug over 14 days and under half a second
+for the loss. Expect
 several times that on a Pi, every hour, per selected target. The service
 runs at a lower CPU priority on at most one core, so the measurements come
 first. Its image is larger than the others because the detectors need

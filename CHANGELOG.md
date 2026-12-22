@@ -9,6 +9,84 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.70.0] — 2026-12-20
+
+Jitterbug 2.10.0. A congestion period longer than 48 hours now needs its RTT
+minimum to rise by more than 2 ms, not 0.5 ms, so a small level shift no
+longer reads as days of congestion. On the reference Pi's data the same
+periods come out, and one 52-hour period drops from confidence 0.9 to 0.8.
+
+### Changed
+
+- **A level shift under 2 ms no longer reads as days of congestion:
+  Jitterbug 2.10.0 (Pro, experimental).** Until now, a period counted as
+  congested when its RTT minimum rose by more than 0.5 ms, however long the
+  period was. Jitterbug's evaluation found a 0.77 ms rise reported as 172
+  hours of congestion. Jitterbug 2.9.0 asks a period longer than 48 hours
+  for a rise of more than 2 ms, and a long congested period with a rise
+  between 2 and 4 ms now has confidence 0.8 instead of 0.9. 2.10.0 adds
+  optional profiles that the image does not use. Run back to back with
+  both versions, the reference Pi's 11 targets give the same 13 periods. The
+  one period longer than 48 hours, 52 hours on `uba_ar` with a rise of
+  2.67 ms, stays congested at confidence 0.8. The staging Pi's 7 targets
+  give the same 10 periods. The image now requires `jitterbug-inference`
+  2.10 or later.
+
+## [2.69.1] — 2026-12-18
+
+Jitterbug 2.8.0, the same results with a fraction of the CPU. v2.69.0's
+Jitterbug 2.7.0 slowed the hourly inference pass on the reference Pi from
+68 s to 120 s; 2.8.0 computes the same change point probabilities without
+the two tables that grew with the square of the series, and loss
+degradation moves to the same function. Nothing a pass finds changes. The
+release workflow also stops going red when the registry is a moment late
+to serve a new tag.
+
+### Changed
+
+- **The inference pass is faster again: Jitterbug 2.8.0 (Pro,
+  experimental).** 2.7.0 made the persistent congestion pass on the
+  reference Pi go from 68 s to 120 s, because its Bayesian detector built
+  two tables whose size grows with the square of the series. 2.8.0 reads
+  the same change point probabilities from one backward and one forward
+  pass (`bayesian-changepoint` 1.3.0, `offline_changepoint_marginals`),
+  with the same results. Loss degradation, which makes the same call on
+  its own, moves to the same function. On a synthetic 14-day series on a
+  laptop, congestion goes from 8.0 s to 0.9 s of CPU with the same 14
+  periods, and loss degradation from 6.2 s to 0.4 s with probabilities
+  within 4e-12 and the same change points. The image now requires
+  `jitterbug-inference` 2.8 or later. Nothing a pass finds changes.
+
+### Fixed
+
+- **A release no longer goes red because the registry has not served a
+  new tag yet.** On `v2.69.0-rc.1`, four `Publish <service> (multi-arch)`
+  jobs (inference, netmeter, dns-observer, mcp-server) failed with
+  `not found` about half a second after pushing their manifest. The images
+  were complete, and `gh run rerun --failed` passed. A red publish job
+  skips the Ubuntu install tests, `promote` and `attach`, so every release
+  risked a manual re-run. The step that checks both platforms now retries
+  `docker buildx imagetools inspect` with a backoff of 1, 2, 4, 8, 16 and
+  32 seconds, and fails if the tag is still not served after 63 seconds. A
+  manifest that is served without `linux/amd64` or `linux/arm64` still
+  fails at once.
+
+## [2.69.0] — 2026-12-18
+
+Persistent congestion on Jitterbug 2.7.0. Its Bayesian detector now
+standardizes the minimum RTT first, so what it finds no longer depends on
+how far away a destination is: on the reference Pi, 7 of 11 targets had
+too few change points to be judged at all with 2.6.0. Expect more and
+shorter congestion periods on Target Detail from the first pass after the
+upgrade; the periods already stored stay as 2.6.0 found them. The row
+stays experimental and off by default (profile `inference`), and never
+feeds an alert.
+
+For external agents: an optional incident feed (`MCP_INCIDENT_FEED`) with
+a cursor, event IDs and episode IDs. For a fleet: a probe with no store
+traces during a loss episode again, told by its lead; both need this
+release.
+
 ### Added
 
 - **An optional incident feed for external agents (Pro).** A scheduled
@@ -32,6 +110,26 @@ version gets a matching GitHub release and git tag.
   makes its hourly traces as before, and `smoking-pi fleet status` on the
   probe says whether its lead tells it. See [Traces during a loss
   episode](probe-no-store.md#traces-during-a-loss-episode).
+
+### Changed
+
+- **Persistent congestion runs on Jitterbug 2.7.0 (Pro, experimental).**
+  Jitterbug's Bayesian detector used to read the raw minimum RTT against a
+  prior centered on 0 ms with a noise near 1 ms², so what it found depended
+  on how far away a destination was. On the reference Pi, over the last
+  14 days, 7 of 11 targets had fewer than 2 change points (too few for
+  Jitterbug to judge anything), the other 4 had 2, and none had a
+  congestion period. The cost was a congestion row that stayed empty
+  whatever a destination's evenings looked like. 2.7.0 standardizes the
+  series before the detector: on a synthetic series with four evening
+  steps of 3 ms, 2.6.0 found at most one change point and no congestion
+  at +10, +100 or +1000 ms; 2.7.0 finds the four periods at every offset. The image now requires
+  `jitterbug-inference` 2.7 or later. Expect more and shorter periods from
+  the next pass on; the periods already stored were found by 2.6.0 and stay
+  as they are. Detection takes about 2.4 times the CPU (Jitterbug's own
+  measurement). Loss degradation is unchanged: it runs the same detector on
+  raw loss, without the new standardization. See [Where the stream
+  sits](inference.md#where-the-stream-sits-experimental).
 
 ## [2.68.0] — 2026-12-12
 
