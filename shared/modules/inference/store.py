@@ -143,9 +143,12 @@ DEGRADATION_INTS = ("lossy_bins", "peak_start", "burst")
 # while the period is corrected, kept once it settles, gone with it. Every
 # one is optional: a point written before the triage, or by a pass whose
 # triage failed, has none, and the dashboards show it as before.
-TRIAGE_TEXT = ("triage", "tri_tcp", "tri_http", "tri_dns", "tri_hop", "tri_wifi", "tri_path")
+TRIAGE_TEXT = ("triage", "tri_tcp", "tri_http", "tri_dns", "tri_hop", "tri_wifi", "tri_path",
+               # How the floor moved, on a congestion period only.
+               "tri_shape", "tri_spread")
 TRIAGE_INTS = ("tri_others", "tri_version")
-TRIAGE_NUMBERS = ("icmp_rise_ms", "tcp_rise_ms", "http_rise_ms", "dns_rise_ms", "hop_rise_ms")
+TRIAGE_NUMBERS = ("icmp_rise_ms", "tcp_rise_ms", "http_rise_ms", "dns_rise_ms", "hop_rise_ms",
+                  "spread_rise_ms", "off_base_share", "switch_ratio", "hours_mixed")
 
 
 def points(measurement: str, target: str, category: str, periods: list[dict],

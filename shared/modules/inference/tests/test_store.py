@@ -445,14 +445,19 @@ def test_the_triage_fields_are_written_with_their_types_and_do_not_change_the_ke
     p = {"start": W0 + 900, "end": W0 + 4500, "confidence": 0.9,
          "triage": "ICMP, TCP and HTTP to NYT rose together", "tri_tcp": "up",
          "tri_http": "up", "tri_dns": "flat", "tri_hop": "flat", "tri_wifi": "nodata",
-         "tri_path": "unchanged", "tri_others": 0, "tri_version": 1,
+         "tri_path": "unchanged", "tri_others": 0, "tri_version": 2,
+         "tri_shape": "hop", "tri_spread": "flat", "off_base_share": 0.38,
+         "switch_ratio": 0.91, "hours_mixed": 0.8, "spread_rise_ms": 0.12,
          "icmp_rise_ms": 10.2, "tcp_rise_ms": 9.0, "http_rise_ms": 49}
     (pt,) = store.points(store.CONGESTION, "NYT", "topsites", [p], W0)
     line = pt.to_line_protocol()
     assert line.startswith("persistent_congestion,category=topsites,target=NYT ")
     assert 'triage="ICMP, TCP and HTTP to NYT rose together"' in line
     assert 'tri_tcp="up"' in line and 'tri_path="unchanged"' in line
-    assert "tri_others=0i" in line and "tri_version=1i" in line
+    assert 'tri_shape="hop"' in line and 'tri_spread="flat"' in line
+    assert "off_base_share=0.38" in line and "switch_ratio=0.91" in line
+    assert "hours_mixed=0.8" in line and "spread_rise_ms=0.12" in line
+    assert "tri_others=0i" in line and "tri_version=2i" in line
     assert "http_rise_ms=49" in line and "http_rise_ms=49i" not in line
     assert line.endswith(f" {W0 + 900}")
 

@@ -119,9 +119,29 @@ than storing a flag:
 - The mark follows the target's current kind: a target that moved off a
   CDN loses it on its older periods too.
 - An anycast address outside a CDN (a public DNS resolver, a content
-  network's own anycast) is not marked. Automatic detection of a floor
-  that sits on a few fixed levels was considered and left out until a
-  second case shows it is needed.
+  network's own anycast) is not marked.
+
+**The kind and the measured shape.** Amazon is the second case this section
+waited for: `www.amazon.com` answers from CloudFront, and on the reference
+Pi's December 2026 data five of its six congestion periods are the floor
+switching between levels from cycle to cycle, as all six of `uba_ar`'s are.
+So the triage now measures what the floor did in each congestion period
+(`tri_shape`, [How the floor
+moved](#which-other-layers-moved-vertical-triage)). The two readings answer
+different questions, and the dashboards show both:
+
+- the target's kind says an edge change is **likely on this destination**,
+  before anything about the period is measured;
+- `tri_shape` says what **this period's floor did**, and never why. A CDN
+  destination whose floor hopped is what the kind predicted. One whose
+  spread rose has a queue somewhere, CDN or not: the sixth Amazon period,
+  01:45 UTC on 2026-12-12, is such a queue, +7.8 ms of spread inside the
+  cycles, with Facebook's +10.6 ms in the same hours, which no change of
+  edge produces.
+
+Which periods get the pale orange row is still the target's kind alone. The
+shape is in the triage's sentence, in the annotation on Target Detail, and
+in the *Floor* column of the episodes table.
 
 ## Loss degradation: change points on packet loss
 
@@ -516,6 +536,7 @@ corrected, fixed when it settles, deleted with it).
 | Layer | What it reads (unit) | For a destination X |
 | --- | --- | --- |
 | ICMP | `latency` (s; loss 0–1), from the pings the pass already read | X itself: the reference rise |
+| The floor's shape | the same pings, one row per probe cycle: its floor and its median | X itself, congestion periods only: how the floor moved |
 | TCP | `tcp_latency` (s; loss 0–1) | `X_tcp443` (or `X_tcp`) |
 | HTTP | `http_latency` (s; failed requests 0–1) | `X_h1`, `X_h2`, `X_h3` |
 | DNS | `dns_latency` of the public resolvers (category `dns`); `dns_resolution` p50 of `upstreams` (the house's own resolution) | resolution in general: there is no DNS probe per destination |
@@ -565,6 +586,62 @@ A degradation asks the same layers about loss first (TCP lost, HTTP
 failed, the gateway lost above its floor, the radio was deaf), and about a
 rise second; for congestion it is the other way round.
 
+**How the floor moved** (congestion periods only; a degradation has no
+shape). A floor that rose and stayed risen is a queue only while the path
+stays put. A CDN that starts answering from a farther edge raises it the
+same way (see [Anycast destinations](#anycast-destinations)), and so does a
+route change. The triage says which of those the floor looks like, from the
+destination's own probe cycles: per cycle (300 s, 10 pings) it reads the
+*floor*, the lowest ping, and the *spread*, the cycle's median minus its
+floor. The baseline is the same 24 hours as every other layer's, with the
+same exclusions.
+
+The **base level** is the lowest level the baseline's floors visit: sort
+them, split at every gap wider than the tolerance (0.5 ms, or 2 % of the
+level, since a 170 ms destination is stored at 1 ms resolution), and take
+the lowest group that holds 5 % of them. A floor is *off the base level*
+above that group's median plus three times the group's own width
+(1.4826 × its median absolute deviation), or plus the tolerance, whichever
+is larger. The classes, in the order they are tested:
+
+- **Queue** (`tri_shape` is `queue`): the spread inside the cycles rose, by
+  the same rise rule as every layer, on the 15-minute medians of the spread.
+  The rise must also be at least 0.5 ms, since a quiet destination's own
+  spread is a few hundredths of a millisecond and a farther edge can add
+  that much. The pings of one cycle spread out, which a filling queue does
+  and a change of edge does not. Tested first, so it wins over the levels
+  below.
+- **Hop**: the floor switched between the two states often, and in enough
+  of the hours. Both states must be occupied, 10 % to 90 % of the period's
+  cycles off the base level. Over the baseline and the period in sequence,
+  the share of neighboring cycles in different states must be at least 0.25
+  of what independent draws at the same shares give, which for n cycles with
+  n₁ off the base level and n₀ at it is 2·n₀·n₁/(n·(n−1)). And at least half
+  of the period's clock hours must hold both states, two cycles or more of
+  each; an hour with fewer than six cycles of its own says nothing and is
+  left out.
+- **Sustained**: at least 90 % of the period's cycles are off the base
+  level, the floor switched less than that, and fewer than half of the
+  hours hold both states (a period too short to fill a clock hour skips
+  the hours test). A route change, an edge that moved and
+  stayed, or a queue that fills smoothly all read like this; `tri_path`,
+  the breadth and the destination's kind are what tell them apart.
+- **Undecided**: the rest. That includes a floor that never left the base
+  level, which is what a rise under the tolerance looks like, and a floor
+  raised for one block of a period that otherwise sat at the base level.
+- **No data**: fewer than 75 % of the period's bins have cycles, or the
+  baseline has fewer than 8 bins, as for every other layer.
+
+What the shape cannot decide. The spread is the only thing that separates a
+house-wide queue from a destination that hops: on the reference Pi the
+Amazon period of 01:45 UTC on 2026-12-12 sits on the same two levels as the
+five Amazon periods that read `hop`, and only its spread (+7.8 ms, with
+Facebook's +10.6 ms in the same hours) says it was a queue. So a queue that
+builds with no jitter at all reads `sustained`, and a standing queue toward
+a destination whose floor hops anyway reads `undecided`. On a destination
+above 100 ms the tolerance is 2 ms or more, so a rise under about 3 ms never
+leaves the base level and reads `undecided`.
+
 **What it writes**, every field optional (a period written before the
 triage, or by a pass whose triage failed, has none, and every dashboard
 reads it as before):
@@ -576,13 +653,20 @@ reads it as before):
 - `tri_others` (integer): how many other destinations moved too;
 - `icmp_rise_ms`, `tcp_rise_ms`, `http_rise_ms`, `dns_rise_ms`,
   `hop_rise_ms` (float): each layer's median rise in ms (absent with no data);
-- `tri_version` (integer): the version of these rules.
+- `tri_shape` (string), on a congestion period only: `queue`, `hop`,
+  `sustained`, `undecided` or `nodata`;
+- `tri_spread` (string): `up`, `flat` or `nodata`, the spread inside the
+  cycles, which is the queue test;
+- `spread_rise_ms`, `off_base_share`, `switch_ratio`, `hours_mixed`
+  (float): the four numbers the shape read, in the order of the rules above;
+- `tri_version` (integer): the version of these rules. 1 is the layers, 2
+  adds the floor's shape.
 
 **The sentence** names what moved, never a cause:
 
 > ICMP, TCP and HTTP to Facebook rose together (median +10, +10 and +49 ms);
-> DNS, first hop and Wi-Fi did not; no loss; path unchanged; only Facebook
-> rose.
+> DNS, first hop and Wi-Fi did not; no loss; the floor held one raised
+> level; path unchanged; only Facebook rose.
 
 That reading is "between the ISP and the destination, or at the
 destination": nothing in the house or at the first hop moved, and nothing
@@ -602,13 +686,17 @@ median rose (+12 ms)"), and with too little data, "ICMP's median: no data"
 (or "ICMP's loss: no data"). "Did not" is about the period's question: a
 layer that moved only on the other one (TCP lost during a congestion
 period) is listed there and again in "also lost" ("also rose" for a
-degradation). Target Detail appends the sentence to the period's annotation
+degradation). The last clause before the path says how the floor moved,
+for a congestion period: "the floor switched between levels from cycle to
+cycle (38 % of cycles off the base level)", "the floor held one raised
+level", "the spread within a cycle rose (+8 ms)", or that it is undecided.
+Target Detail appends the sentence to the period's annotation
 (after *Layers:*); Connectivity & Quality appends it to the *Detected
 episodes* tooltip, and a table under that timeline, *Detected episodes:
 which other layers moved*, lists every period that carries it with one
-colored column per layer and the sentence wrapped (a tooltip shows one
-line, cut at the screen's edge). Times in the sentence (a path change) are
-in UTC.
+colored column per layer, a *Floor* column for the shape, and the sentence
+wrapped (a tooltip shows one line, cut at the screen's edge). Times in the
+sentence (a path change) are in UTC.
 
 ![Target Detail: the congestion annotation ends with the layers that moved](img/inference-triage-annotation.png)
 
