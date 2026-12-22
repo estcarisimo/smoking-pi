@@ -41,6 +41,12 @@ version gets a matching GitHub release and git tag.
 
 ### Changed
 
+- **Docs, comments and tests use example addresses, and a rule keeps real
+  ones out.** Some examples were copied from the reference house, and they
+  help locate it. `AGENTS.md` also says when public text may name a network.
+  It may say how the network works. It may not blame the network for a fault
+  that one house measured.
+
 - **The word anycast now comes from the LACeS anycast census (Pro).**
   The congestion mark read "edge change likely (anycast/CDN destination)"
   on every target whose delivery kind was `cdn`. That kind comes from a

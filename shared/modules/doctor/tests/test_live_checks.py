@@ -303,7 +303,7 @@ def test_frozen_tailscale_resolver_is_caught(repo, host_resolv):
         "pro-smokeping-1": (
             "nameserver 100.100.100.100\n"
             "nameserver fd7a:115c:a1e0::53\n"
-            "search tail6998da.ts.net lan\n"
+            "search tailnet-example.ts.net lan\n"
         ),
         "healthy": "nameserver 192.168.86.1\n",
     })

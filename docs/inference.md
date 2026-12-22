@@ -345,7 +345,7 @@ periods above and the traces the path meter already stored.
 3. **Segments.** Every router a trace answered from, by its address; a
    private address (the home router, the access network's `10.x` routers)
    only names a router within the network that uses it, so it is named by
-   the public hop before it (`10.248.2.13 after 136.25.220.1`). Every AS of
+   the public hop before it (`10.248.2.13 after 203.0.113.1`). Every AS of
    the trace's AS path, and every exchange point a hop answered from. A hop
    that did not answer is no segment.
 4. **What a trace cannot show.** A destination that does not cross a
