@@ -14,7 +14,9 @@ import shared
 
 T0 = 1_790_000_100 // 900 * 900
 END = T0 + 3 * 3600
-PREFIX = ["192.168.86.1", "136.25.220.1", "10.248.2.13", "10.248.0.77", "216.21.171.16"]
+# Global addresses on purpose: segments.py reads the documentation ranges
+# (203.0.113.0/24) as private.
+PREFIX = ["192.168.86.1", "9.9.9.1", "10.248.2.13", "10.248.0.77", "9.9.9.16"]
 
 # Six destinations through AS6939 run by four operators, six straight on run
 # by six others: ten operators, four of them behind the planted network.

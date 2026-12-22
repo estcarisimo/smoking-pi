@@ -170,6 +170,9 @@ where they live; the short list:
    `initialize`, `analyze`, `color`, `behavior`. Reviews flag British
    spellings as defects. A name that has already shipped (an API field, an
    env var) is not renamed for spelling alone; see AGENTS.md.
+7. Do not blame a named network for a fault you measured, and do not publish
+   addresses that locate a house. AGENTS.md has the full rule, *Public text
+   blames no network and locates no house*.
 
 Every PR gets an **independent review** before merge — a reviewer who did
 not write the change, human or a fresh model session (the maintainer uses a

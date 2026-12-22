@@ -9,6 +9,14 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Changed
+
+- **`AGENTS.md` says when public text may name a network.** It may say how
+  the network works. It may not blame the network for a fault that one house
+  measured, because a reader would take a lead for a verdict. The rule also
+  lists the addresses and names that stay out of public text, and several
+  examples in the docs and tests now follow it.
+
 ## [2.71.0] — 2026-12-21
 
 Two changes in Pro. A congestion period now says how its floor moved, and

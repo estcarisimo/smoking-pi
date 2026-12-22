@@ -26,7 +26,7 @@ one ``shared_segment`` point per period; it probes nothing.
    - a **router**, by its address. A private address (the home router,
      the access network's 10.x routers) names a router only within the
      network that uses it, so it is named by the public hop before it
-     (``10.248.2.13 after 136.25.220.1``), or by itself before any public
+     (``10.248.2.13 after 9.9.9.1``), or by itself before any public
      hop (the house's own). A hop that did not answer is no segment;
    - an **AS**, from the trace's AS path (private and unanswered hops are
      not in it, pathmeter's ``as_path``);

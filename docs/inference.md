@@ -293,7 +293,7 @@ it.
   because they lose hops to the loss.
 - The segments are every router a trace answered from, every AS on its AS
   path, and every exchange point a hop answered from. A private address is
-  named by the public hop before it, such as `10.248.2.13 after 203.0.113.1`.
+  named by the public hop before it, such as `10.248.2.13 after 9.9.9.1`.
 - A segment scores the share of lossy destinations that cross it, minus the
   share of clean ones that cross it or may cross it unseen where their
   trace went silent. A segment every destination crosses scores nothing.
@@ -314,7 +314,8 @@ segment and three clean ones traced:
   reads this way.
 
 The chance is not corrected for how many segments were tried, so even
-`strong` is a lead to check. Each result also says what each side shares:
+`strong` is a lead to check. Each result also says what each side shares.
+The numbers in this example are made up:
 
 > 9 lost, 20 did not (29 traced). The 9 that lost share hops 1–5 and
 > AS19165 AS16591 AS6939; the 20 that did not share hops 1–5 and AS19165
