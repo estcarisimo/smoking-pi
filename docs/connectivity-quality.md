@@ -63,8 +63,8 @@ one day to the next, but it is not a count of probe rounds.
   destination, where the edge changing is the likelier reading (see
   [CDN and anycast destinations](inference.md#anycast-destinations)).
   A congestion period on a target whose addresses the
-  [LACeS anycast census](anycast.md) lists ends with what the census says
-  ("LACeS census: anycast, high confidence"), on either row. Purple is a
+  [LACeS anycast census](anycast.md) lists gives the census class after its
+  numbers ("LACeS census: anycast, high confidence"), on either row. Purple is a
   loss burst: a degradation whose loss all fell in one 15-minute bin, drawn
   over that bin instead of the hours of segment the detector cut around it
   (see [Bursts](inference.md#bursts-one-bin-of-loss-read-as-hours)); it

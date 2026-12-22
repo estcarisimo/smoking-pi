@@ -56,7 +56,8 @@ version gets a matching GitHub release and git tag.
   fields: `anycast` (`high`, `comprehensive`, `mixed`, `absent`, `unknown`
   or `off`), the census date, and what the census measured. The mark now
   reads "edge change likely (CDN destination)". A congestion period on
-  any target the census lists ends with what the census says, and Target
+  any target the census lists gives the census class after its numbers,
+  and Target
   Detail's **Delivered by** tile names it. Which periods are detected,
   stored, and marked does not change. The census is CC BY-NC-SA 4.0, so
   each Pi downloads it and nothing from it is committed or shipped.

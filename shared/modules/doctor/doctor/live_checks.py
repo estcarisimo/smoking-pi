@@ -1002,8 +1002,9 @@ def _anycast_census(docker: Docker, active: set[str] | None, now) -> str | None:
     if age <= CENSUS_STALE_DAYS:
         return None
     return (f"the LACeS anycast census behind the anycast labels is from {newest}, {age} days "
-            "old: the weekly download has failed since, and the exporter keeps the last copy "
-            "(the SmokePing container's log says why; docs/anycast.md)")
+            "old: either the weekly download fails and the exporter keeps the last copy (the "
+            "SmokePing container's log says why), or the source it downloads from serves an old "
+            "file (docs/anycast.md)")
 
 
 def _is_ipv6(host: str) -> bool:

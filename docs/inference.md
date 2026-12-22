@@ -142,7 +142,8 @@ in the *Floor* column of the episodes table.
 
 **Where the word anycast comes from.** Only from the LACeS census, never
 from the CDN list. A congestion period on any target whose addresses the
-census lists ends with what the census says, on Target Detail ("The LACeS
+census lists gives the census class after its numbers and before the
+triage sentence, on Target Detail ("The LACeS
 anycast census lists it as anycast, high confidence") and on Connectivity
 & Quality ("LACeS census: anycast, high confidence"). That covers a CDN
 the census confirms (`uba_ar`), a CDN that moves its edge by DNS and that

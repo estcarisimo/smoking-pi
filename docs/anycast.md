@@ -86,7 +86,13 @@ ones, which do not change:
 | `anycast_partial` | boolean | Whether any listed /24 is only partly anycast. |
 
 The exporter writes a new point when any field changes, including the
-census date, so each target gets at least one point a week.
+census date, so each target gets at least one point a week. A host whose
+DNS answer rotates among many addresses, such as `www.amazon.com`, can
+change class from one day to the next and get a point each time.
+
+The dashboards read the target's latest label, not the label it had
+when a period happened. A period from last month shows this week's
+census note, and the note can change when DNS returns other addresses.
 
 ## Anycast is not the CDN mark
 
@@ -156,7 +162,11 @@ smoking-pi config set ANYCAST_CENSUS_URL https://mirror.example/census/
 ```
 
 `ANYCAST_CENSUS_URL` points to a mirror that serves the same
-`IPv4-latest.csv.gz`.
+`IPv4-latest.csv.gz`. The exporter dates each copy from the file name in
+the `Content-Disposition` header, as manycast.net sends it. Without that
+header it uses the day of `Last-Modified`, and without either, the day of
+the download. A mirror that sends neither header hides its age from the
+doctor.
 
 The doctor's [`targets-labeled`](doctor.md#targets-labeled) check warns
 when no target has a census behind its label, and when the census in use
