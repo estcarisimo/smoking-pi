@@ -166,8 +166,9 @@ comments, release notes, docs, and pictures.
   transit network" and blur the hop labels in the picture. The full case
   goes in the maintainer's private notes.
 - When a fault was injected, say so in the sentence that names the network.
-- Never publish an address of the house or of its ISP gateway, a tailnet
-  name or address, or the name of a borrowed server. Write
+- Never publish a public address of the house or of its ISP's routers, a
+  router hostname that spells one, a tailnet name or address, or the name
+  of a borrowed server. Private addresses (192.168.x, 10.x) are fine. Write
   `<ISP gateway>`, or an address from 203.0.113.0/24. When a test needs a
   globally routable address, use a public resolver's range, such as
   9.9.9.0/24.

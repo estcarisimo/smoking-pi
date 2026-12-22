@@ -306,8 +306,7 @@ cite it if you publish results from it.
 Next to each hop the path table shows its **name (PTR)**: the reverse DNS
 name the operator gave the address. It is often the best hint of where a
 router is and what it does: `be1.core1.hou2.he.net` is a Hurricane Electric
-core router in Houston, `192-200-234-53.mci.googlefiber.net` a Google Fiber
-router in Kansas City, `ipv4-c366-atl001-ix.1.oca.nflxvideo.net` a Netflix
+core router in Houston, `ipv4-c366-atl001-ix.1.oca.nflxvideo.net` a Netflix
 cache in Atlanta. It is also only a name: operators let them go stale, and
 some do not set one. So a name is shown with its hop and never used to
 judge a path: it is not part of the path, its hash or its changes, and a

@@ -345,7 +345,7 @@ periods above and the traces the path meter already stored.
 3. **Segments.** Every router a trace answered from, by its address; a
    private address (the home router, the access network's `10.x` routers)
    only names a router within the network that uses it, so it is named by
-   the public hop before it (`10.248.2.13 after 203.0.113.1`). Every AS of
+   the public hop before it (`10.248.2.13 after 9.9.9.1`). Every AS of
    the trace's AS path, and every exchange point a hop answered from. A hop
    that did not answer is no segment.
 4. **What a trace cannot show.** A destination that does not cross a
@@ -378,7 +378,8 @@ periods above and the traces the path meter already stored.
 
 Every row also says what each side shares, the first hops all its traces
 agree on (at least half answering, all with the same address) and the ASes
-they all cross: "9 lost, 20 did not (29 traced). The 9 that lost share hops
+they all cross. This example is made up, from the tests: "9 lost, 20 did
+not (29 traced). The 9 that lost share hops
 1–5 and AS19165 AS16591 AS6939; the 20 that did not share hops 1–5 and
 AS19165 AS16591. Hypothesis (strong): AS6939 (HURRICANE…), crossed by 9 of
 9 that lost and 0 of 20 that did not."
