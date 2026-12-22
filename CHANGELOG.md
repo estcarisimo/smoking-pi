@@ -9,6 +9,13 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+## [2.71.1] — 2026-12-22
+
+One fix in Pro. A congestion period on a CDN destination that the
+experimental triage measured as a queue no longer carries the "edge change
+likely" mark, and the mark no longer says "not a queue". `AGENTS.md` also
+gains a rule about naming networks in public text.
+
 ### Fixed
 
 - **A queue measured toward a CDN is no longer marked as an edge change
