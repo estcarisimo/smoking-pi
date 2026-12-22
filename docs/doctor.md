@@ -161,6 +161,13 @@ target, read `smoking-pi logs smokeping`.
 Counts active targets whose service is `unknown` in the
 [service taxonomy](taxonomy.md). Unknown is allowed, so it only warns, and
 lists the first 12. `smoking-pi taxonomy set` gives a target its label.
+On Pro with InfluxDB it also warns in two cases:
+
+- It names the active targets whose delivery kind is `unknown`.
+- No target's [anycast label](anycast.md) has a LACeS census behind it, or
+  the newest census in use is more than 14 days old. The first case means
+  the first download has not run or manycast.net is not reachable. With
+  `ANYCAST_CENSUS=false` it does not warn.
 
 ### `silent-series`
 

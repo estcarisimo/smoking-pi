@@ -106,7 +106,7 @@ first source that knows the AS wins:
 
 | Kind | What it means for a measurement |
 | --- | --- |
-| `cdn` | A multi-tenant CDN edge. Its trouble shows on many sites at once. |
+| `cdn` | A multi-tenant CDN edge. Its trouble shows on many sites at once. The CDN picks the edge by routing or by DNS, so the edge can change. |
 | `content_network` | A content provider's own network (Google, Meta, Apple, Microsoft). |
 | `embedded_cache` | A cache inside or next to your ISP, such as Netflix Open Connect. |
 | `cloud_origin` | A cloud region, a hosting provider or the service's own servers. |
@@ -121,6 +121,12 @@ first source that knows the AS wins:
 The doctor's `targets-labeled` check also names the active targets whose
 kind is `unknown`, as a warning. A target whose host is an IPv6 address is
 not counted, because the lookup is IPv4 only.
+
+The kind says who delivers a target, not whether its address is anycast.
+That comes from a measurement, the LACeS anycast census, which the exporter
+writes beside the kind ([The anycast label](anycast.md)). A `cdn` target
+can be anycast or pick its edge by DNS, and a target of another kind, such
+as a public DNS resolver, can be anycast.
 
 ## Overrides
 
@@ -185,9 +191,12 @@ relabel would cut a target's history in two. The InfluxDB exporter
 | field `operator` | Who runs the network the host answers from, or `unknown` |
 | field `kind` | That network's [kind](#delivery), or `unknown` |
 | field `asn` | Its origin AS number; 0 when unknown or local |
+| field `anycast` | Whether the LACeS census lists the host's addresses: `high`, `comprehensive`, `mixed`, `absent`, `unknown` or `off` |
+| fields `anycast_census`, `anycast_addresses`, `anycast_listed`, `anycast_ab`, `anycast_gcd`, `anycast_chaos`, `anycast_sites`, `anycast_partial` | The census date and what it measured on those addresses ([The label on a target](anycast.md#the-label-on-a-target)) |
 
 The exporter reads config-manager's `GET /taxonomy/targets` every five
-minutes and writes a point only when a target's label changes. The last
+minutes and writes a point only when a target's label changes or a new
+weekly census arrives. The last
 point per target is its current label. The dashboards read it over all
 time, so they rely on the bucket having no retention period.
 

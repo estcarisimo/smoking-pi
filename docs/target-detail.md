@@ -45,7 +45,10 @@ hours beside it.
 from the [service taxonomy](taxonomy.md). "unknown (no rule yet)" means no
 rule labels the target. **Delivered by** shows the operator of the network
 the host answers from, with its kind ("CDN", "embedded cache"). "network
-not identified" means the host has no IPv4 answer yet. Both read "no label
+not identified" means the host has no IPv4 answer yet. When the
+[LACeS anycast census](anycast.md) lists the host's addresses, the kind is
+followed by "anycast (LACeS census)", or by "some addresses anycast (LACeS
+census)" when it lists only some. Both read "no label
 yet" until the exporter writes a label.
 
 ## Layer tiles and charts
@@ -112,8 +115,11 @@ dashboard.
   RTT rose and stayed. The text gives the jump, Jitterbug's `confidence`,
   the `coverage` and the KS test's p-value. "coverage 0.67" means a third
   of the span had no data, from a hang or a reboot. On a CDN destination it
-  adds *edge change likely (anycast/CDN destination)* ([Anycast
-  destinations](inference.md#anycast-destinations)).
+  adds *edge change likely (CDN destination)* ([CDN and anycast
+  destinations](inference.md#anycast-destinations)). On a target that the
+  [LACeS anycast census](anycast.md) lists, the text also says so, CDN or
+  not. That sentence is context. Census anycast does not mean that the
+  floor moved between levels.
 - **Loss degradation (experimental)**, red: this target's loss rose for a
   while. A burst, one 15-minute bin that carried all the loss, is shaded
   over that bin only.

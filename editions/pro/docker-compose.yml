@@ -114,6 +114,11 @@ services:
       - PUBLIC_IP_INTERVAL=${PUBLIC_IP_INTERVAL:-900}
       - PUBLIC_IP_GEO=${PUBLIC_IP_GEO:-1}
       - IPINFO_TOKEN=${IPINFO_TOKEN:-}
+      # The LACeS anycast census, for the anycast label on target_labels
+      # (docs/anycast.md): downloaded weekly unless ANYCAST_CENSUS=false;
+      # ANYCAST_CENSUS_URL points at a mirror.
+      - ANYCAST_CENSUS=${ANYCAST_CENSUS:-1}
+      - ANYCAST_CENSUS_URL=${ANYCAST_CENSUS_URL:-}
       # The DNS wizard's snapshot, from the observer's state volume. The
       # names of the house's services go to InfluxDB (and Grafana) only
       # with DNS_EXPORT_NAMES=1; the numbers about them always do.

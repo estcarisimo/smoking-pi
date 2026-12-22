@@ -99,22 +99,22 @@ how spread out each cycle's pings are, not the ping-to-ping variation.
 Target Detail draws this signal
 ([Jitter, as Jitterbug sees it](target-detail.md#jitter-as-jitterbug-sees-it)).
 
-### Anycast destinations
+### CDN and anycast destinations {#anycast-destinations}
 
 Jitterbug assumes the path to a target stays put. A destination behind a
 multi-tenant CDN breaks that assumption. Its address answers from
-whichever edge the CDN picks, by anycast (Cloudflare, Fastly, Imperva) or
-by DNS (Akamai, CloudFront). The edge can change while the name, the
+whichever edge the CDN picks, by routing (anycast) or by DNS. The edge can change while the name, the
 address and the AS path stay the same. A farther edge raises the floor
 exactly as a queue would, and Jitterbug reports congestion.
 
 The seed target `uba_ar` is such a destination. `uba.ar` is fronted by
-Imperva, and its minimum RTT sits on three levels, 6 to 8, 15 to 21 and
+Imperva, the [LACeS anycast census](anycast.md) lists both of its
+addresses as anycast, and its minimum RTT sits on three levels, 6 to 8, 15 to 21 and
 30 to 40 ms, as the edge changes. On the reference Pi, every congestion
 period Jitterbug reported on it was the edge changing.
 
 So the dashboards mark a congestion period on a CDN destination instead of
-dropping it. Target Detail adds *edge change likely (anycast/CDN
+dropping it. Target Detail adds *edge change likely (CDN
 destination)* to the orange shade. Connectivity & Quality draws the period
 pale orange on its own row and still counts it. The mark is a reading, not
 a measurement, and a real queue toward a CDN is marked too. Before you call
@@ -125,8 +125,15 @@ moving.
 A target is marked when its delivery kind is `cdn`
 ([Service taxonomy, Delivery](taxonomy.md#delivery)), with nothing to set.
 The dashboards read the kind when they draw, so the mark follows the
-target's current kind, on older periods too. An anycast address outside a
-CDN, such as a public DNS resolver, is not marked.
+target's current kind, on older periods too.
+
+The word anycast comes only from the LACeS census, never from the CDN list.
+A congestion period on any target that the census lists gives the census
+class after its numbers, on both dashboards. That covers anycast outside a
+CDN, such as a public DNS resolver. Anycast alone does not mark a period:
+on the reference Pi, 5 of the 6 targets that the census lists at high
+confidence never hop between floor levels.
+[The anycast label](anycast.md) has the rule for each combination.
 
 The kind says that an edge change is likely on this destination. What the
 floor did in one period is measured apart, as `tri_shape`

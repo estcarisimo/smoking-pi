@@ -52,7 +52,10 @@ day to day, but it is no longer a count of probe rounds.
   [inference module](inference.md) found. Red is loss degradation, orange
   is persistent congestion, and pale orange is a congestion period on a
   CDN destination, where an edge change is the likelier reading
-  ([Anycast destinations](inference.md#anycast-destinations)). Purple is a
+  ([CDN and anycast destinations](inference.md#anycast-destinations)). A
+  congestion period on a target that the
+  [LACeS anycast census](anycast.md) lists gives the census class after
+  its numbers, on either row. Purple is a
   loss burst: all of a degradation's loss fell in one 15-minute bin, so the
   bar covers that bin only
   ([Bursts](inference.md#bursts-one-bin-of-loss-read-as-hours)). Gray means
