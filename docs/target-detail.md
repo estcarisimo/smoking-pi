@@ -21,7 +21,11 @@ orange, when no rule labels it, and the name is then the target's title).
 **Delivered by** shows the operator of the network its host answers from
 large ("Imperva") with that network's kind over it ("CDN", "content
 network", "embedded cache"...); "network not identified" for a host with
-no IPv4 answer yet. Both say "no label yet" until the exporter writes one.
+no IPv4 answer yet. When the [LACeS anycast census](anycast.md) lists the
+addresses the host resolves to, the kind is followed by "anycast (LACeS
+census)" ("CDN, anycast (LACeS census)"), by "anycast (LACeS census,
+comprehensive filter only)", or by "some addresses anycast (LACeS
+census)" when the census lists only some of them. Both say "no label yet" until the exporter writes one.
 
 The tiles below give the median and the loss for each layer over the
 selected range. A layer the target has no probe for, or whose probe wrote
@@ -169,8 +173,12 @@ annotation toggles at the top of the dashboard.
   reboot, and the period is drawn across it), and the KS test's p-value
   ("KS p 0.003"; "KS p < 0.001" below that), the evidence that the latency
   distribution changed. On a CDN destination it also says *edge change
-  likely (anycast/CDN destination)* ([Anycast
-  destinations](inference.md#anycast-destinations)).
+  likely (CDN destination)* ([CDN and anycast
+  destinations](inference.md#anycast-destinations)). On a target whose
+  addresses the [LACeS anycast census](anycast.md) lists, the text then
+  says so ("The LACeS anycast census lists it as anycast, high
+  confidence"), CDN or not. That sentence is context: census anycast does
+  not mean the floor moved between levels.
 - **Loss degradation (experimental)**, red: this target's loss rose for a
   while (mean loss, peak, and "data in N % of the span", the same
   coverage as a percentage); a burst, one 15-minute bin that

@@ -142,7 +142,7 @@ resolved per round), and classifies that AS (`shared/modules/common/asn.py`):
 
 | Kind | What it means for a measurement |
 | --- | --- |
-| `cdn` | A multi-tenant CDN edge: many sites share it, so its trouble shows on all of them at once. |
+| `cdn` | A multi-tenant CDN edge: many sites share it, so its trouble shows on all of them at once. The CDN picks the edge by routing or by DNS, so the edge can change. The kind does not say whether the address is anycast: the [anycast label](anycast.md) does. |
 | `content_network` | A content provider's own network (Google, Meta, Apple, Microsoft). |
 | `embedded_cache` | A cache inside or next to your ISP (Netflix Open Connect): close, and not on the general Internet path. |
 | `cloud_origin` | A cloud region, a hosting provider or the service's own servers: often far, one location. |
@@ -153,6 +153,13 @@ resolved per round), and classifies that AS (`shared/modules/common/asn.py`):
 | `local` | An address on your own network (the gateway); not looked up. |
 | `other` | An AS neither table classifies: its operator is the AS name. |
 | `unknown` | No IPv4 answer (an IPv6-only host, one that does not resolve) or the lookup has not answered yet. Not an error. |
+
+The kind says who delivers a target, not whether its address is anycast.
+That second statement comes from a measurement, the LACeS anycast census,
+which the exporter writes beside the kind ([The anycast label](anycast.md)).
+A `cdn` target can be anycast (`uba_ar`) or pick its edge by DNS
+(`Amazon`), and a target of another kind can be anycast (the public DNS
+resolvers).
 
 The same lookups and kinds feed the experimental shared-congestion
 detector (`inference/tags.py`), which asks whether loss reached several
@@ -247,11 +254,13 @@ measurement of their own, the way it writes `target_host`:
 | field `operator` | Who runs the network the host answers from ([Delivery](#delivery)), or `unknown` |
 | field `kind` | That network's kind (`cdn`, `access`, ...), or `unknown` |
 | field `asn` | Its origin AS number; 0 when unknown or local |
+| field `anycast` | Whether the LACeS census lists the host's addresses: `high`, `comprehensive`, `mixed`, `absent`, `unknown` or `off` ([The anycast label](anycast.md)) |
+| fields `anycast_census`, `anycast_addresses`, `anycast_listed`, `anycast_ab`, `anycast_gcd`, `anycast_chaos`, `anycast_sites`, `anycast_partial` | The census date and what the census measured on those addresses ([The anycast label](anycast.md#the-label-on-a-target)) |
 
 A point is written when the exporter first sees a target and whenever any
 of those changes (an override, a renamed or retitled target, a new
 taxonomy version, a host that moved to another network or whose lookup
-first answered), never per cycle: a few hundred points per install, and
+first answered, a new weekly census), never per cycle: a few hundred points per install, and
 one more per change. The exporter asks config-manager's
 `GET /taxonomy/targets` every five minutes and never resolves a label
 itself; when config-manager does not answer, it logs one line and tries

@@ -221,6 +221,13 @@ service the vocabulary has no rule for), so this only warns.
 
 - **warn** listing them (the first 12), each a `smoking-pi taxonomy set`
   away from a label;
+- **warn** (Pro, InfluxDB) naming the active targets whose delivery kind
+  is `unknown`;
+- **warn** (Pro, InfluxDB) when no target's [anycast label](anycast.md)
+  has a LACeS census behind it (the first download has not run, or
+  manycast.net is not reachable), or when the newest census in use is more
+  than 14 days old. A census turned off with `ANYCAST_CENSUS=false` gives
+  no warning;
 - **ok** when every active target has one;
 - **skip** without Docker, without config-manager (Basic), or when its
   image predates the taxonomy.
