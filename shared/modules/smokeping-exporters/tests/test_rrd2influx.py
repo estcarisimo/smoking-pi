@@ -360,12 +360,17 @@ class TestDashboardsAreValidJson:
     def test_congestion_on_a_cdn_reads_as_an_edge_change(self):
         """Target Detail and Connectivity & Quality mark a congestion period
         on a CDN destination as a likely edge change by reading the kind this
-        module writes on target_labels (docs/inference.md, Anycast
-        destinations). A renamed kind would drop the mark without an error."""
+        module writes on target_labels (docs/inference.md, CDN and anycast
+        destinations), and say anycast only from the census label. A renamed kind would drop the mark without an error."""
         from common import asn
 
         cdn_kind = ('r._measurement == "target_labels"', 'r._field == "kind"',
                     f'r._value == "{asn.CDN}"')
+        # The word anycast comes from the census label this module writes,
+        # in each of its classes (docs/anycast.md).
+        census_label = ('r._field == "anycast"', f'"|{rrd2influx.anycast.HIGH}"',
+                        f'"|{rrd2influx.anycast.COMPREHENSIVE}"',
+                        f'"|{rrd2influx.anycast.MIXED}"')
         with open(GRAFANA_DASHBOARDS / "dashboards" / "Targets"
                   / "target_detail.json") as fh:
             annotations = json.load(fh)["annotations"]["list"]
@@ -374,7 +379,9 @@ class TestDashboardsAreValidJson:
         query = note["target"]["query"]
         assert all(part in query for part in cdn_kind)
         assert "contains(value: r.target, set: edge)" in query
-        assert "edge change likely (anycast/CDN destination)" in query
+        assert "edge change likely (CDN destination)" in query
+        assert "anycast/CDN" not in query
+        assert all(part in query for part in census_label)
 
         with open(GRAFANA_DASHBOARDS / "dashboards" / "Connection"
                   / "connectivity_quality.json") as fh:
@@ -383,8 +390,9 @@ class TestDashboardsAreValidJson:
                         if p["title"] == "Detected episodes, by target (experimental)")
         query = timeline["targets"][0]["query"]
         assert all(part in query for part in cdn_kind)
-        edge = "persistent congestion: edge change likely (anycast/CDN destination), not a queue ("
-        assert edge in query
+        edge = "persistent congestion: edge change likely (CDN destination), not a queue ("
+        assert edge in query and "anycast/CDN" not in query
+        assert all(part in query for part in census_label)
         # The bar's value is its text; the first regex that matches colors it,
         # so the edge pattern must come before plain congestion's.
         patterns = [m["options"]["pattern"]
