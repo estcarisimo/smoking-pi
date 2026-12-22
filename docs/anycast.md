@@ -109,6 +109,10 @@ apart:
 | `CloudflareDNS` (1.1.1.1) | no | `high` | Persistent congestion, and the census lists it as anycast. |
 | `Facebook` | no | `absent` | Persistent congestion. |
 
+The two `cdn` rows have one exception. A period that the triage measured
+as a queue (`tri_shape` is `queue`) reads as persistent congestion, without
+the mark. The census sentence stays.
+
 Census anycast does not predict a floor that moves between levels. On the
 reference Pi, six targets are `high` and have a measured floor: `uba_ar`,
 `Apple`, `NYT`, `SpotifyWebPlayer`, `UdeSA`, and `cloudflare`. Only

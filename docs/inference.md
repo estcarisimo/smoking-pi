@@ -120,7 +120,13 @@ pale orange on its own row and still counts it. The mark is a reading, not
 a measurement. A period in which the triage measured a queue
 (`tri_shape` is `queue`) is not marked, and reads as plain congestion.
 Every other period on a CDN destination is marked, including one whose
-shape is `undecided` and one written before the shape existed. Before you
+shape is `undecided` and one written before the shape existed. The
+exception has a limit. `queue` is tested first, so a period in which the
+floor hopped and the spread also rose loses the mark. That can happen when
+the far edge spreads the pings of a cycle more than the near edge does.
+The stored `off_base_share` and `switch_ratio` of that period still show
+the hopping.
+Before you
 call such a period congestion, look at the latency panels and the target's
 [path](path.md). A floor that jumps between a few fixed levels is an edge
 moving.
