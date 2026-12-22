@@ -382,6 +382,12 @@ class TestDashboardsAreValidJson:
         assert "edge change likely (CDN destination)" in query
         assert "anycast/CDN" not in query
         assert all(part in query for part in census_label)
+        # A period the triage measured as a queue is not marked: the mark
+        # is a reading, and the measurement wins. "queue" is the inference
+        # module's triage.QUEUE, which this image cannot import.
+        measured_queue = ('r._field == "tri_shape"',
+                          'not (exists r.tri_shape and r.tri_shape == "queue")')
+        assert all(part in query for part in measured_queue)
 
         with open(GRAFANA_DASHBOARDS / "dashboards" / "Connection"
                   / "connectivity_quality.json") as fh:
@@ -390,8 +396,10 @@ class TestDashboardsAreValidJson:
                         if p["title"] == "Detected episodes, by target (experimental)")
         query = timeline["targets"][0]["query"]
         assert all(part in query for part in cdn_kind)
-        edge = "persistent congestion: edge change likely (CDN destination), not a queue ("
+        edge = "persistent congestion: edge change likely (CDN destination; "
         assert edge in query and "anycast/CDN" not in query
+        assert "not a queue" not in query
+        assert all(part in query for part in measured_queue)
         assert all(part in query for part in census_label)
         # The bar's value is its text; the first regex that matches colors it,
         # so the edge pattern must come before plain congestion's.

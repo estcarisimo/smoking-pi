@@ -9,6 +9,18 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A queue measured toward a CDN is no longer marked as an edge change
+  (Pro, experimental).** The dashboards marked every congestion period on a
+  CDN destination "edge change likely", and Connectivity & Quality added
+  "not a queue". Both came from the destination's kind. Since 2.71.0 the
+  triage measures the shape of the floor in each period, so a period that
+  it classed as a queue carried a tooltip that said the opposite. A period
+  with `tri_shape` `queue` now reads as plain congestion on both
+  dashboards, orange and without the mark. Every other period on a CDN
+  destination keeps the mark, and the mark no longer says "not a queue".
+
 ### Changed
 
 - **`AGENTS.md` says when public text may name a network.** It may say how
