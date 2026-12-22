@@ -53,6 +53,8 @@ day to day, but it is no longer a count of probe rounds.
   is persistent congestion, and pale orange is a congestion period on a
   CDN destination, where an edge change is the likelier reading
   ([CDN and anycast destinations](inference.md#anycast-destinations)). A
+  period on a CDN destination that the triage measured as a queue stays
+  orange. A
   congestion period on a target that the
   [LACeS anycast census](anycast.md) lists gives the census class after
   its numbers, on either row. Purple is a

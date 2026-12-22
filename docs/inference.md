@@ -117,8 +117,17 @@ So the dashboards mark a congestion period on a CDN destination instead of
 dropping it. Target Detail adds *edge change likely (CDN
 destination)* to the orange shade. Connectivity & Quality draws the period
 pale orange on its own row and still counts it. The mark is a reading, not
-a measurement, and a real queue toward a CDN is marked too. Before you call
-such a period congestion, look at the latency panels and the target's
+a measurement. A period in which the triage measured a queue
+(`tri_shape` is `queue`) is not marked, and reads as plain congestion.
+Every other period on a CDN destination is marked, including one whose
+shape is `undecided` and one written before the shape existed. The
+exception has a limit. `queue` is tested first, so a period in which the
+floor hopped and the spread also rose loses the mark. That can happen when
+the far edge spreads the pings of a cycle more than the near edge does.
+The stored `off_base_share` and `switch_ratio` of that period still show
+the hopping.
+Before you
+call such a period congestion, look at the latency panels and the target's
 [path](path.md). A floor that jumps between a few fixed levels is an edge
 moving.
 
@@ -137,8 +146,9 @@ confidence never hop between floor levels.
 
 The kind says that an edge change is likely on this destination. What the
 floor did in one period is measured apart, as `tri_shape`
-([How the floor moved](#how-the-floor-moved)). Only the kind decides which
-periods get the pale orange row.
+([How the floor moved](#how-the-floor-moved)). The kind decides which
+periods get the pale orange row, with one exception: a period measured as
+a queue does not get it.
 
 ## Loss degradation: change points on packet loss
 

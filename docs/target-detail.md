@@ -116,7 +116,8 @@ dashboard.
   the `coverage` and the KS test's p-value. "coverage 0.67" means a third
   of the span had no data, from a hang or a reboot. On a CDN destination it
   adds *edge change likely (CDN destination)* ([CDN and anycast
-  destinations](inference.md#anycast-destinations)). On a target that the
+  destinations](inference.md#anycast-destinations)), unless the triage
+  measured a queue in that period. On a target that the
   [LACeS anycast census](anycast.md) lists, the text also says so, CDN or
   not. That sentence is context. Census anycast does not mean that the
   floor moved between levels.
