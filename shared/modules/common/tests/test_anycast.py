@@ -9,7 +9,6 @@ import io
 import json
 
 import pytest
-
 from common import anycast
 
 HEADER = ["prefix", "AB", "GCD", "CHAOS", "partial", "backing_prefix", "ASN", "locations"]

@@ -842,9 +842,11 @@ def check_targets_measured(docker: Docker | None = None, repo=None) -> CheckResu
 LABELS_SHOWN = 12
 
 
-def check_targets_labeled(docker: Docker | None = None) -> CheckResult:
+def check_targets_labeled(docker: Docker | None = None, now=time.time) -> CheckResult:
     """How many active targets no taxonomy rule (or override) labels, and
-    (Pro, InfluxDB) how many have no delivery network.
+    (Pro, InfluxDB) how many have no delivery network, and whether their
+    anycast label has a LACeS census behind it that is less than two weeks
+    old.
 
     Unknown is allowed -- a target someone added by hand may name a
     service the vocabulary has no rule for -- so this only warns, and
@@ -874,7 +876,8 @@ def check_targets_labeled(docker: Docker | None = None) -> CheckResult:
         findings.append(Finding(
             f"{_labels_shown(names)}: smoking-pi taxonomy set TARGET SERVICE CATEGORY, or a rule "
             "in templates/taxonomy.yaml (docs/taxonomy.md)"))
-    delivery = _unidentified_delivery(docker, container)
+    active = _active_targets(docker, container)
+    delivery = _unidentified_delivery(docker, active)
     if delivery:
         unknown, total = delivery
         findings.append(Finding(
@@ -882,10 +885,15 @@ def check_targets_labeled(docker: Docker | None = None) -> CheckResult:
             f"(kind unknown): {_labels_shown(unknown)}. A host with no IPv4 address has none; "
             "for the rest the exporter's routing table has not loaded yet or has no "
             "route for them (docs/taxonomy.md)"))
+    census = _anycast_census(docker, active, now)
+    if census:
+        findings.append(Finding(census))
     if not findings:
         return result(name, [], "every active target has a service label")
     summary = (f"{len(names)} active target(s) have no service label" if names
-               else "every active target has a service label; some have no delivery network")
+               else "every active target has a service label; some have no delivery network"
+               if delivery else "every active target has a service label; the anycast census is "
+               "missing or stale")
     return CheckResult(name, Status.WARN, summary, findings)
 
 
@@ -908,20 +916,15 @@ from(bucket: "BUCKET")
 """
 
 
-def _unidentified_delivery(docker: Docker, config_manager: str
-                           ) -> tuple[list[str], int] | None:
-    """(active targets whose kind is unknown, active targets with a kind)
-    from InfluxDB, or None when there is nothing to say: no InfluxDB, a
-    failed query or target list, no delivery axis written yet, or every
-    target identified.
+def _active_targets(docker: Docker, config_manager: str) -> set[str] | None:
+    """The active targets with an IPv4 path, from config-manager; None when
+    it cannot say.
 
     Only the targets active now count: a removed or renamed target keeps its
     last point in InfluxDB forever. A host that is an IPv6 address is left
-    out: the lookup is IPv4 only, so it can never have a kind, and a warning
-    that can never clear teaches people to ignore the check."""
-    influx = docker.container_for_service("influxdb")
-    if not influx:
-        return None
+    out: the lookups are IPv4 only, so it can never have a kind or a census
+    row, and a warning that can never clear teaches people to ignore the
+    check."""
     code, out = docker.run(["exec", config_manager, "python", "taxonomy.py",
                             "list", "--json"])
     try:
@@ -930,15 +933,77 @@ def _unidentified_delivery(docker: Docker, config_manager: str
         body = None
     if not isinstance(body, dict) or not isinstance(body.get("targets"), list):
         return None
-    active = {str(t.get("name")) for t in body["targets"]
-              if isinstance(t, dict) and t.get("is_active") is not False
-              and not _is_ipv6(str(t.get("host") or ""))}
+    return {str(t.get("name")) for t in body["targets"]
+            if isinstance(t, dict) and t.get("is_active") is not False
+            and not _is_ipv6(str(t.get("host") or ""))}
+
+
+def _unidentified_delivery(docker: Docker, active: set[str] | None
+                           ) -> tuple[list[str], int] | None:
+    """(active targets whose kind is unknown, active targets with a kind)
+    from InfluxDB, or None when there is nothing to say: no InfluxDB, a
+    failed query or target list, no delivery axis written yet, or every
+    target identified."""
+    influx = docker.container_for_service("influxdb")
+    if not influx or active is None:
+        return None
     rows = [r for r in _influx_rows(docker, influx, _KIND_FLUX) or []
             if str(r.get("target")) in active]
     if not rows:
         return None
     unknown = sorted(str(r.get("target")) for r in rows if r.get("_value") == "unknown")
     return (unknown, len(rows)) if unknown else None
+
+
+# Each target's newest anycast label and the census date behind it
+# (target_labels fields `anycast`, `anycast_census`; docs/anycast.md).
+_ANYCAST_FLUX = """
+from(bucket: "BUCKET")
+  |> range(start: 0)
+  |> filter(fn: (r) => r._measurement == "target_labels"
+      and (r._field == "anycast" or r._field == "anycast_census"))
+  |> last()
+  |> group()
+  |> keep(columns: ["_value", "_field", "target"])
+"""
+#: Two weekly downloads missed: the census in use is that old.
+CENSUS_STALE_DAYS = 14
+
+
+def _anycast_census(docker: Docker, active: set[str] | None, now) -> str | None:
+    """What is wrong with the census behind the anycast label, or None:
+    no InfluxDB or target list, an exporter older than the label, the
+    census turned off (ANYCAST_CENSUS=false), or a census under two weeks
+    old."""
+    influx = docker.container_for_service("influxdb")
+    if not influx or active is None:
+        return None
+    rows = [r for r in _influx_rows(docker, influx, _ANYCAST_FLUX) or []
+            if str(r.get("target")) in active]
+    labels = {r.get("_value") for r in rows if r.get("_field") == "anycast"}
+    if not labels or labels == {"off"}:
+        return None
+    if labels <= {"unknown", "off"}:
+        return ("no LACeS anycast census is loaded, so every target's anycast label is "
+                "unknown: the first weekly download has not run yet, or manycast.net is not "
+                "reachable from the SmokePing container (ANYCAST_CENSUS_URL for a mirror, "
+                "ANYCAST_CENSUS=false to stop asking; docs/anycast.md)")
+    dates = []
+    for r in rows:
+        if r.get("_field") == "anycast_census":
+            try:
+                dates.append(datetime.date.fromisoformat(str(r.get("_value"))))
+            except ValueError:
+                continue
+    if not dates:
+        return None
+    newest = max(dates)
+    age = (datetime.datetime.fromtimestamp(now(), datetime.UTC).date() - newest).days
+    if age <= CENSUS_STALE_DAYS:
+        return None
+    return (f"the LACeS anycast census behind the anycast labels is from {newest}, {age} days "
+            "old: the weekly download has failed since, and the exporter keeps the last copy "
+            "(the SmokePing container's log says why; docs/anycast.md)")
 
 
 def _is_ipv6(host: str) -> bool:
