@@ -80,7 +80,7 @@ Repeat `--url` for each address, such as a local address for the probes at
 home and a public name for the others. An address probes cannot use, such
 as `http://` or a link-local `fe80::` address, is refused before anything
 is created. `--name` is the fleet's name, `fleet` by default. Names may use
-letters, digits, spaces and `. _ - ( )`, up to 64 characters.
+letters, digits, spaces and `. _ - ' ( )`, up to 64 characters.
 
 `fleet init` creates the fleet and its certificate authority in the lead's
 `fleet-lead-state` volume, turns on the `fleet-lead` service, and restarts
@@ -544,7 +544,8 @@ doctor warns after 15. The probe sends what it queued when it comes back.
 lasts 90 days and renews by itself from day 60, so this takes a month
 without the lead. The probe then stops sending. Run
 `smoking-pi fleet leave --force` on it, then `smoking-pi fleet join` with a
-new join string.
+new join string. On a light probe, run `smoking-pi role all` first, because
+a light probe refuses `fleet leave`.
 
 ## A dedicated lead
 
@@ -601,7 +602,10 @@ Commands that would measure are refused with what to do instead, such as
 `enable mcp`, `dns enable`, `fleet join` and `disable fleet-lead`.
 `config set` refuses `SMOKING_PI_ROLE` and any lead mode but `dedicated`.
 `backup` covers InfluxDB, Grafana, the lead's state and the volumes a
-converted host kept.
+converted host kept. `purge` deletes those kept volumes too.
+
+On a converted host, the lead service's InfluxDB credential still reaches
+the history the host kept, although Grafana no longer shows it.
 
 A measuring Pi can be the dedicated lead's standby, and take the role if
 the dedicated lead is lost ([A second lead](#a-second-lead)).
@@ -1341,7 +1345,7 @@ The reference has
 | The **Fleet** folder stays after `disable fleet-lead` | It holds dashboards of yours. Move them, then delete it. |
 | `lead list:  REPLACED: …` | See [The doctor's Fleet warnings](#the-doctors-fleet-warnings). |
 | `no data: NAME reports in, but nothing new …` | See [A probe sends nothing](#a-probe-sends-nothing). |
-| `problems: FLEET_LEAD_URLS names … another lead` | Run the `fleet lead addresses` line it names. |
+| `problems: FLEET_LEAD_URLS names … another lead` | Run the `fleet lead addresses` line it names. On a standby or a retired lead, run `sudo smoking-pi config set FLEET_LEAD_URLS <its own addresses>`. |
 
 ## Settings
 

@@ -26,6 +26,8 @@ mostly the path to the resolver, not a full recursive resolution.
 The probe runs `/usr/local/bin/dig-usec`, a wrapper that runs `dig -u` and
 reports the time with microsecond resolution. Plain `dig` reads a clock
 that ticks every 4 ms on a Pi, so every sample would be a multiple of 4 ms.
+DNS history from before the wrapper has those 4 ms steps, so medians move by
+up to one step at that upgrade with no change in the network.
 The Basic edition uses SmokePing's stock probe, which calls plain `dig`,
 so its DNS samples keep the 4 ms steps. To roll back to a release older
 than the wrapper, set the `DNS` probe's binary back to `/usr/bin/dig`

@@ -143,6 +143,9 @@ Read the passwords when you need them:
 sudo smoking-pi passwords --show-secrets
 ```
 
+It refuses to write the secrets into a pipe or a file unless you add
+`--force`.
+
 ### Change your mind later
 
 ```bash
@@ -271,7 +274,7 @@ from `sudo smoking-pi passwords --show-secrets`. If it still refuses, set that
 password again:
 
 ```bash
-sudo docker exec -i pro-grafana-1 grafana cli admin reset-admin-password --password-from-stdin
+sudo docker exec -i "$(sudo docker ps -q --filter label=com.docker.compose.service=grafana)" grafana cli admin reset-admin-password --password-from-stdin
 ```
 
 Paste the password, press Enter, then Ctrl+D.

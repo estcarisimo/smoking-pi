@@ -293,7 +293,8 @@ observer is still stopped and `smoking-pi up` starts it again.
     enabled [watchdog](watchdog.md) reboots on a Wi-Fi hang, so run
     `smoking-pi watchdog disable` first. Do not run `smoking-pi up`,
     `upgrade` or `enable`. Any of them starts AdGuard Home v1.0.0, which
-    migrates the file to 35 again.
+    migrates the file to 35 again. It keeps a new `schema-34` copy, so
+    you can repeat the restore.
 
 Settings changed in AdGuard's own UI since the upgrade are lost on the way
 back. To give up going back, put the schema-35 file back and start the stack:

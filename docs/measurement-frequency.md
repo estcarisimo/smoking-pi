@@ -18,7 +18,7 @@ its targets and an estimate of its traffic. **Change** opens a form:
 - **How often**: every minute, every 2, 5, 10, 15 or 30 minutes, or every
   hour.
 - **Pings per measurement**: 3 to 20. At least 3, so that a loss event,
-  two or more lost, is not every single loss.
+  1.5 pings' worth or more, is not every single loss.
 
 The form refuses a cycle that could outrun its step when every ping times
 out:

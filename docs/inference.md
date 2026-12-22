@@ -42,7 +42,7 @@ To print the last pass, per target, with the change points and periods
 found and how long it took:
 
 ```bash
-sudo docker exec pro-inference-1 python status.py
+sudo docker exec "$(sudo docker ps -q --filter label=com.docker.compose.service=inference)" python status.py
 ```
 
 Its `last_ok` is the time of the last pass without errors.
@@ -281,7 +281,7 @@ it.
   because they lose hops to the loss.
 - The segments are every router a trace answered from, every AS on its AS
   path, and every exchange point a hop answered from. A private address is
-  named by the public hop before it, such as `10.248.2.13 after 136.25.220.1`.
+  named by the public hop before it, such as `10.248.2.13 after 203.0.113.1`.
 - A segment scores the share of lossy destinations that cross it, minus the
   share of clean ones that cross it or may cross it unseen where their
   trace went silent. A segment every destination crosses scores nothing.
@@ -490,7 +490,7 @@ upgrade, so this measurement is the record of what passes cost.
 ## Cost
 
 The time of change-point detection grows with the square of the number of
-bins, so the windows are bounded. Its memory does not. On a laptop, one
+bins, so the windows are bounded. Its memory use does not grow that way. On a laptop, one
 target costs about 1 s for Jitterbug over 14 days and under half a second
 for the loss. Expect
 several times that on a Pi, every hour, per selected target. The service

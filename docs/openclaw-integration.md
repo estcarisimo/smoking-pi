@@ -498,11 +498,11 @@ because every run would fail without the MCP server.
 
 ## Security notes
 
-- **Separate tokens.** `MCP_API_TOKEN`, `CONFIG_API_TOKEN`, any alert-delivery
-  token, `OPENCLAW_HOOKS_TOKEN` and OpenClaw's own `gateway.auth.token` must
-  all differ. Never reuse the gateway token for an integration: it controls
-  the whole gateway, and a token that leaks from one place must not open the
-  others.
+- **Separate tokens.** `MCP_API_TOKEN`, `CONFIG_API_TOKEN` and
+  `OPENCLAW_HOOKS_TOKEN` must each differ from the others and from OpenClaw's
+  own `gateway.auth.token`. The gateway token controls the whole gateway.
+  Only the alert relay uses it, as `OPENCLAW_GATEWAY_TOKEN`. A token that
+  leaks from one place must not open the others.
 - **Loopback only.** The MCP port and the OpenClaw gateway both listen on
   `127.0.0.1`. Keep it that way, and reach them from another machine over
   Tailscale or an SSH tunnel ([OpenClaw on another machine](remote-openclaw.md)),

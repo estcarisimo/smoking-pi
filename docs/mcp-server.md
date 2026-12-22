@@ -51,7 +51,7 @@ only. Connect an assistant:
 Each tool's description, which every client receives, lists the fields it
 returns. A few rules are worth knowing before you ask:
 
-- `get_loss_events` counts two or more lost pings as an event, whatever the
+- `get_loss_events` counts 1.5 lost pings' worth or more as an event, whatever the
   probe sends: 15% on ten pings, 30% on DNS's five. `min_loss_pct` sets a
   fixed percent instead. What each number means is in
   [Detection reliability](detection-reliability.md).
