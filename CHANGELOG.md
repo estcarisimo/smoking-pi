@@ -39,6 +39,32 @@ version gets a matching GitHub release and git tag.
   *Floor* column in *Detected episodes* show it. Nothing about the
   detection, the confidence or the alerts changes.
 
+### Changed
+
+- **The word anycast now comes from the LACeS anycast census (Pro).**
+  The congestion mark read "edge change likely (anycast/CDN destination)"
+  on every target whose delivery kind was `cdn`. That kind comes from a
+  curated table of CDN networks, so nothing had measured whether the
+  address was anycast. The mark called Amazon's CloudFront edges anycast,
+  though DNS picks among 22 of them. It said nothing about the public DNS
+  resolvers, which are anycast. A reader could take the label as a
+  measurement and read a hop between floor levels into every anycast
+  target. On the reference Pi, 5 of the 6 targets that the census lists
+  at high confidence never hop. The exporter now downloads the University
+  of Twente's LACeS census once a week and looks up every address that
+  each target resolves to. It writes the result on `target_labels` as new
+  fields: `anycast` (`high`, `comprehensive`, `mixed`, `absent`, `unknown`
+  or `off`), the census date, and what the census measured. The mark now
+  reads "edge change likely (CDN destination)". A congestion period on
+  any target the census lists gives the census class after its numbers,
+  and Target
+  Detail's **Delivered by** tile names it. Which periods are detected,
+  stored, and marked does not change. The census is CC BY-NC-SA 4.0, so
+  each Pi downloads it and nothing from it is committed or shipped.
+  `ANYCAST_CENSUS=false` turns the download off, `ANYCAST_CENSUS_URL`
+  points it at a mirror, and the doctor's `targets-labeled` check warns
+  when the census is missing or more than 14 days old. `docs/anycast.md`.
+
 ## [2.70.0] — 2026-12-20
 
 Jitterbug 2.10.0. A congestion period longer than 48 hours now needs its RTT

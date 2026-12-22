@@ -60,18 +60,20 @@ variation from one ping to the next. Target Detail draws it under the
 latency and loss charts ([Jitter, as Jitterbug sees
 it](target-detail.md#jitter-as-jitterbug-sees-it)).
 
-### Anycast destinations
+### CDN and anycast destinations {#anycast-destinations}
 
 Jitterbug assumes the path to a target stays put, so that a floor which
 rises and stays risen is a queue. A destination behind a multi-tenant CDN
-breaks that assumption: the address you ping answers from whichever edge
-the CDN's routing picks (anycast: Cloudflare, Fastly, Imperva...) or its DNS
-picks (Akamai, CloudFront), and that edge can change while the name, the
-address and the AS path do not. A farther edge raises the floor exactly as
-a queue would, and Jitterbug, as published, reports it as congestion.
+breaks that assumption. The address you ping answers from whichever edge
+the CDN picks, by routing (anycast) or by DNS, and that edge can change
+while the name, the address and the AS path do not. A farther edge raises
+the floor exactly as a queue would, and Jitterbug, as published, reports
+it as congestion.
 
 The seed's `uba_ar` is such a target: `uba.ar` is fronted by Imperva's
-anycast CDN, so pinging it measures the nearest Imperva edge, a few
+CDN, and the [LACeS anycast census](anycast.md) lists both of its
+addresses as anycast (high confidence, by AB alone). Pinging it measures
+the nearest Imperva edge, a few
 milliseconds away, not the university in Buenos Aires (`ns1.uba.ar`, on the
 university's own network, is the real path there). Its 15-minute minimum
 RTT sits on three stable modes, 6–8, 15–21 and 30–40 ms, as the answering
@@ -90,10 +92,10 @@ mark is a reading, not a measurement: it was established on one target
 a real queue on the way to a CDN target is marked all the same.
 
 - **Target Detail** keeps the orange shade, and the annotation says
-  *edge change likely (anycast/CDN destination)*: the floor rose, probably
+  *edge change likely (CDN destination)*: the floor rose, probably
   because a farther edge started answering, not because a queue built up.
 - **Connectivity & Quality** draws the period pale orange on its own row,
-  *edge change likely (anycast/CDN destination)*, beside the target's
+  *edge change likely (CDN destination)*, beside the target's
   ordinary congestion row. The *Persistent congestion periods* count still
   includes it.
 
@@ -113,16 +115,11 @@ CloudFront or Imperva is marked as soon as its owner is looked up, and the
 mark applies to its earlier periods too, since it is read when the
 dashboard draws them. The list of CDN networks is `KNOWN` in
 `shared/modules/common/asn.py` plus the `cdn` rows of
-`common/data/asn_roles.csv`. Two consequences of reading the kind rather
-than storing a flag:
+`common/data/asn_roles.csv`. The mark follows the target's current kind:
+a target that moved off a CDN loses it on its older periods too.
 
-- The mark follows the target's current kind: a target that moved off a
-  CDN loses it on its older periods too.
-- An anycast address outside a CDN (a public DNS resolver, a content
-  network's own anycast) is not marked.
-
-**The kind and the measured shape.** Amazon is the second case this section
-waited for: `www.amazon.com` answers from CloudFront, and on the reference
+**The kind and the measured shape.** Amazon is a second CDN case:
+`www.amazon.com` answers from CloudFront, and on the reference
 Pi's December 2026 data five of its six congestion periods are the floor
 switching between levels from cycle to cycle, as all six of `uba_ar`'s are.
 So the triage now measures what the floor did in each congestion period
@@ -142,6 +139,20 @@ different questions, and the dashboards show both:
 Which periods get the pale orange row is still the target's kind alone. The
 shape is in the triage's sentence, in the annotation on Target Detail, and
 in the *Floor* column of the episodes table.
+
+**Where the word anycast comes from.** Only from the LACeS census, never
+from the CDN list. A congestion period on any target whose addresses the
+census lists gives the census class after its numbers and before the
+triage sentence, on Target Detail ("The LACeS
+anycast census lists it as anycast, high confidence") and on Connectivity
+& Quality ("LACeS census: anycast, high confidence"). That covers a CDN
+the census confirms (`uba_ar`), a CDN that moves its edge by DNS and that
+the census lists only in part (`Amazon`, `mixed`), and anycast outside a
+CDN, such as a public DNS resolver (`CloudflareDNS`). Anycast alone does
+not mark a period: on the reference Pi, 5 of the 6 targets that the census
+lists at high confidence never hop between floor levels. [The anycast
+label](anycast.md) has the rule for each combination and the measurement
+of what a floor did, the triage's floor shape.
 
 ## Loss degradation: change points on packet loss
 
@@ -830,7 +841,7 @@ minutes after the container. Then open **Target Detail** for a target: the
 two annotations, *Persistent congestion (Jitterbug, experimental)* and
 *Loss degradation (experimental)*, shade the periods found, and hovering a
 region shows its numbers; on a CDN destination the congestion annotation
-says *edge change likely (anycast/CDN destination)* ([Anycast
+says *edge change likely (CDN destination)* ([CDN and anycast
 destinations](#anycast-destinations)). They can be switched off from the
 dashboard's annotation toggles. Another, *Whole connection loss
 (experimental)*, shades the house's [shared degradation](#shared-degradation-the-whole-connection)

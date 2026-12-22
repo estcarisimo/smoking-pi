@@ -31,6 +31,7 @@ nav:
       - Internet Topology (experimental): topology.md
       - Connectivity and quality: connectivity-quality.md
       - Service taxonomy: taxonomy.md
+      - Anycast label (LACeS census): anycast.md
       - Targets by service: targets-by-service.md
   - Alerts and the assistant:
       - Alerting: alerting.md
