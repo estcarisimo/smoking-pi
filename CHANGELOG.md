@@ -9,6 +9,25 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Changed
+
+- **`AGENTS.md` says when public text may name a network.** It may say how
+  the network works. It may not blame the network for a fault that one house
+  measured, because a reader would take a lead for a verdict. The rule also
+  lists the addresses and names that stay out of public text, and several
+  examples in the docs and tests now follow it.
+
+## [2.71.0] — 2026-12-21
+
+Two changes in Pro. A congestion period now says how its floor moved, and
+the word anycast comes from a measurement. The experimental inference
+triage classes each period as a queue, as hopping between levels, or as one
+sustained level, or says it cannot tell. Of the 14 periods stored on the
+reference Pi, 2 read as a queue, 11 as hopping and 1 as sustained, which is
+the hand reading. Every target is also looked up in the LACeS anycast
+census, and the dashboards say anycast only where the census lists the
+target.
+
 ### Added
 
 - **A congestion period now says how its floor moved: as a queue, as
@@ -41,12 +60,6 @@ version gets a matching GitHub release and git tag.
 
 ### Changed
 
-- **`AGENTS.md` says when public text may name a network.** It may say how
-  the network works. It may not blame the network for a fault that one house
-  measured, because a reader would take a lead for a verdict. The rule also
-  lists the addresses and names that stay out of public text, and several
-  examples in the docs and tests now follow it.
-
 - **The word anycast now comes from the LACeS anycast census (Pro).**
   The congestion mark read "edge change likely (anycast/CDN destination)"
   on every target whose delivery kind was `cdn`. That kind comes from a
@@ -70,6 +83,19 @@ version gets a matching GitHub release and git tag.
   `ANYCAST_CENSUS=false` turns the download off, `ANYCAST_CENSUS_URL`
   points it at a mirror, and the doctor's `targets-labeled` check warns
   when the census is missing or more than 14 days old. `docs/anycast.md`.
+- **The documentation is less than half as long.** The README and the site
+  had grown to about 190,000 words. A page told the history of each feature
+  before it said what to type, and the Fleet guide alone was 32,000 words.
+  A newcomer could not find the install steps, and an operator could not
+  find a recovery procedure in a hurry. Every page now opens with what the
+  thing is for and the command, and keeps the commands, the settings, the
+  limits and the warnings. The history stays in this changelog. The README
+  is a short introduction that sends readers to the site. Several pages
+  also said things the code no longer does, and they are corrected: the
+  permanent Cloudflare tunnel steps, switching from ClickHouse back to
+  InfluxDB, HTTP probes sending 3 pings, the links in an alert, and Fleet
+  features the reference still called planned. The ClickHouse page now
+  says that its table deletes rows after one year.
 
 ## [2.70.0] — 2026-12-20
 

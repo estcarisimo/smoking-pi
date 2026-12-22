@@ -1,111 +1,83 @@
 # What belongs in the command, and what belongs in the API
 
-A decision, so that the next command is added on purpose rather than because
-it was easy.
+The `smoking-pi` command owns everything that has to work when the stack does
+not. The API and the web admin own everything about what is measured.
 
-## The rule
+The rule follows from one fact: the API is a container in the stack it would
+manage. `config-manager` and `web-admin` start and stop with the rest of
+Compose. A restart button in the web admin is available only while the stack
+runs, which is when you least need it, and an installer inside the API would
+have to run before it could install itself.
 
-**The `smoking-pi` command owns everything that has to work when the stack
-does not. The API and the web admin own everything about what is measured.**
+## Only the command
 
-Everything follows from one fact: the API *is* a container in the stack it
-would be managing. `config-manager` and `web-admin` come up with the rest of
-Compose and go down with it. So "restart the stack from the web admin" is only
-available exactly when you least need it, and an installer that lived in the
-API would have to already be running in order to install itself.
-
-That is not a criticism of the API. It is the reason the two surfaces are not
-interchangeable, and the reason duplicating one into the other is not a
-kindness.
-
-## The three tiers
-
-### Only the command
-
-These need a shell, and most of them need the stack stopped. None of them can
-be an HTTP endpoint without the endpoint becoming the thing that breaks.
+These need a shell, and most need the stack stopped.
 
 | Command | Why it cannot live in the API |
 | --- | --- |
-| `install` | Nothing is running yet. It writes the env file the API reads. |
-| `upgrade` | Recreates the containers, including the API's own. |
-| `backup`, `restore` | Stop the stack for consistent volume tarballs. `restore` overwrites the env file. |
-| `purge` | Deletes the volumes the API's database lives in. |
-| `up`, `down` | `down` would kill the process serving the request. |
-| `config` | Writes the env file and recreates the services that read the key, the API's own included. A settings page would have to restart the process serving it. |
-| `passwords` | Reads the env file directly. Putting the secrets behind an HTTP endpoint would mean a second way to leak them. |
-| `doctor` | Its static checks must run with the stack down; that is when they are wanted. |
-| `paths`, `version` | Answer questions about the installation, not about the measurements. |
+| `install` | Nothing runs yet. It writes the env file the API reads |
+| `upgrade` | It recreates the containers, the API's own included |
+| `backup`, `restore` | They stop the stack for consistent tarballs; `restore` overwrites the env file |
+| `purge` | It deletes the volume the API's database lives in |
+| `up`, `down` | `down` would stop the process that serves the request |
+| `config` | It writes the env file and recreates the services that read the key, the API included |
+| `passwords` | It reads the env file. An HTTP endpoint would be a second way to leak the secrets |
+| `doctor` | Its static checks must run with the stack down, which is when they are wanted |
+| `paths`, `version` | They describe the installation, not the measurements |
 
-`logs` and `status` belong here for the same reason: when something is wrong,
-the web admin is often the thing that is wrong.
+`logs` and `status` belong here too: when something is wrong, the web admin
+is often what is wrong. `smoking-pi openclaw` passes the same test. It edits
+the env file, starts a service and talks to a gateway on the host, and an
+API inside the stack can do none of that.
 
-### Only the API and the web admin
+## Only the API and the web admin
 
-Targets, categories, sources, probes and schedules. These are rows in
-PostgreSQL that the config-manager turns into SmokePing configuration, and
-they have a UI built for them.
+Targets, categories, sources, probes and schedules are rows in PostgreSQL
+that config-manager turns into SmokePing configuration.
 
-**There is deliberately no `smoking-pi add-target`.** It would be a second
-writer to the same database with none of the validation the API does
-(hostname checks, duplicate detection, category rules), and the regeneration
-step afterwards is the API's job. The MCP server already exposes
-`add_target`, `remove_target`, `toggle_target` and `apply_config` through the
-API, which is the right shape: one writer, several front ends.
+There is no `smoking-pi add-target`, on purpose. It would be a second writer
+to the database, without the API's validation (hostname checks, duplicate
+detection, category rules) and without the regeneration step that follows.
+The MCP server exposes `add_target`, `remove_target`, `toggle_target` and
+`apply_config` through the API: one writer, several front ends. The commands
+that touch what is measured, such as `smoking-pi taxonomy set` and
+`smoking-pi dns adopt`, run config-manager's own code inside its container,
+so config-manager stays the one writer.
 
-### Both, on purpose
+## Both, on purpose
 
 `restart` and `status`, and only those.
 
-- `smoking-pi restart` / `status` go through Compose. They work when the API
-  is down, which is the case they exist for.
+- `smoking-pi restart` and `status` go through Compose, so they work when the
+  API is down.
 - The API's `POST /restart` and the web admin's restart button restart
-  **SmokePing specifically**, right after a configuration change, from the
-  screen where you made it. Sending someone to a terminal to apply a target
-  they just added would be absurd.
+  SmokePing alone, right after a configuration change, from the screen where
+  you made it.
 
-Two implementations of two different things that share a word. The
-duplication is in the vocabulary, not in the code.
+They are two different operations that share a word, not duplicated code.
 
-## What this rules out
+## Before adding a command
 
-- No target, category or probe management in the command.
-- No install, upgrade, backup, restore or purge in the API.
-- No second copy of the doctor as an endpoint. If a check is useful from a
-  browser, the doctor gains a machine-readable output and the API reads it;
-  it does not gain a reimplementation.
+1. Does it need to work when the stack is down? Then it is a command.
+2. Is it about the measurements rather than the installation? Then it is an
+   API endpoint with a UI, and the command does not learn it.
+3. Does something already own this state? If PostgreSQL does, the API owns
+   it, and a command that writes it is a second writer.
+4. If both surfaces need it, is it the same operation? `restart` was not.
 
-## Before adding a command, answer these
+This rules out target, category or probe management in the command;
+install, upgrade, backup, restore or purge in the API; and a second copy of
+the doctor as an endpoint. If a check is useful from a browser, the API
+reads the doctor's `--json` output rather than reimplementing the check.
 
-1. **Does it need to work when the stack is down?** If yes, it is a command.
-2. **Is it about the measurements rather than the installation?** If yes, it
-   is an API endpoint with a UI, and the command should not learn it.
-3. **Does something already own this state?** If the answer is PostgreSQL,
-   the API owns it. A command that writes it is a second writer.
-4. **If both surfaces need it, is it the same operation?** `restart` was not.
-   Check before assuming the duplication is waste.
+## Container identity: labels, never names
 
-`smoking-pi openclaw` passes: it edits the env file, starts a service and
-talks to a gateway on the host, none of which an in-stack API can do, and it
-is about the installation rather than what is measured.
-
-## One rule both surfaces follow: no guessing at container names
-
-Because `restart` and `status` exist on both sides, both have to agree on
-which container is which — and the answer is the Compose labels, never the
-container's name. Backlog #7 settled that for the scripts; `config-manager`
-followed in the same place this page was written.
-
-The API asks two questions of the labels, and asks nothing else. *Is this
-container ours?* is
-`com.docker.compose.project` alone — a name test would have claimed an
-unrelated `prometheus` or `proxy`, since the default project is `pro`. *Which
-container is this service?* is the project label **and**
-`com.docker.compose.service`, because a host running two editions has two
-containers that answer to `smokeping`, and `POST /restart` must not reach the
-other one. Compose labels every container it starts, including the ones that
-set an explicit `container_name`, so the labels never miss something a name
-pattern would have found. Where the answer is *none*, that is the answer:
-the status check used to fall back to the name `<project>-smokeping-1`, and
-now reports the container as absent rather than describing whichever
-container happened to be wearing that name.
+Both sides find containers by their Compose labels, never by name. "Is this
+container ours?" is the `com.docker.compose.project` label alone. A name test
+would claim an unrelated `prometheus` or `proxy`, since the default project
+is `pro`. "Which container is this service?" is the project label and
+`com.docker.compose.service`, because a host with two editions has two
+containers that answer to `smokeping`, and `POST /restart` must not reach
+the other one. Compose labels every container it starts, those with an
+explicit `container_name` included. When no container matches, the answer
+is that the container is absent.
