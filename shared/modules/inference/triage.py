@@ -6,7 +6,8 @@ on ICMP loss), for one destination. The triage detects nothing. It takes the
 period's interval and asks, layer by layer, whether that other signal moved
 too, against the 24 hours before:
 
-- ICMP (the period's own destination): how much it rose, as a reference;
+- ICMP (the period's own destination): how much it rose, as a reference,
+  and for a congestion period how its floor moved (:func:`shape`);
 - TCP and HTTP to the same destination (``<target>_tcp443``, ``_h1``-``_h3``);
 - DNS: the public resolvers measured (``dns_latency``, category ``dns``) and
   the house's own resolution through AdGuard (``dns_resolution`` p50 of
@@ -40,7 +41,12 @@ episodio", 2026-11-09):
   the layer has "no data", never "did not";
 - layers with several probes (HTTP's three versions, DNS's resolvers and
   the house's resolution): the layer moved when at least half of the probes
-  with data did.
+  with data did;
+- the shape of a congestion period's floor, on the same baseline and the
+  same rise rule, from the destination's own cycles (:func:`shape`): the
+  spread inside a cycle rose (a queue), the floor switched between two
+  levels from cycle to cycle (hopping), or it held one raised level
+  (sustained). A degradation period gets no shape.
 
 The verdict says what moved, never a cause.
 """
@@ -59,7 +65,8 @@ import pandas as pd
 log = logging.getLogger("inference.triage")
 
 # Bump when a rule changes, so a reader knows which rules wrote a point.
-RULES_VERSION = 1
+# 2: a congestion period also carries the shape of its floor (:func:`shape`).
+RULES_VERSION = 2
 BIN_S = 900
 BASELINE_S = 86400
 PAD_BINS = 1
@@ -85,6 +92,11 @@ CONGESTION, DEGRADATION = "congestion", "degradation"
 COLUMNS = ["bin", "layer", "probe", "med", "loss"]
 TEXT_COLUMNS = ("layer", "probe")
 FLOOR = "floor"
+# The ICMP spread inside a probe cycle (its median minus its floor) is a
+# layer of its own, so the queue rule below is the same ``rise`` as the rest.
+SPREAD = "spread"
+# One row per probe cycle (:func:`cycle_table`), in ms.
+CYCLE_COLUMNS = ["epoch", "floor", "med"]
 
 LAYER_NAMES = {"icmp": "ICMP", "tcp": "TCP", "http": "HTTP", "dns": "DNS",
                "hop": "first hop", "wifi": "Wi-Fi"}
@@ -113,20 +125,32 @@ def base_bins(start: int, exclude: Iterable[tuple[int, int]] = ()) -> list[int]:
     return sorted(out)
 
 
-def icmp_bins(target: str, pings: pd.DataFrame, loss: pd.DataFrame) -> pd.DataFrame:
-    """A destination's ICMP as triage bins, from what the pass already read
-    (series.fetch): ``med`` is the median of the cycles' medians, ``floor``
-    the bin's lowest ping, ``loss`` the cycles' mean loss. No query."""
+def cycle_table(pings: pd.DataFrame) -> pd.DataFrame:
+    """One row per probe cycle of what the pass already read (series.fetch):
+    its ``epoch``, its ``floor`` (the lowest ping) and its ``med`` (the
+    median), in ms. The detectors read the floor; the triage reads the floor
+    per cycle for the shape and the two together for the spread inside the
+    cycle."""
+    if not len(pings):
+        return pd.DataFrame(columns=CYCLE_COLUMNS).astype({"epoch": "int64"})
+    group = pings.groupby("epoch")["values"]
+    table = pd.DataFrame({"floor": group.min(), "med": group.median()}).reset_index()
+    return table.reindex(columns=CYCLE_COLUMNS).astype({"epoch": "int64"})
+
+
+def icmp_bins(target: str, cycles: pd.DataFrame, loss: pd.DataFrame) -> pd.DataFrame:
+    """A destination's ICMP as triage bins, from its cycles
+    (:func:`cycle_table`): ``med`` is the median of the cycles' medians,
+    ``floor`` the bin's lowest ping, ``spread`` the median of the cycles'
+    own spread, and ``loss`` the cycles' mean loss. No query."""
     rows = []
-    if len(pings):
-        cycles = pings.groupby("epoch")["values"].median()
-        b = (cycles.index.to_numpy() // BIN_S) * BIN_S
-        med = cycles.groupby(b).median()
-        low = pings.groupby((pings["epoch"].to_numpy() // BIN_S) * BIN_S)["values"].min()
-        rows.append(pd.DataFrame({"bin": med.index, "layer": "icmp", "probe": target,
-                                  "med": med.to_numpy(), "loss": np.nan}))
-        rows.append(pd.DataFrame({"bin": low.index, "layer": FLOOR, "probe": target,
-                                  "med": low.to_numpy(), "loss": np.nan}))
+    if len(cycles):
+        b = (cycles["epoch"].to_numpy() // BIN_S) * BIN_S
+        for layer, series in (("icmp", cycles.groupby(b)["med"].median()),
+                              (FLOOR, cycles.groupby(b)["floor"].min()),
+                              (SPREAD, (cycles["med"] - cycles["floor"]).groupby(b).median())):
+            rows.append(pd.DataFrame({"bin": series.index, "layer": layer, "probe": target,
+                                      "med": series.to_numpy(), "loss": np.nan}))
     if len(loss):
         lo = loss.groupby((loss["epoch"].to_numpy() // BIN_S) * BIN_S)["loss_pct"].mean()
         rows.append(pd.DataFrame({"bin": lo.index, "layer": "icmp_loss", "probe": target,
@@ -320,14 +344,152 @@ def path(traces: list[dict], start: int, end: int) -> dict:
     return {"state": UNCHANGED}
 
 
+# ───────────────────── the floor's shape (congestion) ─────────────────────
+
+# How a congestion period's floor moved. HOPPING's value is "hop": the
+# floor hopped between levels, which is not the "hop" layer (the gateway).
+QUEUE, HOPPING, SUSTAINED, UNDECIDED = "queue", "hop", "sustained", "undecided"
+# The width under which two floors are the same level: 0.5 ms, or 2 % of
+# the level on a long path (a 170 ms destination is stored at 1 ms
+# resolution, where 0.5 ms would split one level in two). This definition,
+# and the base level's below, are the exploration's of 2026-12-21.
+LEVEL_TOL_MS = 0.5
+LEVEL_REL = 0.02
+# The base level is the lowest group of baseline floors that holds this
+# share of them (and this many); a floor is off it above its median plus
+# LEVEL_WIDTHS of its own width, or the tolerance, whichever is larger.
+LEVEL_SHARE, LEVEL_MIN = 0.05, 3
+LEVEL_WIDTHS = 3
+# Two states are occupied in the period when its floor is off the base
+# level in this share of its cycles.
+OFF_LOW, OFF_HIGH = 0.10, 0.90
+# The floor hops when it switches state at least this share of what
+# independent draws at the same shares give, in at least this share of the
+# period's hours.
+SWITCH_RATIO = 0.25
+MIXED_HOURS = 0.5
+# An hour that says anything about both states: half of its twelve cycles,
+# with this many in a state for the hour to hold that state.
+HOUR_CYCLES, HOUR_STATE_CYCLES = 6, 2
+# Fewer cycles than this in the period or the baseline says nothing.
+MIN_CYCLES = 3
+
+
+def base_top(floors: np.ndarray) -> float:
+    """The ceiling of the base level, from the baseline's cycle floors: sort
+    them, split at every gap wider than the tolerance, take the lowest group
+    that holds LEVEL_SHARE of them (the lowest quarter when none does), and
+    add LEVEL_WIDTHS of that group's width (1.4826 x its median absolute
+    deviation, as robust as the median) to its median, or the tolerance if
+    that is larger. A floor above the ceiling is off the base level."""
+    x = np.sort(np.asarray(floors, dtype=float))
+    tol = max(LEVEL_TOL_MS, LEVEL_REL * float(np.median(x)))
+    groups = np.split(x, np.nonzero(np.diff(x) > tol)[0] + 1)
+    dense = [g for g in groups if len(g) >= max(LEVEL_MIN, LEVEL_SHARE * len(x))]
+    base = dense[0] if dense else x[:max(LEVEL_MIN, len(x) // 4)]
+    width = max(1.4826 * float(np.median(np.abs(base - np.median(base)))), 0.01)
+    return float(np.median(base)) + max(tol, LEVEL_WIDTHS * width)
+
+
+def switch_ratio(states: np.ndarray) -> float | None:
+    """How often the floor switches state between neighboring cycles,
+    against what independent draws at the same shares give. For n cycles
+    with n1 off the base level and n0 at it, independent draws differ on
+    2 n0 n1 / (n (n - 1)) of the neighboring pairs. That closed form is
+    what the exploration's 500 shuffles measured, without an RNG. None
+    with fewer than MIN_CYCLES cycles, or when one state is empty."""
+    n = len(states)
+    if n < MIN_CYCLES:
+        return None
+    off = int(np.count_nonzero(states))
+    expected = 2 * off * (n - off) / (n * (n - 1))
+    if expected <= 0:
+        return None
+    return float(np.mean(states[1:] != states[:-1]) / expected)
+
+
+def mixed_hours(epochs: np.ndarray, off: np.ndarray) -> float | None:
+    """The share of the period's clock hours that held both states, with at
+    least HOUR_STATE_CYCLES cycles of each. An hour with fewer than
+    HOUR_CYCLES cycles of its own says nothing and is left out; None when no
+    hour is left."""
+    per = (pd.DataFrame({"hour": np.asarray(epochs) // 3600, "off": off})
+           .groupby("hour")["off"].agg(["size", "sum"]))
+    per = per[per["size"] >= HOUR_CYCLES]
+    if not len(per):
+        return None
+    both = ((per["sum"] >= HOUR_STATE_CYCLES)
+            & (per["size"] - per["sum"] >= HOUR_STATE_CYCLES))
+    return float(both.mean())
+
+
+def shape(cycles: pd.DataFrame | None, spread: dict | None, during: list[int],
+          base: list[int]) -> dict:
+    """What a congestion period's RTT floor did: the pings of a cycle spread
+    out (a queue), the floor switched between two levels from cycle to cycle
+    (it hops), or it held one raised level (sustained).
+
+    ``cycles`` is the destination's cycle table (:func:`cycle_table`),
+    ``spread`` the :func:`rise` rule on the spread inside its cycles. The
+    cycles are taken from the period's bins and the baseline's, so the
+    baseline leaves out the destination's other periods as every layer's
+    does. The verdict says what the floor did, never why: a sustained level
+    is a route change, a standing queue or a farther CDN edge alike, and
+    ``tri_path`` and the destination's kind are what tell those apart."""
+    out = {"state": NODATA, "spread": NODATA, "spread_rise": None,
+           "off_base": None, "switch_ratio": None, "hours_mixed": None}
+    if spread is not None:
+        out["spread"] = UP if spread["rose"] else FLAT
+        out["spread_rise"] = spread["rise"]
+    # No spread means too few bins in the period or the baseline, by the
+    # same coverage rule as every layer: the cycles are the same bins.
+    if spread is None or cycles is None or not len(cycles):
+        return out
+    b = (cycles["epoch"].to_numpy() // BIN_S) * BIN_S
+    in_base, in_during = np.isin(b, base), np.isin(b, during)
+    if min(np.count_nonzero(in_base), np.count_nonzero(in_during)) < MIN_CYCLES:
+        return out
+    floors = cycles["floor"].to_numpy(dtype=float)
+    top = base_top(floors[in_base])
+    off = floors[in_during] > top
+    out["off_base"] = float(off.mean())
+    # The baseline and the period in sequence: how often the floor switches
+    # is the destination's own property, which the period inherits.
+    out["switch_ratio"] = switch_ratio(np.concatenate([floors[in_base] > top, off]))
+    out["hours_mixed"] = mixed_hours(cycles["epoch"].to_numpy()[in_during], off)
+    out["state"] = _shape_state(out)
+    return out
+
+
+def _shape_state(found: dict) -> str:
+    """The class: the spread first, so a queue wins whatever the levels did,
+    then how the two states sit in time."""
+    off, ratio, mixed = found["off_base"], found["switch_ratio"], found["hours_mixed"]
+    if found["spread"] == UP:
+        return QUEUE
+    if ratio is None or mixed is None:
+        # One state only (the floor never left the base level, which a rise
+        # under the tolerance looks like), or no hour with enough cycles.
+        return UNDECIDED
+    if OFF_LOW <= off <= OFF_HIGH and ratio >= SWITCH_RATIO and mixed >= MIXED_HOURS:
+        return HOPPING
+    # A floor that stayed at the base level held no raised level, whatever
+    # the other two numbers say.
+    if off >= OFF_LOW and ratio < SWITCH_RATIO and mixed < MIXED_HOURS:
+        return SUSTAINED
+    return UNDECIDED
+
+
 # ───────────────────────── one period ─────────────────────────
 
 def evaluate(kind: str, target: str, period: dict, layers: Layers,
              periods: dict[str, list[tuple[int, int]]], deaf: set[int] | None,
-             traces: list[dict] | None, others: list[str]) -> dict:
+             traces: list[dict] | None, others: list[str],
+             cycles: pd.DataFrame | None = None) -> dict:
     """Every layer's verdict for one period of ``target``. ``periods`` are
     every destination's periods this pass (target -> spans), for the
-    baselines; ``others`` the other destinations to check for breadth."""
+    baselines; ``others`` the other destinations to check for breadth;
+    ``cycles`` the destination's cycle table, for the floor's shape."""
     start, end = int(period["start"]), int(period["end"])
     own = [(s, e) for s, e in periods.get(target, []) if (s, e) != (start, end)]
     during, padded = span_bins(start, end), span_bins(start, end, PAD_BINS)
@@ -339,6 +501,9 @@ def evaluate(kind: str, target: str, period: dict, layers: Layers,
     icmp_loss = loss(layers.get("icmp_loss", target, "loss"), padded, base)
     if icmp_loss:
         out["icmp"]["lost"], out["icmp"]["loss_rise"] = icmp_loss["lost"], icmp_loss["rise"]
+    # Only a congestion period has a floor to describe; a degradation is loss.
+    out["shape"] = (shape(cycles, rise(layers.get(SPREAD, target), during, base),
+                          during, base) if kind == CONGESTION else None)
     own_probes = probes_of(target, layers)
     out["tcp"] = _layer(layers, "tcp", own_probes["tcp"], during, padded, base)
     out["http"] = _layer(layers, "http", own_probes["http"], during, padded, base)
@@ -377,6 +542,13 @@ def fields(result: dict) -> dict:
     for name in ("icmp", "tcp", "http", "dns", "hop"):
         if result[name].get("rise") is not None:
             f[f"{name}_rise_ms"] = round(result[name]["rise"], 2)
+    moved = result.get("shape")
+    if moved:
+        f["tri_shape"], f["tri_spread"] = moved["state"], moved["spread"]
+        for key, name in (("spread_rise", "spread_rise_ms"), ("off_base", "off_base_share"),
+                          ("switch_ratio", "switch_ratio"), ("hours_mixed", "hours_mixed")):
+            if moved[key] is not None:
+                f[name] = round(moved[key], 2)
     return f
 
 
@@ -480,7 +652,28 @@ def text(result: dict) -> str:
         else:
             parts.append(f"no{other} latency rise")
 
+    shape_clause = _shape_text(result)
+    if shape_clause:
+        parts.append(shape_clause)
     return "; ".join(parts + _context(result, target, verb)) + "."
+
+
+def _shape_text(result: dict) -> str:
+    """How the floor moved, for a congestion period: what it did, never why.
+    Empty for a degradation, which has no shape."""
+    moved = result.get("shape")
+    if not moved:
+        return ""
+    if moved["state"] == QUEUE:
+        return f"the spread within a cycle rose ({_num(moved['spread_rise'])} ms)"
+    if moved["state"] == HOPPING:
+        return ("the floor switched between levels from cycle to cycle "
+                f"({100 * moved['off_base']:.0f} % of cycles off the base level)")
+    if moved["state"] == SUSTAINED:
+        return "the floor held one raised level"
+    if moved["state"] == UNDECIDED:
+        return "how the floor moved: undecided"
+    return "how the floor moved: no data"
 
 
 def _icmp_unmoved(kind: str, icmp: dict) -> tuple[str, bool]:
@@ -558,6 +751,7 @@ class Triage:
         self._read_layers, self._read_paths = read_layers, read_paths
         self.categories = categories or {}
         self._icmp: list[pd.DataFrame] = []
+        self._cycles: dict[str, pd.DataFrame] = {}
         self.periods: dict[str, list[tuple[int, int]]] = {}
         self._layers: Layers | None = None
         self._failed = False
@@ -572,7 +766,8 @@ class Triage:
         """What the pass read for ``target`` and every period it found."""
         began = time.monotonic()
         try:
-            self._icmp.append(icmp_bins(target, pings, loss_))
+            self._cycles[target] = cycle_table(pings)
+            self._icmp.append(icmp_bins(target, self._cycles[target], loss_))
             self.periods.setdefault(target, []).extend(
                 (int(p["start"]), int(p["end"])) for p in periods)
         except Exception:  # noqa: BLE001 -- the triage never fails the pass
@@ -628,7 +823,8 @@ class Triage:
             for p in write:
                 try:
                     p.update(fields(evaluate(kind, target, p, self._layers, self.periods,
-                                             self.deaf, traces, self.others())))
+                                             self.deaf, traces, self.others(),
+                                             self._cycles.get(target))))
                     self.done += 1
                 except Exception:  # noqa: BLE001 -- this period goes without it
                     log.warning("triage failed for a period of %s", target, exc_info=True)

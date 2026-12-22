@@ -9,6 +9,36 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Added
+
+- **A congestion period now says how its floor moved: as a queue, as
+  hopping between levels, or as one sustained level (Pro, experimental).**
+  The triage said which other layers moved with a period and nothing about
+  the destination's own floor, so every congestion period read alike. On
+  2026-12-21 the 14 periods stored on the reference Pi were checked by
+  hand, and not one is a queue on the path: 11 are a CDN or anycast
+  destination answering from a farther edge (5 of the 6 on
+  `www.amazon.com`, behind CloudFront, and all 6 on `uba.ar`, behind
+  Imperva), 2 are one queue the whole house shared (Amazon and Facebook,
+  01:45 and 02:00 UTC on 2026-12-12), and 1 is a route change to UBA.
+  Telling them apart meant opening the latency panels period by period and
+  counting RTT levels by eye. The "edge change likely" mark that CDN
+  destinations already carry says an edge change is likely on that
+  destination, never what one period did. The triage now reads the
+  destination's own probe cycles, which the pass already had in memory, and
+  writes `tri_shape` (`queue`, `hop`, `sustained`, `undecided` or
+  `nodata`), `tri_spread` and the four numbers behind them. A queue is the
+  spread inside the cycles rising. Hopping is the floor switching between
+  two levels at least a quarter as often as independent draws at the same
+  shares would, in half of the period's hours or more. One sustained level
+  is neither, and it covers a route change as much as a queue with no
+  jitter, so `tri_path` and the target's kind still do the rest. Replayed
+  over those 14 periods the rule reproduces the hand reading, 14 of 14, and
+  costs 2.9 ms a period plus 0.5 ms a destination for the new spread layer.
+  `tri_version` is 2. The sentence, the Target Detail annotation and a new
+  *Floor* column in *Detected episodes* show it. Nothing about the
+  detection, the confidence or the alerts changes.
+
 ## [2.70.0] — 2026-12-20
 
 Jitterbug 2.10.0. A congestion period longer than 48 hours now needs its RTT

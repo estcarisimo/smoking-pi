@@ -914,7 +914,7 @@
       "id": 18,
       "type": "table",
       "title": "Detected episodes: which other layers moved (experimental)",
-      "description": "One row per period of the timeline above that carries the vertical triage, newest first: whether TCP and HTTP to the same destination, DNS, the first hop, this Pi's Wi-Fi and the path moved with it, and the sentence that says so. Each layer is compared with the 24 h before (median of 15-minute bins, a threshold of its own noise and level; loss against its own spread), and \"no data\" means too little data to say, never \"did not\". It names what moved, not a cause, and never changes the detection (docs/inference.md#which-other-layers-moved-vertical-triage). Periods written before the triage existed are not listed. Experimental, never an alert.",
+      "description": "One row per period of the timeline above that carries the vertical triage, newest first: whether TCP and HTTP to the same destination, DNS, the first hop, this Pi's Wi-Fi and the path moved with it, and the sentence that says so. Each layer is compared with the 24 h before (median of 15-minute bins, a threshold of its own noise and level; loss against its own spread), and \"no data\" means too little data to say, never \"did not\". It names what moved, not a cause, and never changes the detection (docs/inference.md#which-other-layers-moved-vertical-triage). Periods written before the triage existed are not listed. Experimental, never an alert. The Floor column says how the destination's own RTT floor moved during a congestion period: the pings of a cycle spread out (a queue), the floor switched between levels from cycle to cycle, or it held one raised level. A degradation period has no floor shape.",
       "datasource": {
         "type": "influxdb",
         "uid": "influxdb"
@@ -953,7 +953,8 @@
               "hop": 7,
               "wifi": 8,
               "path": 9,
-              "triage": 10
+              "shape": 10,
+              "triage": 11
             },
             "renameByName": {
               "_time": "Start",
@@ -966,6 +967,7 @@
               "hop": "First hop",
               "wifi": "Wi-Fi",
               "path": "Path",
+              "shape": "Floor",
               "triage": "Which layers moved"
             }
           }
@@ -1435,6 +1437,59 @@
                 }
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Floor"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 150
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "queue": {
+                        "text": "spread rose",
+                        "color": "#FF9830",
+                        "index": 0
+                      },
+                      "hop": {
+                        "text": "hops between levels",
+                        "color": "text",
+                        "index": 1
+                      },
+                      "sustained": {
+                        "text": "one level",
+                        "color": "text",
+                        "index": 2
+                      },
+                      "undecided": {
+                        "text": "undecided",
+                        "color": "#8e8e8e",
+                        "index": 3
+                      },
+                      "nodata": {
+                        "text": "no data",
+                        "color": "#8e8e8e",
+                        "index": 4
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
           }
         ]
       },
@@ -1445,7 +1500,7 @@
             "type": "influxdb",
             "uid": "influxdb"
           },
-          "query": "import \"date\"\n// One row per detected period of a destination that carries the vertical triage (triage.py): which other\n// layers moved with it, each against the 24 h before. Periods written before the triage existed have none and\n// are not listed. Stamped at the period's start: reach back so one that began before the range is listed.\nfrom(bucket: \"${node}\") |> range(start: date.sub(d: 14d, from: v.timeRangeStart), stop: v.timeRangeStop)\n  |> filter(fn: (r) => (r._measurement == \"persistent_congestion\" or r._measurement == \"loss_degradation\") and r.target =~ /^(${service_targets:pipe})$/ and (r._field == \"end\" or r._field == \"triage\" or r._field == \"tri_tcp\" or r._field == \"tri_http\" or r._field == \"tri_dns\" or r._field == \"tri_hop\" or r._field == \"tri_wifi\" or r._field == \"tri_path\"))\n  |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> filter(fn: (r) => exists r.triage and r.end * 1000000000 >= int(v: v.timeRangeStart))\n  |> map(fn: (r) => ({_time: r._time, target: r.target, kind: if r._measurement == \"persistent_congestion\" then \"congestion\" else \"degradation\", duration_s: r.end - int(v: r._time) / 1000000000, tcp: (if exists r.tri_tcp then r.tri_tcp else \"\"), http: (if exists r.tri_http then r.tri_http else \"\"), dns: (if exists r.tri_dns then r.tri_dns else \"\"), hop: (if exists r.tri_hop then r.tri_hop else \"\"), wifi: (if exists r.tri_wifi then r.tri_wifi else \"\"), path: (if exists r.tri_path then r.tri_path else \"\"), triage: r.triage}))\n  |> group() |> sort(columns: [\"_time\"], desc: true)"
+          "query": "import \"date\"\n// One row per detected period of a destination that carries the vertical triage (triage.py): which other\n// layers moved with it, each against the 24 h before. Periods written before the triage existed have none and\n// are not listed. Stamped at the period's start: reach back so one that began before the range is listed.\nfrom(bucket: \"${node}\") |> range(start: date.sub(d: 14d, from: v.timeRangeStart), stop: v.timeRangeStop)\n  |> filter(fn: (r) => (r._measurement == \"persistent_congestion\" or r._measurement == \"loss_degradation\") and r.target =~ /^(${service_targets:pipe})$/ and (r._field == \"end\" or r._field == \"triage\" or r._field == \"tri_tcp\" or r._field == \"tri_http\" or r._field == \"tri_dns\" or r._field == \"tri_hop\" or r._field == \"tri_wifi\" or r._field == \"tri_path\" or r._field == \"tri_shape\"))\n  |> pivot(rowKey: [\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> filter(fn: (r) => exists r.triage and r.end * 1000000000 >= int(v: v.timeRangeStart))\n  |> map(fn: (r) => ({_time: r._time, target: r.target, kind: if r._measurement == \"persistent_congestion\" then \"congestion\" else \"degradation\", duration_s: r.end - int(v: r._time) / 1000000000, tcp: (if exists r.tri_tcp then r.tri_tcp else \"\"), http: (if exists r.tri_http then r.tri_http else \"\"), dns: (if exists r.tri_dns then r.tri_dns else \"\"), hop: (if exists r.tri_hop then r.tri_hop else \"\"), wifi: (if exists r.tri_wifi then r.tri_wifi else \"\"), path: (if exists r.tri_path then r.tri_path else \"\"), shape: (if exists r.tri_shape then r.tri_shape else \"\"), triage: r.triage}))\n  |> group() |> sort(columns: [\"_time\"], desc: true)"
         }
       ]
     },

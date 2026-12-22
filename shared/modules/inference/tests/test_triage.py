@@ -44,6 +44,9 @@ class World:
                      "Google": lambda e: 9.0 + _noise(e, 0.3),
                      "CPE_IPv4": lambda e: 2.5 + _noise(e, 0.2)}
         self.icmp_loss = {}
+        # How far apart the ten pings of one cycle are: the spread the queue
+        # rule reads. 0.1 ms a step is 0.45 ms between the floor and the median.
+        self.icmp_step = {}
         self.tcp = {"Facebook_tcp443": lambda e: 8.5 + _noise(e, 0.3) + (10 if _during(e) else 0)}
         self.http = {f"Facebook_h{v}": (lambda e, v=v: 75 + v + _noise(e, 3)
                                         + (50 if _during(e) else 0)) for v in (1, 2, 3)}
@@ -114,10 +117,11 @@ class World:
     def pings(self, target):
         fn = self.icmp[target]
         lo = self.icmp_loss.get(target)
+        step = self.icmp_step.get(target, lambda e: 0.1)
         p, loss = [], []
         for e in range(DATA_FROM, DATA_TO, STEP):
             base = fn(e)
-            p += [(e, base + k * 0.1) for k in range(10)]
+            p += [(e, base + k * step(e)) for k in range(10)]
             loss.append((e, lo(e) if lo else 0.0))
         return (pd.DataFrame(p, columns=["epoch", "values"]),
                 pd.DataFrame(loss, columns=["epoch", "loss_pct"]))
@@ -162,7 +166,8 @@ def test_tcp_and_http_rise_with_icmp(tmp_path):
     assert p["http_rise_ms"] == pytest.approx(50, abs=3)
     assert p["triage"] == (
         "ICMP, TCP and HTTP to Facebook rose together (median +10, +10 and +49 ms); "
-        "DNS, first hop and Wi-Fi did not; no loss; path unchanged; only Facebook rose.")
+        "DNS, first hop and Wi-Fi did not; no loss; the floor held one raised level; "
+        "path unchanged; only Facebook rose.")
 
 
 def test_only_the_first_hop_moves(tmp_path):
@@ -295,6 +300,168 @@ def test_a_degradation_asks_about_loss_first(tmp_path):
     assert "no latency rise" in p["triage"]
 
 
+# ───────────────────── the floor's shape ─────────────────────
+
+NO_LOSS = pd.DataFrame(columns=["epoch", "loss_pct"])
+# The shape reads clock hours, so these cases start on one.
+S0 = P0 // 3600 * 3600
+
+
+def _cycles(off, spread=0.4, during_spread=None):
+    """A cycle table: 24 h of baseline cycles at 10 ms, then one cycle per
+    flag in ``off``, raised 8 ms where the flag is true. The flags are the
+    period, cycle by cycle."""
+    level, jump = 10.0, 8.0
+    rows = [(b + k * STEP, level, level + spread)
+            for b in triage.base_bins(S0) for k in range(BIN // STEP)]
+    rows += [(S0 + i * STEP, level + jump * flag,
+              level + jump * flag + (spread if during_spread is None else during_spread))
+             for i, flag in enumerate(off)]
+    return pd.DataFrame(rows, columns=triage.CYCLE_COLUMNS)
+
+
+def _shape(off, **kw):
+    """shape() on that table, wired as the pass wires it: the spread of the
+    cycles becomes a layer, and the rise rule on it is the queue test."""
+    table = _cycles(off, **kw)
+    during = triage.span_bins(S0, S0 + len(off) * STEP)
+    base = triage.base_bins(S0)
+    layers = triage.Layers(triage.icmp_bins("X", table, NO_LOSS))
+    return triage.shape(table, triage.rise(layers.get(triage.SPREAD, "X"), during, base),
+                        during, base)
+
+
+def test_the_pings_of_a_cycle_spreading_out_is_a_queue():
+    # The floor never leaves the base level; the median leaves it by 4 ms.
+    found = _shape([False] * 24, during_spread=4.4)
+    assert (found["state"], found["spread"]) == ("queue", "up")
+    assert found["spread_rise"] == pytest.approx(4.0, abs=0.1)
+
+
+def test_a_floor_that_alternates_between_two_levels_hops():
+    found = _shape([i % 2 == 0 for i in range(24)])
+    assert (found["state"], found["spread"]) == ("hop", "flat")
+    assert found["off_base"] == pytest.approx(0.5)
+    assert found["switch_ratio"] == pytest.approx(1.0, abs=0.1)
+    assert found["hours_mixed"] == 1.0
+
+
+def test_a_floor_raised_for_the_whole_period_held_one_level():
+    found = _shape([True] * 24)
+    assert found["state"] == "sustained"
+    assert (found["off_base"], found["hours_mixed"]) == (1.0, 0.0)
+    assert found["switch_ratio"] < triage.SWITCH_RATIO
+
+
+def test_a_floor_that_never_left_the_base_level_decides_nothing():
+    # A rise under the level tolerance looks like this: the triage says so
+    # instead of calling it one sustained level.
+    found = _shape([False] * 24)
+    assert found["state"] == "undecided"
+    assert (found["off_base"], found["switch_ratio"]) == (0.0, None)
+
+
+def test_a_queue_wins_over_the_levels():
+    # The floor alternates and the spread rose: the spread is tested first.
+    assert _shape([i % 2 == 0 for i in range(24)], during_spread=4.4)["state"] == "queue"
+
+
+def test_two_states_must_both_be_occupied_for_hopping():
+    # The same twelve off-base cycles, two in each of six hours: a tenth of
+    # a ten-hour period, under a tenth of an eleven-hour one. Only the
+    # precondition changes, and with it the verdict.
+    def off(hours):
+        return [(i % 12 in (2, 8)) and i // 12 < 6 for i in range(12 * hours)]
+
+    ten, eleven = _shape(off(10)), _shape(off(11))
+    assert (ten["state"], eleven["state"]) == ("hop", "undecided")
+    assert ten["off_base"] == pytest.approx(0.10)
+    assert eleven["off_base"] < triage.OFF_LOW
+    for found in (ten, eleven):
+        assert found["switch_ratio"] >= triage.SWITCH_RATIO
+        assert found["hours_mixed"] >= triage.MIXED_HOURS
+
+
+def test_hopping_needs_half_of_the_hours_to_hold_both_states():
+    # The floor alternates for one hour of four and sits at the base level
+    # after it: it switched often enough, in too few hours.
+    found = _shape([i % 2 == 0 and i < 12 for i in range(48)])
+    assert found["state"] == "undecided"
+    assert found["switch_ratio"] >= triage.SWITCH_RATIO
+    assert found["hours_mixed"] == 0.25
+
+
+def test_a_period_without_cycles_of_its_own_is_no_data():
+    table = _cycles([True] * 24)
+    during = triage.span_bins(S0 + DAY, S0 + DAY + 2 * 3600)  # a day with no cycles
+    found = triage.shape(table, None, during, triage.base_bins(S0))
+    assert (found["state"], found["spread"]) == ("nodata", "nodata")
+    assert found["off_base"] is None
+    assert triage.shape(None, None, during, triage.base_bins(S0))["state"] == "nodata"
+
+
+def test_the_switch_rate_is_measured_against_independent_draws():
+    # n cycles, n1 off the base level and n0 at it: independent draws differ
+    # on 2 n0 n1 / (n (n - 1)) of the neighboring pairs.
+    alternating = np.array([i % 2 == 0 for i in range(10)])
+    assert triage.switch_ratio(alternating) == pytest.approx(1.0 / (2 * 25 / (10 * 9)))
+    blocked = np.array([False] * 5 + [True] * 5)
+    assert triage.switch_ratio(blocked) == pytest.approx((1 / 9) / (2 * 25 / (10 * 9)))
+    assert triage.switch_ratio(np.array([False] * 10)) is None  # one state only
+    assert triage.switch_ratio(np.array([False, True])) is None  # too few cycles
+
+
+def test_the_base_level_is_the_lowest_level_the_baseline_visits():
+    # Two levels in the baseline, 10 and 30 ms: the lower one is the base,
+    # whatever share the upper one holds.
+    floors = np.array([10.0] * 50 + [30.0] * 50)
+    assert 10.5 <= triage.base_top(floors) < 11.0
+    # A level 0.4 ms up is the same level: under the 0.5 ms tolerance.
+    assert triage.base_top(np.array([10.0] * 50 + [10.4] * 50)) > 10.4
+
+
+def test_a_congestion_period_carries_the_shape_and_a_degradation_does_not(tmp_path):
+    w = World()
+    w.icmp_loss["Facebook"] = lambda e: 20.0 if _during(e) else 0.0
+    p = _one(w, tmp_path)
+    assert (p["tri_shape"], p["tri_spread"]) == ("sustained", "flat")
+    assert p["off_base_share"] == 1.0 and p["hours_mixed"] == 0.0
+    assert "the floor held one raised level" in p["triage"]
+    q = _one(w, tmp_path / "2", kind=triage.DEGRADATION)
+    assert "tri_shape" not in q and "tri_spread" not in q
+    assert "off_base_share" not in q and "the floor" not in q["triage"]
+
+
+def test_the_sentence_says_what_the_floor_did(tmp_path):
+    w = World()
+    w.icmp["Facebook"] = lambda e: (7.5 + _noise(e, 0.3)
+                                    + (10 if _during(e) and (e // STEP) % 2 == 0 else 0))
+    p = _one(w, tmp_path)
+    assert p["tri_shape"] == "hop"
+    assert ("the floor switched between levels from cycle to cycle "
+            "(50 % of cycles off the base level)") in p["triage"]
+    w.icmp["Facebook"] = lambda e: 7.5 + _noise(e, 0.3)
+    w.icmp_step["Facebook"] = lambda e: 1.0 if _during(e) else 0.1
+    q = _one(w, tmp_path / "2")
+    assert q["tri_shape"] == "queue"
+    assert "the spread within a cycle rose (+4 ms)" in q["triage"]
+
+
+def test_the_shape_clause_is_last_before_the_path_and_the_breadth():
+    for state, clause in (("queue", "the spread within a cycle rose (+3 ms)"),
+                          ("hop", "the floor switched between levels from cycle to cycle "
+                                  "(38 % of cycles off the base level)"),
+                          ("sustained", "the floor held one raised level"),
+                          ("undecided", "how the floor moved: undecided"),
+                          ("nodata", "how the floor moved: no data")):
+        result = _result(triage.CONGESTION, _layer_result("up", rise=10, rose=True, lost=False))
+        result["shape"] = {"state": state, "spread": "up" if state == "queue" else "flat",
+                           "spread_rise": 3.0, "off_base": 0.38, "switch_ratio": 0.9,
+                           "hours_mixed": 0.8}
+        assert triage.text(result).endswith(
+            f"{clause}; path unchanged; only X rose.")
+
+
 # ───────────────────────── the path ─────────────────────────
 
 def _traces(paths, start=P0 - DAY):
@@ -396,7 +563,8 @@ def test_when_the_destination_itself_did_not_rise_the_sentence_does_not_say_only
         w.http[f"Facebook_h{v}"] = lambda e, v=v: 75 + v + _noise(e, 3)
     p = _one(w, tmp_path)
     assert p["triage"] == ("ICMP's median did not rise; TCP, HTTP, DNS, first hop and Wi-Fi "
-                           "did not; no loss; path unchanged; no other destination rose.")
+                           "did not; no loss; how the floor moved: undecided; path unchanged; "
+                           "no other destination rose.")
 
 
 def test_episode_traces_are_left_out_of_the_path():
