@@ -11,10 +11,11 @@ version gets a matching GitHub release and git tag.
 
 ## [2.71.1] — 2026-12-22
 
-One fix in Pro. A congestion period on a CDN destination that the
-experimental triage measured as a queue no longer carries the "edge change
-likely" mark, and the mark no longer says "not a queue". `AGENTS.md` also
-gains a rule about naming networks in public text.
+One fix in Pro, and shorter documentation. A congestion period on a CDN
+destination that the experimental triage measured as a queue no longer
+carries the "edge change likely" mark, and the mark no longer says "not a
+queue". The README and the site are less than half as long. `AGENTS.md`
+also gains a rule about naming networks in public text.
 
 ### Fixed
 
@@ -35,6 +36,19 @@ gains a rule about naming networks in public text.
   measured, because a reader would take a lead for a verdict. The rule also
   lists the addresses and names that stay out of public text, and several
   examples in the docs and tests now follow it.
+- **The documentation is less than half as long.** The README and the site
+  had grown to about 190,000 words. A page told the history of each feature
+  before it said what to type, and the Fleet guide alone was 32,000 words.
+  A newcomer could not find the install steps, and an operator could not
+  find a recovery procedure in a hurry. Every page now opens with what the
+  thing is for and the command, and keeps the commands, the settings, the
+  limits and the warnings. The history stays in this changelog. The README
+  is a short introduction that sends readers to the site. Several pages
+  also said things the code no longer does, and they are corrected: the
+  permanent Cloudflare tunnel steps, switching from ClickHouse back to
+  InfluxDB, HTTP probes sending 3 pings, the links in an alert, and Fleet
+  features the reference still called planned. The ClickHouse page now
+  says that its table deletes rows after one year.
 
 ## [2.71.0] — 2026-12-21
 
@@ -102,19 +116,6 @@ target.
   `ANYCAST_CENSUS=false` turns the download off, `ANYCAST_CENSUS_URL`
   points it at a mirror, and the doctor's `targets-labeled` check warns
   when the census is missing or more than 14 days old. `docs/anycast.md`.
-- **The documentation is less than half as long.** The README and the site
-  had grown to about 190,000 words. A page told the history of each feature
-  before it said what to type, and the Fleet guide alone was 32,000 words.
-  A newcomer could not find the install steps, and an operator could not
-  find a recovery procedure in a hurry. Every page now opens with what the
-  thing is for and the command, and keeps the commands, the settings, the
-  limits and the warnings. The history stays in this changelog. The README
-  is a short introduction that sends readers to the site. Several pages
-  also said things the code no longer does, and they are corrected: the
-  permanent Cloudflare tunnel steps, switching from ClickHouse back to
-  InfluxDB, HTTP probes sending 3 pings, the links in an alert, and Fleet
-  features the reference still called planned. The ClickHouse page now
-  says that its table deletes rows after one year.
 
 ## [2.70.0] — 2026-12-20
 
