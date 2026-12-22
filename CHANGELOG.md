@@ -9,6 +9,22 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Changed
+
+- **The documentation is less than half as long.** The README and the site
+  had grown to about 190,000 words. A page told the history of each feature
+  before it said what to type, and the Fleet guide alone was 32,000 words.
+  A newcomer could not find the install steps, and an operator could not
+  find a recovery procedure in a hurry. Every page now opens with what the
+  thing is for and the command, and keeps the commands, the settings, the
+  limits and the warnings. The history stays in this changelog. The README
+  is a short introduction that sends readers to the site. Several pages
+  also said things the code no longer does, and they are corrected: the
+  permanent Cloudflare tunnel steps, switching from ClickHouse back to
+  InfluxDB, HTTP probes sending 3 pings, the links in an alert, and Fleet
+  features the reference still called planned. The ClickHouse page now
+  says that its table deletes rows after one year.
+
 ## [2.70.0] — 2026-12-20
 
 Jitterbug 2.10.0. A congestion period longer than 48 hours now needs its RTT

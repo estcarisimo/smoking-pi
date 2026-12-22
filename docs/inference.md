@@ -334,6 +334,8 @@ from the shared pass's voters:
    sample still not positive is dropped and counted as `dropped`.
 4. The monitor's bins are left out, as in shared degradation.
 
+### Where the stream sits (experimental)
+
 The base does not change what BCP finds, because Jitterbug standardizes
 the minimum RTT by its median and its noise first. The base decides only
 how many samples fall at or below zero and are dropped. It is read off the
