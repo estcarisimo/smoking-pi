@@ -11,13 +11,14 @@ version gets a matching GitHub release and git tag.
 
 ## [2.71.0] — 2026-12-21
 
-A congestion period now says how its floor moved, and the word anycast
-comes from a measurement. The inference triage classes each period as a
-queue, as hopping between levels, or as one sustained level. Of the 14
-periods stored on the reference Pi, 2 read as a queue, 11 as hopping and 1
-as sustained, which is the hand reading. Every target is also looked up in
-the LACeS anycast census, and the dashboards say anycast only where the
-census lists the target.
+Two changes in Pro. A congestion period now says how its floor moved, and
+the word anycast comes from a measurement. The experimental inference
+triage classes each period as a queue, as hopping between levels, or as one
+sustained level, or says it cannot tell. Of the 14 periods stored on the
+reference Pi, 2 read as a queue, 11 as hopping and 1 as sustained, which is
+the hand reading. Every target is also looked up in the LACeS anycast
+census, and the dashboards say anycast only where the census lists the
+target.
 
 ### Added
 
