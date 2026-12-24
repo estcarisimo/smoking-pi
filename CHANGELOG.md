@@ -9,6 +9,26 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A GitHub Actions cache export no longer fails an image build.**
+  On `main`, after the merge that taught a probe with no store to trace
+  during a loss episode, `Image build (alerter, arm64)` built the image
+  and then failed while exporting it to the Actions cache: `error writing
+  layer blob: not_found`. The other twenty-seven image jobs passed, and
+  the pull request's run had finished green about fifteen minutes earlier.
+  A red `Images build (all)` blocks `main` for a cache write. The cache
+  index was already one scope per image and architecture, so the jobs were
+  not overwriting each other's indexes. Layer blobs are not scoped:
+  BuildKit stores each under its digest, and every image exports those
+  blobs at once (`mode=max`, which is what makes an unchanged image
+  rebuild in seconds). GitHub's cache service returns `not_found` when the
+  commit of a blob it just accepted is not yet visible, or when another
+  job is writing that same digest. The export now sets `ignore-error=true`,
+  so that answer is a warning and the build stays green. The scope and
+  `mode=max` are unchanged, and the next run writes the index again. The
+  release workflow does not use this cache.
+
 ## [2.71.1] — 2026-12-22
 
 One fix in Pro, and shorter documentation. A congestion period on a CDN
