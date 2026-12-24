@@ -16,7 +16,7 @@ dependencies = [
 # and torch; the image installs torch from the CPU-only index. Tests fake both.
 # The Dockerfile lists these dependencies again: keep the two in step.
 detect = [
-    "jitterbug-inference[bcp]>=2.3",
+    "jitterbug-inference[bcp]>=2.10",
 ]
 dev = [
     "pytest>=7.4.0",

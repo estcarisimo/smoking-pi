@@ -360,12 +360,17 @@ class TestDashboardsAreValidJson:
     def test_congestion_on_a_cdn_reads_as_an_edge_change(self):
         """Target Detail and Connectivity & Quality mark a congestion period
         on a CDN destination as a likely edge change by reading the kind this
-        module writes on target_labels (docs/inference.md, Anycast
-        destinations). A renamed kind would drop the mark without an error."""
+        module writes on target_labels (docs/inference.md, CDN and anycast
+        destinations), and say anycast only from the census label. A renamed kind would drop the mark without an error."""
         from common import asn
 
         cdn_kind = ('r._measurement == "target_labels"', 'r._field == "kind"',
                     f'r._value == "{asn.CDN}"')
+        # The word anycast comes from the census label this module writes,
+        # in each of its classes (docs/anycast.md).
+        census_label = ('r._field == "anycast"', f'"|{rrd2influx.anycast.HIGH}"',
+                        f'"|{rrd2influx.anycast.COMPREHENSIVE}"',
+                        f'"|{rrd2influx.anycast.MIXED}"')
         with open(GRAFANA_DASHBOARDS / "dashboards" / "Targets"
                   / "target_detail.json") as fh:
             annotations = json.load(fh)["annotations"]["list"]
@@ -374,7 +379,15 @@ class TestDashboardsAreValidJson:
         query = note["target"]["query"]
         assert all(part in query for part in cdn_kind)
         assert "contains(value: r.target, set: edge)" in query
-        assert "edge change likely (anycast/CDN destination)" in query
+        assert "edge change likely (CDN destination)" in query
+        assert "anycast/CDN" not in query
+        assert all(part in query for part in census_label)
+        # A period the triage measured as a queue is not marked: the mark
+        # is a reading, and the measurement wins. "queue" is the inference
+        # module's triage.QUEUE, which this image cannot import.
+        measured_queue = ('r._field == "tri_shape"',
+                          'not (exists r.tri_shape and r.tri_shape == "queue")')
+        assert all(part in query for part in measured_queue)
 
         with open(GRAFANA_DASHBOARDS / "dashboards" / "Connection"
                   / "connectivity_quality.json") as fh:
@@ -383,8 +396,11 @@ class TestDashboardsAreValidJson:
                         if p["title"] == "Detected episodes, by target (experimental)")
         query = timeline["targets"][0]["query"]
         assert all(part in query for part in cdn_kind)
-        edge = "persistent congestion: edge change likely (anycast/CDN destination), not a queue ("
-        assert edge in query
+        edge = "persistent congestion: edge change likely (CDN destination; "
+        assert edge in query and "anycast/CDN" not in query
+        assert "not a queue" not in query
+        assert all(part in query for part in measured_queue)
+        assert all(part in query for part in census_label)
         # The bar's value is its text; the first regex that matches colors it,
         # so the edge pattern must come before plain congestion's.
         patterns = [m["options"]["pattern"]
@@ -741,6 +757,9 @@ class FakeOperators:
     def owner(self, name, hosts):
         return self.table.get(name, ("unknown", "unknown", 0))
 
+    def addresses_of(self, name, hosts):
+        return [hosts[name]] if hosts.get(name, "").replace(".", "").isdigit() else []
+
 
 class TestDeliveryAxis:
     def test_without_lookups_every_target_is_unknown(self):
@@ -778,7 +797,7 @@ class TestDeliveryAxis:
                                         operators=ops) == 3
         assert ops.asked == [{"Netflix_1_DFW": "45.57.0.1", "YouTube": "www.youtube.com",
                               "home_nas": "192.168.1.10"}]
-        assert known["Netflix_1_DFW"][4:] == ("Netflix", "embedded_cache", 2906)
+        assert known["Netflix_1_DFW"][4:7] == ("Netflix", "embedded_cache", 2906)
 
     def test_failed_lookups_still_write_the_labels(self, monkeypatch, caplog):
         monkeypatch.setattr(rrd2influx, "write_with_retry", lambda *a, **k: True)
@@ -787,7 +806,7 @@ class TestDeliveryAxis:
             assert rrd2influx.record_labels(object(), "b", known, 1000, fetch=lambda: LABELS,
                                             operators=FakeOperators({}, fail=True)) == 3
         assert "delivery lookups failed: TimeoutError" in caplog.text
-        assert all(v[4:] == ("unknown", "unknown", 0) for v in known.values())
+        assert all(v[4:7] == ("unknown", "unknown", 0) for v in known.values())
 
     def test_the_shared_cache_labels_a_lan_host_local(self, tmp_path, monkeypatch):
         monkeypatch.setattr(rrd2influx, "write_with_retry", lambda *a, **k: True)
@@ -800,6 +819,67 @@ class TestDeliveryAxis:
         known = {}
         rrd2influx.record_labels(object(), "b", known, 1000, fetch=lambda: LABELS,
                                  operators=ops)
-        assert known["YouTube"][4:] == ("Google", "content_network", 15169)
-        assert known["Netflix_1_DFW"][4:] == ("Netflix", "embedded_cache", 2906)
-        assert known["home_nas"][4:] == ("local network", "local", 0)
+        assert known["YouTube"][4:7] == ("Google", "content_network", 15169)
+        assert known["Netflix_1_DFW"][4:7] == ("Netflix", "embedded_cache", 2906)
+        assert known["home_nas"][4:7] == ("local network", "local", 0)
+
+
+class TestAnycastLabel:
+    """The census label on target_labels: every target, from every address."""
+
+    def census(self, tmp_path, date="2026-12-21"):
+        directory = tmp_path / "anycast"
+        directory.mkdir(exist_ok=True)
+        (directory / "census-ipv4.json").write_text(json.dumps({
+            "date": date, "fetched": 1000.0,
+            "prefixes": {"142.250.0.0/24": [12, 40, 0, False, 40, "15169"],
+                         "45.57.0.0/24": [2, 1, 0, True, 0, "2906"]}}))
+        c = rrd2influx.anycast.Census(directory, clock=lambda: 2000.0, fetch=None)
+        assert c.refresh()
+        return c
+
+    def ops(self, tmp_path):
+        answers = {"www.youtube.com": ("142.250.0.1", []), "45.57.0.1": ("45.57.0.1", []),
+                   "192.168.1.10": ("192.168.1.10", [])}
+        every = {"www.youtube.com": ["142.250.0.1", "142.250.9.1"]}
+        return rrd2influx.Operators(tmp_path / "ops.json", clock=lambda: 1.0,
+                                    resolve_fn=answers.get, origin_fn=lambda ip: None,
+                                    addresses_fn=lambda h: every.get(h, []))
+
+    def lines(self, monkeypatch, **kwargs):
+        written = []
+        monkeypatch.setattr(rrd2influx, "write_with_retry",
+                            lambda api, bucket, points: written.extend(points) or True)
+        rrd2influx.record_labels(object(), "b", kwargs.pop("known", {}), 1000,
+                                 fetch=lambda: LABELS, **kwargs)
+        return {p.to_line_protocol().split(" ")[0].split("=")[1]: p.to_line_protocol()
+                for p in written}
+
+    def test_each_target_gets_the_label_from_all_its_addresses(self, tmp_path, monkeypatch):
+        lines = self.lines(monkeypatch, operators=self.ops(tmp_path),
+                           census=self.census(tmp_path))
+        youtube = lines["YouTube"]   # one of its two /24s in the census
+        assert 'anycast="mixed"' in youtube and "anycast_addresses=2i" in youtube
+        assert "anycast_listed=1i" in youtube and "anycast_gcd=40i" in youtube
+        assert 'anycast_census="2026-12-21"' in youtube
+        netflix = lines["Netflix_1_DFW"]
+        assert 'anycast="comprehensive"' in netflix and "anycast_partial=true" in netflix
+        nas = lines["home_nas"]
+        assert 'anycast="absent"' in nas and "anycast_ab=0i" in nas
+        assert 'kind="' in nas and 'service="home_nas"' in nas   # the old fields stay
+
+    def test_a_new_census_date_relabels(self, tmp_path, monkeypatch):
+        known = {}
+        ops = self.ops(tmp_path)
+        self.lines(monkeypatch, known=known, operators=ops, census=self.census(tmp_path))
+        assert self.lines(monkeypatch, known=known, operators=ops,
+                          census=self.census(tmp_path)) == {}
+        again = self.lines(monkeypatch, known=known, operators=ops,
+                           census=self.census(tmp_path, "2026-12-28"))
+        assert len(again) == 3 and 'anycast_census="2026-12-28"' in again["YouTube"]
+
+    def test_no_census_is_off_and_no_lookups_unknown(self, tmp_path, monkeypatch):
+        off = self.lines(monkeypatch, operators=self.ops(tmp_path))
+        assert all('anycast="off"' in line for line in off.values())
+        plain = rrd2influx.label_points(LABELS, {}, 1000)
+        assert all('anycast="unknown"' in p.to_line_protocol() for p in plain)

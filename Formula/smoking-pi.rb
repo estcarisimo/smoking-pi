@@ -13,8 +13,8 @@ class SmokingPi < Formula
 
   desc "SmokePing network monitoring stack, from a Raspberry Pi to any Docker host"
   homepage "https://github.com/estcarisimo/smoking-pi"
-  url "https://github.com/estcarisimo/smoking-pi/archive/refs/tags/v2.67.1.tar.gz"
-  sha256 "9730cdb0cb81a4e439fb55e87c2df4a1eeac421486f65b1157e23e137e5c0121"
+  url "https://github.com/estcarisimo/smoking-pi/archive/refs/tags/v2.71.1.tar.gz"
+  sha256 "190d2b153cf3d339b14ef63f42113bbcc1d1c5f2a7330b4e6c21bbce8fdfffde"
   license "MIT"
   head "https://github.com/estcarisimo/smoking-pi.git", branch: "main"
 

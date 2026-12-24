@@ -102,6 +102,16 @@ When database is unavailable, the system automatically falls back to YAML config
 - Web interface operates in YAML-only mode
 - Migration tools help transition back to database
 
+### REST API
+
+The API listens on `127.0.0.1:5000` in Pro and takes a bearer token:
+
+```bash
+TOKEN=$(sudo smoking-pi config get CONFIG_API_TOKEN --show-secrets)
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:5000/targets
+curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:5000/generate
+```
+
 ## Integration
 
 ### Database-First Architecture

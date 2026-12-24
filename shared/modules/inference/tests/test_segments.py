@@ -6,9 +6,11 @@ import segments
 
 T0 = 1_790_000_000
 END = T0 + 3 * 3600
-# The house's first hops, private ones after a public one included, as the
-# staging Pi's traces read: hops 1-5 every destination crosses.
-PREFIX = ["192.168.86.1", "136.25.220.1", "10.248.2.13", "10.248.0.77", "216.21.171.16"]
+# Made-up first hops of a house, private ones after a public one included:
+# hops 1-5 every destination crosses.
+# Global addresses on purpose: segments.py reads the documentation ranges
+# (203.0.113.0/24) as private.
+PREFIX = ["192.168.86.1", "9.9.9.1", "10.248.2.13", "10.248.0.77", "9.9.9.16"]
 
 
 def _iso(epoch):
@@ -167,7 +169,7 @@ def test_private_hops_are_named_by_the_public_hop_before_them():
 
 
 def test_the_same_private_address_in_two_networks_is_two_routers():
-    a = {"hops": ["216.21.171.1", "10.0.0.1"], "asns": [], "ixps": {}, "reached": True}
+    a = {"hops": ["9.9.9.17", "10.0.0.1"], "asns": [], "ixps": {}, "reached": True}
     b = {"hops": ["131.125.181.85", "10.0.0.1"], "asns": [], "ixps": {}, "reached": True}
     assert set(segments.segments(a)) & set(segments.segments(b)) == set()
 

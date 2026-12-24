@@ -155,6 +155,27 @@ and gets a `#:` line when its consumer parses it (`int min=1`, `bool`,
 code that reads it, not from the comment. The doctor's `settings-schema`
 check enforces the shape.
 
+**Public text blames no network and locates no house.** Public text is
+everything on GitHub and the docs site: code, tests, commits, PRs, review
+comments, release notes, docs, and pictures.
+
+- You can name a network to say what it is or how it works: its AS, its
+  CDN, its anycast. You can also say what a probe to a target measured.
+- Do not attribute a real fault (loss, congestion, a slow hop) to a named
+  network. The probes of one house give a lead, not a verdict. Write "a
+  transit network" and blur the hop labels in the picture. The full case
+  goes in the maintainer's private notes.
+- When a fault was injected, say so in the sentence that names the network.
+- Never publish a public address of the house or of its ISP's routers, a
+  router hostname that spells one, a tailnet name or address, or the name
+  of a borrowed server. Private addresses (192.168.x, 10.x) are fine. Write
+  `<ISP gateway>`, or an address from 203.0.113.0/24. When a test needs a
+  globally routable address, use a public resolver's range, such as
+  9.9.9.0/24.
+
+GitHub keeps the old text of an edited PR or comment in its edit history.
+Check the text before you post it.
+
 **Stateful majors are not routine bumps.** `postgres` and `influxdb` major
 versions are excluded from Dependabot on purpose; a PG major over a live
 volume initializes an empty cluster while the real data sits orphaned, and CI

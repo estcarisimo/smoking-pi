@@ -10,6 +10,10 @@ modules that label targets (inference's shared detector, the exporter's
    (:func:`common.asn.use_table`), looked up locally;
 3. the operator and its kind from :func:`common.asn.classify`.
 
+With ``addresses_fn`` (the exporter's, for the anycast label of
+``common/anycast.py``), every address the host resolves to is kept too, as
+``ips``, from that call's own answer; without it only the first.
+
 Addresses are kept a day, owners a week, a failed lookup an hour, so a
 host that never resolves cannot hold the budget forever; at most
 ``BUDGET`` new lookups of each kind per pass, the oldest first. A lookup
@@ -64,10 +68,11 @@ class Operators:
     """Operator, kind and ASN per target, cached in a JSON file."""
 
     def __init__(self, path: Path, clock=time.time,
-                 resolve_fn=resolve, origin_fn=origin) -> None:
+                 resolve_fn=resolve, origin_fn=origin, addresses_fn=None) -> None:
         self.path = Path(path)
         self.clock = clock
         self._resolve, self._origin = resolve_fn, origin_fn
+        self._addresses = addresses_fn
         try:
             raw = json.loads(self.path.read_text())
         except (OSError, ValueError):
@@ -96,6 +101,9 @@ class Operators:
         def old(entry: dict | None, ttl: int) -> bool:
             if entry is None or blocked(entry.get("ip") or ""):
                 return True
+            # An address cached before the anycast label kept only the first.
+            if self._addresses and entry.get("ip") and "ips" not in entry:
+                return True
             return now - entry.get("at", now) > (FAILED_TTL if entry.get("failed") else ttl)
 
         def safe(fn):
@@ -119,10 +127,14 @@ class Operators:
                  if old(self.addresses.get(h), ADDRESS_TTL)][:BUDGET]
         if stale:
             with ThreadPoolExecutor(8) as pool:
-                for host, found in zip(stale, pool.map(safe(self._resolve), stale)):
-                    self.addresses[host] = (
-                        {"ip": found[0], "chain": found[1], "at": now} if found
-                        else failed(self.addresses.get(host), ADDRESS_TTL))
+                every = (list(pool.map(safe(self._addresses), stale)) if self._addresses
+                         else [None] * len(stale))
+                for host, found, ips in zip(stale, pool.map(safe(self._resolve), stale), every):
+                    entry = ({"ip": found[0], "chain": found[1], "at": now} if found
+                             else failed(self.addresses.get(host), ADDRESS_TTL))
+                    if found and self._addresses:
+                        entry["ips"] = list(ips or []) or [found[0]]
+                    self.addresses[host] = entry
         ips = set()
         for host, address in self.addresses.items():
             ip = _ipv4(address.get("ip"))
@@ -161,3 +173,11 @@ class Operators:
     def of(self, target: str, hosts: dict[str, str]) -> tuple[str, str]:
         """(operator, kind) of a target; ``unknown`` until its lookups succeed."""
         return self.owner(target, hosts)[:2]
+
+    def addresses_of(self, target: str, hosts: dict[str, str]) -> list[str]:
+        """Every IPv4 address the target's host resolved to (``ips``), else
+        its first one; empty until it resolves."""
+        address = self.addresses.get(host_of(hosts.get(target))) or {}
+        ips = address.get("ips") or [address.get("ip")]
+        return [str(ip) for ip in (_ipv4(i) for i in ips) if ip is not None
+                and not ip.is_unspecified]

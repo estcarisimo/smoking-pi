@@ -303,7 +303,7 @@ def test_frozen_tailscale_resolver_is_caught(repo, host_resolv):
         "pro-smokeping-1": (
             "nameserver 100.100.100.100\n"
             "nameserver fd7a:115c:a1e0::53\n"
-            "search tail6998da.ts.net lan\n"
+            "search tailnet-example.ts.net lan\n"
         ),
         "healthy": "nameserver 192.168.86.1\n",
     })
@@ -2988,3 +2988,50 @@ def test_a_leftover_spool_on_a_storing_host_leaves_the_replication_the_subject()
     docker = FakeDocker({PS_AGENT: (0, "pro-fleet-agent-1\n"),
                          EXEC_AGENT: (0, json.dumps(unreadable))})
     assert live_checks.check_fleet_probe_sending(docker).status == Status.OK
+
+
+# -- targets-labeled: the anycast census ------------------------------------------
+
+ANYCAST_QUERY = (f"{EXEC_INFLUX} {live_checks._INFLUX_QUERY} sh "
+                 f"{live_checks._ANYCAST_FLUX}")
+ANYCAST_HEAD = ("#group,false,false,false,false,false\n"
+                "#datatype,string,long,string,string,string\n"
+                "#default,_result,,,,\n,result,table,_field,_value,target\n")
+TODAY = datetime.datetime(2026, 12, 22, tzinfo=datetime.UTC).timestamp()
+
+
+def _with_census(labels: dict[str, tuple[str, str]]) -> FakeDocker:
+    """target -> (anycast, anycast_census), with every target identified."""
+    docker = _unknown({"version": 1, "targets": []})
+    body = ANYCAST_HEAD + "".join(
+        f",,0,anycast,{a},{t}\n,,0,anycast_census,{d},{t}\n" for t, (a, d) in labels.items())
+    docker.responses[ANYCAST_QUERY] = (0, body)   # before the generic query below
+    return _with_kinds(docker, {t: "cdn" for t in labels})
+
+
+def test_a_recent_census_says_nothing():
+    docker = _with_census({"uba_ar": ("high", "2026-12-21"), "UBA": ("absent", "2026-12-21")})
+    res = live_checks.check_targets_labeled(docker, now=lambda: TODAY)
+    assert res.status == Status.OK
+    assert any("anycast_census" in c for c in docker.calls)
+
+
+def test_no_census_loaded_warns():
+    docker = _with_census({"uba_ar": ("unknown", ""), "UBA": ("unknown", "")})
+    res = live_checks.check_targets_labeled(docker, now=lambda: TODAY)
+    assert res.status == Status.WARN and "missing or stale" in res.summary
+    assert "no LACeS anycast census is loaded" in res.findings[0].message
+
+
+def test_a_census_two_weeks_old_warns():
+    docker = _with_census({"uba_ar": ("high", "2026-12-01"), "UBA": ("absent", "2026-12-01")})
+    res = live_checks.check_targets_labeled(docker, now=lambda: TODAY)
+    assert res.status == Status.WARN
+    assert "from 2026-12-01, 21 days old" in res.findings[0].message
+
+
+def test_census_turned_off_or_never_written_says_nothing():
+    for labels in ({"uba_ar": ("off", ""), "UBA": ("off", "")}, {}):
+        docker = _with_census(labels) if labels else _with_kinds(
+            _unknown({"version": 1, "targets": []}), {"YouTube": "cdn"})
+        assert live_checks.check_targets_labeled(docker, now=lambda: TODAY).status == Status.OK

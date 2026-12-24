@@ -1,76 +1,68 @@
 # The Overview page and the public address
 
-Grafana opens on **Smoking Pi – Overview** (Pro, InfluxDB). It answers, in a
-few seconds, where the Pi is connected, whether the link is healthy, and
-which targets need a look:
+Grafana opens on **Smoking Pi – Overview** (Pro, InfluxDB). It answers where
+the Pi is connected, whether the link is healthy, and which targets need a
+look. With ClickHouse, Grafana keeps its own home page, because this one
+reads InfluxDB.
 
-- **Where it is connected:** the uplink (interface and whether it is
-  wireless), the Wi-Fi network (SSID), the public address the Internet
-  sees, the network (AS) that announces it, an approximate location, and
-  who resolves DNS for the house ([Which resolver answers](public-resolver.md)).
-- **Right now:** how many targets answered in the last 15 minutes on each
-  layer (ICMP ping, DNS, TCP handshake, HTTP/1.1–3), how many are losing
-  packets, the Wi-Fi signal, the round trip to the ISP's gateway (the
-  first hop past the home router that answers), and how many measurements
-  were written in the last hour. The DNS wizard's targets are counted
-  apart: many CDNs drop ICMP, so a silent wizard target is usually a probe
-  choice rather than an outage, as in [alerting](alerting.md).
-- **Over the selected range** (24 hours by default): ICMP latency and loss
-  per category of destination, the ISP gateway's latency against the Wi-Fi
-  signal, and counts of ISP gateway cut windows, Wi-Fi drops, uplink
-  changes and resolver changes. Uplink and resolver changes are marked on the
-  charts. A jump in every category at once is the house or the ISP; one
-  category alone is its destinations.
-- **Targets that need a look:** every target and layer, the lossiest first
-  and then the ones furthest above their own usual latency (their 24-hour
-  median). Comparing each target with itself is what lets a ping and an
-  HTTP fetch sort together. A click opens [Target
-  Detail](target-detail.md) for that target.
-- **Links** to the detailed dashboards.
+- **Where this Pi is connected**: the uplink interface and whether it is
+  wireless, the Wi-Fi network (SSID), the public address, the network (AS)
+  that announces it, an approximate location, and who answers DNS for the
+  house ([Which resolver answers](public-resolver.md)).
+- **Right now**, over the last 15 minutes: how many targets answered on each
+  layer (ICMP, DNS, TCP, HTTP/1.1 to 3), how many are losing packets, the
+  Wi-Fi signal, the round trip to the ISP's gateway, and how many
+  measurements were written in the last hour. DNS wizard targets are counted
+  apart, because many CDNs drop ICMP and a silent wizard target is usually
+  not an outage.
+- **Over the selected range**, 24 hours by default: ICMP latency and loss per
+  category, the ISP gateway's latency against the Wi-Fi signal, and counts
+  of gateway cut windows, Wi-Fi drops, uplink changes and resolver changes.
+  A jump in every category at once is the house or the ISP. A jump in one
+  category is its destinations.
+- **Targets that need a look**: every target and layer, the lossiest first,
+  then the ones furthest above their own 24-hour median latency. A click
+  opens [Target Detail](target-detail.md).
+- **Measurement budget** and **Traffic**: what the measurements cost
+  ([Measurement budget](measurement-budget.md)).
 
-On a wired uplink (an Ethernet cable, a server with no Wi-Fi) there is no
-radio to measure: the Wi-Fi network, signal and drops tiles read **wired /
-not measured** in the text color, never a fault. They decide it from the
-uplink the Pi records (`host_uplink`, kind `wired`) and the absence of any
-Wi-Fi sample; an uplink that is wireless with no sample in five minutes
-still reads **no Wi-Fi signal** in red.
-
-With ClickHouse, Grafana keeps its own home page: this one reads InfluxDB.
+On a wired uplink, the Wi-Fi network, signal and drops tiles read **wired /
+not measured** in the text color. That is not a fault. A wireless uplink
+with no Wi-Fi sample in five minutes reads **no Wi-Fi signal** in red.
 
 ## The public address
 
-Every `PUBLIC_IP_INTERVAL` (15 minutes), from the SmokePing container,
-`public_ip.py` asks Google's authoritative DNS server directly for
-`o-o.myaddr.l.google.com` (TXT). The answer is the address the question came
-from, which is the house's public address. It asks once over IPv4 and once
-over IPv6; a family with no route here writes nothing, so most houses show
-"no IPv6".
+Every `PUBLIC_IP_INTERVAL` (15 minutes), the SmokePing container asks
+Google's authoritative DNS server directly for `o-o.myaddr.l.google.com`
+(TXT). The answer is the address the question came from: the house's public
+address. It asks once over IPv4 and once over IPv6. A family with no route
+writes nothing, so most houses show no IPv6.
 
-- **Network:** the AS that announces the address, looked up on the Pi in
-  the routing table it downloads from CAIDA (the same lookup
-  [resolver identity](public-resolver.md) uses; see [Path](path.md) for the
-  data).
-- **Approximate location:** city, region and country from
-  [ipinfo.io](https://ipinfo.io). This is geolocation *by address*: often
-  the ISP's point of presence, sometimes another city, never the house. It
-  is asked only when the address changes or once a day. IPinfo also returns
+- **Network**: the AS that announces the address, looked up on the Pi in its
+  copy of CAIDA's routing table
+  ([Where the networks come from](path.md#where-the-networks-come-from)).
+- **Approximate location**: city, region and country from
+  [ipinfo.io](https://ipinfo.io). Geolocation by address often finds the
+  ISP's point of presence, sometimes another city, and never the house. It
+  is asked only when the address changes, or once a day. IPinfo also returns
   coordinates, a postal code and a reverse hostname; none of them is kept.
 
-A change of address or network writes the old one as `previous`, like the
-other collectors.
+It writes the measurement `public_ip`, tagged `family` (`ipv4` or `ipv6`). A
+change of address or network also writes the old one as `previous`.
 
 ## Settings
 
-In the env file (`smoking-pi config set`):
+Change them with `smoking-pi config set`:
 
-| Key | Default | |
+| Setting | Default | Meaning |
 |---|---|---|
-| `PUBLIC_IP_INTERVAL` | `900` | Seconds between checks (60 at least) |
-| `PUBLIC_IP_GEO` | `true` | `false` (or `0`, `off`, `no`, in any case) turns the location lookup off: the address is then never sent to ipinfo.io |
-| `IPINFO_TOKEN` | empty | Optional; without one, IPinfo's free tier is far above one lookup a day |
+| `PUBLIC_IP_INTERVAL` | `900` | Seconds between checks; at least 60 |
+| `PUBLIC_IP_GEO` | `true` | `false`, `0`, `off` or `no` turns the location lookup off |
+| `IPINFO_TOKEN` | empty | Optional; the free tier covers one lookup a day |
 
-What leaves the house: one DNS query per family to Google's authoritative
-server per cycle, the routing table's daily download from CAIDA (which
-carries nothing about the house), and, unless `PUBLIC_IP_GEO=false`, one HTTPS request a day to
-ipinfo.io carrying the address. Grafana sits behind its login; the address
-and location are in InfluxDB like every other measurement.
+What leaves the house: one DNS query per family per cycle to Google's
+authoritative server, and the routing table's download from CAIDA, which
+carries nothing about the house. Unless `PUBLIC_IP_GEO` is off, one HTTPS
+request a day also sends the address to ipinfo.io. Grafana sits behind its
+login, and the address and location are stored in InfluxDB like every other
+measurement.
