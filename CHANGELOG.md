@@ -11,8 +11,21 @@ version gets a matching GitHub release and git tag.
 
 ### Added
 
-- **OpenTofu modules for a dedicated lead on Hetzner Cloud.** No command
-  uses them yet. They are the base of a later `smoking-pi cloud`. A lead on
+- **What a dedicated lead on Hetzner would cost, before paying for it.**
+  `smoking-pi cloud plan NAME`, run on your own machine, reads the prices and
+  the stock from Hetzner and shows the server, the IPv4, the volume, the open
+  ports and the release, with the total for a month. Then it shows what
+  OpenTofu would create. Until now an operator learned the price in Hetzner's
+  console, and that a type had no stock when creating it failed. `smoking-pi
+  cloud status` shows what a lead has, what it costs, which ports answer, and
+  what was changed at Hetzner since. It finds a lead by its labels too, so a
+  machine that lost its OpenTofu state does not create, and pay for, a second
+  one. Neither command can create, change or delete anything. The token comes
+  from `HCLOUD_TOKEN` or a prompt that does not show it, and is written
+  nowhere. `cloud apply` and `cloud destroy` are not there yet, and neither
+  command has run against Hetzner's real API (docs/plan-lead-on-hetzner.md).
+- **OpenTofu modules for a dedicated lead on Hetzner Cloud.** `cloud plan`
+  and `cloud status` read them, and no command applies them yet. A lead on
   a rented server had to be created by hand, and one mistake there loses the
   history or opens SSH to the internet. `shared/cloud/hetzner/keep` holds
   the data volume and, in public mode, the IPv4. `shared/cloud/hetzner/host`
@@ -37,10 +50,11 @@ version gets a matching GitHub release and git tag.
   replacing its disk or its Pi loses it. A lead with
   `FLEET_LEAD_SHARE_HISTORY=true` now answers a lead of the same fleet with
   one hour of one bucket at a time: each probe's bucket, those of probes
-  that left or were revoked, and the `fleet` bucket. A lead that handed the
-  role over asks the active lead who the fleet's leads are, so one removed
-  since reads nothing. The setting is off by default, and nothing is written
-  or deleted on the lead that answers. See [The history another lead
+  that left or were revoked, and the `fleet` bucket. It first asks the fleet's
+  other leads who leads, so a lead removed since the move reads nothing, and
+  neither does one that was replaced and still believes that it leads. The
+  setting is off by default, and nothing is written or deleted on the lead
+  that answers. See [The history another lead
   reads](fleet-reference.md#the-history-another-lead-reads).
 - **`smoking-pi fleet lead copy-history` brings the history to the new
   lead.** After the lead role moved, the months a probe with no store had

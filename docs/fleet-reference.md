@@ -553,16 +553,29 @@ registry copy that a standby always takes holds none.
 - **Who may read**: a lead on the fleet's current list, whatever its role,
   with its lead client certificate. A probe's certificate gets
   `unauthenticated`.
-- **Who has that list**: the active lead. A lead that handed the role over
-  asks it (`POST /fleet/lead/state`), at most every 30 s. A lead removed
-  after the move therefore reads nothing, and one that joined after it
-  reads. When the active lead does not answer, the old one answers
-  `leads_unconfirmed` and nothing else.
-- **When the lead that took the role is lost** and a third one took it with
-  `--old-lead-gone`, the old lead does not know whom to ask. On the active
-  lead, run `smoking-pi fleet lead standby LEAD` with the old lead's name.
-  The old lead has the new list within 10 minutes, with its next registry
-  copy.
+- **How it knows that list**: a lead that was replaced while it was off goes
+  on believing that it leads, so no lead is taken at its word alone, its own
+  included. The lead asked for its history asks every lead that it knows of
+  who leads (`POST /fleet/lead/state`), and every lead that an answer names,
+  at most every 30 s. It goes by the list of the lead that serves with the
+  highest epoch. A lead removed after a move therefore reads nothing, and one
+  that joined after it reads.
+- **When it cannot tell**, it answers `leads_unconfirmed` and nothing else.
+  Its log says why:
+    - A lead on that list does not answer. It may have taken the role since.
+      Start it, or upgrade it if it runs an older release. If it is gone, take
+      it off the list with `smoking-pi fleet lead remove LEAD` on the active
+      lead.
+    - Two leads serve, and it is not clear which one took the role last.
+    - Another lead says that this one was removed from the fleet.
+    - This one was replaced and has not stepped down yet.
+- **A lead that the old one never heard of** cannot be confirmed: it joined
+  after the move, and then took the role with `--old-lead-gone`. Nobody whom
+  the old lead can reach names it. A lead that is a standby hears of every
+  lead that joins, within 10 minutes. So after each move, make the old lead a
+  standby again with `smoking-pi fleet lead standby LEAD`. If it is too late
+  for that, start the lost lead once, because its list names the new one. If
+  that lead is gone for good, no lead can read the old one's history.
 - **Which leads answer**: one that leads or led, also once it is a standby
   again. One that never led has nothing to share and answers
   `not_current_lead`.
@@ -2132,7 +2145,7 @@ Every non-2xx body. ``message`` is a fixed sentence chosen by ``code``, never de
 | `lead_exists` | 409 | stop | That lead id or address is already one of this fleet's leads. |
 | `lead_removed` | 403 | stop | This lead was removed from the fleet's leads. |
 | `history_not_shared` | 403 | stop | This lead does not share its history with other leads. |
-| `leads_unconfirmed` | 503 | backoff | This lead could not ask the active lead which leads the fleet has. |
+| `leads_unconfirmed` | 503 | backoff | This lead could not confirm with the others which leads the fleet has. |
 | `not_current_lead` | 421 | next_lead | This lead is not the current one. |
 | `too_large` | 413 | fix_request | The request body is too large. |
 | `rate_limited` | 429 | backoff | Too many requests. |

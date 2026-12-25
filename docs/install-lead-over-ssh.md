@@ -8,6 +8,9 @@ address of the host.
 In the examples, `admin@203.0.113.7` is the host, and `100.64.0.7` is its
 Tailscale address.
 
+If you do not have the server yet, see
+[Plan a dedicated lead on Hetzner](plan-lead-on-hetzner.md).
+
 ## Before you start
 
 On your machine you need:
