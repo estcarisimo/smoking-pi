@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives import serialization
 from leadkit import (LEAD_URL, NODE, Clock, FakeTLSSocket, cfg, enroll, heartbeat_body,
                      make_lead)
 
-from fleet import admin, layout, lead, pki, protocol, roster, settings, standby, statefile
+from fleet import admin, layout, lead, pki, protocol, roster, settings, standby, statefile, status
 from fleet.registry import Registry
 from fleet.transport import TransportError
 
@@ -518,6 +518,22 @@ def test_an_invalid_token_is_refused_before_its_request_is_read(active):
 def dataclass_replace(obj, **kw):
     import dataclasses
     return dataclasses.replace(obj, **kw)
+
+
+def test_a_lead_service_idling_without_a_fleet_leaves_a_host_that_can_join(
+        tmp_path, active, monkeypatch):
+    """`role lead` starts the lead service before `fleet lead join`: what it
+    writes while it idles is not lead state."""
+    apaths, service, _clock = active
+    spaths = layout.lead_paths(tmp_path / "standby")
+    monkeypatch.setenv("FLEET_STATE_DIR", str(spaths.root))
+    monkeypatch.setattr(lead.runner, "run",
+                        lambda report, *_a, **_k: status.write(report, spaths.root))
+    assert lead.main() == 0
+    assert json.loads(spaths.status.read_text())["state"] == "no_fleet"
+    assert admin.lead_self(spaths) == {"state": "none"}
+    _spaths, result, *_ = run_join(tmp_path, apaths, service, token(apaths))
+    assert result["joined"] is True
 
 
 def test_lead_self_reads_only_fleet_json(tmp_path, active):

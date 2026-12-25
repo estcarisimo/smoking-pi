@@ -5998,9 +5998,18 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
 @test "fleet lead join refuses a Pi that already has lead state, and keeps nothing of a failed join" {
     LJS="spfleetlead1_eyJmbGVldF9pZCI6IjBiMWUyZjNhLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSJ9"
     export STUB_LEAD_VOLUME=1
+    for state in '{"state": "lead", "role": "active", "joined_as": null}' '{"state": "lead", "role": "retired", "joined_as": "standby"}' \
+            '{"state": "lead", "role": "standby", "joined_as": null}' '{"state": "partial"}' '{"state": "corrupt"}'; do
+        export STUB_FLEET_LEAD_SELF="$state"
+        run bash -c "printf '%s\n' '$LJS' | '$CLI' fleet lead join --url 192.0.2.20"
+        [ "$status" -eq 1 ] || { echo "$state: $output"; false; }
+        [[ "$output" == *"already has a lead's state"* ]] || { echo "$state: $output"; false; }
+    done
+    # A state nobody could read is not "none".
+    unset STUB_FLEET_LEAD_SELF
     run bash -c "printf '%s\n' '$LJS' | '$CLI' fleet lead join --url 192.0.2.20"
     [ "$status" -eq 1 ]
-    [[ "$output" == *"already has a lead's state"* ]]
+    [[ "$output" == *"could not be read"*"Nothing was changed"* ]]
     if grep -q 'fleet.standby' "$DOCKER_LOG"; then false; fi
     unset STUB_LEAD_VOLUME
     export STUB_LEAD_JOIN='{"joined": false, "code": "token_invalid"}' STUB_LEAD_JOIN_RC=1
@@ -6018,6 +6027,82 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     grep -q 'volume rm pro_fleet-lead-state' "$DOCKER_LOG"
     if grep -q '^FLEET_LEAD_URLS=https://192.0.2.20' "$SMOKING_PI_ENV_FILE"; then false; fi
     if grep -q 'fleet-lead' <(grep '^COMPOSE_PROFILES' "$SMOKING_PI_ENV_FILE"); then false; fi
+}
+
+lead_join_string() {
+    # A lead join string for fleet $1.
+    printf 'spfleetlead1_%s' "$(printf '{"fleet_id":"%s","lead_urls":["https://lead.example:8443"],"token":"SECRETTOKENxyzSECRETTOKENxyz12345678","root_sha256":"%064d"}' "$1" 0 | python3 -c 'import base64,sys; print(base64.urlsafe_b64encode(sys.stdin.buffer.read()).decode().rstrip("="))')"
+}
+
+@test "role lead and fleet lead join: either order ends on the same settings, and a repeat changes nothing" {
+    LJS="$(lead_join_string 0b1e2f3a-0000-4000-8000-000000000001)"
+    export STUB_LEAD_JOIN='{"joined": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "role": "standby", "epoch": 4, "active": "https://lead.example:8443"}'
+    standby='{"state": "lead", "role": "standby", "joined_as": "standby", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "urls": ["https://192.0.2.20:8443"]}'
+    start='COMPOSE_PROFILES=influxdb,alerts\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n'
+    # Join first, then the role.
+    printf "$start" > "$SMOKING_PI_ENV_FILE"
+    run bash -c "printf '%s\n' '$LJS' | '$CLI' fleet lead join --url 192.0.2.20"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"This Pi keeps measuring"* ]]
+    run "$CLI" role lead
+    [ "$status" -eq 0 ]
+    sort "$SMOKING_PI_ENV_FILE" > "$BATS_TEST_TMPDIR/join-first"
+    # The role first: the lead service runs, holding no fleet yet.
+    rm -f "$DOCKER_LOG.lead-stdin"
+    printf "$start" > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" role lead
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"smoking-pi fleet lead join --url https://192.0.2.10:8443"* ]]
+    export STUB_FLEET_LEAD_ID=l1 STUB_LEAD_VOLUME=1 STUB_FLEET_LEAD_SELF='{"state": "none"}' STUB_FLEET_LEAD='{"state": "no_fleet"}'
+    : > "$DOCKER_LOG"
+    run bash -c "printf '%s\n' '$LJS' | '$CLI' fleet lead join --url 192.0.2.20"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Joined as a standby lead"* ]]
+    [[ "$output" != *"keeps measuring"* ]]
+    # The idle service reads the lead state when it starts: a new container.
+    compose_calls | grep -q 'up -d --no-deps --force-recreate fleet-lead'
+    sort "$SMOKING_PI_ENV_FILE" > "$BATS_TEST_TMPDIR/role-first"
+    diff "$BATS_TEST_TMPDIR/join-first" "$BATS_TEST_TMPDIR/role-first"
+    grep -qx 'FLEET_LEAD_URLS=https://192.0.2.20:8443' "$SMOKING_PI_ENV_FILE"
+    # Both again: nothing joins, starts or is written, and nothing fails.
+    export STUB_FLEET_LEAD_SELF="$standby" STUB_FLEET_LEAD='{"state": "serving"}'
+    : > "$DOCKER_LOG"
+    run bash -c "printf '%s\n' '$LJS' | '$CLI' fleet lead join --url 192.0.2.20"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"already a standby lead of fleet 0b1e2f3a-0000-4000-8000-000000000001"* ]]
+    run "$CLI" role lead
+    [ "$status" -eq 0 ]
+    if grep -q 'fleet.standby\| up -d' "$DOCKER_LOG"; then false; fi
+    sort "$SMOKING_PI_ENV_FILE" | diff "$BATS_TEST_TMPDIR/join-first" -
+}
+
+@test "fleet lead join on a standby: finishes a join that stopped half-way, refuses another fleet's string" {
+    export STUB_LEAD_VOLUME=1 STUB_FLEET_LEAD_ID=l1 STUB_FLEET_LEAD='{"state": "no_fleet"}'
+    export STUB_FLEET_LEAD_SELF='{"state": "lead", "role": "standby", "joined_as": "standby", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "urls": ["https://192.0.2.20:8443"]}'
+    # Joined, then stopped before the settings were written.
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\nFLEET_LEAD_MODE=dedicated\n' > "$SMOKING_PI_ENV_FILE"
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    run bash -c "printf '%s\n' '$(lead_join_string 0b1e2f3a-0000-4000-8000-000000000002)' | '$CLI' fleet lead join --url 192.0.2.20"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"standby lead of fleet 0b1e2f3a-0000-4000-8000-000000000001"*"0b1e2f3a-0000-4000-8000-000000000002"*"fleet lead leave"* ]]
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    if grep -q ' up -d' "$DOCKER_LOG"; then false; fi
+    run "$CLI" fleet lead join --url 192.0.2.20 </dev/null
+    [ "$status" -eq 0 ]
+    grep -qx 'FLEET_LEAD_URLS=https://192.0.2.20:8443' "$SMOKING_PI_ENV_FILE"
+    compose_calls | grep -q 'up -d --no-deps --force-recreate fleet-lead'
+    if grep -q 'fleet.standby' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet lead join that fails on a dedicated lead keeps the volume its lead service uses" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\nFLEET_LEAD_MODE=dedicated\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_LEAD_VOLUME=1 STUB_FLEET_LEAD_SELF='{"state": "none"}'
+    export STUB_LEAD_JOIN='{"joined": false, "code": "token_invalid"}' STUB_LEAD_JOIN_RC=1
+    run bash -c "printf '%s\n' '$(lead_join_string 0b1e2f3a-0000-4000-8000-000000000001)' | '$CLI' fleet lead join --url 192.0.2.20"
+    [ "$status" -eq 1 ]
+    grep -q 'fleet.standby join' "$DOCKER_LOG"
+    if grep -q 'volume rm' "$DOCKER_LOG"; then false; fi
+    if grep -q '^FLEET_LEAD_URLS=' "$SMOKING_PI_ENV_FILE"; then false; fi
 }
 
 @test "fleet lead approve shows the request, asks for its name, and sends an offline root key on stdin only" {
@@ -8765,7 +8850,7 @@ lead_env() {
     [ "$status" -eq 0 ]
     grep -qx 'SMOKING_PI_ROLE=lead' "$SMOKING_PI_ENV_FILE"
     [[ "$output" != *"measured before"* ]]
-    [[ "$output" == *"'smoking-pi fleet status' shows the fleet it leads"* ]]
+    [[ "$output" == *"'smoking-pi fleet status' shows its fleet and its place in it"* ]]
     printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
     fail_docker_on "volume ls -q"
     run "$CLI" role lead
