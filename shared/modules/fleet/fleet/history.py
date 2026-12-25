@@ -92,12 +92,13 @@ class History:
         return (reconcile.hour_floor(seed.rfc3339_ns(rows[0]["_time"]) // 10**9)
                 if rows else None)
 
-    def count(self, bucket: str, hour: int) -> dict[str, int]:
-        """Field values per measurement in the hour, as a probe counts its own."""
+    def count(self, bucket: str, hour: int, folded: bool = True) -> dict[str, int]:
+        """Field values per measurement in the hour, as a probe counts its own
+        (``folded``: reconcile.parse_counts)."""
         rows = self._read(lambda: self.influx.query_rows(
             reconcile.count_flux(bucket, hour, hour + reconcile.WINDOW_SECONDS),
             reconcile.COUNT_MAX_BYTES))
-        return reconcile.parse_counts(rows or [], hour).get(hour, {})
+        return reconcile.parse_counts(rows or [], hour, folded).get(hour, {})
 
     def points(self, bucket: str, hour: int) -> bytes:
         """The hour's points: gzip line protocol, in nanoseconds."""

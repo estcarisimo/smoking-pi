@@ -197,8 +197,9 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      fleet's lead role; the active lead retires, keeping its
                      data and keys. Safe to run again if it stops half-way.
                      Names first the probes with no store: what they sent
-                     before the move stays on the old lead, and going ahead
-                     needs --accept-risk as well (or typing it).
+                     before the move is on the old lead until 'copy-history'
+                     brings it, and going ahead needs --accept-risk as well
+                     (or typing it).
   fleet lead promote --old-lead-gone [--fleet-name NAME] [--accept-risk]
                      The active lead is gone for good: take the role from this
                      standby's last copy (or a retired lead's own records).
@@ -208,6 +209,15 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      old, or an address where something other than the lead
                      answers or nothing can be told, also need --accept-risk
                      (or typing it).
+  fleet lead copy-history [--from LEAD] [--status]
+                     On a standby (before the move) or on the lead that took
+                     the role (after it): copy here the history another lead
+                     holds of the fleet, one hour at a time, each hour
+                     counted on both. Stop it and run it again at any time:
+                     it goes on from there. The other lead must share its
+                     history first ('config set FLEET_LEAD_SHARE_HISTORY
+                     true' on it). Deletes nothing on either. --status: hours
+                     done, pending and failed.
   fleet lead catch-up [--yes]
                      Probes hold a newer lead list than this lead's (a lead
                      restored from an older backup), or another lead's at its

@@ -76,7 +76,7 @@ def test_every_view_says_where_the_history_here_starts(moved):
     assert said in text and "History not here: Kitchen Pi kept no measurements of its own" in text
     text = admin.nodes_text([view, dict(view, node_name="Attic")], moved.clock())
     assert "History not here: Kitchen Pi, Attic kept no measurements of their own when" in text
-    assert '"Probes with no store"' in text
+    assert '"Bringing the history over"' in text
     # The lead that handed over still has every point, and says no gap.
     assert moved.view(LEAD_URL)["history"] is None
     assert min(moved.stored(LEAD_URL)) == moved.joined_at

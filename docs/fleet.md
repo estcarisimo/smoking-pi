@@ -369,7 +369,7 @@ one object per probe ([its fields](fleet-reference.md#fleet-nodes-json)).
 | `no store: the lead's InfluxDB is not available` | The lead's InfluxDB is away. |
 | `closed (kept)` | Revoked or left. The data is kept. |
 | `-` | No data on the lead. |
-| `…, history here starts DATE`, `…, lacks DATE to DATE` | The lead role moved, and what this probe measured before DATE, or in that period, is on the other lead ([Probes with no store](#probes-with-no-store)). |
+| `…, history here starts DATE`, `…, lacks DATE to DATE` | The lead role moved, and what this probe measured before DATE, or in that period, is on the other lead ([Bringing the history over](#bringing-the-history-over)). |
 | `local bucket`, `local (unconfirmed)` | The lead itself, whose data is its own bucket. |
 | `replicating (not checked)` | The lead's service is not running. |
 
@@ -940,8 +940,9 @@ taken minutes ago, and that the standby has disk for its probes' history.
 A `FLEET_STORE_RETENTION_DAYS` set on the standby drops older copied
 points there. Take a fresh backup of the standby
 (`sudo smoking-pi backup`). What a
-[probe with no store](#probes-with-no-store) measured so far stays on the
-old lead.
+[probe with no store](#probes-with-no-store) measured so far does not
+follow the role by itself. One command
+[brings it over](#bringing-the-history-over), before or after the move.
 
 ### The move
 
@@ -963,14 +964,15 @@ new lead shows every probe on the new list.
 ### Probes with no store
 
 A [probe with no store](probe-no-store.md) sends each point once, to the
-lead of that moment, and keeps none. **What it measured before the move
-stays on the old lead, and nowhere else.** New measurements, and what still
-waited in its spool, go to the new lead.
+lead of that moment, and keeps none. **What it measured before the move is
+only on the old lead, until you
+[bring it over](#bringing-the-history-over).** New measurements, and what
+still waited in its spool, go to the new lead.
 
 `fleet lead promote` names these probes before it changes anything:
 
 ```text
-RISK: 1 probe(s) keep no measurements of their own: Cabin (6f1c2a3b). What they sent to Home at https://192.168.1.10:8443 is only there, and stays there: this Pi gets what they measure from the move on. Nothing is deleted: keep that lead's InfluxDB and its disk.
+RISK: 1 probe(s) keep no measurements of their own: Cabin (6f1c2a3b). What they sent to Home at https://192.168.1.10:8443 is only there, unless this Pi copied it: this Pi gets what they measure from the move on. While that lead answers, 'smoking-pi fleet lead copy-history' here brings the rest, before or after the move. Nothing is deleted: keep that lead's InfluxDB and its disk until that copy is done.
 Type the word (promote) to go ahead: promote
 Type 'accept the risk' to go ahead despite the RISK lines above: accept the risk
 ```
@@ -984,15 +986,74 @@ new lead say from when it has that probe. The copy is verified from that
 time, never from before. The time is the probe's first report to the new
 lead, so slightly older points from its spool can be there too.
 
-- **To see the older history**, open the old lead's Grafana.
-- **Keep the old lead's InfluxDB and its disk**, and back it up. Do not run
+- **Until you bring the history over**, it is in the old lead's Grafana.
+  Keep that lead's InfluxDB and its disk, and back it up. Do not run
   `fleet delete-data` there for such a probe. The command says when it
   would delete the only copy.
 - **Moving back** shows the older history again. What the probe measured in
-  between is on the other lead, and the row says `lacks DATE to DATE`.
+  between is on the other lead, and the row says `lacks DATE to DATE` until
+  you bring that over too.
 - **A probe that has its store again**
   ([Coming back](probe-no-store.md#coming-back)) is not named. The weeks it
-  kept nothing stay on the lead that led then, and no line says so.
+  kept nothing are only on the lead that led then, and no line says so.
+  Bringing the history over covers them too.
+
+### Bringing the history over
+
+`fleet lead copy-history` copies to this lead what another lead holds of the
+fleet. It covers every probe, those that left or were revoked, and the
+fleet's own records. It does not copy the other lead's own measurements
+([The old lead's own probe](#the-old-leads-own-probe)).
+
+On the old lead, allow it. This opens the measurements of every probe to
+the other leads of the fleet, so it is off by default:
+
+```bash
+sudo smoking-pi config set FLEET_LEAD_SHARE_HISTORY true
+```
+
+On the new lead:
+
+```bash
+sudo smoking-pi fleet lead copy-history
+sudo smoking-pi fleet lead copy-history --status    # hours done, pending, failed
+```
+
+```text
+Copying from Home: up to 1.7 GiB, with 40.2 GiB free here. A run that is stopped goes on from where it was.
+Cabin: 8760 hours, 2026-01-31 05:00 to 2027-01-31 05:00
+Cabin: 65 of 8760 hours, about 134 min left
+```
+
+It copies one hour at a time and counts each hour on both leads. A year of
+a probe can take hours, so run it in a session that stays open, such as
+`tmux`. You can stop it, or lose the connection, at any point. Run it again
+and it goes on from the hours it has.
+
+- **Before or after the move.** On a standby it copies up to the last full
+  hour. Run it again after the move. It copies what came since, and counts
+  the earlier hours on the old lead once more.
+- **When it says `Done`** after the move, `fleet nodes` and `fleet status`
+  no longer say that a probe's history is on the other lead. A probe that
+  has not reported since the move is named. Run the command again after its
+  next report.
+- **An hour that did not arrive whole** is listed as `NOT COPIED`, and
+  another run tries it again. Until then, keep the old lead's data.
+- **It refuses before it writes** when `FLEET_STORE_RETENTION_DAYS` here
+  would delete part of the copy, or when the copy could leave less than
+  1 GiB free on this disk.
+- **Nothing is deleted** on either lead. If you deleted a probe's data here
+  and run it again, that data comes back.
+- **Do it before `fleet lead remove`** of the old lead. The command asks
+  only a lead that is still in the fleet's list of leads.
+- **`--from LEAD`** names the lead to copy from. Without it, that is the
+  active lead, or the lead this one took the role from.
+
+Then turn the setting off on the old lead:
+
+```bash
+sudo smoking-pi config set FLEET_LEAD_SHARE_HISTORY false
+```
 
 ### If it stops half-way
 
@@ -1024,7 +1085,8 @@ keeps the power to lead. Before you give the old Pi away, run
 Its keys, its records and its probes' data up to the move all stay.
 Commands that change the fleet are refused there and name the active lead.
 `fleet delete-data NAME` there deletes its copy of one probe. For a
-[probe with no store](#probes-with-no-store), that is the only copy.
+[probe with no store](#probes-with-no-store), that is the only copy until
+you [bring it over](#bringing-the-history-over).
 `smoking-pi disable fleet-lead` stops its service and keeps its state.
 Stop that service before you take a retired lead back to v2.59.0 or older,
 which do not know a lead can retire.
@@ -1109,7 +1171,10 @@ The old lead steps down by itself. At start, and every minute while it
 serves, it asks the other leads who leads, and stops serving once one says
 it took the role. Its `fleet status` and the doctor say "stepped down".
 Anything a probe sent it in the seconds before is still on that probe, and
-comes back with the history copy. Then, on the active lead, choose:
+comes back with the history copy. What a
+[probe with no store](#probes-with-no-store) sent it is only there, so
+[bring it over](#bringing-the-history-over). Then, on the active lead,
+choose:
 
 ```bash
 sudo smoking-pi fleet lead standby Home    # a standby again
@@ -1440,7 +1505,7 @@ commands change them. `smoking-pi config describe KEY` explains each.
 | `FLEET_STORE_RETENTION_DAYS` | `0` (forever) | lead | **Setting it deletes older data on the lead.** |
 | `FLEET_STORE_QUEUE_MB` | `256` | lead | Each probe's queue for the lead, in MiB. |
 | `FLEET_STORE_SEED_DAYS` | `30` | lead | Days of history a probe copies when it joins. |
-| `FLEET_LEAD_SHARE_HISTORY` | `false` | lead | Lets the fleet's other leads read the history this one holds of its probes. |
+| `FLEET_LEAD_SHARE_HISTORY` | `false` | lead | Lets the fleet's other leads read the history this one holds of its probes ([Bringing the history over](#bringing-the-history-over)). |
 | `FLEET_SEED_KIBPS` | `64` | probe | The history copy's top speed, in KiB/s. |
 
 Fleet's services are `fleet-agent` on a probe (profile `fleet`, turned on
@@ -1479,6 +1544,8 @@ the standby lead, and a server at another site.
 
 Not tried yet:
 
+- `fleet lead copy-history` between two real hosts. It ran between two
+  leads on one computer.
 - A certificate renewal by the clock alone, about 60 days after a probe
   joins. No fleet is that old yet.
 - More than two probes.
@@ -1490,8 +1557,6 @@ Not tried yet:
 
 ## Planned, not built
 
-- **A copy from lead to lead**, for the history of a
-  [probe with no store](#probes-with-no-store).
 - **A consensus signal**: a detector that says every probe sees one
   destination fail.
 - **An elected lead.** Today a person moves the role by command.

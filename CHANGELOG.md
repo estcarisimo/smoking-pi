@@ -38,9 +38,23 @@ version gets a matching GitHub release and git tag.
   `FLEET_LEAD_SHARE_HISTORY=true` now answers a lead of the same fleet with
   one hour of one bucket at a time: each probe's bucket, those of probes
   that left or were revoked, and the `fleet` bucket. The setting is off by
-  default, and nothing is written or deleted on the lead that answers. The
-  command that copies with it comes next. See [The history another lead
+  default, and nothing is written or deleted on the lead that answers. See
+  [The history another lead
   reads](fleet-reference.md#the-history-another-lead-reads).
+- **`smoking-pi fleet lead copy-history` brings the history to the new
+  lead.** After the lead role moved, the months a probe with no store had
+  sent were on the old lead only. The new lead's charts started at the move,
+  and the old lead's disk had to be kept for good. The command runs on a
+  standby or on the lead that took the role. It copies every hour the other
+  lead holds: the buckets of all probes, also of those that left or were
+  revoked, and the `fleet` bucket. Each hour is counted on both leads. A run
+  that is stopped goes on from the hours it has, and `--status` lists the
+  hours done, pending and failed. `fleet nodes` and `fleet status` stop
+  saying that the history is elsewhere once every hour is here, and not
+  before. It checks the free disk first, refuses when
+  `FLEET_STORE_RETENTION_DAYS` would delete the copy, and deletes nothing on
+  either lead. See [Bringing the history
+  over](fleet.md#bringing-the-history-over).
 
 ### Changed
 

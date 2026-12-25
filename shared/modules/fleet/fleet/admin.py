@@ -591,7 +591,8 @@ def nodes_text(views: list[dict], now: float) -> str:
         whose = "its" if len(elsewhere) == 1 else "their"
         text += (f"\nHistory not here: {', '.join(elsewhere)} kept no measurements of {whose} "
                  "own when the lead role moved. What is not here is on the lead that led "
-                 "then: keep that lead's data (docs/fleet.md, \"Probes with no store\").")
+                 "then: 'smoking-pi fleet lead copy-history' brings it over (docs/fleet.md, "
+                 "\"Bringing the history over\").")
     if labeled:
         text += "\n* set on this lead (smoking-pi fleet label), whatever the node calls itself"
     return text

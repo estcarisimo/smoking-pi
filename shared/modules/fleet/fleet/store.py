@@ -229,6 +229,9 @@ class Store:
         self.directory_facts: dict | None = None
         #: node id -> when it was last sent the verification's scope.
         self._reconcile_asked: dict[str, int] = {}
+        #: node id -> whether it was last told that another lead has what came
+        #: before the scope.
+        self._told_elsewhere: dict[str, bool] = {}
         if cfg.backend != "influxdb":
             self.state, self.detail = "off", (
                 "this lead's time-series backend is ClickHouse; Fleet's data plane is "
@@ -668,16 +671,21 @@ class Store:
                 (int(protocol.parse_time(d.start).timestamp()),
                  {c.m: c.n for c in d.counts}) for d in report.digests])
         verdicts = self.registry.reconcile_take(node_id, RECONCILE_VERDICTS)
+        elsewhere = bool(gaps_of(row))
         if not verdicts:
-            if scoped:
+            # A probe with no store gets no verdicts, so it is told again when
+            # a copy closed the period (fleet/copyhistory.py).
+            if scoped and ("seed" in req.inventory.capabilities
+                           or self._told_elsewhere.get(node_id) == elsewhere):
                 return []
             if now - self._reconcile_asked.get(node_id, 0) < RECONCILE_ASK_SECONDS:
                 return []
         self._reconcile_asked[node_id] = now
+        self._told_elsewhere[node_id] = elsewhere
         return [protocol.Reconcile(
             id=new_id(), store_id=store_id, since=since,
             max_bytes_per_second=SEED_BYTES_PER_SECOND,
-            earlier_elsewhere=bool(gaps_of(row)) or None,
+            earlier_elsewhere=elsewhere or None,
             verdicts=tuple(protocol.WindowVerdict(
                 start=_rfc(v["start"]), status=v["verdict"], probe_total=int(v["total"]),
                 lead_total=int(v["lead_total"]) if v["lead_total"] is not None else None)

@@ -780,7 +780,8 @@ if lead is not None:
                     return f"{h.get('node_name') or h.get('node_id')} ({', '.join(said)})"
                 print(f"  history:    not all here for {', '.join(map(part, partial))}: no store "
                       "on the probe when the lead role moved. The rest is on the lead that led "
-                      "then: keep its data (docs/fleet.md, \"Probes with no store\")")
+                      f"then: '{cli} fleet lead copy-history' brings it over (docs/fleet.md, "
+                      "\"Bringing the history over\")")
             if directory.get("state") == "failing":
                 ids = ", ".join(directory.get("error_ids") or []) or "see its log"
                 nodes = directory.get("nodes_failing") or 0
@@ -2077,12 +2078,13 @@ fleet_lead() {
         standby) fleet_lead_standby "$@" ;;
         name) fleet_lead_name "$@" ;;
         addresses) fleet_lead_addresses "$@" ;;
+        copy-history) fleet_lead_copy_history "$@" ;;
         catch-up) fleet_lead_catch_up "$@" ;;
         dismiss-differences) fleet_lead_dismiss_differences "$@" ;;
         credential) fleet_lead_credential "$@" ;;
         listen) fleet_lead_listen "$@" ;;
         ""|-h|--help) command_help fleet ;;
-        *) echo "unknown fleet lead command: $action (one of: token, join, approve, remove, standby, name, addresses, list, leave, promote, catch-up, dismiss-differences, credential, listen)" >&2; return 2 ;;
+        *) echo "unknown fleet lead command: $action (one of: token, join, approve, remove, standby, name, addresses, list, leave, promote, copy-history, catch-up, dismiss-differences, credential, listen)" >&2; return 2 ;;
     esac
 }
 
@@ -2399,7 +2401,7 @@ fleet_lead_promote() {
             plan="$(fleet_admin promote-plan </dev/null 2>/dev/null)" || plan=""
             case "$plan" in
                 *'"risks"'*) ;;
-                *) plan='{"notes": ["which probes keep no measurements of their own could not be asked. If one does (smoking-pi role probe --no-store on it), its history up to the move stays on the active lead: keep that lead'"'"'s InfluxDB and its disk."]}' ;;
+                *) plan='{"notes": ["which probes keep no measurements of their own could not be asked. If one does (smoking-pi role probe --no-store on it), its history up to the move is on the active lead only: keep that lead'"'"'s InfluxDB and its disk until fleet lead copy-history brought it here."]}' ;;
             esac
             fleet_print_risks "$plan"
             risks="$(fleet_json_get "$plan" risks)"
@@ -2461,11 +2463,11 @@ fleet_lead_promote() {
     if [ "$gone" = 1 ]; then
         echo "REVOKE AGAIN, here, any probe you revoked on the old lead after ${FLEET_AS_OF:-the copy}: it is active here ('$(cli_name) fleet revoke NAME'). If the old lead comes back, it reports the revocations made on it; this lead lists them with the lines to run, and never applies them by itself."
         echo "This Pi is the fleet's lead (lead list epoch $epoch), without the old lead. Each probe that cannot reach the old lead tries this Pi (it is in its lead list), takes the new list, and copies its history here at most 64 KiB/s (one with no store has none to copy: here it starts now); a probe the old lead renewed after the copy is adopted ('$(cli_name) fleet nodes' says 'adopted'). A probe that joined after the copy is refused: on it, '$(cli_name) fleet leave', then join again with '$(cli_name) fleet token' here."
-        echo "If the old lead${old_desc:+, $old_desc,} is ever started again, it asks this lead, steps down by itself and keeps what it received meanwhile; until then '$(cli_name) doctor' here warns about it. Then: '$(cli_name) fleet lead standby ${old_ref:-NAME}' here makes it a standby again, or '$(cli_name) fleet lead remove ${old_ref:-NAME}' takes it out of the fleet for good."
+        echo "If the old lead${old_desc:+, $old_desc,} is ever started again, it asks this lead, steps down by itself and keeps what it received meanwhile ('$(cli_name) fleet lead copy-history' here brings that over); until then '$(cli_name) doctor' here warns about it. Then: '$(cli_name) fleet lead standby ${old_ref:-NAME}' here makes it a standby again, or '$(cli_name) fleet lead remove ${old_ref:-NAME}' takes it out of the fleet for good."
         return 0
     fi
     echo "This Pi is the fleet's lead (lead list epoch $epoch). Each probe takes the new list at its next report, renews its certificate from this lead, sends its new data here, and copies its history here at most 64 KiB/s ('$(cli_name) fleet nodes', 'seeding NN %')."
-    [ -z "$risks" ] || echo "Not the probes in the RISK lines above: their history before this stays on the old lead, and '$(cli_name) fleet nodes' here says from when this Pi has each one. Keep the old lead's InfluxDB and its disk."
+    [ -z "$risks" ] || echo "Not the probes in the RISK lines above: their history before this is on the old lead. '$(cli_name) fleet lead copy-history' here brings it over; until then '$(cli_name) fleet nodes' here says from when this Pi has each one. Keep the old lead's InfluxDB and its disk until that copy is done."
     echo "The old lead${old_desc:+, $old_desc,} is retired: keep its Fleet service running until '$(cli_name) fleet lead list' here shows every probe on the new list (it tells late probes where to go). Its data and keys stay there."
     echo "The old lead's own measurements follow it here if its agent is in the fleet ('$(cli_name) fleet nodes' here lists it). A lead set up before this release whose agent never joined: here '$(cli_name) fleet token --name NAME', there '$(cli_name) fleet join'. To move back: '$(cli_name) fleet lead promote' on the old lead."
 }
@@ -3108,6 +3110,32 @@ else:
     print(f"  probes:  this lead serves none and holds no copy of the active lead's records "
           f"to count from: '{cli} fleet lead list' on the active lead")
 PY
+}
+
+# On a standby, or on the lead that took the role: copy here, one hour at a
+# time, the history another lead holds (fleet/copyhistory.py). Safe to stop
+# and to run again: it goes on from the hours it has.
+fleet_lead_copy_history() {
+    local status=0 args=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --from)
+                [ $# -ge 2 ] || { echo "--from needs a lead (its name, its id, or the id's first 8 characters)" >&2; return 2; }
+                args+=("--from=$2"); shift 2 ;;
+            --status) status=1; args+=(--status); shift ;;
+            -h|--help) command_help fleet; return 0 ;;
+            *) echo "unknown option $1" >&2; return 2 ;;
+        esac
+    done
+    if ! profile_on fleet-lead; then
+        echo "This Pi runs no lead service. The history is copied to a standby ('$(cli_name) fleet lead join' makes this Pi one) or to the lead that took the role. Nothing changed." >&2
+        return 1
+    fi
+    if [ "$status" = 0 ] && [ -z "$(compose ps -q --status running influxdb 2>/dev/null)" ]; then
+        echo "InfluxDB is not running here, so there is nowhere to copy to: '$(cli_name) up'. Nothing changed." >&2
+        return 1
+    fi
+    compose run --rm --no-deps -T fleet-lead python -m fleet.copyhistory "${args[@]}" </dev/null
 }
 
 # On a standby: stop being one, and delete its lead state. It deletes ONLY

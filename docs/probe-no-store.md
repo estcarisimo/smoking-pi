@@ -36,7 +36,7 @@ It costs:
 - **No alerts of its own.** Its lead alerts for it, if that lead alerts for
   its probes ([Who alerts](#who-alerts)).
 - **The lead holds the only copy.** Back up the lead. If the lead role
-  moves, the history stays on the old lead
+  moves, the history does not follow by itself
   ([When the lead role moves](#when-the-lead-role-moves)).
 
 ## Switching to it
@@ -156,17 +156,20 @@ says so.
 
 A probe with no store has no history to copy when
 [the lead role moves](fleet.md#moving-the-lead). What it measured before
-the move stays on the old lead, and only there. What it measures from then
-on, and what still waited in the spool, goes to the new lead.
+the move is only on the old lead. What it measures from then on, and what
+still waited in the spool, goes to the new lead.
 
 `smoking-pi fleet lead promote` names these probes and asks you to accept
-it before it changes anything. Keep the old lead's InfluxDB and its disk.
+it before it changes anything. `smoking-pi fleet lead copy-history` on the
+new lead then
+[brings the history over](fleet.md#bringing-the-history-over). Until it is
+done, keep the old lead's InfluxDB and its disk.
 [Probes with no store](fleet.md#probes-with-no-store) says what the new
 lead shows, and what moving back does.
 
 After you come back to a store, the weeks without one are still only on the
-lead that led then. If the role moves later, nothing names those weeks.
-Note them before the move.
+lead that led then. If the role moves later, nothing names those weeks, but
+`fleet lead copy-history` brings them over as well.
 
 ## Dead letters
 

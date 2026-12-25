@@ -513,8 +513,8 @@ copied. `fleet lead remove` on the active lead takes this power away.
 ### The history that does not follow the role
 
 A probe with no store has the capability `replication` without `seed`. It
-has nothing to copy to a new lead, and the leads do not copy from each
-other.
+has nothing to copy to a new lead. A person copies its history
+[from lead to lead](#copying-another-leads-history).
 
 - **Before the move**, `fleet.admin promote-plan` asks the active lead for
   its `no_store_probes` (`POST /fleet/lead/state`, which changes nothing)
@@ -570,6 +570,54 @@ registry copy that a standby always takes holds none.
   and is 55 kB on the wire. It was not measured on a Pi.
 - **Nothing is written or deleted** on the lead that answers. Its log says
   which lead read which bucket.
+
+### Copying another lead's history
+
+`smoking-pi fleet lead copy-history` runs `python -m fleet.copyhistory` in a
+one-off container of the `fleet-lead` service. The lead service keeps
+running. The guide has [the steps](fleet.md#bringing-the-history-over).
+
+- **One hour**: the other lead counts it and sends its points, this lead
+  writes them and counts its own. The hour is done when this lead holds at
+  least as many values of every measurement, the rule of
+  [the probe's reconciliation](#verifying-the-leads-copy). After three
+  tries it is `failed`. A point written twice is one point.
+- **The ledger** is `lead/history-copy.db` in the lead's state volume, and
+  holds no secret:
+
+    | Table | One row per | Columns |
+    | --- | --- | --- |
+    | `buckets` | source lead and bucket | `bucket_id` (this lead's), `first` and `last` hour on the source |
+    | `hours` | source lead, bucket and hour | `state` (`done` or `failed`), `total` (the values the source counted), `term`, `why` |
+
+    An hour with no row is pending. When this lead's bucket was deleted and
+    made again, its hours are pending again.
+
+- **While the other lead still leads**, an hour that was copied can grow,
+  because a probe's queue brings old points. Such an hour has no `term`.
+  Once that lead handed over, the next run counts the hour there again. An
+  equal count sets `term` (when this lead took the role), and another count
+  copies the hour again.
+- **When the record closes**: a probe's `gaps` are cleared once every hour
+  of its bucket is done and has this `term`. A period that the other lead
+  lacks as well stays, because a third lead led then. A probe with no
+  heartbeat to this lead yet keeps `gap_since`, so its period is not closed.
+  The next `reconcile` directive goes without `earlier_elsewhere`, so the
+  probe's own `fleet status` changes too.
+- **A probe that left or was revoked** before this lead led gets a closed
+  row here, so `fleet nodes` lists its data and `fleet delete-data` finds
+  it.
+- **A standby that leaves** (`fleet lead leave`) keeps the buckets it
+  copied, and no `smoking-pi` command deletes them there.
+- **Waiting**: the command waits up to 15 minutes for a lead that restarts,
+  asks to wait or is short of memory, then stops with what it has.
+- **Disk**: it counts 208 KiB for each hour of a probe, which is 1.7 GiB a
+  year, and keeps 1 GiB free. It looks again before every hour.
+- **What it costs**: on a desktop, with both leads on one InfluxDB 2.9.1,
+  an hour of 23,400 values took 0.92 s from start to end
+  (median of 24, from 0.70 to 1.34 s), with the pause that keeps the other
+  lead at half of its time. A year at that rate takes about 2.2 hours. It
+  was not measured on a Pi.
 
 ## Taking the role without the old lead
 
@@ -1149,7 +1197,7 @@ The DATA column of `smoking-pi fleet nodes`:
 | `no new data` | no new point from the node for 30 minutes |
 | `replicating (not checked)` | the lead's service is stopped |
 | `-` | no data on this lead |
-| `…, history here starts DATE`, `…, lacks DATE to DATE` | after any of the above: part of this node's history is on another lead |
+| `…, history here starts DATE`, `…, lacks DATE to DATE` | after any of the above: part of this node's history is on another lead, until [it is copied](#copying-another-leads-history) |
 
 A node that can replicate but reports no store here gets a fresh token, at
 most every 15 minutes. It gets one at once when it holds none that writes
@@ -1171,7 +1219,7 @@ or `null` for a lead whose agent has not joined), `last_seen`, `version`,
 | `seed` | the history copy's progress, with `reported_at` |
 | `seed_requested` | what the lead asked: `since`, `until`, `sent_at`, and the node's `result` |
 | `keeps_history` | `false`: a probe with no store; `null`: no heartbeat from it yet |
-| `history` | null, or what this lead lacks because another lead led then: `starts` (null on a lead that led before too) and `missing`, a list of `since` and `until` periods |
+| `history` | null, or what this lead lacks because another lead led then and it was not copied: `starts` (null on a lead that led before too) and `missing`, a list of `since` and `until` periods |
 
 ### Revoking and deleting, in detail
 
