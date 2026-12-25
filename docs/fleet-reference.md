@@ -1057,7 +1057,14 @@ lead's `FLEET_LEAD_PORT`, and ClickHouse 8123 and 9000. The config API
   unless `--force` is given for a port forward.
 
 The command recreates the services that publish ports. `--no-apply` only
-writes the setting, for a stack not started yet.
+writes the setting, for a stack not started yet. `smoking-pi install
+--listen` takes the same three values and writes the setting before the
+first start.
+
+SmokePing's web page (port 80) is not a published port. SmokePing runs on
+the host network, so on a host that measures the page stays on every
+address. A dedicated lead does not run it. The mDNS responder is on the host
+network too, and follows the address ([mDNS settings](mdns.md#settings)).
 
 With the setting on, `smoking-pi` adds `docker-compose.listen.yml`, which
 also publishes the ports on `127.0.0.1` for what uses `localhost`. If you
@@ -1972,4 +1979,5 @@ list. The technical limits:
 - A full queue is inferred, not read. A queue that fills and empties
   between two looks, one minute apart, goes unseen.
 - A failed history copy is not asked for again.
-- The install does not ask for a role. `role lead` follows a Pro install.
+- The guided install does not ask for a role. `install --role lead` sets it
+  before the first start, and `role lead` after a Pro install.

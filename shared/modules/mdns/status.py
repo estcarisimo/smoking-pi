@@ -50,7 +50,7 @@ def main(argv: list[str]) -> int:
         return 0
     state = body.get("state")
     if state == "off":
-        print("mDNS name: off (MDNS_NAME=off)")
+        print(f"mDNS name: off ({body.get('reason') or 'MDNS_NAME=off'})")
         return 0
     print(f"name:       {body.get('name', '-')}")
     print(f"state:      {state}" + (f"  ({body['reason']})" if body.get("reason") else ""))

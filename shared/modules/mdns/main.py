@@ -6,6 +6,10 @@ Avahi keeping its own name.
                       off disables the responder
     MDNS_INTERFACES   comma-separated interfaces (default: every LAN
                       interface with IPv4; Docker, VPN and loopback never)
+    SMOKING_PI_LISTEN_ADDRESS
+                      the one address the stack's ports are published on
+                      (docker-compose.listen.yml): answer only on the
+                      interface that holds it. MDNS_INTERFACES wins
     MDNS_STATE_DIR    where status.json goes (default /run/mdns)
 
 Runs on the host network. See docs/mdns.md.
@@ -39,6 +43,8 @@ NAME_RULE = "MDNS_NAME must be letters, digits and inner hyphens, at most 58"
 # Packets read per pass of the loop, so a flood cannot starve the timers,
 # the status file or a stop.
 BATCH = 64
+NOT_ON_LAN = "the published ports listen on an address no LAN interface holds"
+NO_SUCH_INTERFACE = "no interface MDNS_INTERFACES names is up with an IPv4 address"
 NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,56}[a-z0-9])?$")
 
 
@@ -91,6 +97,42 @@ def idle(path: str, body: dict) -> int:
     return 0
 
 
+def answering_interfaces(env: dict) -> dict[str, dict]:
+    """The interfaces to answer on. With the stack's ports on one address
+    only, the name is worth answering where that address is, and nowhere
+    else: a host whose other uplink is the Internet opens nothing there."""
+    only = configured_interfaces(env)
+    found = net.lan_interfaces(only)
+    listen = (env.get("SMOKING_PI_LISTEN_ADDRESS") or "").strip()
+    if only or not listen:
+        return found
+    return {name: info for name, info in found.items() if info["ipv4"] == listen}
+
+
+def wait_for_interface(env: dict, path: str) -> bool:
+    """With a listen address set, no socket until there is an interface to
+    answer on: False when told to stop first. A LAN address can come up
+    after Docker does. A listen address off the LAN is a choice, so the name
+    is ``off``; MDNS_INTERFACES naming nothing usable is a fault, and
+    ``no_interface`` is not healthy."""
+    if not env.get("SMOKING_PI_LISTEN_ADDRESS") or answering_interfaces(env):
+        return True
+    if configured_interfaces(env):
+        body = {"state": "no_interface", "reason": NO_SUCH_INTERFACE}
+    else:
+        body = {"state": "off", "reason": NOT_ON_LAN}
+    log.info("%s: not answering for any name until one does", body["reason"])
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    while not stop.is_set():
+        write_status(path, body)
+        stop.wait(STATUS_SECONDS)
+        if answering_interfaces(env):
+            return True
+    return False
+
+
 def accept(source: tuple[str, int], index: int | None, ttl: int | None,
            lan: dict[int, str]) -> bool:
     """Whether a packet is the LAN's: it came in on an interface we answer
@@ -115,10 +157,11 @@ def run(env: dict) -> int:
     if base is None:
         log.info("MDNS_NAME=off: not answering for any name")
         return idle(path, {"state": "off"})
-    only = configured_interfaces(env)
+    if not wait_for_interface(env, path):
+        return 0
 
     sock = net.MulticastSocket()
-    interfaces = net.lan_interfaces(only)
+    interfaces = answering_interfaces(env)
     sock.sync(interfaces)
     r = responder.Responder(base, net.addresses(interfaces))
     own = net.own_addresses()
@@ -165,7 +208,7 @@ def run(env: dict) -> int:
             last_state, last_name = r.state, r.name
             next_status = now  # `smoking-pi url` reads the name held, now
         if now >= next_refresh:
-            interfaces = net.lan_interfaces(only)
+            interfaces = answering_interfaces(env)
             sock.sync(interfaces)
             by_index = {info["index"]: info["ipv4"] for info in interfaces.values()}
             own = net.own_addresses()

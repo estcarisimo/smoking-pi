@@ -22,6 +22,10 @@ DATABASE="influxdb"
 # Where the stack's state lives (docs/packaging.md, "Relocatable state").
 # Defaults keep everything beside this script, untracked by git.
 ENV_FILE="${SMOKING_PI_ENV_FILE:-$SCRIPT_DIR/.env}"
+# What `smoking-pi install --listen` and `--role lead` pass, so that the
+# first start is already the one asked for.
+LISTEN_ADDRESS=""
+START=1
 
 # Parse command line arguments
 while [[ $# -gt 0 ]]; do
@@ -33,6 +37,14 @@ while [[ $# -gt 0 ]]; do
         --env-file)
             ENV_FILE="$2"
             shift 2
+            ;;
+        --listen-address)
+            LISTEN_ADDRESS="$2"
+            shift 2
+            ;;
+        --no-start)
+            START=0
+            shift
             ;;
         influxdb|clickhouse)
             DATABASE="$1"
@@ -51,6 +63,9 @@ while [[ $# -gt 0 ]]; do
             echo "  --database <type>   Choose database: influxdb (default) or clickhouse"
             echo "  --env-file <path>   Where to write the env file (default: ./.env;"
             echo "                      also read from SMOKING_PI_ENV_FILE)"
+            echo "  --listen-address <ip>  Publish every port on this address of the host only"
+            echo "                      (smoking-pi install --listen checks it first)"
+            echo "  --no-start          Write the settings and passwords, start nothing"
             echo "  -h, --help         Show this help message"
             echo ""
             echo "Environment: SMOKING_PI_ENV_FILE, SMOKING_PI_CONFIG_DIR, SMOKING_PI_OUTPUT_DIR"
@@ -101,6 +116,13 @@ mkdir -p "${SMOKING_PI_CONFIG_DIR:-./config-manager/config}" "${SMOKING_PI_OUTPU
 if [ -f "$ENV_FILE" ]; then
     sed -i "s/^TSDB_TYPE=.*/TSDB_TYPE=$DATABASE/" "$ENV_FILE"
     sed -i "s/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=$DATABASE/" "$ENV_FILE"
+    if [ -n "$LISTEN_ADDRESS" ]; then
+        sed -i "s/^SMOKING_PI_LISTEN_ADDRESS=.*/SMOKING_PI_LISTEN_ADDRESS=$LISTEN_ADDRESS/" "$ENV_FILE"
+    fi
+fi
+if [ "$START" = 0 ]; then
+    echo -e "${GREEN}✅ Settings and passwords written; nothing started.${NC}"
+    exit 0
 fi
 
 # Choose compose file based on database. Every compose call below carries
@@ -112,6 +134,11 @@ if [ "$DATABASE" = "clickhouse" ]; then
 else
     COMPOSE_ARGS=(--env-file "$ENV_FILE" -f docker-compose.yml)
     echo -e "${BLUE}🗄️ Using InfluxDB as time-series database${NC}"
+fi
+# The ports on one address: on loopback too, as the command adds it
+# (cli/lib/core.sh, compose_exec), and before packaged mode's file.
+if [ -n "$LISTEN_ADDRESS" ]; then
+    COMPOSE_ARGS+=(-f docker-compose.listen.yml)
 fi
 # Packaged mode: no source bind-mounts (docs/packaging.md, "Packaged mode").
 # Last, so its !override wins over the ClickHouse overlay.

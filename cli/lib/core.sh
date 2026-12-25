@@ -262,6 +262,19 @@ host_has_v4() {
     grep -qF " inet $1/" <<< "$listed"
 }
 
+listen_on_lan() {
+    # Whether the published ports answer on a LAN interface: no listen
+    # address, or one that no VPN, bridge or loopback holds (the mdns
+    # responder's VIRTUAL_PREFIXES, shared/modules/mdns/net.py).
+    local a dev
+    a="$(listen_address)"
+    [ -n "$a" ] || return 0
+    dev="$(ip -4 -o addr show 2>/dev/null | awk -v a="$a" '{ split($4, p, "/") } p[1] == a { print $2; exit }')" || return 1
+    case "$dev" in
+        ""|lo|docker*|br-*|veth*|tailscale*|tun*|tap*|wg*|virbr*|zt*|cni*|flannel*|podman*) return 1 ;;
+    esac
+}
+
 listen_ready() {
     # Before `compose up`: the listen address is on this host, or this
     # command waited for it. Off a terminal (the unit at boot, a script)
