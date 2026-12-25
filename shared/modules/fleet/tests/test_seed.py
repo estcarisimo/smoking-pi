@@ -14,18 +14,40 @@ WRITE_TOKEN = "SENTINEL-WRITE-TOKEN-7f3e"
 ROUTE = Route(targets=("https://lead.example:8443/fleet/store",), tls=Tls(root=None),
               org_id="f1fa537058857594", bucket_id="9270c06460e70461")
 
+RANGE = "2026-11-01T00:00:00Z,2026-11-01T01:00:00Z"
+
+
+def table(kind: str, tags: dict, rows: list, header: bool = True) -> str:
+    """Tables of one schema as InfluxDB 2.9.1 answers a bare ``range`` with the
+    ``datatype`` and ``group`` annotations: one table per series and field.
+    ``rows``: (table number, time, value, field, measurement, tag values)."""
+    head = (f"#datatype,string,long,dateTime:RFC3339,dateTime:RFC3339,dateTime:RFC3339,{kind},"
+            f"string,string{',string' * len(tags)}\r\n"
+            f"#group,false,false,true,true,false,false,true,true{',true' * len(tags)}\r\n"
+            f",result,table,_start,_stop,_time,_value,_field,_measurement"
+            f"{''.join(',' + t for t in tags)}\r\n")
+    return (head if header else "") + "".join(
+        f",_result,{n},{RANGE},{ts},{value},{field},{measurement},{','.join(tags.values())}\r\n"
+        for n, ts, value, field, measurement in rows) + "\r\n"
+
+
+GOOGLE, WLAN = {"target": "Google DNS"}, {"interface": "wlan0"}
+T5, T10 = "2026-11-01T00:05:00Z", "2026-11-01T00:10:00.123456789Z"
 CSV = (
-    "#datatype,string,long,dateTime:RFC3339,string,string,double,long,double\r\n"
-    "#group,false,false,false,true,true,false,false,false\r\n"
-    ",result,table,_time,_measurement,target,median,pings,loss\r\n"
-    ",_result,0,2026-11-01T00:05:00Z,latency,Google DNS,0.0123,10,0\r\n"
-    ",_result,0,2026-11-01T00:10:00.123456789Z,latency,Google DNS,0.0125,10,\r\n"
-    "\r\n"
-    "#datatype,string,long,dateTime:RFC3339,string,string,string,boolean,unsignedLong\r\n"
-    "#group,false,false,false,true,true,false,false,false\r\n"
-    ",result,table,_time,_measurement,interface,ssid,up,rx\r\n"
-    ',_result,1,2026-11-01T00:05:00Z,wifi link,wlan0,"Casa ""Pi""",true,42\r\n'
+    table("double", GOOGLE, [(0, T5, "0.0123", "median", "latency"),
+                             (0, T10, "0.0125", "median", "latency"),
+                             (1, T5, "0", "loss", "latency")])
+    + table("long", GOOGLE, [(2, T5, "10", "pings", "latency"),
+                             (2, T10, "10", "pings", "latency")])
+    + table("string", WLAN, [(3, T5, '"Casa ""Pi"""', "ssid", "wifi link"),
+                             (4, T5, "", "error", "wifi link")])
+    + table("boolean", WLAN, [(5, T5, "true", "up", "wifi link")])
+    + table("unsignedLong", WLAN, [(6, T5, "42", "rx", "wifi link")])
 )
+
+
+def encoded(text: str) -> list[str]:
+    return list(seed.to_line_protocol(seed.lines_of(iter([text.encode()]))))
 
 
 def test_rfc3339_to_nanoseconds_is_exact():
@@ -37,14 +59,33 @@ def test_rfc3339_to_nanoseconds_is_exact():
 
 
 def test_annotated_csv_becomes_one_line_per_point_types_kept():
-    lines = list(seed.to_line_protocol(seed.lines_of(iter([CSV.encode()]))))
-    t0 = seed.rfc3339_ns("2026-11-01T00:05:00Z")
-    assert lines == [
-        f"latency,target=Google\\ DNS median=0.0123,pings=10i,loss=0 {t0}\n",
-        f"latency,target=Google\\ DNS median=0.0125,pings=10i "
-        f"{seed.rfc3339_ns('2026-11-01T00:10:00.123456789Z')}\n",
-        f'wifi\\ link,interface=wlan0 ssid="Casa \\"Pi\\"",up=true,rx=42u {t0}\n',
+    t0 = seed.rfc3339_ns(T5)
+    assert encoded(CSV) == [
+        f"latency,target=Google\\ DNS median=0.0123,loss=0,pings=10i {t0}\n",
+        f"latency,target=Google\\ DNS median=0.0125,pings=10i {seed.rfc3339_ns(T10)}\n",
+        f'wifi\\ link,interface=wlan0 ssid="Casa \\"Pi\\"",error="",up=true,rx=42u {t0}\n',
     ]
+
+
+def test_a_backslash_in_a_tag_is_the_same_tag_in_the_copy():
+    """InfluxDB 2.9.1 reads a backslash in a tag, a field key or a measurement
+    as itself: doubled, it would be another series."""
+    assert encoded(table("string", {"host": "a\\b"}, [(0, T5, "c\\d", "f\\g", "m\\n")])) == [
+        f'm\\n,host=a\\b f\\g="c\\\\d" {seed.rfc3339_ns(T5)}\n']
+
+
+def test_an_hour_larger_than_what_is_held_goes_out_whole(monkeypatch):
+    monkeypatch.setattr(seed, "HELD_VALUES", 2)
+    t0, t1 = seed.rfc3339_ns(T5), seed.rfc3339_ns(T10)
+    assert encoded(CSV)[:3] == [f"latency,target=Google\\ DNS median=0.0123 {t0}\n",
+                                f"latency,target=Google\\ DNS median=0.0125 {t1}\n",
+                                f"latency,target=Google\\ DNS loss=0,pings=10i {t0}\n"]
+
+
+def test_a_query_that_fails_after_it_began_is_never_a_shorter_hour():
+    failed = "#datatype,string,string\r\n#group,true,true\r\n,error,reference\r\n,oom,897\r\n"
+    with pytest.raises(seed.QueryFailed):
+        encoded(CSV + failed)
 
 
 def test_utf8_split_across_chunks_is_decoded_whole():
@@ -53,11 +94,10 @@ def test_utf8_split_across_chunks_is_decoded_whole():
     assert list(seed.lines_of(iter(chunks))) == ["café\n", "naïve\n"]
 
 
-def test_the_query_is_one_pivoted_window():
-    q = seed.flux("smokeping", "2026-11-01T00:00:00Z", "2026-11-01T01:00:00Z")
-    assert q.startswith('from(bucket: "smokeping") |> range(start: 2026-11-01T00:00:00Z, '
-                        'stop: 2026-11-01T01:00:00Z)')
-    assert 'pivot(rowKey: ["_time"]' in q
+def test_the_query_is_one_window_read_as_it_is_stored():
+    assert seed.flux("smokeping", "2026-11-01T00:00:00Z", "2026-11-01T01:00:00Z") == (
+        'from(bucket: "smokeping") |> range(start: 2026-11-01T00:00:00Z, '
+        'stop: 2026-11-01T01:00:00Z)')
 
 
 # -- the job --------------------------------------------------------------------------
@@ -205,6 +245,18 @@ def test_repeated_store_errors_end_in_failed(paths):
     assert s.progress().state == "failed"
 
 
+def test_a_query_that_failed_midway_is_asked_again(paths):
+    failed = ("\r\n#datatype,string,string\r\n#group,true,true\r\n,error,reference\r\n"
+              ",oom,897\r\n")
+    s, store, _ = make(paths, FakeInflux(query_chunks=[[CSV.encode(), failed.encode()],
+                                                       [CSV.encode()]]))
+    start(s, until="2026-11-01T01:00:00Z")
+    s.step()
+    assert s.progress().cursor is None and store.sent == []
+    s.step()
+    assert s.progress().cursor == "2026-11-01T01:00:00Z" and len(store.sent) == 1
+
+
 def test_influxdb_refusing_the_query_fails_it_not_answering_pauses_it(paths):
     s, _, _ = make(paths, FakeInflux(down=True))
     start(s)
@@ -234,10 +286,10 @@ def test_a_busy_store_without_retry_after_backs_off_and_never_fails(paths):
 
 
 def test_batches_stay_far_under_the_store_routes_cap(paths, monkeypatch):
-    rows = "".join(f",_result,0,2026-11-01T00:{m:02d}:{sec:02d}Z,latency,t{i},0.0123,10,0\r\n"
-                   for i in range(200) for m in range(60) for sec in (0, 30))
-    head = CSV.split(",_result,0")[0]
-    db = FakeInflux(query_chunks=[[(head + rows).encode()]])
+    rows = "".join(table("double", {"target": f"t{i}"},
+                         [(i, f"2026-11-01T00:{m:02d}:{sec:02d}Z", "0.0123", "median", "latency")
+                          for m in range(60) for sec in (0, 30)]) for i in range(200))
+    db = FakeInflux(query_chunks=[[rows.encode()]])
     s, store, _ = make(paths, db)
     start(s, until="2026-11-01T01:00:00Z")
     s.step()

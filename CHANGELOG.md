@@ -73,6 +73,16 @@ version gets a matching GitHub release and git tag.
   stopped before its settings, its lead service or its InfluxDB credential
   were in place. It takes the join string there too, pasted or piped. One
   for another fleet is refused by name, and one cut short is an error.
+- **A probe's history copy keeps empty texts, and tags with a
+  backslash.** The copy of a probe's older history left out a text value
+  that was empty, such as an incident with no detail. It then counted fewer
+  values than the probe has, so it sent that hour three times and reported
+  it `unrepairable`. It also doubled a backslash in a tag, a field key or a
+  measurement name, which made another series on the lead. A series made
+  that way stays there. The copy now reads the values as InfluxDB stores
+  them, and a copy written to a real InfluxDB 2.9.1 matched its source value
+  by value. An hour reported `unrepairable` is tried again once a day, so it
+  clears by itself.
 - **Moving the lead no longer hides that a probe's history stayed behind.**
   A probe with no store sends each point once and keeps none, so when the
   lead role moves its history stays on the old lead. Nothing said so: the

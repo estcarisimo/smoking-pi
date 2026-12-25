@@ -357,10 +357,10 @@ def test_a_corrupt_ledger_is_started_again(tmp_path):
 ROUTE = Route(targets=("https://lead.example:8443/fleet/store",), tls=Tls(root=None),
               org_id="f1fa537058857594", bucket_id="9270c06460e70461")
 CSV = (
-    "#datatype,string,long,dateTime:RFC3339,string,string,double\r\n"
-    "#group,false,false,false,true,true,false\r\n"
-    ",result,table,_time,_measurement,target,median\r\n"
-    ",_result,0,2026-11-01T00:05:00Z,latency,dns,0.0123\r\n"
+    "#datatype,string,long,dateTime:RFC3339,double,string,string,string\r\n"
+    "#group,false,false,false,false,true,true,true\r\n"
+    ",result,table,_time,_value,_field,_measurement,target\r\n"
+    ",_result,0,2026-11-01T00:05:00Z,0.0123,median,latency,dns\r\n"
 )
 
 
