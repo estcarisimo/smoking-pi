@@ -30,6 +30,18 @@ version gets a matching GitHub release and git tag.
 
 ### Fixed
 
+- **`fleet lead join` works after `role lead`.** `role lead` turns the lead
+  service on, and `fleet lead join` refused any host where that service was
+  on. A new host therefore had to join first and take the role second, and
+  a host that did it the other way was told that it already led a fleet,
+  with `fleet lead leave` as the way out, which a dedicated lead refuses.
+  The join now looks at what the host's lead volume holds. A service that
+  holds no fleet yet does not stop it. Either order ends on the same
+  settings. Both commands can be run again: on a standby of the same fleet,
+  `fleet lead join` joins nothing, exits 0, and finishes a join that
+  stopped before its settings, its lead service or its InfluxDB credential
+  were in place. It takes the join string there too, pasted or piped. One
+  for another fleet is refused by name, and one cut short is an error.
 - **Moving the lead no longer hides that a probe's history stayed behind.**
   A probe with no store sends each point once and keeps none, so when the
   lead role moves its history stays on the old lead. Nothing said so: the

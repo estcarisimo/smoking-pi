@@ -152,7 +152,9 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      becomes a standby lead (single use, an hour by default).
   fleet lead join --url URL [--url URL] [--name NAME] [--wait SECONDS]
                      On that host: paste the lead join string; it waits until
-                     the request is approved on the active lead.
+                     the request is approved on the active lead. Before or
+                     after 'role lead'. Again on a standby, it checks the
+                     string is for the same fleet and finishes what is missing.
   fleet lead approve NAME [--root-key FILE] [--yes]
   fleet lead approve NAME --root-key - --confirm LEAD_ID:KEY_SHA256
                      On the active lead: sign the waiting standby's certificate

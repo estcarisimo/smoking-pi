@@ -815,7 +815,9 @@ role. It holds its own signing certificate, signed by the fleet's root key,
 and copies the active lead's records of the probes, the **registry**,
 every 10 minutes. Every probe's list of lead addresses names it after the
 active lead. It does not take over by itself, serve probes, or receive
-their data. The standby can also be one of the fleet's probes.
+their data. The standby can also be one of the fleet's probes, or
+[a dedicated lead](#a-dedicated-lead) that measures nothing. For a dedicated
+one, run `sudo smoking-pi role lead` before or after the steps below.
 
 ### Adding one
 
@@ -837,7 +839,12 @@ active lead's port.
     ```
 
     It shows its lead id and key SHA-256, and waits up to 30 minutes
-    (`--wait SECONDS`).
+    (`--wait SECONDS`). If it stops, run it again. On a host that is
+    already a standby it finishes what is missing, and a used string will
+    do. If the active lead refuses the string instead, the stopped join
+    kept nothing and its string is spent. On the active lead, run
+    `sudo smoking-pi fleet lead remove Staging` if `fleet lead list` names
+    the new lead, then print a new string.
 
 3. On the active lead, while the standby waits:
 
