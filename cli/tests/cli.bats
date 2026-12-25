@@ -6087,11 +6087,64 @@ lead_join_string() {
     [[ "$output" == *"standby lead of fleet 0b1e2f3a-0000-4000-8000-000000000001"*"0b1e2f3a-0000-4000-8000-000000000002"*"fleet lead leave"* ]]
     cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
     if grep -q ' up -d' "$DOCKER_LOG"; then false; fi
-    run "$CLI" fleet lead join --url 192.0.2.20 </dev/null
+    # Cut short, a probe's join string, or none at all: errors, not "nothing to join".
+    whole="$(lead_join_string 0b1e2f3a-0000-4000-8000-000000000001)"
+    for js in "${whole:0:60}" spfleet1_abc ""; do
+        run bash -c "printf '%s\n' '$js' | '$CLI' fleet lead join --url 192.0.2.20"
+        [ "$status" -eq 2 ] || { echo "'$js': $output"; false; }
+        [[ "$output" == *"Nothing was changed."* ]] && [[ "$output" != *"nothing to join"* ]]
+    done
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    run bash -c "printf '%s\n' '$whole' | '$CLI' fleet lead join --url 192.0.2.20"
     [ "$status" -eq 0 ]
     grep -qx 'FLEET_LEAD_URLS=https://192.0.2.20:8443' "$SMOKING_PI_ENV_FILE"
     compose_calls | grep -q 'up -d --no-deps --force-recreate fleet-lead'
     if grep -q 'fleet.standby' "$DOCKER_LOG"; then false; fi
+}
+
+lead_join_on_a_tty() {
+    # `fleet lead join` on a pty, fed $1; the command's exit status.
+    command -v script >/dev/null || skip "no script(1) for a pty"
+    printf '%b' "$1" | SHELL=/bin/bash timeout 60 script -qec "$CLI fleet lead join --url 192.0.2.20" /dev/null
+}
+
+@test "fleet lead join on a standby, at a terminal: asks which fleet, and Enter means the one it names" {
+    export STUB_LEAD_VOLUME=1 STUB_FLEET_LEAD_ID=l1 STUB_FLEET_LEAD='{"state": "no_fleet"}'
+    export STUB_FLEET_LEAD_SELF='{"state": "lead", "role": "standby", "joined_as": "standby", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "urls": ["https://192.0.2.20:8443"]}'
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\n' > "$SMOKING_PI_ENV_FILE"
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    whole="$(lead_join_string 0b1e2f3a-0000-4000-8000-000000000001)"
+    run lead_join_on_a_tty "$(lead_join_string 0b1e2f3a-0000-4000-8000-000000000002)\n"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"already a standby lead of fleet 0b1e2f3a-0000-4000-8000-000000000001. Paste"* ]]
+    [[ "$output" == *"is for fleet 0b1e2f3a-0000-4000-8000-000000000002"*"Nothing was changed."* ]]
+    run lead_join_on_a_tty "${whole:0:60}\n"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"cut short"* ]]
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    if grep -q ' up -d' "$DOCKER_LOG"; then false; fi
+    for answer in "$whole\n" '\n'; do
+        cp "$BATS_TEST_TMPDIR/before" "$SMOKING_PI_ENV_FILE"
+        run lead_join_on_a_tty "$answer"
+        [ "$status" -eq 0 ] || { echo "$output"; false; }
+        grep -qx 'FLEET_LEAD_URLS=https://192.0.2.20:8443' "$SMOKING_PI_ENV_FILE"
+    done
+    if grep -q 'fleet.standby' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet lead join on a serving standby makes the InfluxDB credential it lacks, once" {
+    lead_env 'FLEET_LEAD_URLS=https://192.0.2.20:8443\n'
+    export STUB_LEAD_VOLUME=1 STUB_FLEET_LEAD_ID=l1 STUB_INFLUX_ID=i1 STUB_FLEET_LEAD='{"state": "serving"}'
+    export STUB_FLEET_LEAD_SELF='{"state": "lead", "role": "standby", "joined_as": "standby", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "urls": ["https://192.0.2.20:8443"]}'
+    export STUB_CRED_ENSURE='{"action": "minted", "auth_id": "0aaa000000000001", "user_id": "0ccc000000000001", "token": "LEAD-SENTINEL"}'
+    whole="$(lead_join_string 0b1e2f3a-0000-4000-8000-000000000001)"
+    run bash -c "printf '%s\n' '$whole' | '$CLI' fleet lead join --url 192.0.2.20"
+    [ "$status" -eq 0 ]
+    grep -qx 'FLEET_LEAD_INFLUX_TOKEN=LEAD-SENTINEL' "$SMOKING_PI_ENV_FILE"
+    : > "$DOCKER_LOG"
+    run bash -c "printf '%s\n' '$whole' | '$CLI' fleet lead join --url 192.0.2.20"
+    [ "$status" -eq 0 ]
+    if grep -q 'fleet.credential\| up -d' "$DOCKER_LOG"; then false; fi
 }
 
 @test "fleet lead join that fails on a dedicated lead keeps the volume its lead service uses" {

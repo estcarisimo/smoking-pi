@@ -2581,6 +2581,32 @@ print(json.loads(base64.urlsafe_b64decode(b + "=" * (-len(b) % 4)))["fleet_id"])
 ' 2>/dev/null || true
 }
 
+# A lead join string from stdin, without spaces: asked with PROMPT ($1) and
+# not shown on a terminal, one line of a pipe otherwise.
+fleet_lead_string_read() {
+    local js=""
+    if [ -t 0 ]; then
+        printf '%s' "$1" >&2
+        IFS= read -rs js || true
+        echo >&2
+    else
+        IFS= read -r js || true
+    fi
+    printf '%s\n' "${js//[[:space:]]/}"
+}
+
+# Whether $1 is a whole lead join string; otherwise why not, status 2.
+fleet_lead_string_check() {
+    case "$1" in
+        spfleetlead1_*)
+            [ -z "$(fleet_lead_string_fleet "$1")" ] || return 0
+            echo "That lead join string names no fleet: it looks cut short. Copy all of it again from '$(cli_name) fleet lead token' on the active lead. Nothing was changed." >&2 ;;
+        "") echo "No lead join string given. Nothing was changed." >&2 ;;
+        *) echo "That is not a lead join string (it starts with spfleetlead1_). Copy it again from '$(cli_name) fleet lead token' on the active lead. Nothing was changed." >&2 ;;
+    esac
+    return 2
+}
+
 # What follows a finished lead join, whether this run made it or an earlier
 # one that stopped half-way: this Pi's own lead URLs ($1) in the env file and
 # its lead service running on them. Where both are so already, nothing is
@@ -2598,6 +2624,9 @@ fleet_lead_join_settle() {
     if ! profile_on fleet-lead; then
         cmd_services enable fleet-lead && return 0
     elif [ "$before" = "$urls" ] && [ "$(fleet_json_get "$(fleet_lead_status)" state)" = serving ]; then
+        # Without its own credential it serves on the operator token: an
+        # earlier run stopped before that step, or the step failed.
+        [ -n "$(env_get FLEET_LEAD_INFLUX_TOKEN)" ] || fleet_lead_credential_ensure || true
         return 0
     # On since `role lead`: it read "no fleet" when it started, and reads its
     # state only then.
@@ -2644,16 +2673,20 @@ fleet_lead_join() {
     case "$state" in
         none*) ;;
         lead:standby:standby)
-            local fleet_id their=""
+            local fleet_id their
             fleet_id="$(fleet_json_get "$self" fleet_id)"
-            if [ ! -t 0 ]; then
-                IFS= read -r js || true
-                their="$(fleet_lead_string_fleet "${js//[[:space:]]/}")"
+            # The string says which fleet the person means. Its token is not
+            # used. Enter, on a terminal that has just named the fleet, means
+            # this one.
+            js="$(fleet_lead_string_read "This Pi is already a standby lead of fleet $fleet_id. Paste the lead join string to check that it is for this fleet (a used one will do; it is not shown), or press Enter to finish this fleet's join: ")"
+            if [ -n "$js" ] || [ ! -t 0 ]; then
+                fleet_lead_string_check "$js" || return
+                their="$(fleet_lead_string_fleet "$js")"
                 js=""
-            fi
-            if [ -n "$their" ] && [ "$their" != "$fleet_id" ]; then
-                echo "This Pi is a standby lead of fleet $fleet_id; the lead join string is for fleet $their. To change fleets it leaves first: '$(cli_name) fleet lead leave'. Nothing was changed." >&2
-                return 1
+                if [ "$their" != "$fleet_id" ]; then
+                    echo "This Pi is a standby lead of fleet $fleet_id; the lead join string is for fleet $their. To change fleets it leaves first: '$(cli_name) fleet lead leave'. Nothing was changed." >&2
+                    return 1
+                fi
             fi
             urls="$(fleet_json_get "$self" urls)"
             echo "This Pi is already a standby lead of fleet $fleet_id, at $urls: nothing to join. Its addresses change on the active lead ('$(cli_name) fleet lead addresses')."
@@ -2678,20 +2711,8 @@ fleet_lead_join() {
     fi
     urls="$(fleet_urls_checked "$urls" --url)" || return 2
     case "$wait" in ""|[0-9]*) ;; *) echo "--wait takes seconds" >&2; return 2 ;; esac
-    fleet_ensure_node_id >&2 || return 1
-    if [ -t 0 ]; then
-        printf 'Paste the lead join string (from %s fleet lead token on the active lead; it is not shown): ' "$(cli_name)" >&2
-        IFS= read -rs js || true
-        echo >&2
-    else
-        IFS= read -r js || true
-    fi
-    js="${js//[[:space:]]/}"
-    case "$js" in
-        spfleetlead1_*) ;;
-        "") echo "No lead join string given." >&2; return 2 ;;
-        *) echo "That is not a lead join string (it starts with spfleetlead1_). Copy it again from '$(cli_name) fleet lead token' on the active lead." >&2; return 2 ;;
-    esac
+    js="$(fleet_lead_string_read "Paste the lead join string (from $(cli_name) fleet lead token on the active lead; it is not shown): ")"
+    fleet_lead_string_check "$js" || return
     # The fleet it names (a public field) against this Pi's own enrollment:
     # a probe of another fleet is not made a lead of this one.
     local their mine=""
@@ -2707,6 +2728,7 @@ fleet_lead_join() {
         echo "This Pi is a probe of fleet $mine; the lead join string is for fleet $their. A Pi can be a lead only of the fleet it reports to. Nothing was changed." >&2
         return 1
     fi
+    fleet_ensure_node_id >&2 || return 1
     echo "Joining as a standby lead: the active lead's root is checked against the string, then this Pi asks for its own signing certificate (its key is made here and never leaves it)."
     local args=(--name "${name:-$(env_get FLEET_NODE_NAME)}")
     [ -n "${name:-$(env_get FLEET_NODE_NAME)}" ] || args=()

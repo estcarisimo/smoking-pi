@@ -326,8 +326,10 @@ guide's [A second lead](fleet.md#a-second-lead) has the commands.
    led a fleet, runs ClickHouse, or is a probe of another fleet. A lead
    service that holds no fleet yet (`role lead`, `enable fleet-lead`) is
    not lead state. On a standby of the same fleet the command joins
-   nothing: it sets `FLEET_LEAD_URLS` and starts the lead service when
-   either is missing.
+   nothing: it sets `FLEET_LEAD_URLS`, starts the lead service and makes
+   its InfluxDB credential, whichever is missing. It takes the string there
+   too, to tell the fleets apart, and refuses one from another fleet or cut
+   short. On a terminal, Enter stands for the fleet the prompt names.
 2. It checks the root against the string's SHA-256, makes its own
    intermediate key, and sends `POST /fleet/lead/enroll`. The active lead
    records the request as `pending`, and the new lead asks again every
@@ -338,9 +340,13 @@ guide's [A second lead](fleet.md#a-second-lead) has the commands.
 4. At the next ask the active lead adds the standby to the roster and
    publishes the list with both intermediates pinned.
 
-If the join stops after the approval, run it again. When the new lead
-kept nothing (`fleet lead list` there says it leads no fleet), run
-`fleet lead remove` on the active lead first and use a new join string.
+If the join stops, run it again. When the new lead had saved its state, it
+is a standby and the command finishes the rest. Otherwise it kept nothing,
+and the active lead answers `token_invalid`: the string is tied to the lead
+id and key of the request that stopped. Then run `fleet lead remove` on the
+active lead if its `fleet lead list` names the new lead, and use a new join
+string. The key is not kept across runs, so that a join that did not finish
+leaves no lead key on the host.
 
 ### The routes between leads
 

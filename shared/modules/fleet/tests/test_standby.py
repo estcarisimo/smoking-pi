@@ -203,6 +203,11 @@ def test_nobody_approves_in_time_and_nothing_is_kept(tmp_path, active):
     assert err.value.code == "not_approved"
     assert not (tmp_path / "standby" / "lead").exists()
     assert [e["role"] for e in fleet_json(apaths)["leads"]] == ["active"]
+    # The string is tied to that request, and the message says to print a new one.
+    assert "fleet lead token" in err.value.message
+    with pytest.raises(standby.StandbyFailed) as again:
+        run_join(tmp_path, apaths, service, js)
+    assert again.value.code == "token_invalid"
 
 
 @pytest.mark.parametrize("case", ["wrong_root", "used", "expired", "twice", "same_urls",
