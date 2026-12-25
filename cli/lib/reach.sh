@@ -130,6 +130,24 @@ mdns_name() {
     printf '%s\n' "$body" | sed -n 's/^ *"name": "\([a-z0-9.-]*\)",\{0,1\}$/\1/p' | head -n 1
 }
 
+# ssh_tunnel PORT...: how another computer reaches ports that answer on this
+# host's loopback only (`fleet lead listen public`).
+ssh_tunnel() {
+    local p cmd=ssh
+    for p; do cmd="$cmd -L $p:localhost:$p"; done
+    echo "$cmd ${SUDO_USER:-${USER:-$(id -un)}}@$(listen_addresses | grep . || uplink_v4)"
+}
+
+# Where a person opens this host's Grafana, for the hints of other commands.
+grafana_at() {
+    local host; host="$(host_address)"
+    if [[ "$host" == 127.* ]]; then
+        echo "http://localhost:3000/ through SSH: $(ssh_tunnel 3000)"
+    else
+        echo "http://$host:3000/"
+    fi
+}
+
 cmd_url() {
     # What to open, where, and with which username. Printed at the end of
     # `install` and on demand: the single most useful thing an install can
@@ -180,12 +198,13 @@ cmd_url() {
     if [ "$SMOKING_PI_EDITION" != basic ]; then
         echo "  Passwords: $(cli_name) passwords --show-secrets (on this machine)"
     fi
-    # Every port but the lead's on loopback (`fleet lead listen public`):
-    # reached from elsewhere through SSH only.
-    local tunnel="ssh -L $port:localhost:$port ${SUDO_USER:-${USER:-$(id -un)}}@"
     if [[ "$host" == 127.* ]]; then
         echo "It answers on this host only. From your computer, through SSH:"
-        echo "  $tunnel$(listen_addresses | grep . || uplink_v4)   then open http://localhost:$port/"
+        if [ "$SMOKING_PI_EDITION" = pro ] && [ "$(host_role)" = all ]; then
+            echo "  $(ssh_tunnel "$port" 3000)   then open http://localhost:$port/, and Grafana at http://localhost:3000/"
+        else
+            echo "  $(ssh_tunnel "$port")   then open http://localhost:$port/"
+        fi
     elif [ -n "$client" ]; then
         echo "Open it on the computer you are connected from ($client), not in this terminal."
     elif [ "$host" != localhost ]; then
@@ -215,7 +234,7 @@ cmd_url() {
         echo "Not loading there? A firewall between you and this machine; tunnel through SSH:"
         # ssh takes a bare v6 address after the @, not the URL's brackets.
         local h="${host#[}"; h="${h%]}"
-        echo "  $tunnel$h   then open http://localhost:$port/"
+        echo "  ssh -L $port:localhost:$port ${SUDO_USER:-${USER:-$(id -un)}}@$h   then open http://localhost:$port/"
     fi
 }
 

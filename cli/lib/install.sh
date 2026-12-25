@@ -225,19 +225,17 @@ install_exposure() {
     if [ -n "$listen" ]; then
         echo
         if [ -n "$lead" ]; then
-            echo "Published on $(fleet_listen_described "$lead"): the fleet lead $(fleet_lead_port), and no other port."
+            if profile_on fleet-lead; then
+                echo "Published on $(fleet_listen_described "$lead"): the fleet lead $(fleet_lead_port), and no other port."
+            else
+                echo "Nothing is published on $(fleet_listen_described "$lead"). The fleet lead's port $(fleet_lead_port) will listen there once this host leads a fleet ($(cli_name) fleet init)."
+            fi
             echo "On this host's loopback only: $(fleet_published_ports --but-lead)."
         else
             echo "Published on $(fleet_listen_described "$listen"), and on this host's loopback, only:"
             echo "$(fleet_published_ports)."
         fi
         fleet_listen_caveats "$listen" "$lead"
-        # SmokePing is on the host network: its page is no published port.
-        if [ -n "$a" ] && [ "$(host_role)" != lead ]; then
-            echo "Warning: SmokePing's own page (port 80) does not follow that address, and this"
-            echo "host's uplink holds the public address $a: allow port 80 only from your own"
-            echo "addresses in the provider's firewall."
-        fi
         return 0
     fi
     [ -n "$a" ] || return 0

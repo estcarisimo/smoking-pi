@@ -2202,15 +2202,37 @@ def test_the_lead_alone_on_the_public_address_is_said_not_warned(tmp_path):
     loopback."""
     res = live_checks.check_public_address(
         _route(tmp_path, [("enp1s0", "00000000", 100)]), run=_Ip(["203.0.113.7"]),
-        listen="127.0.0.1", lead_listen="203.0.113.7")
+        listen="127.0.0.1", lead_listen="203.0.113.7", role="lead")
     assert res.status is Status.OK
     assert "fleet lead's port is open to the Internet on 203.0.113.7" in res.summary
     assert "every other published port listens on 127.0.0.1 only" in res.summary
+    assert "port 80" not in res.summary
+    # Chosen before this host leads a fleet: nothing is published there yet.
+    res = live_checks.check_public_address(
+        _route(tmp_path, [("enp1s0", "00000000", 100)]), run=_Ip(["203.0.113.7"]),
+        listen="127.0.0.1", lead_listen="203.0.113.7", lead_on=False)
+    assert res.status is Status.OK and "no lead runs here yet" in res.summary
     # The lead's own address closes nothing else: the rest on every address.
     res = live_checks.check_public_address(
         _route(tmp_path, [("enp1s0", "00000000", 100)]), run=_Ip(["203.0.113.7"]),
         lead_listen="203.0.113.7")
     assert res.status is Status.WARN and "8086" in res.findings[0].message
+
+
+@pytest.mark.parametrize("lead_listen", ["203.0.113.7", ""])
+def test_smokepings_own_page_is_named_where_it_runs(tmp_path, lead_listen):
+    """SmokePing is on the host network: no listen address closes port 80."""
+    listen = "127.0.0.1" if lead_listen else "100.64.0.7"
+    texts = {}
+    for role in ("all", "probe", "lead"):
+        res = live_checks.check_public_address(
+            _route(tmp_path, [("enp1s0", "00000000", 100)]), run=_Ip(["203.0.113.7"]),
+            listen=listen, lead_listen=lead_listen, role=role)
+        assert res.status is Status.OK
+        texts[role] = res.summary
+    for role in ("all", "probe"):
+        assert "SmokePing's own page (port 80) stays on every address" in texts[role]
+    assert "port 80" not in texts["lead"]
 
 
 def test_a_private_uplink_says_where_the_ports_listen(tmp_path):
@@ -2231,6 +2253,9 @@ def test_listen_address_is_read_from_the_env_file(tmp_path):
         environ={"SMOKING_PI_ENV_FILE": str(env)}, key="FLEET_LEAD_LISTEN_ADDRESS") == "203.0.113.7"
     assert live_checks.listen_address(
         environ={"SMOKING_PI_ENV_FILE": str(tmp_path / "missing")}) == ""
+    assert not live_checks.lead_enabled(environ={"SMOKING_PI_ENV_FILE": str(env)})
+    env.write_text("COMPOSE_PROFILES=influxdb,fleet-lead\n")
+    assert live_checks.lead_enabled(environ={"SMOKING_PI_ENV_FILE": str(env)})
 
 
 class _AllIp:

@@ -1093,7 +1093,7 @@ fleet_lead_next() {
     port="$(fleet_lead_port)"; cli="$(cli_name)"
     echo "  $cli fleet token --name NAME    a join string for the first probe (single use,"
     echo "      15 minutes); on that probe: $cli fleet join, and paste it."
-    echo "  The views: this Pi's Grafana (http://$(host_address):3000/), folder Fleet."
+    echo "  The views: this Pi's Grafana ($(grafana_at)), folder Fleet."
     echo "  Port $port (FLEET_LEAD_PORT) must be reachable from every probe. In one house it"
     echo "  is: probes on this network connect directly. From other places it is not until"
     echo "  you make it so (forward port $port on this network's router to this Pi, or join"
@@ -1924,6 +1924,25 @@ fleet_listen_described() {
     fi
 }
 
+# The fleet lead's port and where it listens, or will once a lead runs here:
+# `public` gives it an address of its own before there is one.
+fleet_lead_port_at() {
+    if profile_on fleet-lead; then
+        echo "fleet lead's port $(fleet_lead_port) listens on $(fleet_listen_described "$1")"
+    else
+        echo "fleet lead's port $(fleet_lead_port) will listen on $(fleet_listen_described "$1"), once this host leads a fleet ($(cli_name) fleet init)"
+    fi
+}
+
+# SmokePing is on the host network: its page is no published port, so no
+# listen address closes it. A dedicated lead does not run it.
+fleet_listen_smokeping() {
+    local pub
+    pub="$(public_uplink_v4)"
+    [ -n "$pub" ] && [ "$(host_role)" != lead ] || return 0
+    echo "Warning: SmokePing's own page (port 80) does not follow that address, and this host's uplink holds the public address $pub: allow port 80 only from your own addresses in the provider's firewall."
+}
+
 fleet_listen_show() {
     local cur lead pub urls a what=They
     cur="$(listen_address)"
@@ -1932,7 +1951,7 @@ fleet_listen_show() {
     echo "Published ports: $(fleet_published_ports)."
     if [ -n "$lead" ]; then
         what="$(fleet_published_ports --but-lead)"
-        echo "The fleet lead's port $(fleet_lead_port) listens on $(fleet_listen_described "$lead")$(v4_is_public "$lead" && echo ": open to the Internet, by your choice")."
+        echo "The $(fleet_lead_port_at "$lead")$(profile_on fleet-lead && v4_is_public "$lead" && echo ": open to the Internet, by your choice")."
     fi
     if [ -z "$cur" ]; then
         echo "$what listen on every address of this host (SMOKING_PI_LISTEN_ADDRESS unset)."
@@ -1947,6 +1966,7 @@ fleet_listen_show() {
         elif [ -n "$pub" ] && [ "$lead" != "$pub" ]; then
             echo "Nothing is published on the uplink's public address $pub."
         fi
+        fleet_listen_smokeping
     fi
     for a in $(listen_missing); do
         echo "Warning: this host does not hold $a now: nothing publishing on it can start until it does." >&2
@@ -2021,10 +2041,12 @@ fleet_listen_resolve() {
 fleet_listen_caveats() {
     [ -n "$1" ] || return 0
     if [ -n "${2:-}" ]; then
-        echo "Note: $2 is a public address: the fleet lead's port is open to the Internet, as you chose. It accepts nothing without a join string or a fleet certificate."
+        ! profile_on fleet-lead || echo "Note: $2 is a public address: the fleet lead's port is open to the Internet, as you chose. It accepts nothing without a join string or a fleet certificate."
     elif v4_is_public "$1"; then
         echo "Note: $1 is a public address: those ports are open to the Internet, as you chose. Allow only your own addresses in the provider's firewall or the host's DOCKER-USER chain (docs/doctor.md, \"public-address\")."
     fi
+    fleet_listen_smokeping
+    links_dead_lan
     if ! systemctl is-enabled --quiet smoking-pi 2>/dev/null; then
         echo "Note: no smoking-pi unit is enabled here, so nothing waits for ${2:-$1} at boot: if Docker starts first, the services publishing on it stay down until '$(cli_name) up'. A package install has the unit: sudo systemctl enable smoking-pi"
     fi
@@ -2050,7 +2072,7 @@ fleet_lead_listen() {
     cur_lead="$(env_value FLEET_LEAD_LISTEN_ADDRESS)"
     if [ "$new $lead" = "$cur $cur_lead" ]; then
         if [ -n "$lead" ]; then
-            echo "The fleet lead's port already listens on $lead, and the others on this host's loopback only; nothing to change."
+            echo "Set already: the $(fleet_lead_port_at "$lead"), and the others listen on this host's loopback only; nothing to change."
         else
             echo "The published ports already listen on $([ -z "$new" ] && echo "every address of this host" || fleet_listen_described "$new"); nothing to change."
         fi
@@ -2080,7 +2102,7 @@ fleet_lead_listen() {
     fi
     env_set SMOKING_PI_LISTEN_ADDRESS "$new" || { echo "SMOKING_PI_LISTEN_ADDRESS could not be written; nothing was restarted. Run this again." >&2; return 1; }
     if [ -n "$lead" ]; then
-        echo "FLEET_LEAD_LISTEN_ADDRESS=$lead: the fleet lead's port $(fleet_lead_port) listens on $(fleet_listen_described "$lead")."
+        echo "FLEET_LEAD_LISTEN_ADDRESS=$lead: the $(fleet_lead_port_at "$lead")."
         echo "SMOKING_PI_LISTEN_ADDRESS=$new: $(fleet_published_ports --but-lead) listen on $(fleet_listen_described "$new") only ('$(cli_name) url' says how to open Grafana from your computer)."
     elif [ -z "$new" ]; then
         echo "SMOKING_PI_LISTEN_ADDRESS unset: $(fleet_published_ports) listen on every address of this host."

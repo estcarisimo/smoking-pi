@@ -1215,7 +1215,8 @@ def run_all(repo, docker: Docker | None = None, environ=os.environ) -> list[Chec
         unless_absent("targets-in-tsdb", check_targets_in_tsdb, docker, repo),
         unless_absent("monitor-radio", check_monitor_radio, docker, repo),
         check_uplink_interface(),
-        check_public_address(listen=listen, lead_listen=lead_listen),
+        check_public_address(listen=listen, lead_listen=lead_listen, role=role,
+                             lead_on=lead_enabled(repo, environ)),
         check_listen_address(listen, docker, lead_listen=lead_listen),
         unless_absent("uplink-counters", check_uplink_counters, docker),
         check_avahi_host_name(),
@@ -2339,8 +2340,7 @@ def is_public_v4(address: str) -> bool:
     return ip.version == 4 and not any(ip in net for net in NOT_PUBLIC_V4)
 
 
-def listen_address(repo=None, environ=os.environ, key: str = LISTEN_ENV) -> str:
-    """A listen setting from the env file; empty: every address."""
+def _env_setting(repo, environ, key: str) -> str:
     try:
         env = dashboard_queries.read_env_file(dashboard_queries._env_path(repo, environ))
     except (OSError, ValueError):
@@ -2348,9 +2348,20 @@ def listen_address(repo=None, environ=os.environ, key: str = LISTEN_ENV) -> str:
     return env.get(key, "").strip()
 
 
+def listen_address(repo=None, environ=os.environ, key: str = LISTEN_ENV) -> str:
+    """A listen setting from the env file; empty: every address."""
+    return _env_setting(repo, environ, key)
+
+
+def lead_enabled(repo=None, environ=os.environ) -> bool:
+    """Whether this host runs the fleet lead (its Compose profile is on)."""
+    return "fleet-lead" in _env_setting(repo, environ, "COMPOSE_PROFILES").split(",")
+
+
 def check_public_address(proc_route: pathlib.Path = PROC_ROUTE,
                          run=subprocess.run, listen: str = "",
-                         lead_listen: str = "") -> CheckResult:
+                         lead_listen: str = "", role: str = "all",
+                         lead_on: bool = True) -> CheckResult:
     """Warn when the published ports listen on a public IPv4 address.
 
     At home the Pi sits behind the router's NAT and the published ports are
@@ -2362,7 +2373,9 @@ def check_public_address(proc_route: pathlib.Path = PROC_ROUTE,
     address on purpose, they are still open, and said so. The fleet lead's
     port alone on one (``lead_listen``, FLEET_LEAD_LISTEN_ADDRESS) is what
     that port is for: it takes nothing without a join string or a fleet
-    certificate, so it is said and not warned. Nothing is
+    certificate, so it is said and not warned. SmokePing's own page is on
+    the host network, where no listen address closes it: said too, except on
+    a dedicated lead (``role``), which does not run it. Nothing is
     changed here: the firewall stays the operator's. IPv6 is not looked at:
     a global IPv6 address is the norm behind a home router, whose firewall
     drops unsolicited inbound traffic, and the listen address is IPv4.
@@ -2374,10 +2387,15 @@ def check_public_address(proc_route: pathlib.Path = PROC_ROUTE,
             f"({LISTEN_ENV}): {PUBLISHED_PORTS} are open to the Internet. To publish "
             f"them on this host's tailnet address only: {LISTEN_COMMAND}. Or "
             f"{PUBLIC_ADDRESS_REMEDY}")], "", status=Status.WARN)
+    page = "" if role == "lead" else (
+        ". SmokePing's own page (port 80) stays on every address: allow it only from "
+        "your own addresses in the provider's firewall")
     if listen and is_public_v4(lead_listen):
-        return result(name, [], f"the fleet lead's port is open to the Internet on {lead_listen}, "
+        port = ("the fleet lead's port is open to the Internet" if lead_on else
+                "no lead runs here yet; its port will be open to the Internet")
+        return result(name, [], f"{port} on {lead_listen}, "
                                 f"as chosen ({LEAD_LISTEN_ENV}); every other published port "
-                                f"listens on {listen} only ({LISTEN_ENV})")
+                                f"listens on {listen} only ({LISTEN_ENV}){page}")
     if not proc_route.is_file():
         return skipped(name, "no /proc/net/route (not Linux?)")
     iface = sources.default_route_iface(proc_route)
@@ -2390,7 +2408,7 @@ def check_public_address(proc_route: pathlib.Path = PROC_ROUTE,
     if public and listen:
         return result(name, [], f"{iface} holds the public address {', '.join(public)}, "
                                 f"but every published port listens on {listen} only "
-                                f"({LISTEN_ENV}): nothing is published on it")
+                                f"({LISTEN_ENV}): nothing is published on it{page}")
     if public:
         return result(name, [Finding(
             f"{iface} carries the default route and holds the public address "

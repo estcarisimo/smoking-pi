@@ -237,8 +237,9 @@ sudo smoking-pi fleet lead listen tailscale
 
 The check then passes ([A lead outside your home](fleet.md#a-lead-outside-your-home)).
 It also passes after `fleet lead listen public`, which leaves only the fleet
-lead's port on the public address, and it says so. Every port bound to a
-public address on purpose still warns.
+lead's published port on the public address, and it says so. On a host that
+measures, it adds that SmokePing's page on port 80 stays on every address.
+Every port bound to a public address on purpose still warns.
 
 Otherwise, allow only your own addresses. A ufw or firewalld rule alone does
 not do it: Docker puts its rules for published ports ahead of them. Use the
