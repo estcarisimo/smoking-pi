@@ -2,7 +2,8 @@
 
 `smoking-pi fleet lead install` turns another Linux host, such as a rented
 server, into a [dedicated lead](fleet.md#a-dedicated-lead). You run it on
-your own machine. It never opens Grafana or InfluxDB on a public address.
+your own machine. It never makes Grafana or InfluxDB listen on a public
+address of the host.
 
 In the examples, `admin@203.0.113.7` is the host, and `100.64.0.7` is its
 Tailscale address.
@@ -48,6 +49,12 @@ open only port 8443 in the provider's firewall:
 smoking-pi fleet lead install admin@203.0.113.7 --init \
     --listen 10.0.0.5 --url https://203.0.113.7:8443
 ```
+
+Grafana and InfluxDB listen on the private address too, so only the
+provider's firewall keeps them off the public one. The command cannot see
+that firewall from the host. It tries the ports at the `--url` address when
+the lead runs, and fails if Grafana or InfluxDB answers
+([Read the last check](#read-the-last-check)).
 
 ## Check the host first
 
@@ -99,14 +106,17 @@ On your machine, use `--join` in place of `--init`, and paste the string when
 the command asks for it:
 
 ```bash
-smoking-pi fleet lead install admin@203.0.113.7 --listen tailscale --join
+smoking-pi fleet lead install admin@203.0.113.7 --listen tailscale --join --name Server
 ```
+
+Here `--name` is the new lead's name in the fleet. Without it, the lead is
+called `node-` and eight characters.
 
 The string travels to the host on SSH's standard input only. It is never an
 argument, there or here. From a script, pipe it in.
 
 The command prints the new lead's id and key SHA-256, and waits up to 30
-minutes. Approve it on the active lead
+minutes. Approve it by its name on the active lead
 ([Adding one](fleet.md#adding-one), step 3):
 
 ```bash
@@ -118,8 +128,9 @@ The host is then a standby. To hand it the lead role, see
 
 ## Read the last check
 
-At the end, your machine tries ports 3000, 8086 and 8443 at each address of
-the host that it knows:
+At the end, your machine tries ports 3000, 8086 and 8443 at the address where
+the lead listens, the one SSH connects to, the one of the host's default
+route, and the address of each `--url`:
 
 ```text
 From this machine:
@@ -127,6 +138,10 @@ From this machine:
   203.0.113.7 answers on: none (not on: 3000 8086 8443)
   the lead answers at https://100.64.0.7:8443
 ```
+
+Before the install, the command knows only the addresses that the host holds.
+What a provider translates or lets through shows here, once the lead runs. If
+the host has another public address, name it with `--url`, or it is not tried.
 
 | Exit status | Meaning |
 | --- | --- |
@@ -141,8 +156,12 @@ Run the same command again. It looks at what the host already has, and goes
 on from there. It creates no second fleet, and it changes no password.
 
 A run whose connection dropped may still be working on the host. The new run
-waits for it.
+waits for the package install, the containers and `fleet init` of the first
+one. If the first one waits for its approval as a standby, the new run shows
+that request again and waits with it. Approve that one. The new run uses its
+own join string only if the first request ends without a join.
 
 On a host that is a dedicated lead already, the command leaves the package
-alone. To upgrade that host, run on it
+alone. It refuses a lead whose release is too old for it. To upgrade that
+host, run on it
 `sudo apt update && sudo apt upgrade && sudo smoking-pi upgrade`.

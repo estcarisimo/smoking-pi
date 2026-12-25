@@ -164,17 +164,21 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      On your own machine, without sudo: make another Linux host
                      a dedicated lead over SSH. Checks the host, installs this
                      release there with its ports where --listen says from the
-                     first start, creates a fleet (--init, called --name) or
-                     joins yours as a standby lead (--join: the lead join
-                     string pasted when asked, or piped in), then looks at
-                     which ports answer from here. --plan only checks. Again
+                     first start, creates a fleet (--init; --name is the
+                     fleet's) or joins yours as a standby lead (--join; --name
+                     is the lead's, the one 'fleet lead approve' takes; the
+                     lead join string pasted when asked, or piped in), then
+                     looks at which ports answer from here, at the --url
+                     addresses too. --plan only checks. Again
                      after a cut, it goes on. SSH as you have it set up (agent,
                      ~/.ssh/config); never a password. docs/install-lead-over-ssh.md
   fleet lead join --url URL [--url URL] [--name NAME] [--wait SECONDS]
                      On that host: paste the lead join string; it waits until
                      the request is approved on the active lead. Before or
-                     after 'role lead'. Again on a standby, it checks the
-                     string is for the same fleet and finishes what is missing.
+                     after 'role lead'. --name is what 'fleet lead approve'
+                     takes. Again on a standby, it checks the string is for
+                     the same fleet and finishes what is missing. Again while
+                     an earlier one waits there, it waits with that one.
   fleet lead approve NAME [--root-key FILE] [--yes]
   fleet lead approve NAME --root-key - --confirm LEAD_ID:KEY_SHA256
                      On the active lead: sign the waiting standby's certificate

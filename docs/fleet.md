@@ -872,15 +872,16 @@ active lead's port.
     sudo smoking-pi fleet lead token --name Staging
     ```
 
-2. On the standby, with its own address, never the active lead's. Paste
-   the string when asked:
+2. On the standby, with its own address, never the active lead's, and the
+   name it gets in the fleet. Paste the string when asked:
 
     ```bash
-    sudo smoking-pi fleet lead join --url 192.168.1.20
+    sudo smoking-pi fleet lead join --url 192.168.1.20 --name Staging
     ```
 
     It shows its lead id and key SHA-256, and waits up to 30 minutes
-    (`--wait SECONDS`). If it stops, run it again. On a host that is
+    (`--wait SECONDS`). If it stops, run it again. If the first request
+    still waits there, the new run waits with it. On a host that is
     already a standby it finishes what is missing, and a used string will
     do. If the active lead refuses the string instead, the stopped join
     kept nothing and its string is spent. On the active lead, run

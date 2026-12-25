@@ -1587,7 +1587,24 @@ fleet_init_again() {
         return 1
     fi
     echo "This host already leads fleet $id, at $have: nothing to create."
-    fleet_lead_settle "$urls" "The fleet exists"
+}
+
+# fleet_init_names NODE SITE: the names a person gave for this host, if any.
+fleet_init_names() {
+    { [ -z "$1" ] || env_set FLEET_NODE_NAME "$1"; } \
+        && { [ -z "$2" ] || env_set FLEET_SITE_NAME "$2"; } \
+        || echo "The fleet was created, but this Pi's name or site could not be written: $(cli_name) config set FLEET_NODE_NAME ..." >&2
+}
+
+# The end of `fleet init`, of a first run and of one that finishes another's:
+# the lead serves, with $1 as its URLs.
+fleet_init_done() {
+    fleet_lead_own_join || true
+    fleet_listen_notice "$1"
+    echo "Next:"
+    fleet_lead_next
+    echo "The fleet's root key stays on this lead until you take it offline. Once the lead is set up:"
+    echo "  $(cli_name) fleet ca offline-root FILE   (docs/fleet.md, \"The root key\")"
 }
 
 fleet_init() {
@@ -1632,8 +1649,17 @@ fleet_init() {
         fi
     fi
     fleet_ensure_node_id >&2 || return 1
+    # A run whose connection dropped may still be at it: two would each find no
+    # fleet, and create one.
+    stack_lock
     local made again=0
     fleet_init_again "$urls" || again=$?
+    if [ "$again" = 0 ]; then
+        fleet_init_names "$node_name" "$site"
+        fleet_lead_settle "$urls" "The fleet exists" || return
+        fleet_init_done "$urls"
+        return
+    fi
     [ "$again" = 4 ] || return "$again"
     # The URLs go to the one-off command directly: a running lead still has
     # the old list in its environment until it is recreated below.
@@ -1645,9 +1671,7 @@ fleet_init() {
         echo "The fleet was created, but FLEET_LEAD_URLS could not be written: $finish" >&2
         return 3
     fi
-    { [ -z "$node_name" ] || env_set FLEET_NODE_NAME "$node_name"; } \
-        && { [ -z "$site" ] || env_set FLEET_SITE_NAME "$site"; } \
-        || echo "The fleet was created, but this Pi's name or site could not be written: $(cli_name) config set FLEET_NODE_NAME ..." >&2
+    fleet_init_names "$node_name" "$site"
     FLEET_MADE="$made" FLEET_URLS="$urls" python3 - <<'PY'
 import json, os
 made = json.loads(os.environ["FLEET_MADE"])
@@ -1664,12 +1688,7 @@ PY
         echo "The fleet was created, but the lead did not start (see above): $(cli_name) up" >&2
         return 3
     fi
-    fleet_lead_own_join || true
-    fleet_listen_notice "$urls"
-    echo "Next:"
-    fleet_lead_next
-    echo "The fleet's root key is on this lead. Once it is set up, take it offline:"
-    echo "  $(cli_name) fleet ca offline-root FILE   (docs/fleet.md, \"The root key\")"
+    fleet_init_done "$urls"
 }
 
 fleet_token() {
@@ -2781,6 +2800,17 @@ fleet_lead_settle() {
     return 3
 }
 
+# The one-off container of an earlier lead join, still running after the
+# command that started it went away, or nothing.
+fleet_lead_join_left() {
+    local proj
+    proj="$(project 2>/dev/null)" || proj=""
+    [ -n "$proj" ] || return 0
+    docker ps --no-trunc --filter "label=com.docker.compose.project=$proj" \
+        --filter "label=com.docker.compose.service=fleet-lead" --filter "label=com.docker.compose.oneoff=True" \
+        --format '{{.ID}} {{.Command}}' 2>/dev/null | awk '/fleet\.standby join/ && !n++ { print $1 }' || true
+}
+
 # On the new host: become a standby lead of the fleet the string names.
 fleet_lead_join() {
     local urls="" url name="" wait="" yes=0 js out rc=0
@@ -2804,6 +2834,16 @@ fleet_lead_join() {
     if [ "$(env_get TSDB_TYPE)" = clickhouse ]; then
         echo "This Pi runs ClickHouse; a lead keeps the fleet's data in InfluxDB, so it cannot be a standby lead (docs/fleet.md, \"Known limits\")." >&2
         return 2
+    fi
+    # A second join would be a second request, and the string is for one.
+    local left
+    left="$(fleet_lead_join_left)"
+    if [ -n "$left" ]; then
+        echo "An earlier 'fleet lead join' on this host still waits to be approved, and this one waits for it. It said:"
+        docker logs "$left" 2>&1 || true
+        docker wait "$left" >/dev/null 2>&1 || true
+        # Its command may still be here, and finish what follows a join.
+        stack_lock
     fi
     # What this host already holds decides, not whether its lead service is
     # on: `role lead` turns that on before any fleet exists here.

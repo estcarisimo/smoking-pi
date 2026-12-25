@@ -81,14 +81,28 @@ say addresses "$(ip -4 -o addr show 2>/dev/null | awk '{ sub("/.*", "", $4); pri
 say public_v6 "$(ip -6 -o addr show scope global 2>/dev/null | awk '$4 ~ /^[23]/ { sub("/.*", "", $4); print $4 }' | head -n 1)"
 say tailnet "$(tailscale ip -4 2>/dev/null | head -n 1)"
 say package "$(dpkg-query -W -f '${db:Status-Status} ${Version}' smoking-pi 2>/dev/null | sed -n 's/^installed //p')"
-say volumes "$($as docker volume ls -q 2>/dev/null | grep -E '^(basic|standard|pro)_' | tr '\n' ' ')"
+projects=""
 if $as test -f /etc/smoking-pi/env; then
     say env yes
-    say edition "$($as head -n 1 /etc/smoking-pi/edition 2>/dev/null)"
+    edition="$($as head -n 1 /etc/smoking-pi/edition 2>/dev/null)"
+    say edition "$edition"
+    projects="$($as sed -n 's/^COMPOSE_PROJECT_NAME=//p' /etc/smoking-pi/env | tail -n 1 | tr -cd 'a-z0-9_-')"
+    projects="${projects:-$edition}"
     role="$($as sed -n 's/^SMOKING_PI_ROLE=//p' /etc/smoking-pi/env | tail -n 1)"
     say role "${role:-all}"
-    [ "$role" != lead ] || say fleet "$($as smoking-pi fleet status --json 2>/dev/null | tr -d '\n')"
+    if [ "$role" = lead ]; then
+        case "$(smoking-pi install --help 2>/dev/null)" in *"a dedicated lead already is finished"*) say settles yes ;; esac
+        say fleet "$($as smoking-pi fleet status --json 2>/dev/null | tr -d '\n')"
+    fi
 fi
+# What Docker holds of it, by Compose's own label: volume names differ by edition.
+if command -v docker >/dev/null 2>&1 || [ -d /var/lib/docker ]; then
+    if $as docker version >/dev/null 2>&1; then say docker yes; else say docker no; fi
+fi
+say traces "$(for p in ${projects:-basic standard pro}; do
+    $as docker ps -a --filter "label=com.docker.compose.project=$p" --format '{{.Names}}'
+    $as docker volume ls -q --filter "label=com.docker.compose.project=$p"
+done 2>/dev/null | tr '\n' ' ')"
 } </dev/null
 SH
 }
@@ -101,7 +115,7 @@ lead_host_read() {
     out="$(lead_host_facts_script | lead_ssh 'sh -s')" || return
     while read -r key value; do
         case "$key" in
-            system|system_name|arch|sudo|ram_mb|disk_mb|listening|uplink|addresses|public_v6|tailnet|package|volumes|env|edition|role|fleet)
+            system|system_name|arch|sudo|ram_mb|disk_mb|listening|uplink|addresses|public_v6|tailnet|package|env|edition|role|settles|fleet|docker|traces)
                 LEAD_HOST[$key]="$value" ;;
         esac
     done <<< "$(printf '%s\n' "$out" | LC_ALL=C tr -cd '[:print:]\n')"
@@ -131,19 +145,26 @@ lead_host_row() {
 # What is installed there. A host that measures, or that holds another
 # installation's data, is not made a lead by this command.
 lead_host_check_installed() {
-    local vols="${LEAD_HOST[volumes]:-}" role="${LEAD_HOST[role]:-all}" edition="${LEAD_HOST[edition]:-pro}"
-    if [ "${LEAD_HOST[env]:-}" != yes ]; then
-        if [ -n "$vols" ]; then
-            lead_host_row no installed "Docker volumes of a Smoking Pi whose settings are not here (${vols% }): restore or remove them on the host first"
+    local traces="${LEAD_HOST[traces]:-}" role="${LEAD_HOST[role]:-all}" edition="${LEAD_HOST[edition]:-pro}"
+    local installed="${LEAD_HOST[env]:-no}" package="${LEAD_HOST[package]:-of a version not known}"
+    if [ "$installed" = yes ] && [ "$edition" != pro ]; then
+        lead_host_row no installed "the $edition edition is installed here, and a lead needs Pro: install the lead on another host"
+    elif [ "$installed" = yes ] && [ "$role" = lead ]; then
+        if [ "${LEAD_HOST[settles]:-}" = yes ]; then
+            lead_host_row ok installed "a dedicated lead already, smoking-pi $package: its settings stay"
+        else
+            lead_host_row no installed "a dedicated lead already, but smoking-pi $package is too old for this command: on the host, sudo apt update && sudo apt upgrade && sudo smoking-pi upgrade"
+        fi
+    elif [ "${LEAD_HOST[docker]:-yes}" = no ]; then
+        lead_host_row no installed "Docker does not answer there, so whether it holds a Smoking Pi's data is not known: sudo systemctl start docker"
+    elif [ -z "$traces" ]; then
+        if [ "$installed" = yes ]; then
+            lead_host_row ok installed "an install that stopped before it started anything: it begins again"
         else
             lead_host_row ok installed "no Smoking Pi yet"
         fi
-    elif [ "$role" = lead ]; then
-        lead_host_row ok installed "a dedicated lead already, smoking-pi ${LEAD_HOST[package]:-of a version not known}: its settings stay"
-    elif [ -z "$vols" ]; then
-        lead_host_row ok installed "an install that stopped before it started anything: it begins again"
-    elif [ "$edition" != pro ]; then
-        lead_host_row no installed "the $edition edition runs here, and a lead needs Pro"
+    elif [ "$installed" != yes ]; then
+        lead_host_row no installed "containers or volumes of a Smoking Pi whose settings are not here (${traces% }): restore or remove them on the host first"
     else
         lead_host_row no installed "a Smoking Pi with the role $role: install the lead on another host, or see 'smoking-pi role' there"
     fi
@@ -220,14 +241,21 @@ lead_host_check_version() {
     esac
 }
 
-# The fleet the host is in already, against --init or --join.
+# The fleet the host is in already, against --init or --join, and against the
+# fleet of a join string piped in ($2).
 lead_host_check_fleet() {
-    local mode="$1" role id
+    local mode="$1" their="$2" role id
     role="$(fleet_json_get "${LEAD_HOST[fleet]:-}" lead role)"
     id="$(fleet_json_get "${LEAD_HOST[fleet]:-}" lead fleet_id)"
     case "$mode:$role" in
         *:) ;;
-        --init:active|--join:standby) lead_host_row ok fleet "$role lead of fleet $id already" ;;
+        --join:standby)
+            if [ -z "$their" ] || [ "$their" = "$id" ]; then
+                lead_host_row ok fleet "standby lead of fleet $id already"
+            else
+                lead_host_row no fleet "a standby lead of fleet $id already, and the lead join string is for fleet $their: to change fleets, 'sudo smoking-pi fleet lead leave' there first"
+            fi ;;
+        --init:active) lead_host_row ok fleet "$role lead of fleet $id already" ;;
         --init:*) lead_host_row no fleet "a $role lead of fleet $id already, so it creates none: --join" ;;
         *) lead_host_row no fleet "the $role lead of fleet $id already, so it joins none: --init" ;;
     esac
@@ -235,7 +263,7 @@ lead_host_check_fleet() {
 
 # Every check, one line each. Status 1 when any says no.
 lead_host_check() {
-    local listen="$1" version="$2" mode="$3" installed=0
+    local listen="$1" version="$2" mode="$3" their="$4" installed=0
     LEAD_HOST_REFUSED=0
     [ "${LEAD_HOST[role]:-}" != lead ] || installed=1
     echo "Host $LEAD_HOST_SSH:"
@@ -262,7 +290,7 @@ lead_host_check() {
     # (Without sudo the host's settings cannot be read, so nothing is said of them.)
     [ "${LEAD_HOST[sudo]:-no}" = no ] || lead_host_check_installed
     lead_host_check_listen "$listen"
-    if [ "$installed" = 0 ]; then lead_host_check_version "$version"; else lead_host_check_fleet "$mode"; fi
+    if [ "$installed" = 0 ]; then lead_host_check_version "$version"; else lead_host_check_fleet "$mode" "$their"; fi
     [ "$LEAD_HOST_REFUSED" = 0 ]
 }
 
@@ -328,39 +356,48 @@ lead_host_ssh_v4() {
     name_v4 "$(ssh -G -- "$LEAD_HOST_SSH" 2>/dev/null | awk '$1 == "hostname" { print $2; exit }')"
 }
 
-# Whether port $2 may answer at $1. On a public address only the lead's, and
-# not with --listen ($3) tailscale. (With an address the provider translates,
-# opening it in the provider's firewall was the operator's choice.)
+# Whether port $2 may answer at $1. On a public address only the lead's: as
+# the --url say it ($4, "ADDRESS:PORT ..."), or 8443 unless --listen ($3) is
+# tailscale.
 lead_host_port_chosen() {
-    ! v4_is_public "$1" || { [ "$2" = 8443 ] && [ "$3" != tailscale ]; }
+    v4_is_public "$1" || return 0
+    case " $4 " in *" $1:$2 "*) return 0 ;; esac
+    [ "$2" = 8443 ] && [ "$3" != tailscale ]
 }
 
 # lead_host_ports LISTEN URLS: which ports answer from this machine. 1: one
 # is open on a public address that --listen did not put there. 3: the lead's
 # port does not answer at a public address.
 lead_host_ports() {
-    local listen="$1" urls="$2" a p url hostport open shut bad="" answers="" public=0 tries
-    local addrs us=()
+    local listen="$1" urls="$2" url host p v4 a open shut addrs chosen="" bad="" answers="" public=0 tries
+    local us=() at=() v4s=()
     IFS=, read -ra us <<< "$urls"
+    for url in "${us[@]}"; do
+        host="${url#https://}"; host="${host%%/*}"
+        p="${host##*:}"; [[ "$p" =~ ^[0-9]+$ ]] || p=443
+        host="${host%:"$p"}"; host="${host#[}"; host="${host%]}"
+        v4="$(name_v4 "$host")"
+        at+=("$url $host $p"); v4s+=("$v4"); chosen="$chosen $v4:$p"
+        if v4_is_public "$v4"; then public=1; fi
+    done
     echo "From this machine:"
     # The lead first: it may still be starting.
     for tries in $(seq 10); do
-        for url in "${us[@]}"; do
-            hostport="${url#https://}"; hostport="${hostport%%/*}"
-            p="${hostport##*:}"; [[ "$p" =~ ^[0-9]+$ ]] || p=443
-            a="${hostport%:"$p"}"; a="${a#[}"; a="${a%]}"
-            if tcp_open "$a" "$p"; then answers="$url"; break 2; fi
-            if v4_is_public "$(name_v4 "$a")"; then public=1; fi
+        for a in "${at[@]}"; do
+            read -r url host p <<< "$a"
+            if tcp_open "$host" "$p"; then answers="$url"; break 2; fi
         done
         [ "$tries" = 10 ] || sleep 2
     done
-    addrs="$(printf '%s\n' "$LEAD_HOST_AT" "$(lead_host_ssh_v4)" "${LEAD_HOST[uplink]:-}" | grep . | sort -u)" || addrs=""
+    # (The --url's addresses too: one a provider translates is on no
+    # interface of the host, and SSH may use another.)
+    addrs="$(printf '%s\n' "$LEAD_HOST_AT" "$(lead_host_ssh_v4)" "${LEAD_HOST[uplink]:-}" "${v4s[@]}" | grep . | sort -u)" || addrs=""
     for a in $addrs; do
         open="" shut=""
         for p in $LEAD_HOST_PORTS; do
             if tcp_open "$a" "$p"; then
                 open="$open $p"
-                lead_host_port_chosen "$a" "$p" "$listen" || bad="$bad $a:$p"
+                lead_host_port_chosen "$a" "$p" "$listen" "$chosen" || bad="$bad $a:$p"
             else
                 shut="$shut $p"
             fi
@@ -461,6 +498,7 @@ fleet_lead_install() {
     fi
     version="${version/-rc./\~rc.}"
     [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(~rc\.[0-9]+)?$ ]] || { echo "--version $version: X.Y.Z, a published release." >&2; return 2; }
+    [[ "$LEAD_HOST_APT" =~ ^https?://[A-Za-z0-9._~:/%-]+$ ]] || { echo "SMOKING_PI_APT_URL=$LEAD_HOST_APT is not a plain http(s) address." >&2; return 2; }
     for arg in ssh ssh-keygen curl python3 timeout; do
         command -v "$arg" >/dev/null 2>&1 || { echo "This command needs $arg on this machine." >&2; return 1; }
     done
@@ -482,7 +520,7 @@ fleet_lead_install() {
         echo "Could not look at $LEAD_HOST_SSH over SSH (above). This command uses your SSH agent and ~/.ssh/config, and asks for no password: 'ssh $LEAD_HOST_SSH true' must work without one." >&2
         return 1
     fi
-    if ! lead_host_check "$listen" "$version" "$mode"; then
+    if ! lead_host_check "$listen" "$version" "$mode" "$([ -z "$js" ] || fleet_lead_string_fleet "$js")"; then
         echo "$LEAD_HOST_REFUSED of these must change first. Nothing was changed on the host." >&2
         return 1
     fi

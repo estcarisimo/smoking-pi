@@ -125,6 +125,11 @@ jobs:
           lead --listen "$HOST_ADDR" --plan
           if lead --listen public --plan > public.log; then cat public.log; exit 1; fi
           grep 'not a public one' public.log
+          # Another edition's data, with no settings beside it.
+          docker volume create --label com.docker.compose.project=basic smokeping-basic-data
+          if lead --listen "$HOST_ADDR" --plan > basic.log; then cat basic.log; exit 1; fi
+          grep 'whose settings are not here (smokeping-basic-data)' basic.log
+          docker volume rm smokeping-basic-data
           [ ! -e /usr/bin/smoking-pi ] && [ ! -e /etc/apt/sources.list.d/smoking-pi.list ]
       - name: The connection drops during the install
         run: |
