@@ -860,12 +860,30 @@ class LeadService:
                          and lead_id not in (record.get("unconfirmed") or []))
             kept = confirmed and differences.kept_for(self.paths, lead_id)
         active = self.lead.role == "active"
+        left_behind = self._left_behind()
         return 200, protocol.LeadStateResponse(
             protocol=version, lead_id=self.lead.lead_id, role=self.lead.role,
             serving=self.lead.serving, lead_endpoints=self.endpoints,
             leads=tuple(roster_entry(e) for e in self._roster_out()),
             active_since_epoch=self.lead.active_since if active else None,
-            stepped_down_confirmed=confirmed, registry_kept=kept)
+            stepped_down_confirmed=confirmed, registry_kept=kept,
+            no_store_probes=left_behind and left_behind[:protocol.NO_STORE_PROBES_MAX],
+            no_store_probes_not_listed=max(
+                0, len(left_behind or ()) - protocol.NO_STORE_PROBES_MAX) or None)
+
+    def _left_behind(self) -> tuple | None:
+        """The active probes whose history another lead could not get from
+        them; None on a lead whose registry is not the fleet's (a standby's)."""
+        if self.lead.role not in ("active", "retired"):
+            return None
+        own = self.store.own_node_id if self.store is not None else None
+        left = [protocol.NoStoreProbe(node_id=n["node_id"], node_name=n["node_name"],
+                                      keeps_history=kept)
+                for n in self.registry.nodes()
+                if n["state"] == "active" and n["node_id"] != own
+                and (kept := registry_mod.keeps_history(n)) is not True]
+        # The known ones first: what is cut off a long list is the rest.
+        return tuple(sorted(left, key=lambda p: p.keeps_history is None))
 
     def _differences(self, lead_id: str, req, pending_ids: list[str]) -> None:
         """What the lead that stepped down had that this one does not, from

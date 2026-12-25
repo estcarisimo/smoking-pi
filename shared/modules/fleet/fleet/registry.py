@@ -212,11 +212,18 @@ _NODE_COLUMNS_2 = (("reported_store_id", "TEXT"), ("replication", "TEXT"),
                    ("replication_at", "INTEGER"), ("seed_report", "TEXT"),
                    ("seed_report_at", "INTEGER"))
 
+#: What this lead's copy of a probe lacks because the lead role was elsewhere
+#: and the probe keeps no measurements to send again. ``gap_since``: since when
+#: another lead may hold them, open until the probe's first heartbeat on this
+#: store (Store._settle_gap). ``gaps``: the periods found missing, a JSON list
+#: of [from, to] in Unix seconds. Added like seed_hints.
+_STORE_COLUMNS_GAPS = (("gap_since", "INTEGER"), ("gaps", "TEXT"))
+
 #: node_stores columns update_store() may set (a literal list: column
 #: names never come from a caller's string).
 STORE_COLUMNS = ("bucket_id", "bucket_name", "org_id", "created_at", "seed_wanted",
                  "seed_since", "seed_until", "seed_directive", "seed_sent_at", "seed_result",
-                 "repoint_result", "closed_at")
+                 "repoint_result", "closed_at", "gap_since", "gaps")
 
 
 class RegistryError(ValueError):
@@ -241,6 +248,20 @@ REGISTRY_PROBLEMS: dict[type, str] = {
     RegistryMissing: "the registry is missing",
     RegistryUnreadable: "the registry is unreadable or of an unknown schema",
 }
+
+
+def keeps_history(node: dict) -> bool | None:
+    """Whether a probe keeps its own measurements, so that another lead can
+    get its history from it. False: a probe with no store (it replicates and
+    cannot seed: ``smoking-pi role probe --no-store``), whose history is only
+    where it sent it. None: this lead has no heartbeat from it."""
+    try:
+        caps = json.loads(node.get("last_heartbeat") or "")["inventory"]["capabilities"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(caps, list):
+        return None
+    return "seed" in caps or "replication" not in caps
 
 
 def token_hash(token: str) -> str:
@@ -340,17 +361,23 @@ class Registry:
             conn.execute(_ADOPTED)
             conn.execute(_RECONCILE)
             if row["value"] == str(SCHEMA_VERSION):
+                self._add_columns(conn, "node_stores", _STORE_COLUMNS_GAPS)
                 return False
             for statement in _SCHEMA_2.split(";"):
                 if statement.strip():
                     conn.execute(statement)
-            have = {r["name"] for r in conn.execute("PRAGMA table_info(nodes)")}
-            for name, kind in _NODE_COLUMNS_2:
-                if name not in have:
-                    conn.execute(f"ALTER TABLE nodes ADD COLUMN {name} {kind}")
+            self._add_columns(conn, "nodes", _NODE_COLUMNS_2)
+            self._add_columns(conn, "node_stores", _STORE_COLUMNS_GAPS)
             conn.execute("UPDATE meta SET value = ? WHERE key = 'schema'",
                          (str(SCHEMA_VERSION),))
         return True
+
+    @staticmethod
+    def _add_columns(conn, table: str, columns: tuple[tuple[str, str], ...]) -> None:
+        have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, kind in columns:
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
 
     def check(self) -> None:
         """Raise a :class:`RegistryError` subclass when the file is not this
@@ -1066,7 +1093,19 @@ class Registry:
         at its retirement, is written to again, under a new store id (every
         probe is repointed here)."""
         with self._db(write=True, retired_ok=True) as conn:
+            for r in conn.execute("SELECT node_id FROM nodes WHERE state = 'active'").fetchall():
+                self._open_gap(conn, r["node_id"])
             conn.execute("DELETE FROM meta WHERE key IN ('retired', 'store_id')")
+
+    @staticmethod
+    def _open_gap(conn, node_id: str) -> None:
+        """This lead takes the role back: what the probe sent since it last
+        reported here is on the lead that led meanwhile. Read before the
+        import replaces ``last_seen``; an earlier open gap stands."""
+        conn.execute(
+            "UPDATE node_stores SET gap_since = MIN(closed_at, COALESCE((SELECT last_seen FROM"
+            " nodes WHERE nodes.node_id = node_stores.node_id), closed_at))"
+            " WHERE node_id = ? AND closed_at IS NOT NULL AND gap_since IS NULL", (node_id,))
 
     def retired(self) -> bool:
         with self._db() as conn:
@@ -1080,7 +1119,10 @@ class Registry:
         nodes = [dict(r) for r in conn.execute(
             "SELECT node_id, node_name, name_by_operator, site_id, site_by_operator,"
             " state, state_reason, state_at, enrolled_at, last_seen, instance_id,"
-            " version, edition, lead_epoch FROM nodes ORDER BY enrolled_at")]
+            " version, edition, lead_epoch, last_heartbeat FROM nodes ORDER BY enrolled_at")]
+        for node in nodes:
+            node["keeps_history"] = keeps_history(node)
+            del node["last_heartbeat"]
         certs = [dict(r) for r in conn.execute(
             "SELECT fingerprint, node_id, serial, issuer, issued_at, not_after, revoked"
             " FROM certs ORDER BY issued_at")]
@@ -1110,6 +1152,8 @@ class Registry:
                     " ON CONFLICT(site_id) DO UPDATE SET name = excluded.name",
                     (site["site_id"], site["name"], site["created_at"]))
             for n in reg.get("nodes") or []:
+                if n["state"] == "active":
+                    self._open_gap(conn, n["node_id"])
                 conn.execute(
                     "INSERT INTO nodes (node_id, node_name, name_by_operator, site_id,"
                     " site_by_operator, state, state_reason, state_at, enrolled_at, last_seen,"

@@ -262,13 +262,14 @@ class Spec:
     secret: bool = False
 
 
-def spec(kind: str, doc: str, **kw: Any) -> Any:
+def spec(kind: str, doc: str, absent: Any = (), **kw: Any) -> Any:
     """A dataclass field carrying its Spec. Optional fields default to None,
-    optional lists to an empty tuple."""
+    optional lists to an empty tuple, or to ``absent`` (None) where an empty
+    list and no answer mean different things."""
     s = Spec(kind, doc, **kw)
     default: Any = dataclasses.MISSING
     if not s.required:
-        default = () if kind in ("list", "chain") else None
+        default = absent if kind in ("list", "chain") else None
     return field(default=default, metadata={"spec": s})
 
 
@@ -929,6 +930,10 @@ class Reconcile:
     max_bytes_per_second: int = spec("int", "Rate limit for repairs.", min=1024, max=1 << 30)
     verdicts: tuple = spec("list", "Verdicts on hours the node counted.",
                            of=Spec("object", "", of=WindowVerdict), required=False, max=64)
+    earlier_elsewhere: bool = spec(
+        "bool", "True: another lead led before `since` and has what the node measured then, "
+        "which the node cannot send again. Absent: no such period, or an older release, "
+        "which does not say. Added without a version bump.", required=False)
 
     TYPE: typing.ClassVar[str] = "reconcile"
 
@@ -1429,6 +1434,22 @@ def registry_entry(item: Any) -> "RegistryEntry | None":
     return entry
 
 
+#: Entries of ``LeadStateResponse.no_store_probes``, at most.
+NO_STORE_PROBES_MAX = 64
+
+
+@dataclass(frozen=True, kw_only=True)
+class NoStoreProbe:
+    """A probe that cannot send its history to another lead."""
+
+    node_id: str = spec("uuid", "The probe.")
+    node_name: str = spec("name", "Its name on the answering lead.")
+    keeps_history: bool = spec(
+        "bool", "False: it keeps no measurements (capability `replication` without `seed`). "
+        "Absent: the answering lead has no heartbeat from it and cannot tell.",
+        required=False)
+
+
 @dataclass(frozen=True, kw_only=True)
 class LeadStateResponse:
     """What the answering lead knows: its role, whether it serves, the
@@ -1461,6 +1482,16 @@ class LeadStateResponse:
         "bool", "With stepped_down_confirmed: whether this lead compared the caller's "
         "registry digest and keeps what differs (`fleet status`, DIFFERS). Added without a "
         "version bump.", required=False)
+    no_store_probes: tuple = spec(
+        "list", "From a lead that leads or led: its active probes whose history would not "
+        "follow the lead role, since they keep no measurements to send again. `fleet lead "
+        "promote` names them before it asks for the handover. Empty: none. Absent: an older "
+        "release, which does not say. Added without a version bump.",
+        of=Spec("object", "", of=NoStoreProbe), required=False, max=NO_STORE_PROBES_MAX,
+        absent=None)
+    no_store_probes_not_listed: int = spec(
+        "int", "How many more there are, when the list is full.", min=1, max=2**31,
+        required=False)
 
 
 #: Error code -> HTTP status.
@@ -1575,7 +1606,7 @@ REFERENCE: tuple[type, ...] = (
     RenewRequest, RenewResponse, LeaveRequest, LeaveResponse,
     LeadJoinString, LeadEnrollRequest, LeadEnrollResponse, RosterEntry,
     LeadHandoverRequest, LeadStateRequest, RevokedNode, RegistryEntry, LeadStateResponse,
-    ErrorResponse,
+    NoStoreProbe, ErrorResponse,
 )
 
 _KIND_TEXT = {

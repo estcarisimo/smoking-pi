@@ -288,12 +288,10 @@ jobs:
   #    runner comes with Docker's own engine; the `distro` entries purge it
   #    and drop its repository first, so apt installs Ubuntu's docker.io and
   #    docker-compose-v2 -- the stock path -- and one entry keeps Docker's.
-  #  - `debian`: Debian 12 and 13 containers, what Raspberry Pi OS is built
-  #    on, on both architectures. No daemon, so no stack: dependency
-  #    resolution, the command, the unit, the doctor, and every edition
-  #    rendered with THAT Debian's Compose. Debian 12 ships no Compose v2,
-  #    so its entry adds Docker's repository first -- the documented
-  #    Raspberry Pi OS path; Debian 13 resolves from its own archive.
+  #  - `debian`: Debian and Ubuntu containers (package-hosts.yml). No
+  #    daemon, so no stack: dependency resolution, the command, the unit,
+  #    the doctor, and every edition rendered with THAT host's Compose.
+  #    ci.yml runs the same file on every PR.
   #
   # A container is not a Raspberry Pi: the kernel, the Wi-Fi driver, the
   # first hop and boot ordering are only proven by the release acceptance
@@ -369,51 +367,11 @@ jobs:
             ${old:+--upgrade-from "$old"}
 
   debian:
-    name: Install on Debian ${{ matrix.codename }} ${{ matrix.arch }} (${{ matrix.engine }} engine, no daemon)
-    needs: [version, package]
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    container: debian:${{ matrix.codename }}
-    strategy:
-      fail-fast: false
-      matrix:
-        codename: [bookworm, trixie]
-        arch: [amd64, arm64]
-        include:
-          - codename: bookworm
-            engine: docker.com
-          - codename: trixie
-            engine: distro
-    env:
-      DEB_VERSION: ${{ needs.package.outputs.deb_version }}
-      ENGINE: ${{ matrix.engine }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          name: smoking-pi-deb
-          path: dist
-      - name: What the check needs that a bare image lacks
-        run: |
-          set -e
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends ca-certificates curl gnupg systemd >/dev/null
-      - name: Docker's repository (Debian 12 has no Compose v2 of its own)
-        if: matrix.engine == 'docker.com'
-        run: |
-          set -e
-          . /etc/os-release
-          install -m 0755 -d /etc/apt/keyrings
-          curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $VERSION_CODENAME stable" \
-            > /etc/apt/sources.list.d/docker.list
-      - name: Install the package, check it, remove it
-        run: |
-          set -e
-          case "$ENGINE" in distro) expect=docker.io ;; *) expect=docker-ce ;; esac
-          packaging/tests/check-package.sh dist/smoking-pi_"$DEB_VERSION"_all.deb \
-            --version "$DEB_VERSION" --expect-engine "$expect"
+    name: Install, no daemon
+    needs: package
+    uses: ./.github/workflows/package-hosts.yml
+    with:
+      deb_version: ${{ needs.package.outputs.deb_version }}
 
   # `latest` is the last thing a release publishes: the version tag went
   # out in `merge` (the hosts pull it), but `latest` moves only after every
@@ -518,7 +476,7 @@ jobs:
             echo "- Tag: \`$TAG\` ($KIND)"
             echo "- Commit: \`$GITHUB_SHA\`"
             echo "- Release workflow: $RUN_URL"
-            echo "- Install tests: every \`host\` job (Ubuntu VMs, Basic started) and every \`debian\` job (Debian 12/13 containers) passed -- this job runs only then"
+            echo "- Install tests: every \`host\` job (Ubuntu VMs, Basic started) and every \`debian\` job (Debian and Ubuntu containers) passed -- this job runs only then"
             echo "- Package: \`$(basename "$deb")\` sha256 \`$(sha256sum "$deb" | cut -d' ' -f1)\`"
             echo
             echo "| Image | Digest (multi-arch manifest) |"

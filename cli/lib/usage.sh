@@ -192,10 +192,13 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      is dropped (probes and standbys that are off keep only
                      what they held). A LEAD that starts with "-" goes
                      after --. The lead's Fleet service restarts.
-  fleet lead promote [--yes]
+  fleet lead promote [--yes] [--accept-risk]
                      On a standby (or a retired lead moving back): take the
                      fleet's lead role; the active lead retires, keeping its
                      data and keys. Safe to run again if it stops half-way.
+                     Names first the probes with no store: what they sent
+                     before the move stays on the old lead, and going ahead
+                     needs --accept-risk as well (or typing it).
   fleet lead promote --old-lead-gone [--fleet-name NAME] [--accept-risk]
                      The active lead is gone for good: take the role from this
                      standby's last copy (or a retired lead's own records).

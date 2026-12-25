@@ -31,6 +31,22 @@ version gets a matching GitHub release and git tag.
   not announced. `MDNS_INTERFACES` still chooses the interfaces by name.
   `smoking-pi url` then offers no `.local` address either, Avahi's
   included, because nothing listens where that name leads.
+- **Every pull request installs the package.** `check-package.sh`, which
+  installs the `.deb` with a host's own `apt` and checks the result, ran
+  only from `release.yml`. Two release candidates lost every install job to
+  a mistake that their pull requests could not show. In `v2.67.0-rc.1` the
+  installed doctor ended with a warning. In `v2.68.0-rc.1` the check wrote
+  `dummy` into the new `SMOKING_PI_LISTEN_ADDRESS`, which must be an
+  address. Each one cost a candidate and a second release run. CI now
+  builds the `.deb` from the pull request's tree and installs it in seven
+  containers: Debian 12 and 13 on both architectures, and Ubuntu 22.04,
+  24.04 and 26.04. `release.yml` calls the same
+  `.github/workflows/package-hosts.yml`, so its container jobs now include
+  Ubuntu. The parts that need published images (the first install, the
+  upgrade, the recovery) stay in the release. The placeholder fill that
+  broke `v2.68.0-rc.1` existed twice. Now it is
+  `check-package.sh --fill-env`, and it leaves every key with a type on its
+  `#:` line empty.
 
 ### Fixed
 
@@ -46,6 +62,25 @@ version gets a matching GitHub release and git tag.
   stopped before its settings, its lead service or its InfluxDB credential
   were in place. It takes the join string there too, pasted or piped. One
   for another fleet is refused by name, and one cut short is an error.
+- **Moving the lead no longer hides that a probe's history stayed behind.**
+  A probe with no store sends each point once and keeps none, so when the
+  lead role moves its history stays on the old lead. Nothing said so: the
+  new lead asked the probe for a copy, the probe could not give one, and
+  the new lead then showed `replicating` while the probe called the copy
+  complete from 30 days before it joined. The cost: an owner who trusted
+  that and wiped the old lead would have deleted the only copy. Now
+  `smoking-pi fleet lead promote` names those probes before it changes
+  anything and asks you to accept it. **A script that moves the lead with
+  `--yes` needs `--accept-risk` too when there is such a probe.** Afterwards
+  `fleet nodes`, `fleet status`, Fleet – Nodes and the doctor say from when
+  the new lead has each one, and nothing before that is called verified. A
+  move made with v2.68.0 to v2.71.1 is shown correctly at the probe's next
+  report after the upgrade, with one exception: a move back to a lead that
+  has `FLEET_STORE_SEED_DAYS=0`. That lead kept no record of the period it
+  lacks, so it verifies the copy from the move back on and does not name the
+  period. `fleet delete-data` says when it is about to delete the only
+  copy. No data moves or is deleted by this change. See [Probes with no
+  store](fleet.md#probes-with-no-store).
 - **A GitHub Actions cache export no longer fails an image build.**
   On `main`, after the merge that taught a probe with no store to trace
   during a loss episode, `Image build (alerter, arm64)` built the image
