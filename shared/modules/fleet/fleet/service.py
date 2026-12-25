@@ -907,7 +907,9 @@ class LeadService:
         if lead_id != req.lead_id:
             raise Refused("unauthenticated", "history: the certificate names another lead",
                           _version=version)
-        if self.lead.role not in ("active", "retired"):
+        # A lead that handed over keeps its records and its buckets when it is
+        # made a standby again.
+        if self.lead.role != "active" and not self.registry.retired():
             raise Refused("not_current_lead", "history asked of a lead that never led",
                           lead_endpoints=self.endpoints, _version=version)
         if not self.shares_history:
@@ -944,8 +946,9 @@ class LeadService:
                 "first_hour": reconcile._iso(hours[0]),
                 "last_hour": reconcile._iso(hours[1])})]
             log.info("lead %s reads the history in %s", req.lead_id, req.bucket)
-        return 200, protocol.LeadHistoryResponse(protocol=version, role=self.lead.role,
-                                                 buckets=tuple(listed))
+        return 200, protocol.LeadHistoryResponse(
+            protocol=version, role="active" if self.lead.role == "active" else "retired",
+            buckets=tuple(listed))
 
     def lead_history_count(self, environ: dict):
         req, version, _ = self._history_request(environ, protocol.LeadHistoryHourRequest)

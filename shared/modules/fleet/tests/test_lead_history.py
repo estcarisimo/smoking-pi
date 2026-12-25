@@ -193,6 +193,11 @@ def test_the_retired_lead_answers(moved):  # noqa: F811
                protocol.LeadHistoryRequest(protocol=1, protocol_min=1, lead_id=asker),
                protocol.LeadHistoryResponse, Tls(new.root_cert, new.lead_client))
     assert out.role == "retired" and f"node-{moved.node_id}" in {b.name for b in out.buckets}
+    # Made a standby again, it still holds what it held.
+    old.lead.role = "standby"
+    assert call(Wsgi(**{LEAD_URL: old}), LEAD_URL, "POST", protocol.LEAD_HISTORY_PATH,
+                protocol.LeadHistoryRequest(protocol=1, protocol_min=1, lead_id=asker),
+                protocol.LeadHistoryResponse, Tls(new.root_cert, new.lead_client)) == out
 
 
 def test_a_standby_that_never_led_does_not(leads):

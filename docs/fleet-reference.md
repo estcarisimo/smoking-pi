@@ -357,7 +357,7 @@ leaves no lead key on the host.
 | `GET /fleet/lead/snapshot` | the active lead | a standby | the registry copy |
 | `POST /fleet/lead/handover` | the active lead | a standby, or a retired lead moving back | the final registry copy |
 | `POST /fleet/lead/state` | every lead | any roster lead | `LeadStateResponse` |
-| `POST /fleet/lead/history`, `/count` and `/points` | the active lead or a retired one, when it [shares its history](#the-history-another-lead-reads) | any roster lead | `LeadHistoryResponse`, `LeadHistoryCount`, line protocol |
+| `POST /fleet/lead/history`, `/count` and `/points` | a lead that leads or led, when it [shares its history](#the-history-another-lead-reads) | any roster lead | `LeadHistoryResponse`, `LeadHistoryCount`, line protocol |
 
 All but enrollment need a lead client certificate, issued by the caller's
 own intermediate, which names a lead (`urn:smoking-pi:lead:<id>`). A node's
@@ -553,6 +553,7 @@ registry copy that a standby always takes holds none.
 - **Who may read**: a lead on this lead's list, whatever its role, with its
   lead client certificate. A probe's certificate gets `unauthenticated`. A
   lead that never led has nothing to share and answers `not_current_lead`.
+  One that led and is a standby again answers.
 - **What it reads**: each probe's bucket, whether or not the probe left or
   was revoked, and the `fleet` bucket. The lead's own bucket is not among
   them. A lead that measures sends its own data to the next lead as any
@@ -1969,7 +1970,7 @@ The buckets, the caller's to read one hour at a time.
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
 | `protocol` | integer | yes | Version of this answer. (1..65535) |
-| `role` | token | yes | The answering lead's role. On a retired one nothing writes to these buckets any more. (known: `active`, `retired`) |
+| `role` | token | yes | `active`, or `retired` for a lead that handed the role over (also once it is a standby again): the probes write to these buckets no more. (known: `active`, `retired`) |
 | `buckets` | list of `HistoryBucket` | yes | 0..1024 items |
 
 #### HistoryBucket

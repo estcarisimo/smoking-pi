@@ -1547,8 +1547,9 @@ class LeadHistoryResponse:
     """The buckets, the caller's to read one hour at a time."""
 
     protocol: int = spec("int", "Version of this answer.", min=1, max=65535)
-    role: str = spec("token", "The answering lead's role. On a retired one nothing writes to "
-                     "these buckets any more.", values=("active", "retired"))
+    role: str = spec("token", "`active`, or `retired` for a lead that handed the role over (also "
+                     "once it is a standby again): the probes write to these buckets no more.",
+                     values=("active", "retired"))
     buckets: tuple = spec("list", "", of=Spec("object", "", of=HistoryBucket), max=1024)
 
 
