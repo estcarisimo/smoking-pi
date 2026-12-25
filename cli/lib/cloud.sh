@@ -197,7 +197,7 @@ cloud_plan() {
         networks="$own/32"
     fi
     for network in $networks; do args+=(--ssh-from "$network"); done
-    cloud_py plan "$name" "${args[@]}" \
+    cloud_py plan --name "$name" "${args[@]}" \
         --apply "smoking-pi cloud apply $name$([ "${#given[@]}" = 0 ] || printf ' %q' "${given[@]}")"
 }
 
@@ -222,14 +222,14 @@ cloud_status() {
     # Without a state there is nothing to compare, so no OpenTofu.
     ! cloud_state_has "$name" || cloud_find_tofu "$get" || return
     cloud_ask_token || return
-    at="$(cloud_py address "$name")" || return
+    at="$(cloud_py address --name "$name")" || return
     if [ -n "$at" ]; then
         # All at once: a port that a firewall drops takes three seconds.
         answered="$(for port in $tried; do ( ! tcp_open "$at" "$port" || echo "$port" ) & done; wait)"
     fi
     answered="$(sort -n <<< "$answered")"
     # shellcheck disable=SC2086
-    cloud_py status "$name" --tried $tried --answered $answered
+    cloud_py status --name "$name" --tried $tried --answered $answered
 }
 
 cmd_cloud() {

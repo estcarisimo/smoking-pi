@@ -649,7 +649,7 @@ def main() -> int:
     # cloud.sh is the only caller, and gives each command what it reads.
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=COMMANDS)
-    parser.add_argument("name", nargs="?")
+    parser.add_argument("--name")
     parser.add_argument("--dir", type=Path)
     parser.add_argument("--modules", type=Path)
     parser.add_argument("--tofu")
