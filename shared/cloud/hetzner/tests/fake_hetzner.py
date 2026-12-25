@@ -1,4 +1,4 @@
-"""A fake of the Hetzner Cloud API: a test fixture, never something to run.
+"""A fake of the Hetzner Cloud API: a test fixture. Only the tests run it.
 
 It keeps the resources in memory, on a loopback port, and answers the calls
 that provider 1.72.0 makes for these modules. It follows Hetzner's documented
@@ -6,12 +6,19 @@ rules where a test depends on one: names and SSH keys are unique in a
 project, a server names keys that exist, a protected resource is not deleted,
 an address made with the server goes away with it, and a deleted server lets
 go of its volume. It proves nothing about the real API.
+
+test_modules.py uses it as an object. cli/tests/cloud.bats runs this file, and
+reads the address to call from its output and every request from --log.
 """
 
+import argparse
+import copy
 import json
 import threading
 from dataclasses import dataclass
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -28,18 +35,63 @@ LOCATION = {
     "longitude": 0,
     "network_zone": "eu-central",
 }
-SERVER_TYPE = {
-    "id": 22,
-    "name": "cx23",
-    "description": "",
-    "cores": 2,
-    "memory": 4.0,
-    "disk": 40,
-    "prices": [],
-    "storage_type": "local",
-    "cpu_type": "shared",
-    "architecture": "x86",
-    "locations": [{"id": 2, "name": "nbg1", "deprecation": None}],
+
+
+def price(net: str) -> Resource:
+    """A price as the API writes one, with 19% VAT."""
+    return {"net": f"{net}000000", "gross": f"{Decimal(net) * Decimal('1.19'):.10f}"}
+
+
+def server_type(
+    id: int, name: str, architecture: str, size: tuple[int, int], net: dict[str, str]
+) -> Resource:
+    """`net` is the monthly price in each location that has the type."""
+    cores, memory = size
+    return {
+        "id": id,
+        "name": name,
+        "description": "",
+        "cores": cores,
+        "memory": float(memory),
+        "disk": 40,
+        "prices": [
+            {"location": location, "price_monthly": price(monthly)}
+            for location, monthly in net.items()
+        ],
+        "storage_type": "local",
+        "cpu_type": "shared",
+        "architecture": architecture,
+        "locations": [
+            {"id": 2, "name": location, "deprecation": None, "available": True}
+            for location in net
+        ],
+    }
+
+
+# Invented prices, no two alike, so that a test sees which one was read.
+SERVER_TYPES = [
+    server_type(21, "cx13", "x86", (1, 2), {"nbg1": "3.1000"}),
+    server_type(22, "cx23", "x86", (2, 4), {"nbg1": "5.4900", "hel1": "5.7900"}),
+    server_type(23, "cax11", "arm", (2, 4), {"nbg1": "5.9900"}),
+    server_type(24, "cx33", "x86", (4, 8), {"nbg1": "8.4900"}),
+]
+PRICING = {
+    "currency": "EUR",
+    "vat_rate": "19.000000",
+    "primary_ips": [
+        {
+            "type": kind,
+            "prices": [
+                {"location": location, "price_monthly": price(net)}
+                for location in ("nbg1", "hel1")
+            ],
+        }
+        for kind, net in (("ipv6", "0.0000"), ("ipv4", "0.5000"))
+    ],
+    "volume": {"price_per_gb_month": price("0.0572")},
+    "server_types": [
+        {"id": t["id"], "name": t["name"], "prices": t["prices"]} for t in SERVER_TYPES
+    ],
 }
 IMAGE = {
     "id": 9,
@@ -60,7 +112,7 @@ IMAGE = {
     "labels": {},
     "architecture": "x86",
 }
-CATALOG = {"locations": LOCATION, "server_types": SERVER_TYPE, "images": IMAGE}
+CATALOG = {"locations": [LOCATION], "server_types": SERVER_TYPES, "images": [IMAGE]}
 
 
 @dataclass(frozen=True)
@@ -92,23 +144,42 @@ def action(command: str) -> Resource:
     }
 
 
-def listing(kind: str, items: list[Resource]) -> Resource:
-    page = {
-        "page": 1,
-        "per_page": 50,
-        "previous_page": None,
-        "next_page": None,
-        "last_page": 1,
+def listing(kind: str, items: list[Resource], page: int, per_page: int) -> Resource:
+    last = max(1, -(-len(items) // per_page))
+    pagination = {
+        "page": page,
+        "per_page": per_page,
+        "previous_page": page - 1 if page > 1 else None,
+        "next_page": page + 1 if page < last else None,
+        "last_page": last,
         "total_entries": len(items),
     }
-    return {kind: items, "meta": {"pagination": page}}
+    start = (page - 1) * per_page
+    return {kind: items[start : start + per_page], "meta": {"pagination": pagination}}
+
+
+def selected(resource: Resource, selector: str) -> bool:
+    """Whether a resource has the labels of a `key=value,key=value` selector."""
+    wanted = [term.partition("=") for term in selector.split(",") if term]
+    return all(resource["labels"].get(key) == value for key, _, value in wanted)
 
 
 class FakeHetzner:
     """The API of one project. Use it as a context manager."""
 
-    def __init__(self, token: str) -> None:
+    def __init__(
+        self,
+        token: str,
+        log: Path | None = None,
+        sold_out: tuple[str, ...] = (),
+        max_per_page: int = 50,
+    ) -> None:
         self.token = token
+        self.max_per_page = max_per_page
+        self.catalog = copy.deepcopy(CATALOG)
+        for server_type in self.catalog["server_types"]:
+            for location in server_type["locations"]:
+                location["available"] = server_type["name"] not in sold_out
         self.resources: dict[str, dict[int, Resource]] = {
             kind: {}
             for kind in ("volumes", "primary_ips", "ssh_keys", "firewalls", "servers")
@@ -129,6 +200,9 @@ class FakeHetzner:
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length) or b"{}")
                 url = urlparse(self.path)
+                if log:
+                    with api._lock, log.open("a") as lines:
+                        lines.write(f"{self.command} {self.path}\n")
                 try:
                     if self.headers.get("Authorization") != f"Bearer {api.token}":
                         raise ApiError(401, "unauthorized")
@@ -171,25 +245,37 @@ class FakeHetzner:
             self.requests.append(Request(method, path, body))
         kind, *rest = path.removeprefix("/v1/").split("/")
 
+        def page_of(items: list[Resource]) -> Resource:
+            per_page = min(int(query.get("per_page", ["25"])[0]), self.max_per_page)
+            return listing(kind, items, int(query.get("page", ["1"])[0]), per_page)
+
         if kind == "actions":
-            return 200, listing("actions", [action("any")])
-        if kind in CATALOG:
+            return 200, page_of([action("any")])
+        if kind == "pricing":
+            return 200, {"pricing": PRICING}
+        if kind in self.catalog:
+            items = self.catalog[kind]
             if rest:
-                return 200, {kind.removesuffix("s"): CATALOG[kind]}
-            return 200, listing(kind, [CATALOG[kind]])
+                return 200, {
+                    kind.removesuffix("s"): next(
+                        i for i in items if rest[0] in (str(i["id"]), i["name"])
+                    )
+                }
+            names = query.get("name")
+            return 200, page_of([i for i in items if not names or i["name"] in names])
         if kind not in self.resources:
             raise ApiError(404, "not_found")
 
         match method, rest:
             case "GET", []:
                 names = query.get("name")
-                return 200, listing(
-                    kind,
+                selector = query.get("label_selector", [""])[0]
+                return 200, page_of(
                     [
                         r
                         for r in self.resources[kind].values()
-                        if not names or r["name"] in names
-                    ],
+                        if (not names or r["name"] in names) and selected(r, selector)
+                    ]
                 )
             case "POST", []:
                 return 201, self.create(kind, body)
@@ -311,7 +397,11 @@ class FakeHetzner:
                 ],
             },
             private_net=[],
-            server_type=SERVER_TYPE,
+            server_type=next(
+                t
+                for t in self.catalog["server_types"]
+                if body["server_type"] in (t["name"], str(t["id"]))
+            ),
             location=LOCATION,
             image=IMAGE,
             iso=None,
@@ -358,3 +448,21 @@ class FakeHetzner:
                 resource["rules"] = body["rules"]
             case _:
                 raise ApiError(404, "not_found")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--token", required=True)
+    parser.add_argument("--log", type=Path, required=True)
+    parser.add_argument("--sold-out", action="append", default=[], metavar="TYPE")
+    parser.add_argument("--max-per-page", type=int, default=50)
+    args = parser.parse_args()
+    with FakeHetzner(
+        args.token, args.log, tuple(args.sold_out), args.max_per_page
+    ) as fake:
+        print(fake.endpoint, flush=True)
+        threading.Event().wait()
+
+
+if __name__ == "__main__":
+    main()
