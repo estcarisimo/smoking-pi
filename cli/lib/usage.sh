@@ -10,7 +10,7 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
 
   install [--edition basic|standard|pro] [--database influxdb|clickhouse]
           [--profiles mcp,alerts,dns] [--yes]
-          [--role all|lead] [--listen tailscale|ADDRESS|all]
+          [--role all|lead] [--listen tailscale|public|ADDRESS|all]
           [--fleet-init --fleet-url URL [--fleet-name NAME] | --fleet-join
           | --fleet-join-file FILE] [--fleet-node-name NAME] [--fleet-site SITE]
                      First install only: generate secrets, choose the edition,
@@ -221,11 +221,13 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      every token it held and any login made with it (probes
                      get new tokens at their next heartbeat).
                      enable fleet-lead and upgrade do this.
-  fleet lead listen [tailscale | ADDRESS | all] [--force] [--no-apply]
+  fleet lead listen [tailscale | public | ADDRESS | all] [--force] [--no-apply]
                      Pro: the one address every published port (Grafana,
                      InfluxDB, the web admin, the fleet lead) listens on --
                      tailscale: this host's tailnet address (a lead outside
-                     your home; docs/fleet.md); ADDRESS: an IPv4 address this
+                     your home; docs/fleet.md); public: the fleet lead's port
+                     on this host's public address and every other port on
+                     its loopback; ADDRESS: an IPv4 address this
                      host holds; all: every address, the default. Alone, says
                      what they listen on and whether that is public. Refuses
                      an address none of the lead URLs leads to ('fleet lead

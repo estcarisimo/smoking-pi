@@ -22,8 +22,8 @@ capability, a read-only root filesystem and one volume each,
 `python -m fleet.agent` and `python -m fleet.lead`. The `smoking-pi fleet`
 commands run `fleet.admin`, `fleet.join` and `fleet.leave` inside that
 image, so the host needs no Python package. The lead publishes
-`FLEET_LEAD_PORT` (8443) on every IPv4 address, or on
-`SMOKING_PI_LISTEN_ADDRESS` ([Where the lead listens](#where-the-lead-listens)).
+`FLEET_LEAD_PORT` (8443) on every IPv4 address, or on its listen address
+([Where the lead listens](#where-the-lead-listens)).
 
 ## Three topologies
 
@@ -1044,21 +1044,27 @@ lead's `FLEET_LEAD_PORT`, and ClickHouse 8123 and 9000. The config API
 (5000) and PostgreSQL (5432) stay on `127.0.0.1`. The guide is
 [A lead outside your home](fleet.md#a-lead-outside-your-home).
 
-`smoking-pi fleet lead listen tailscale | ADDRESS | all` sets it, and
-`config set` refuses the key:
+`FLEET_LEAD_LISTEN_ADDRESS` gives `FLEET_LEAD_PORT` an address of its own.
+Empty, the lead's port follows the other ports.
+
+`smoking-pi fleet lead listen tailscale | public | ADDRESS | all` sets
+both, and `config set` refuses them:
 
 - `tailscale` takes the first line of `tailscale ip -4`. It is refused
   when no interface holds that address, as with
   `tailscaled --tun=userspace-networking`.
+- `public` sets `FLEET_LEAD_LISTEN_ADDRESS` to the uplink's address, and
+  `SMOKING_PI_LISTEN_ADDRESS` to `127.0.0.1`. It is refused when the
+  uplink holds no public address.
 - `ADDRESS` must be an IPv4 address the host holds now. IPv6 is not taken,
   and `0.0.0.0` is refused in favor of `all`.
-- `all` clears the setting.
+- `all` clears both settings. `tailscale` and `ADDRESS` clear the lead's.
 - On a lead, an address none of the lead URLs resolves to is refused,
   unless `--force` is given for a port forward.
 
 The command recreates the services that publish ports. `--no-apply` only
-writes the setting, for a stack not started yet. `smoking-pi install
---listen` takes the same three values and writes the setting before the
+writes the settings, for a stack not started yet. `smoking-pi install
+--listen` takes the same values and writes the settings before the
 first start.
 
 SmokePing's web page (port 80) is not a published port. SmokePing runs on
@@ -1066,9 +1072,9 @@ the host network, so on a host that measures the page stays on every
 address. A dedicated lead does not run it. The mDNS responder is on the host
 network too, and follows the address ([mDNS settings](mdns.md#settings)).
 
-With the setting on, `smoking-pi` adds `docker-compose.listen.yml`, which
-also publishes the ports on `127.0.0.1` for what uses `localhost`. If you
-run `docker compose` by hand, add `-f docker-compose.listen.yml`. Unset,
+With `SMOKING_PI_LISTEN_ADDRESS` set, `smoking-pi` adds
+`docker-compose.listen.yml`, which also publishes the ports on `127.0.0.1`
+for what uses `localhost`. If you run `docker compose` by hand, add `-f docker-compose.listen.yml`. Unset,
 the rendered stack is byte for byte what it is without the setting, and CI
 checks that.
 

@@ -921,7 +921,9 @@ services:
       - FLEET_STORE_SEED_DAYS=${FLEET_STORE_SEED_DAYS:-30}
       - TZ=${TZ:-UTC}
     ports:
-      - "${SMOKING_PI_LISTEN_ADDRESS:-0.0.0.0}:${FLEET_LEAD_PORT:-8443}:8443"
+      # Its own address (FLEET_LEAD_LISTEN_ADDRESS, `fleet lead listen
+      # public`) when it has one, else where every other port listens.
+      - "${FLEET_LEAD_LISTEN_ADDRESS:-${SMOKING_PI_LISTEN_ADDRESS:-0.0.0.0}}:${FLEET_LEAD_PORT:-8443}:8443"
     volumes:
       # The CA (the root key until it is taken offline), the registry and
       # the server certificate (docs/fleet.md, "Where the secrets live").

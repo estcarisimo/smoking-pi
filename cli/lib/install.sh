@@ -218,14 +218,20 @@ install_failed() {
 # firewall the operator's. Advisory: it never fails the install (no route,
 # no `ip`: the warning is simply not printed).
 install_exposure() {
-    local a listen
+    local a listen lead
     a="$(public_uplink_v4)"
     listen="$(listen_address)"
+    lead="$(env_value FLEET_LEAD_LISTEN_ADDRESS)"
     if [ -n "$listen" ]; then
         echo
-        echo "Published on $(fleet_listen_described "$listen"), and on this host's loopback, only:"
-        echo "$(fleet_published_ports)."
-        fleet_listen_caveats "$listen"
+        if [ -n "$lead" ]; then
+            echo "Published on $(fleet_listen_described "$lead"): the fleet lead $(fleet_lead_port), and no other port."
+            echo "On this host's loopback only: $(fleet_published_ports --but-lead)."
+        else
+            echo "Published on $(fleet_listen_described "$listen"), and on this host's loopback, only:"
+            echo "$(fleet_published_ports)."
+        fi
+        fleet_listen_caveats "$listen" "$lead"
         # SmokePing is on the host network: its page is no published port.
         if [ -n "$a" ] && [ "$(host_role)" != lead ]; then
             echo "Warning: SmokePing's own page (port 80) does not follow that address, and this"
@@ -283,7 +289,7 @@ cmd_install() {
     local edition="$SMOKING_PI_EDITION" database=influxdb profiles="" yes=0
     # What this host is for and where its ports listen, from the first start
     # on (docs/fleet.md, "A lead outside your home"). Pro only.
-    local role=all listen="" listen_given=0 setup_args=()
+    local role=all listen="" lead_listen="" listen_given=0 setup_args=()
     # Fleet (docs/fleet.md): "" (standalone, the default), lead or join, and
     # what each needs. The join string stays in this shell's memory only.
     local fleet="" fleet_flags=0 fleet_urls="" fleet_name="" node_name="" site="" \
@@ -331,9 +337,11 @@ cmd_install() {
     esac
     if [ "$listen_given" = 1 ]; then
         listen="$(fleet_listen_resolve "$listen" "$(cli_name) install --listen")" || exit
+        read -r listen lead_listen <<< "$listen"
     elif [ "$role" = lead ] && [ -n "$(public_uplink_v4)" ]; then
         echo "This host's uplink holds the public address $(public_uplink_v4): say where the lead's ports listen, before they do." >&2
         echo "  --listen tailscale   this host's tailnet address only (recommended)" >&2
+        echo "  --listen public      the lead's port on the public address, the rest on loopback" >&2
         echo "  --listen ADDRESS     one IPv4 address this host holds" >&2
         echo "  --listen all         every address: open to the Internet" >&2
         echo "Nothing was changed." >&2
@@ -459,7 +467,7 @@ cmd_install() {
                 fi
             elif [ -z "$fleet_urls" ]; then
                 # The guided screen without a terminal: this host's address.
-                fleet_urls="$(fleet_url_from "$(host_address)")"
+                fleet_urls="$(fleet_url_from "$(lead_host_address)")"
                 [[ "$fleet_urls" != *//localhost:* ]] || fleet_urls=""
             fi
             if [ -z "$fleet_urls" ]; then
@@ -515,6 +523,7 @@ cmd_install() {
     host_ready || install_failed "this host is not ready"
     if [ "$edition" = pro ]; then
         [ -z "$listen" ] || setup_args+=(--listen-address "$listen")
+        [ -z "$lead_listen" ] || setup_args+=(--lead-listen-address "$lead_listen")
         [ "$role" != lead ] || setup_args+=(--no-start)
         ( cd "$EDITION_DIR" && SMOKING_PI_INSTALL=1 ./setup.sh --database "$database" --env-file "$ENV_FILE" "${setup_args[@]}" ) \
             || install_failed "setting up the $edition edition failed"

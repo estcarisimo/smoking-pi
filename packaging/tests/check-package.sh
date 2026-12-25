@@ -271,6 +271,26 @@ if on != ["192.0.2.10"]:
     sys.exit(f"FAIL: with SMOKING_PI_LISTEN_ADDRESS=192.0.2.10, port 8080 is published on {on}")
 print("compose config pro with a listen address: OK, 8080 on 192.0.2.10")
 PY
+# The lead alone on a public address (`fleet lead listen public`), with the
+# files a packaged dedicated lead runs and this host's own Compose: no other
+# port off loopback, and none bound twice.
+fill_env /opt/smoking-pi/editions/pro/.env.template \
+    | sed 's/^SMOKING_PI_LISTEN_ADDRESS=$/&127.0.0.1/; s/^FLEET_LEAD_LISTEN_ADDRESS=$/&192.0.2.10/' > /tmp/check-package.env
+# shellcheck disable=SC1091
+( cd /opt/smoking-pi/editions/pro && set -a && . /etc/default/smoking-pi && set +a \
+    && COMPOSE_PROFILES=influxdb,fleet-lead docker compose --env-file /tmp/check-package.env -f docker-compose.yml \
+        -f docker-compose.role-lead.yml -f docker-compose.fleet-lead.yml -f docker-compose.listen.yml \
+        -f docker-compose.packaged.yml config --format json ) > /tmp/check-package.cfg.json \
+    || fail "compose config failed for pro with the lead on its own address"
+python3 - <<'PY' || exit 1
+import json, sys
+cfg = json.load(open("/tmp/check-package.cfg.json"))
+ports = [f"{p.get('host_ip')}:{p.get('published')}" for s in cfg["services"].values() for p in s.get("ports", [])]
+off = [p for p in ports if not p.startswith("127.0.0.1:")]
+if off != ["192.0.2.10:8443"] or len(set(ports)) != len(ports):
+    sys.exit(f"FAIL: with FLEET_LEAD_LISTEN_ADDRESS=192.0.2.10, the ports are {sorted(ports)}")
+print("compose config pro with the lead on its own address: OK, only 8443 off loopback")
+PY
 
 # 5. `install` refuses to run over an existing env file -- the guard that
 # stops a reinstall from rotating live secrets.

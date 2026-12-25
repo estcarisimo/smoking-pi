@@ -180,7 +180,13 @@ cmd_url() {
     if [ "$SMOKING_PI_EDITION" != basic ]; then
         echo "  Passwords: $(cli_name) passwords --show-secrets (on this machine)"
     fi
-    if [ -n "$client" ]; then
+    # Every port but the lead's on loopback (`fleet lead listen public`):
+    # reached from elsewhere through SSH only.
+    local tunnel="ssh -L $port:localhost:$port ${SUDO_USER:-${USER:-$(id -un)}}@"
+    if [[ "$host" == 127.* ]]; then
+        echo "It answers on this host only. From your computer, through SSH:"
+        echo "  $tunnel$(listen_addresses | grep . || uplink_v4)   then open http://localhost:$port/"
+    elif [ -n "$client" ]; then
         echo "Open it on the computer you are connected from ($client), not in this terminal."
     elif [ "$host" != localhost ]; then
         echo "Open it on this machine or any computer on the same network."
@@ -205,11 +211,11 @@ cmd_url() {
         echo "'$(cli_name) status' shows what is up, '$(cli_name) logs' why not."
         return 1
     fi
-    if [ -n "$client" ]; then
+    if [ -n "$client" ] && [[ "$host" != 127.* ]]; then
         echo "Not loading there? A firewall between you and this machine; tunnel through SSH:"
         # ssh takes a bare v6 address after the @, not the URL's brackets.
         local h="${host#[}"; h="${h%]}"
-        echo "  ssh -L $port:localhost:$port ${SUDO_USER:-$USER}@$h   then open http://localhost:$port/"
+        echo "  $tunnel$h   then open http://localhost:$port/"
     fi
 }
 
