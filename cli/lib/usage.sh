@@ -272,6 +272,28 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      writes the PNGs into another existing directory. No sudo
                      needed, only access to Docker (under sudo the PNGs are
                      still the invoking user's).
+  cloud plan NAME [--type TYPE] [--location LOCATION] [--volume-gb N]
+          [--listen tailscale|public] [--ssh-from ADDRESS...] [--ssh-key FILE.pub]
+          [--version V] [--get-tofu]
+                     On your own machine, without sudo: what a dedicated lead
+                     on Hetzner Cloud would create, and what it costs. Reads
+                     the prices and the stock from Hetzner now, and runs
+                     OpenTofu's plan. Creates nothing. The project's API token
+                     comes from HCLOUD_TOKEN, or is asked for unseen; a
+                     read-only one is enough. By default a cx23 in nbg1 with a
+                     10 GB volume, SSH open to this machine's public address
+                     only, and nothing else (--listen public opens the lead's
+                     port 8443 too). Of a lead that exists, what each option
+                     would change. --get-tofu: when this machine has no
+                     OpenTofu 1.12 or later, download one for this command, its
+                     SHA-256 checked. docs/plan-lead-on-hetzner.md
+  cloud status [NAME] [--get-tofu]
+                     What a lead on Hetzner has now and what it costs, its
+                     firewall, the ports that answer from here, and whether it
+                     is as the modules ask for. Finds a lead by its labels too,
+                     when this machine lost its state. Exits 1 when something
+                     differs. No NAME: the leads this machine has a state of
+                     and, with HCLOUD_TOKEN set, those of its project.
   tunnel [status | start [--yes] | stop]
                      Cloudflare quick tunnels: public trycloudflare.com URLs
                      for the web pages, no account needed. Anyone with a URL

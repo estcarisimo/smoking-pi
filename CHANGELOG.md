@@ -11,8 +11,21 @@ version gets a matching GitHub release and git tag.
 
 ### Added
 
-- **OpenTofu modules for a dedicated lead on Hetzner Cloud.** No command
-  uses them yet. They are the base of a later `smoking-pi cloud`. A lead on
+- **What a dedicated lead on Hetzner would cost, before paying for it.**
+  `smoking-pi cloud plan NAME`, run on your own machine, reads the prices and
+  the stock from Hetzner and shows the server, the IPv4, the volume, the open
+  ports and the release, with the total for a month. Then it shows what
+  OpenTofu would create. Until now an operator learned the price in Hetzner's
+  console, and that a type had no stock when creating it failed. `smoking-pi
+  cloud status` shows what a lead has, what it costs, which ports answer, and
+  what was changed at Hetzner since. It finds a lead by its labels too, so a
+  machine that lost its OpenTofu state does not create, and pay for, a second
+  one. Neither command can create, change or delete anything. The token comes
+  from `HCLOUD_TOKEN` or a prompt that does not show it, and is written
+  nowhere. `cloud apply` and `cloud destroy` are not there yet, and neither
+  command has run against Hetzner's real API (docs/plan-lead-on-hetzner.md).
+- **OpenTofu modules for a dedicated lead on Hetzner Cloud.** `cloud plan`
+  and `cloud status` read them, and no command applies them yet. A lead on
   a rented server had to be created by hand, and one mistake there loses the
   history or opens SSH to the internet. `shared/cloud/hetzner/keep` holds
   the data volume and, in public mode, the IPv4. `shared/cloud/hetzner/host`
