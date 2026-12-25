@@ -27,7 +27,7 @@ variable "volume_id" {
 }
 
 variable "ssh_public_key" {
-  description = "The operator's public key, on one line."
+  description = "The operator's public key, on one line. Hetzner refuses a key that the project already has, so two leads in one project need two keys."
   type        = string
   nullable    = false
   validation {
@@ -55,7 +55,6 @@ variable "public" {
   description = "Public mode: port 8443, where the probes reach the lead, is open to every address."
   type        = bool
   nullable    = false
-  default     = false
 }
 
 variable "ipv4_id" {

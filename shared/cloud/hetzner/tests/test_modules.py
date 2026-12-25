@@ -10,7 +10,8 @@ import pytest
 import yaml
 
 KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampleExa operator@example"
-OTHER_KEY = KEY.replace("Example", "Another")
+KEY_WITHOUT_COMMENT = KEY.removesuffix(" operator@example")
+OTHER_KEY = KEY_WITHOUT_COMMENT.replace("Example", "Another")
 
 
 @pytest.fixture
@@ -130,20 +131,72 @@ def test_a_new_ssh_key_replaces_the_server_with_a_whole_cloud_init(api, lead):
     host.apply(ssh_public_key=OTHER_KEY)
 
     first, second = server_requests(api)
-    assert second["user_data"] == first["user_data"].replace(KEY, OTHER_KEY)
+    assert second["user_data"] == first["user_data"].replace(
+        KEY_WITHOUT_COMMENT, OTHER_KEY
+    )
     assert api.only("volumes")["server"] == api.only("servers")["id"]
+
+
+def test_a_new_comment_on_the_ssh_key_changes_nothing(lead):
+    _, host = lead(public=False)
+
+    assert not host.has_changes(ssh_public_key=f"{KEY_WITHOUT_COMMENT} new@laptop")
+
+
+def test_a_key_deleted_in_the_console_does_not_replace_the_server(api, lead):
+    _, host = lead(public=False)
+    server = api.only("servers")["id"]
+    api.resources["ssh_keys"].clear()
+
+    host.apply()
+
+    assert api.only("servers")["id"] == server
+    assert api.only("ssh_keys")["public_key"] == KEY_WITHOUT_COMMENT
+
+
+def test_an_apply_after_a_refused_ssh_key_finishes_the_lead(api, lead):
+    """Hetzner refuses a key that the project already has.
+
+    By then the old server is gone, so the next apply has to create it.
+    """
+    _, host = lead(public=False)
+    volume = api.only("volumes")["id"]
+    api.create("ssh_keys", {"name": "from-the-console", "public_key": OTHER_KEY})
+
+    refused = host.with_vars(
+        "apply", "-auto-approve", ok=(1,), ssh_public_key=OTHER_KEY
+    )
+    assert "uniqueness_error" in refused.stderr
+
+    host.apply()
+    assert api.only("volumes")["id"] == volume
+    assert api.only("volumes")["server"] == api.only("servers")["id"]
+
+
+@pytest.mark.parametrize("change", [{"public": "false"}, {"location": "fsn1"}])
+def test_a_plan_that_would_delete_what_is_kept_sends_nothing(api, lead, change):
+    """Hetzner refuses the delete too, but only after the provider has taken
+    the volume or the address from the running server."""
+    keep, _ = lead(public=True)
+    before = list(api.requests)
+
+    refused = keep.with_vars("apply", "-auto-approve", ok=(1,), **change)
+
+    assert "prevent_destroy" in refused.stderr
+    assert api.requests == before
 
 
 def test_deleting_the_data_takes_two_steps(api, lead):
     """Provider 1.72.0 does not lift delete_protection by itself.
 
-    When this fails at the first destroy, a newer provider does lift it, and
-    the protection no longer stops a `tofu destroy` of the data.
+    When this fails at the second destroy, a newer provider does lift it, and
+    one step is enough.
     """
     keep, host = lead(public=True)
     host.destroy()
 
-    assert "protected" in keep.destroy(ok=(1,))
+    assert "prevent_destroy" in keep.destroy(ok=(1,))
+    assert "protected" in keep.destroy(ok=(1,), delete_protection="false")
     assert api.only("volumes") and api.only("primary_ips")
 
     keep.apply(delete_protection="false")
@@ -188,7 +241,7 @@ def test_cloud_init_only_prepares_the_login(api, lead):
     config = yaml.safe_load(request["user_data"])
     (user,) = config["users"]
     assert user["name"] == "smokingpi"
-    assert user["ssh_authorized_keys"] == [KEY]
+    assert user["ssh_authorized_keys"] == [KEY_WITHOUT_COMMENT]
     assert user["lock_passwd"] and config["disable_root"] and not config["ssh_pwauth"]
     # Installing the package here would start Docker before the volume is
     # mounted.

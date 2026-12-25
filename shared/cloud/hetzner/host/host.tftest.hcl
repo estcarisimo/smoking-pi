@@ -7,6 +7,7 @@ variables {
   location       = "nbg1"
   server_type    = "cx23"
   volume_id      = 111
+  public         = false
   ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampleExa operator@example"
   ssh_from       = ["203.0.113.9/32"]
 }

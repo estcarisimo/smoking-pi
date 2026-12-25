@@ -5,6 +5,7 @@ mock_provider "hcloud" {}
 variables {
   name     = "office"
   location = "nbg1"
+  public   = false
 }
 
 run "tailnet_mode_keeps_only_the_volume" {

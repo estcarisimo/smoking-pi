@@ -2,9 +2,10 @@
 
 It keeps the resources in memory, on a loopback port, and answers the calls
 that provider 1.72.0 makes for these modules. It follows Hetzner's documented
-rules where a test depends on one: a protected resource is not deleted, an
-address made with the server goes away with it, and a deleted server lets go
-of its volume. It proves nothing about the real API.
+rules where a test depends on one: names and SSH keys are unique in a
+project, a protected resource is not deleted, an address made with the server
+goes away with it, and a deleted server lets go of its volume. It proves
+nothing about the real API.
 """
 
 import json
@@ -245,6 +246,10 @@ class FakeHetzner:
 
     def create(self, kind: str, body: Resource) -> Resource:
         name, labels = body["name"], body.get("labels") or {}
+        for other in self.resources[kind].values():
+            same_key = kind == "ssh_keys" and other["public_key"] == body["public_key"]
+            if other["name"] == name or same_key:
+                raise ApiError(409, "uniqueness_error")
         answer: Resource = {"action": action("create"), "next_actions": []}
         match kind:
             case "volumes":

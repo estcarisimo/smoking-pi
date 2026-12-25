@@ -10,12 +10,18 @@ locals {
     lead       = var.name
   }
   ssh_user = "smokingpi"
+  # Without the comment, which can change while the key stays the same.
+  ssh_key = join(" ", slice(split(" ", var.ssh_public_key), 0, 2))
 }
 
 resource "hcloud_ssh_key" "operator" {
   name       = "${var.name}-operator"
-  public_key = var.ssh_public_key
+  public_key = local.ssh_key
   labels     = local.labels
+}
+
+resource "terraform_data" "ssh_key" {
+  input = local.ssh_key
 }
 
 # Hetzner drops inbound traffic that no rule allows. This runs outside the
@@ -59,7 +65,7 @@ resource "hcloud_server" "lead" {
   firewall_ids = [hcloud_firewall.lead.id]
   user_data = templatefile("${path.module}/cloud-init.yaml", {
     ssh_user       = local.ssh_user
-    ssh_public_key = var.ssh_public_key
+    ssh_public_key = local.ssh_key
   })
 
   public_net {
@@ -69,10 +75,11 @@ resource "hcloud_server" "lead" {
   }
 
   lifecycle {
-    # Both matter only on the first boot. Without this, a new version of this
-    # module would replace a running lead when the operator only wants to
-    # change a firewall rule. A new SSH key still replaces the server.
-    ignore_changes = [image, user_data]
+    # These matter only on the first boot. Without this, a new version of
+    # this module, or a key deleted in Hetzner's console, would replace a
+    # running lead when the operator only wants to change a firewall rule.
+    ignore_changes       = [image, user_data, ssh_keys]
+    replace_triggered_by = [terraform_data.ssh_key]
   }
 }
 

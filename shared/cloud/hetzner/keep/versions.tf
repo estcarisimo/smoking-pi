@@ -1,5 +1,6 @@
 terraform {
-  required_version = ">= 1.11"
+  # 1.12 is the first version where prevent_destroy takes a variable.
+  required_version = ">= 1.12"
   required_providers {
     hcloud = {
       source  = "hetznercloud/hcloud"

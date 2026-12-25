@@ -18,7 +18,6 @@ variable "public" {
   description = "Public mode: keep an IPv4 too, because the probes know the lead by that address."
   type        = bool
   nullable    = false
-  default     = false
 }
 
 variable "volume_gb" {
@@ -33,7 +32,7 @@ variable "volume_gb" {
 }
 
 variable "delete_protection" {
-  description = "Set to false and apply before a destroy. See main.tf."
+  description = "False lets a plan delete the volume and the address. Apply it, then destroy. See main.tf."
   type        = bool
   nullable    = false
   default     = true
