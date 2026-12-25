@@ -321,3 +321,8 @@ editions/*/config-manager/config/*
 editions/*/config-manager/output/*
 !editions/*/config-manager/config/.gitkeep
 !editions/*/config-manager/output/.gitkeep
+
+# OpenTofu: downloaded providers and local state. The lock files are tracked.
+.terraform/
+*.tfstate
+*.tfstate.*

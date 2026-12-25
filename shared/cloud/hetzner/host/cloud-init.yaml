@@ -1,0 +1,18 @@
+#cloud-config
+# Nothing secret goes here. Any process on the server can read this text from
+# the provider's metadata service. The smoking-pi package is installed later
+# over SSH, after the data volume is mounted.
+users:
+  - name: ${ssh_user}
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    ssh_authorized_keys:
+      - ${jsonencode(ssh_public_key)}
+disable_root: true
+ssh_pwauth: false
+package_update: true
+packages:
+  - ca-certificates
+  - curl
+  - unattended-upgrades

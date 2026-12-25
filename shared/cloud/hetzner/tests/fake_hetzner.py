@@ -1,0 +1,360 @@
+"""A fake of the Hetzner Cloud API: a test fixture, never something to run.
+
+It keeps the resources in memory, on a loopback port, and answers the calls
+that provider 1.72.0 makes for these modules. It follows Hetzner's documented
+rules where a test depends on one: names and SSH keys are unique in a
+project, a server names keys that exist, a protected resource is not deleted,
+an address made with the server goes away with it, and a deleted server lets
+go of its volume. It proves nothing about the real API.
+"""
+
+import json
+import threading
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+Resource = dict[str, Any]
+
+CREATED = "2026-01-01T00:00:00+00:00"
+LOCATION = {
+    "id": 2,
+    "name": "nbg1",
+    "description": "",
+    "country": "DE",
+    "city": "",
+    "latitude": 0,
+    "longitude": 0,
+    "network_zone": "eu-central",
+}
+SERVER_TYPE = {
+    "id": 22,
+    "name": "cx23",
+    "description": "",
+    "cores": 2,
+    "memory": 4.0,
+    "disk": 40,
+    "prices": [],
+    "storage_type": "local",
+    "cpu_type": "shared",
+    "architecture": "x86",
+    "locations": [{"id": 2, "name": "nbg1", "deprecation": None}],
+}
+IMAGE = {
+    "id": 9,
+    "type": "system",
+    "status": "available",
+    "name": "ubuntu-24.04",
+    "description": "",
+    "image_size": None,
+    "disk_size": 5,
+    "created": CREATED,
+    "created_from": None,
+    "bound_to": None,
+    "os_flavor": "ubuntu",
+    "os_version": "24.04",
+    "rapid_deploy": True,
+    "protection": {"delete": False},
+    "deprecated": None,
+    "labels": {},
+    "architecture": "x86",
+}
+CATALOG = {"locations": LOCATION, "server_types": SERVER_TYPE, "images": IMAGE}
+
+
+@dataclass(frozen=True)
+class Request:
+    """A call that changes something, as the provider sent it."""
+
+    method: str
+    path: str
+    body: Resource
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, code: str) -> None:
+        super().__init__(code)
+        self.status = status
+        self.code = code
+
+
+def action(command: str) -> Resource:
+    return {
+        "id": 1,
+        "command": command,
+        "status": "success",
+        "progress": 100,
+        "started": CREATED,
+        "finished": CREATED,
+        "resources": [],
+        "error": None,
+    }
+
+
+def listing(kind: str, items: list[Resource]) -> Resource:
+    page = {
+        "page": 1,
+        "per_page": 50,
+        "previous_page": None,
+        "next_page": None,
+        "last_page": 1,
+        "total_entries": len(items),
+    }
+    return {kind: items, "meta": {"pagination": page}}
+
+
+class FakeHetzner:
+    """The API of one project. Use it as a context manager."""
+
+    def __init__(self, token: str) -> None:
+        self.token = token
+        self.resources: dict[str, dict[int, Resource]] = {
+            kind: {}
+            for kind in ("volumes", "primary_ips", "ssh_keys", "firewalls", "servers")
+        }
+        self.requests: list[Request] = []
+        self._last_id = 100
+        self._lock = threading.Lock()
+
+        api = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+            def respond(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+                url = urlparse(self.path)
+                try:
+                    if self.headers.get("Authorization") != f"Bearer {api.token}":
+                        raise ApiError(401, "unauthorized")
+                    with api._lock:
+                        status, answer = api.handle(
+                            self.command, url.path, parse_qs(url.query), body
+                        )
+                except ApiError as exc:
+                    status = exc.status
+                    answer = {"error": {"code": exc.code, "message": exc.code}}
+                payload = b"" if answer is None else json.dumps(answer).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_GET = do_POST = do_PUT = do_DELETE = respond
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.endpoint = f"http://127.0.0.1:{self._server.server_port}/v1"
+
+    def __enter__(self) -> "FakeHetzner":
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+    def only(self, kind: str) -> Resource:
+        """The one resource of a kind; fails when there is not exactly one."""
+        (resource,) = self.resources[kind].values()
+        return resource
+
+    def handle(
+        self, method: str, path: str, query: dict[str, list[str]], body: Resource
+    ) -> tuple[int, Resource | None]:
+        if method != "GET":
+            self.requests.append(Request(method, path, body))
+        kind, *rest = path.removeprefix("/v1/").split("/")
+
+        if kind == "actions":
+            return 200, listing("actions", [action("any")])
+        if kind in CATALOG:
+            if rest:
+                return 200, {kind.removesuffix("s"): CATALOG[kind]}
+            return 200, listing(kind, [CATALOG[kind]])
+        if kind not in self.resources:
+            raise ApiError(404, "not_found")
+
+        match method, rest:
+            case "GET", []:
+                names = query.get("name")
+                return 200, listing(
+                    kind,
+                    [
+                        r
+                        for r in self.resources[kind].values()
+                        if not names or r["name"] in names
+                    ],
+                )
+            case "POST", []:
+                return 201, self.create(kind, body)
+            case "GET", [ref]:
+                return 200, {kind.removesuffix("s"): self.find(kind, ref)}
+            case "PUT", [ref]:
+                self.find(kind, ref).update(body)
+                return 200, {kind.removesuffix("s"): self.find(kind, ref)}
+            case "DELETE", [ref]:
+                self.delete(kind, self.find(kind, ref))
+                if kind == "servers":
+                    return 200, {"action": action("delete_server")}
+                return 204, None
+            case "POST", [ref, "actions", command]:
+                self.act(self.find(kind, ref), command, body)
+                return 201, {"action": action(command), "actions": [action(command)]}
+        raise ApiError(404, "not_found")
+
+    def find(self, kind: str, ref: str) -> Resource:
+        try:
+            return self.resources[kind][int(ref)]
+        except KeyError:
+            raise ApiError(404, "not_found") from None
+
+    def add(self, kind: str, name: str, labels: Resource, **fields: Any) -> Resource:
+        self._last_id += 1
+        resource = {
+            "id": self._last_id,
+            "name": name,
+            "labels": labels,
+            "created": CREATED,
+            "protection": {"delete": False, "rebuild": False},
+            **fields,
+        }
+        self.resources[kind][self._last_id] = resource
+        return resource
+
+    def add_address(self, name: str, labels: Resource, auto_delete: bool) -> Resource:
+        address = self.add(
+            "primary_ips",
+            name,
+            labels,
+            type="ipv4",
+            assignee_id=None,
+            assignee_type="server",
+            auto_delete=auto_delete,
+            blocked=False,
+            dns_ptr=[],
+            location=LOCATION,
+        )
+        # The id makes it a different address each time one is created.
+        address["ip"] = f"203.0.113.{address['id']}"
+        return address
+
+    def create(self, kind: str, body: Resource) -> Resource:
+        name, labels = body["name"], body.get("labels") or {}
+        for other in self.resources[kind].values():
+            same_key = kind == "ssh_keys" and other["public_key"] == body["public_key"]
+            if other["name"] == name or same_key:
+                raise ApiError(409, "uniqueness_error")
+        answer: Resource = {"action": action("create"), "next_actions": []}
+        match kind:
+            case "volumes":
+                resource = self.add(
+                    kind,
+                    name,
+                    labels,
+                    size=body["size"],
+                    format=body.get("format"),
+                    server=None,
+                    location=LOCATION,
+                    status="available",
+                )
+                resource["linux_device"] = (
+                    f"/dev/disk/by-id/scsi-0HC_Volume_{resource['id']}"
+                )
+            case "primary_ips":
+                resource = self.add_address(name, labels, body["auto_delete"])
+            case "ssh_keys":
+                resource = self.add(
+                    kind, name, labels, public_key=body["public_key"], fingerprint="00"
+                )
+            case "firewalls":
+                resource = self.add(
+                    kind, name, labels, rules=body.get("rules") or [], applied_to=[]
+                )
+                answer = {"actions": []}
+            case "servers":
+                resource = self.create_server(name, labels, body)
+                answer["root_password"] = None
+        return {kind.removesuffix("s"): resource, **answer}
+
+    def create_server(self, name: str, labels: Resource, body: Resource) -> Resource:
+        for key in body.get("ssh_keys") or []:
+            self.find("ssh_keys", key)
+        kept = body["public_net"].get("ipv4")
+        address = (
+            self.find("primary_ips", kept)
+            if kept
+            else self.add_address(f"{name}-auto", {}, auto_delete=True)
+        )
+        server = self.add(
+            "servers",
+            name,
+            labels,
+            status="running",
+            public_net={
+                "ipv4": {
+                    "id": address["id"],
+                    "ip": address["ip"],
+                    "blocked": False,
+                    "dns_ptr": "",
+                },
+                "ipv6": None,
+                "floating_ips": [],
+                "firewalls": [
+                    {"id": f["firewall"], "status": "applied"}
+                    for f in body.get("firewalls") or []
+                ],
+            },
+            private_net=[],
+            server_type=SERVER_TYPE,
+            location=LOCATION,
+            image=IMAGE,
+            iso=None,
+            rescue_enabled=False,
+            locked=False,
+            backup_window=None,
+            outgoing_traffic=0,
+            ingoing_traffic=0,
+            included_traffic=1,
+            volumes=[],
+            load_balancers=[],
+            primary_disk_size=40,
+            placement_group=None,
+        )
+        address["assignee_id"] = server["id"]
+        return server
+
+    def delete(self, kind: str, resource: Resource) -> None:
+        if resource["protection"]["delete"]:
+            raise ApiError(423, "protected")
+        if kind == "volumes" and resource["server"] is not None:
+            raise ApiError(423, "locked")
+        del self.resources[kind][resource["id"]]
+        if kind != "servers":
+            return
+        for volume in self.resources["volumes"].values():
+            if volume["server"] == resource["id"]:
+                volume["server"] = None
+        for address in list(self.resources["primary_ips"].values()):
+            if address["assignee_id"] == resource["id"]:
+                address["assignee_id"] = None
+                if address["auto_delete"]:
+                    del self.resources["primary_ips"][address["id"]]
+
+    def act(self, resource: Resource, command: str, body: Resource) -> None:
+        match command:
+            case "change_protection":
+                resource["protection"]["delete"] = body["delete"]
+            case "attach":
+                resource["server"] = body["server"]
+            case "detach":
+                resource["server"] = None
+            case "set_rules":
+                resource["rules"] = body["rules"]
+            case _:
+                raise ApiError(404, "not_found")

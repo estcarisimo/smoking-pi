@@ -70,15 +70,24 @@ ruff check --select E9,F63,F7,F82 shared/modules editions
 pip install -e shared/modules/doctor          # or, with uv: cd shared/modules/doctor && uv sync
 python -m doctor --repo-root . --verbose      # dashboards, exporters, compose defaults, env docs agree
 python -m doctor --repo-root . --live         # ...and against the running stack
+
+# The OpenTofu modules, in shared/cloud/hetzner. This needs OpenTofu 1.12 or
+# later. `tofu init` downloads the provider into the cache directory. The
+# pytest suite reads it there, and skips its tests when it is missing.
+export TF_PLUGIN_CACHE_DIR=~/.cache/tofu-plugins; mkdir -p "$TF_PLUGIN_CACHE_DIR"
+tofu fmt -check -recursive .
+for m in keep host; do tofu -chdir=$m init -backend=false -lockfile=readonly && tofu -chdir=$m test; done
+uvx --with-requirements tests/requirements.txt pytest tests
 ```
 
 CI runs, on every PR: ruff (critical rules), shell syntax for every `.sh`,
 `docker compose config` for all three editions with the packaging guards,
 the doctor's static checks, every module's test suite on Python 3.14, the
 strict docs build, CodeQL, every image built for arm64 and amd64
-(nothing pushed), and the `.deb` built and installed in containers of each
-supported Debian (arm64 and amd64) and Ubuntu (amd64 only). All of it has to
-be green. The release adds on top of that, never instead: `release.yml`
+(nothing pushed), the `.deb` built and installed in containers of each
+supported Debian (arm64 and amd64) and Ubuntu (amd64 only), and the OpenTofu
+modules in `shared/cloud/` against a fake Hetzner API. All of it has to be
+green. The release adds on top of that, never instead: `release.yml`
 publishes the nine images to
 `ghcr.io/estcarisimo/smoking-pi/<service>` from the `vX.Y.Z` tag, installs
 the `.deb` and starts it with those images on Ubuntu VMs. A check that can
@@ -122,6 +131,7 @@ cli/                             The smoking-pi command: entry, lib/<area>.sh, t
 editions/{basic,standard,pro}/   Compose files, setup.sh (run by `install`), per-edition config
 shared/modules/<module>/         one container image each; see the table above
 shared/modules/common/           the only code shared between images (copied in at build)
+shared/cloud/                    OpenTofu modules for a lead on a rented server, and their tests
 shared/scripts/                  setup helpers, container management, tunnels, skill install
 docs/                            alerting, MCP, OpenClaw, doctor, ClickHouse, IPv6, upgrades
 examples/openclaw/               the agent skill
