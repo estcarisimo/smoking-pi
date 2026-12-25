@@ -160,7 +160,8 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      On the active lead: a lead join string for a host that
                      becomes a standby lead (single use, an hour by default).
   fleet lead install USER@HOST --listen tailscale|public|ADDRESS|all
-          --init | --join [--url URL] [--name NAME] [--version V] [--plan]
+          --init | --join [--url URL] [--name NAME] [--version V]
+          [--data-device DEVICE] [--plan]
                      On your own machine, without sudo: make another Linux host
                      a dedicated lead over SSH. Checks the host, installs this
                      release there with its ports where --listen says from the
@@ -169,7 +170,9 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      is the lead's, the one 'fleet lead approve' takes; the
                      lead join string pasted when asked, or piped in), then
                      looks at which ports answer from here, at the --url
-                     addresses too. --plan only checks. Again
+                     addresses too. --data-device keeps the lead's data on a
+                     disk of its own, formatted only when it is blank: with it,
+                     a new server is the same lead. --plan only checks. Again
                      after a cut, it goes on. SSH as you have it set up (agent,
                      ~/.ssh/config); never a password. docs/install-lead-over-ssh.md
   fleet lead join --url URL [--url URL] [--name NAME] [--wait SECONDS]
