@@ -283,11 +283,38 @@ install_check_lead() {
     fi
 }
 
+# Whether nothing of this installation has ever run: no container and no
+# volume of its project. Status 1 too when Docker does not say. The project
+# is not asked of Compose: a settings file cut half-way does not render.
+install_never_started() {
+    local proj ids vols
+    proj="${COMPOSE_PROJECT_NAME:-$(env_value COMPOSE_PROJECT_NAME)}"
+    proj="${proj:-$SMOKING_PI_EDITION}"
+    ids="$(docker ps -aq --filter "label=com.docker.compose.project=$proj")" || return 1
+    vols="$(docker volume ls -q --filter "label=com.docker.compose.project=$proj")" || return 1
+    [ -z "$ids$vols" ]
+}
+
+# `install --role lead` on a host that is a dedicated lead already: what a run
+# that was cut may have left, each step nothing to do when it is done. $1:
+# what --listen was given, or nothing.
+install_lead_settle() {
+    echo "This host is already a dedicated lead: its settings and passwords stay as they are."
+    [ -z "$1" ] || fleet_lead_listen "$1" || return
+    if ! compose up -d; then
+        echo "The lead did not start (see above). Once it is fixed: $(cli_name) up" >&2
+        return 1
+    fi
+    fleet_lead_credential_ensure || true
+    enable_unit
+    install_exposure || true
+}
+
 cmd_install() {
     local edition="$SMOKING_PI_EDITION" database=influxdb profiles="" yes=0
     # What this host is for and where its ports listen, from the first start
     # on (docs/fleet.md, "A lead outside your home"). Pro only.
-    local role=all listen="" lead_listen="" listen_given=0 setup_args=()
+    local role=all listen="" listen_want="" lead_listen="" listen_given=0 setup_args=()
     # Fleet (docs/fleet.md): "" (standalone, the default), lead or join, and
     # what each needs. The join string stays in this shell's memory only.
     local fleet="" fleet_flags=0 fleet_urls="" fleet_name="" node_name="" site="" \
@@ -334,6 +361,7 @@ cmd_install() {
         *) echo "--role takes all (it measures; the default) or lead (a dedicated lead, which measures nothing)." >&2; exit 2 ;;
     esac
     if [ "$listen_given" = 1 ]; then
+        listen_want="$listen"
         listen="$(fleet_listen_resolve "$listen" "$(cli_name) install --listen")" || exit
         read -r listen lead_listen <<< "$listen"
     elif [ "$role" = lead ] && [ -n "$(public_uplink_v4)" ]; then
@@ -422,6 +450,21 @@ cmd_install() {
     [ -n "${SMOKING_PI_ENV_FILE_SET:-}" ] || ENV_FILE="$EDITION_DIR/.env"
     export SMOKING_PI_ENV_FILE="$ENV_FILE"
     need_edition
+    # Asked again for a dedicated lead, after a run that was cut: it goes on
+    # from what that run left, or waits for it when it still runs.
+    [ "$role" != lead ] || stack_lock
+    if [ -f "$ENV_FILE" ] && [ "$role" = lead ]; then
+        if [ "$(host_role)" = lead ]; then
+            install_lead_settle "$listen_want"
+            return
+        fi
+        if install_never_started; then
+            # Its passwords open nothing yet, and it may be half-written.
+            local aside; aside="$ENV_FILE.backup.$(date +%s)"
+            mv "$ENV_FILE" "$aside"
+            echo "An earlier install stopped before it started anything: its settings file is now $aside, and this one begins again."
+        fi
+    fi
     if [ -f "$ENV_FILE" ]; then
         # setup.sh regenerates every secret. Against volumes that already
         # hold the old PostgreSQL/InfluxDB credentials that is a broken

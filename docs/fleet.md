@@ -567,6 +567,9 @@ sudo smoking-pi install --edition pro --yes --role lead
 sudo smoking-pi fleet init --url https://192.168.1.10:8443
 ```
 
+To do both from your own machine, over SSH, see
+[Install a dedicated lead over SSH](install-lead-over-ssh.md).
+
 The role is set before the first start, so nothing that measures ever runs
 on the host. On a Pi that is already installed, run
 `sudo smoking-pi role lead` instead.
@@ -579,17 +582,13 @@ the checks of what the lead does not run, as "absent by design on a
 dedicated lead".
 
 **When the fleet already has a lead**, join the new machine as a
-[standby](#a-second-lead) first, and give it the role second. Do not run
-`fleet init` on it, which creates a second fleet:
+[standby](#a-second-lead). Do not run `fleet init` on it, which creates a
+second fleet:
 
 ```bash
-sudo smoking-pi install --edition pro --yes
+sudo smoking-pi install --edition pro --yes --role lead
 sudo smoking-pi fleet lead join --url 192.168.1.20
-sudo smoking-pi role lead --stop-measuring
 ```
-
-In the other order `fleet lead join` refuses, because `role lead` turns on
-`fleet-lead` and the join takes it for a lead that is already there.
 
 ### Turning a measuring lead into a dedicated one
 
@@ -704,6 +703,11 @@ to ports 3000 and 8086 in the provider's firewall or the host's
 `DOCKER-USER` chain ([public-address](doctor.md#public-address)).
 
 ### Setting one up, step by step
+
+`smoking-pi fleet lead install`, run on your own machine, does these steps
+over SSH and then checks which ports answer
+([Install a dedicated lead over SSH](install-lead-over-ssh.md)). To do them on
+the server itself:
 
 Install Tailscale on the server and sign in first (`sudo tailscale up`).
 `tailscale ip -4` prints its address, `100.64.0.7` below:
@@ -868,15 +872,16 @@ active lead's port.
     sudo smoking-pi fleet lead token --name Staging
     ```
 
-2. On the standby, with its own address, never the active lead's. Paste
-   the string when asked:
+2. On the standby, with its own address, never the active lead's, and the
+   name it gets in the fleet. Paste the string when asked:
 
     ```bash
-    sudo smoking-pi fleet lead join --url 192.168.1.20
+    sudo smoking-pi fleet lead join --url 192.168.1.20 --name Staging
     ```
 
     It shows its lead id and key SHA-256, and waits up to 30 minutes
-    (`--wait SECONDS`). If it stops, run it again. On a host that is
+    (`--wait SECONDS`). If it stops, run it again. If the first request
+    still waits there, the new run waits with it. On a host that is
     already a standby it finishes what is missing, and a used string will
     do. If the active lead refuses the string instead, the stopped join
     kept nothing and its string is spent. On the active lead, run

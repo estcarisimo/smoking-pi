@@ -297,11 +297,12 @@ role_to_lead() {
     next="$(profiles_from "$next" add fleet-lead)"
     # The lead's own row in Fleet – Nodes is this id (fleet/lead.py).
     fleet_ensure_node_id || return 1
-    env_set SMOKING_PI_ROLE lead
     # A lead that measures nothing has no measurements of its own for the
     # Fleet views; `fleet join --self` refuses in this mode.
     env_set FLEET_LEAD_MODE dedicated
     env_set COMPOSE_PROFILES "$next"
+    # Last: a host with the role has the two above (install_lead_settle).
+    env_set SMOKING_PI_ROLE lead
     echo "SMOKING_PI_ROLE=lead, FLEET_LEAD_MODE=dedicated, COMPOSE_PROFILES=$next"
     [ "${#off[@]}" -eq 0 ] || echo "Turned off (a lead does not run them): ${off[*]}"
     if ! config_apply COMPOSE_PROFILES; then

@@ -45,9 +45,36 @@ version gets a matching GitHub release and git tag.
   `smoking-pi url` then prints the SSH tunnel that opens Grafana and the web
   admin, `smoking-pi links` refuses an address that opens neither, and the
   doctor's `public-address` and `listen-address` checks know the new state.
+- **A dedicated lead installed over SSH.** `smoking-pi fleet lead install
+  USER@HOST --listen tailscale --init`, run on your own machine, turns a
+  Linux host into a dedicated lead. By hand it took an apt repository, a
+  package, an install and a `fleet init` typed on the server. A wrong order
+  or a missing `--listen` there opens Grafana and InfluxDB to the Internet.
+  The command checks the host first, and `--plan` does only that. It
+  installs its own release with the role and the address set before the first
+  start. It creates a fleet, or joins yours as a standby with `--join`. Then
+  it tries the ports from your machine, at the `--url` addresses too, and
+  fails if Grafana or InfluxDB answers on a public one. A lead join string crosses on SSH's standard
+  input only. The host's key is shown once and pinned
+  (docs/install-lead-over-ssh.md).
 
 ### Changed
 
+- **`install --role lead` and `fleet init` can be run again.** An install cut
+  after it wrote the env file refused to run a second time, and `fleet init`
+  refused a fleet it had just created. A person had to know which later step
+  was missing. On a dedicated lead, `install --role lead` now keeps the
+  settings and finishes the rest. When the first run stopped before it
+  started any container, it sets that env file aside and begins again.
+  `fleet init` with the same `--url` finishes the lead it finds, its own
+  agent's join included, and with another one it names `fleet lead
+  addresses`. Two at once on a host create one fleet, because the second
+  waits. An install that ran, on any other host, is refused as before.
+- **`fleet lead join` waits for a join already waiting there.** When SSH
+  dropped during the wait for the approval, the join went on in its
+  container. A second one then spent its string on a refusal, or left two
+  requests with one name on the active lead. It now shows the first
+  request again and waits for its answer.
 - **The `.local` name follows the listen address.** The mDNS responder is on
   the host network, so it kept UDP 5353 open on every address of a host
   whose ports were bound to one. With `SMOKING_PI_LISTEN_ADDRESS` set, it

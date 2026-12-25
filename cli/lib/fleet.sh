@@ -1571,6 +1571,42 @@ fleet_urls_checked() {
     printf '%s\n' "$out"
 }
 
+# `fleet init` where the fleet exists already, led from here: nothing to
+# create, and with the same addresses ($1), what a run that was cut may have
+# left. Status 4: there is no such fleet, so the caller creates it.
+fleet_init_again() {
+    local urls="$1" self have id
+    { profile_on fleet-lead || [ -n "$(fleet_lead_volume)" ]; } || return 4
+    self="$(fleet_admin lead-self </dev/null 2>/dev/null)" || self=""
+    [ "$(fleet_json_get "$self" state):$(fleet_json_get "$self" role)" = lead:active ] || return 4
+    have="$(fleet_json_get "$self" urls)"
+    [ -n "$have" ] || return 4
+    id="$(fleet_json_get "$self" fleet_id)"
+    if [ "$have" != "$urls" ]; then
+        echo "This host already leads fleet $id, at $have. To change its addresses: $(cli_name) fleet lead addresses $urls. Nothing was changed." >&2
+        return 1
+    fi
+    echo "This host already leads fleet $id, at $have: nothing to create."
+}
+
+# fleet_init_names NODE SITE: the names a person gave for this host, if any.
+fleet_init_names() {
+    { [ -z "$1" ] || env_set FLEET_NODE_NAME "$1"; } \
+        && { [ -z "$2" ] || env_set FLEET_SITE_NAME "$2"; } \
+        || echo "The fleet was created, but this Pi's name or site could not be written: $(cli_name) config set FLEET_NODE_NAME ..." >&2
+}
+
+# The end of `fleet init`, of a first run and of one that finishes another's:
+# the lead serves, with $1 as its URLs.
+fleet_init_done() {
+    fleet_lead_own_join || true
+    fleet_listen_notice "$1"
+    echo "Next:"
+    fleet_lead_next
+    echo "The fleet's root key stays on this lead until you take it offline. Once the lead is set up:"
+    echo "  $(cli_name) fleet ca offline-root FILE   (docs/fleet.md, \"The root key\")"
+}
+
 fleet_init() {
     local name="" urls="" url yes=0
     while [ $# -gt 0 ]; do
@@ -1613,7 +1649,18 @@ fleet_init() {
         fi
     fi
     fleet_ensure_node_id >&2 || return 1
-    local made
+    # A run whose connection dropped may still be at it: two would each find no
+    # fleet, and create one.
+    stack_lock
+    local made again=0
+    fleet_init_again "$urls" || again=$?
+    if [ "$again" = 0 ]; then
+        fleet_init_names "$node_name" "$site"
+        fleet_lead_settle "$urls" "The fleet exists" || return
+        fleet_init_done "$urls"
+        return
+    fi
+    [ "$again" = 4 ] || return "$again"
     # The URLs go to the one-off command directly: a running lead still has
     # the old list in its environment until it is recreated below.
     made="$(fleet_admin -e "FLEET_LEAD_URLS=$urls" init --name "${name:-fleet}")" || return 1
@@ -1624,9 +1671,7 @@ fleet_init() {
         echo "The fleet was created, but FLEET_LEAD_URLS could not be written: $finish" >&2
         return 3
     fi
-    { [ -z "$node_name" ] || env_set FLEET_NODE_NAME "$node_name"; } \
-        && { [ -z "$site" ] || env_set FLEET_SITE_NAME "$site"; } \
-        || echo "The fleet was created, but this Pi's name or site could not be written: $(cli_name) config set FLEET_NODE_NAME ..." >&2
+    fleet_init_names "$node_name" "$site"
     FLEET_MADE="$made" FLEET_URLS="$urls" python3 - <<'PY'
 import json, os
 made = json.loads(os.environ["FLEET_MADE"])
@@ -1643,12 +1688,7 @@ PY
         echo "The fleet was created, but the lead did not start (see above): $(cli_name) up" >&2
         return 3
     fi
-    fleet_lead_own_join || true
-    fleet_listen_notice "$urls"
-    echo "Next:"
-    fleet_lead_next
-    echo "The fleet's root key is on this lead. Once it is set up, take it offline:"
-    echo "  $(cli_name) fleet ca offline-root FILE   (docs/fleet.md, \"The root key\")"
+    fleet_init_done "$urls"
 }
 
 fleet_token() {
@@ -2142,7 +2182,7 @@ fleet_lead() {
         credential) fleet_lead_credential "$@" ;;
         listen) fleet_lead_listen "$@" ;;
         ""|-h|--help) command_help fleet ;;
-        *) echo "unknown fleet lead command: $action (one of: token, join, approve, remove, standby, name, addresses, list, leave, promote, catch-up, dismiss-differences, credential, listen)" >&2; return 2 ;;
+        *) echo "unknown fleet lead command: $action (one of: install, token, join, approve, remove, standby, name, addresses, list, leave, promote, catch-up, dismiss-differences, credential, listen)" >&2; return 2 ;;
     esac
 }
 
@@ -2728,16 +2768,17 @@ fleet_lead_string_check() {
     return 2
 }
 
-# What follows a finished lead join, whether this run made it or an earlier
-# one that stopped half-way: this Pi's own lead URLs ($1) in the env file and
-# its lead service running on them. Where both are so already, nothing is
-# touched. 3: something is left, said.
-fleet_lead_join_settle() {
-    local urls="$1" before
+# What follows a finished lead join or `fleet init`, whether this run made it
+# or an earlier one that stopped half-way: this Pi's own lead URLs ($1) in the
+# env file and its lead service running on them. Where both are so already,
+# nothing is touched. $2: what is done, for the messages (Joined). 3:
+# something is left, said.
+fleet_lead_settle() {
+    local urls="$1" did="${2:-Joined}" before
     before="$(env_get FLEET_LEAD_URLS)"
     if [ "$before" != "$urls" ]; then
         if ! env_set FLEET_LEAD_URLS "$urls"; then
-            echo "Joined, but FLEET_LEAD_URLS could not be written: $(cli_name) config set FLEET_LEAD_URLS $urls, then $(cli_name) enable fleet-lead" >&2
+            echo "$did, but FLEET_LEAD_URLS could not be written: $(cli_name) config set FLEET_LEAD_URLS $urls, then $(cli_name) enable fleet-lead" >&2
             return 3
         fi
         [ -z "$before" ] || ! profile_on fleet || echo "FLEET_LEAD_URLS was $before (the active lead's, for this Pi's agent); it is now this Pi's own lead address, and 'fleet lead leave' puts the agent's list back. The agent keeps using the list the active lead gave it."
@@ -2755,8 +2796,19 @@ fleet_lead_join_settle() {
         fleet_lead_credential_ensure || true
         return 0
     fi
-    echo "Joined, but the lead's service did not start (see above): $(cli_name) up" >&2
+    echo "$did, but the lead's service did not start (see above): $(cli_name) up" >&2
     return 3
+}
+
+# The one-off container of an earlier lead join, still running after the
+# command that started it went away, or nothing.
+fleet_lead_join_left() {
+    local proj
+    proj="$(project 2>/dev/null)" || proj=""
+    [ -n "$proj" ] || return 0
+    docker ps --no-trunc --filter "label=com.docker.compose.project=$proj" \
+        --filter "label=com.docker.compose.service=fleet-lead" --filter "label=com.docker.compose.oneoff=True" \
+        --format '{{.ID}} {{.Command}}' 2>/dev/null | awk '/fleet\.standby join/ && !n++ { print $1 }' || true
 }
 
 # On the new host: become a standby lead of the fleet the string names.
@@ -2782,6 +2834,16 @@ fleet_lead_join() {
     if [ "$(env_get TSDB_TYPE)" = clickhouse ]; then
         echo "This Pi runs ClickHouse; a lead keeps the fleet's data in InfluxDB, so it cannot be a standby lead (docs/fleet.md, \"Known limits\")." >&2
         return 2
+    fi
+    # A second join would be a second request, and the string is for one.
+    local left
+    left="$(fleet_lead_join_left)"
+    if [ -n "$left" ]; then
+        echo "An earlier 'fleet lead join' on this host still waits to be approved, and this one waits for it. It said:"
+        docker logs "$left" 2>&1 || true
+        docker wait "$left" >/dev/null 2>&1 || true
+        # Its command may still be here, and finish what follows a join.
+        stack_lock
     fi
     # What this host already holds decides, not whether its lead service is
     # on: `role lead` turns that on before any fleet exists here.
@@ -2811,7 +2873,7 @@ fleet_lead_join() {
             fi
             urls="$(fleet_json_get "$self" urls)"
             echo "This Pi is already a standby lead of fleet $fleet_id, at $urls: nothing to join. Its addresses change on the active lead ('$(cli_name) fleet lead addresses')."
-            fleet_lead_join_settle "$urls"
+            fleet_lead_settle "$urls"
             return ;;
         ::)
             echo "This Pi's lead state could not be read, so whether it already leads a fleet is not known ('$(cli_name) logs fleet-lead' may say more). Nothing was changed." >&2
@@ -2880,7 +2942,7 @@ fleet_lead_join() {
     epoch="$(fleet_json_get "$out" epoch)"
     active="$(fleet_json_get "$out" active)"
     echo "Joined as a standby lead (lead id $lead_id). The active lead, $active, now hands its probes lead list epoch $epoch, with this Pi's address after its own."
-    fleet_lead_join_settle "$urls" || return 3
+    fleet_lead_settle "$urls" || return 3
     if [ "$(host_role)" = lead ]; then
         echo "This Pi is a dedicated lead: it measures nothing."
     else
@@ -3596,8 +3658,9 @@ PY
 }
 
 cmd_fleet() {
-    # Not about this installation: needs a clone, not an edition.
+    # Not about this installation: one needs a clone, the other an SSH host.
     if [ "${1:-}" = doc-images ]; then shift; fleet_doc_images "$@"; return; fi
+    if [ "${1:-}:${2:-}" = lead:install ]; then shift 2; fleet_lead_install "$@"; return; fi
     need_edition
     if ! edition_has_profile fleet; then
         echo "Fleet is part of the Pro edition; this is $SMOKING_PI_EDITION." >&2
