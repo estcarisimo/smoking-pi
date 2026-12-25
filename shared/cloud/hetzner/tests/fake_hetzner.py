@@ -403,11 +403,7 @@ class FakeHetzner:
                 ],
             },
             private_net=[],
-            server_type=next(
-                t
-                for t in self.catalog["server_types"]
-                if body["server_type"] in (t["name"], str(t["id"]))
-            ),
+            server_type=self.server_type(body["server_type"]),
             location=LOCATION,
             image=IMAGE,
             iso=None,
@@ -424,6 +420,27 @@ class FakeHetzner:
         server["primary_disk_size"] = server["server_type"]["disk"]
         address["assignee_id"] = server["id"]
         return server
+
+    def server_type(self, ref: str) -> Resource:
+        return next(
+            t
+            for t in self.catalog["server_types"]
+            if str(ref) in (t["name"], str(t["id"]))
+        )
+
+    def change_type(self, server: Resource, body: Resource) -> None:
+        old, new = server["server_type"], self.server_type(body["server_type"])
+        if server["status"] != "off":
+            raise ApiError(422, "server_not_stopped")
+        if (
+            any(old[same] != new[same] for same in ("architecture", "storage_type"))
+            or new["disk"] < server["primary_disk_size"]
+        ):
+            raise ApiError(422, "invalid_server_type")
+        server["server_type"] = new
+        if body["upgrade_disk"]:
+            server["primary_disk_size"] = new["disk"]
+        server["status"] = "running"
 
     def delete(self, kind: str, resource: Resource) -> None:
         if resource["protection"]["delete"]:
@@ -452,6 +469,14 @@ class FakeHetzner:
                 resource["server"] = None
             case "set_rules":
                 resource["rules"] = body["rules"]
+            case "poweroff":
+                resource["status"] = "off"
+            case "poweron":
+                resource["status"] = "running"
+            case "change_type":
+                self.change_type(resource, body)
+            case "resize":
+                resource["size"] = body["size"]
             case _:
                 raise ApiError(404, "not_found")
 

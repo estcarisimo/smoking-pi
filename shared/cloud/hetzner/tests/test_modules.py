@@ -16,7 +16,7 @@ OTHER_KEY = KEY_WITHOUT_COMMENT.replace("Example", "Another")
 
 @pytest.fixture
 def lead(make_tofu):
-    """Returns a function that applies both modules, as `cloud apply` will."""
+    """Returns a function that applies both modules, as `cloud apply` does."""
 
     def apply(public: bool):
         mode = {"name": "office", "public": str(public).lower()}
@@ -111,6 +111,18 @@ def test_a_new_operator_address_does_not_replace_the_server(api, lead):
 
     assert open_ports(api) == {"22": ["198.51.100.4/32"]}
     assert api.only("servers")["id"] == server
+
+
+def test_a_larger_type_can_be_made_smaller_again(api, lead):
+    """Hetzner gives no smaller type to a server whose disk grew with it."""
+    _, host = lead(public=False)
+    server = api.only("servers")
+
+    for name in ("cx33", "cx23"):
+        host.apply(server_type=name)
+        assert server["server_type"]["name"] == name
+        assert server["primary_disk_size"] == 40
+    assert len(server_requests(api)) == 1
 
 
 def test_a_new_cloud_init_does_not_replace_the_server(lead):
