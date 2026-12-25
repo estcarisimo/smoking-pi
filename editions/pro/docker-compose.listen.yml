@@ -8,6 +8,9 @@
 # meter run on the host network and write or read InfluxDB (and ClickHouse)
 # at localhost; the command and the doctor reach Grafana at 127.0.0.1:3000.
 # This file publishes each of them on loopback too, which exposes nothing.
+# The mDNS responder is on the host network, so no port of it is published:
+# it is told the address, and answers only on the interface that holds it
+# (docs/mdns.md).
 #
 # The smoking-pi command adds it when SMOKING_PI_LISTEN_ADDRESS is set
 # (cli/lib/core.sh), and only then: unset, the stack renders exactly from
@@ -28,6 +31,9 @@ services:
   fleet-lead:
     ports:
       - "127.0.0.1:${FLEET_LEAD_PORT:-8443}:8443"
+  mdns:
+    environment:
+      SMOKING_PI_LISTEN_ADDRESS: ${SMOKING_PI_LISTEN_ADDRESS:-}
   clickhouse:
     ports:
       - "127.0.0.1:${CLICKHOUSE_HTTP_PORT:-8123}:8123"

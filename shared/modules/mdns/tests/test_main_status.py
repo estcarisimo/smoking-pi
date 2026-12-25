@@ -120,3 +120,61 @@ def test_membership_is_remade_when_the_interface_index_changes():
     assert len(s.calls) == 1                       # unchanged: left alone
     s.sync({"wlan0": {"index": 9, "ipv4": "192.168.1.10"}})   # driver reload
     assert len(s.calls) == 3 and s.indexes["wlan0"] == 9
+
+
+TWO_UPLINKS = {
+    "eth0": {"index": 2, "ipv4": "203.0.113.7", "ipv6": []},
+    "eth1": {"index": 3, "ipv4": "192.168.1.10", "ipv6": []},
+}
+
+
+@pytest.mark.parametrize("env,names", [
+    ({}, ["eth0", "eth1"]),
+    ({"SMOKING_PI_LISTEN_ADDRESS": ""}, ["eth0", "eth1"]),
+    ({"SMOKING_PI_LISTEN_ADDRESS": "192.168.1.10"}, ["eth1"]),
+    ({"SMOKING_PI_LISTEN_ADDRESS": "100.64.0.7"}, []),          # the tailnet's
+    ({"SMOKING_PI_LISTEN_ADDRESS": "100.64.0.7", "MDNS_INTERFACES": "eth0"}, ["eth0"]),
+])
+def test_the_listen_address_chooses_the_interface(monkeypatch, env, names):
+    monkeypatch.setattr(net, "lan_interfaces", lambda only=None: {
+        n: i for n, i in TWO_UPLINKS.items() if not only or n in only})
+    assert sorted(main.answering_interfaces(env)) == names
+
+
+def test_no_socket_while_no_lan_interface_holds_the_listen_address(tmp_path, monkeypatch, capsys):
+    """The socket binds UDP 5353 on every address, a public one included, so
+    it is not opened at all; it is once the address appears."""
+    env = {"SMOKING_PI_LISTEN_ADDRESS": "192.168.1.10", "MDNS_STATE_DIR": str(tmp_path)}
+    seen = []
+
+    class Opened(Exception):
+        pass
+
+    def open_socket():
+        raise Opened
+
+    class Clock:
+        def __init__(self):
+            self.stopped = False
+
+        def is_set(self):
+            return self.stopped
+
+        def set(self):
+            self.stopped = True
+
+        def wait(self, _seconds):
+            seen.append(status.read(str(tmp_path / "status.json")))
+
+    monkeypatch.setattr(main.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(main.threading, "Event", Clock)
+    monkeypatch.setattr(net, "MulticastSocket", open_socket)
+    monkeypatch.setattr(net, "lan_interfaces", lambda only=None: (
+        TWO_UPLINKS if len(seen) >= 2 else {"eth0": TWO_UPLINKS["eth0"]}))
+    with pytest.raises(Opened):
+        main.run(env)
+    assert [(s["state"], s["reason"]) for s in seen] == [("off", main.NOT_ON_LAN)] * 2
+    monkeypatch.setenv("MDNS_STATE_DIR", str(tmp_path))
+    assert status.main(["--check"]) == 0
+    assert status.main([]) == 0
+    assert main.NOT_ON_LAN in capsys.readouterr().out
