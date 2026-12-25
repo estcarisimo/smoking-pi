@@ -69,6 +69,33 @@ def _request(state: roster.LeadState, stepped_down: bool = False, revoked: tuple
         revoked=revoked, registry=registry, published_epoch=published)
 
 
+def leads_now(paths: LeadPaths, state: roster.LeadState, ca: pki.CA,
+              transport: Transport) -> list[dict] | None:
+    """The fleet's leads, asked of the lead that serves: for one that does
+    not, and holds the list as it was when it stopped (or at its last registry
+    copy). It asks the lead its own list names, then the one that lead names
+    when the role moved on since: only a lead that the one before it names is
+    believed. None when that finds no serving lead."""
+    pki.ensure_lead_client(paths, ca, state.lead_id)
+    leads, wanted, asked = state.roster, state.endpoints.lead_id, {state.lead_id}
+    while wanted not in asked:
+        asked.add(wanted)
+        entry = next((e for e in leads if e["lead_id"] == wanted), None)
+        if entry is None:
+            return None
+        tls = Tls(root=paths.root_cert, chain=paths.lead_client, key=paths.lead_client,
+                  pins=(entry["intermediate_sha256"],))
+        answer = next(filter(None, (_ask(transport, url, tls, _request(state))
+                                    for url in entry["urls"])), None)
+        if answer is None:
+            return None
+        leads = [protocol.encode(e) for e in answer.leads]
+        if answer.serving:
+            return leads
+        wanted = answer.lead_endpoints.lead_id
+    return None
+
+
 #: How many nodes of each kind the record of a step-down lists (term_list);
 #: the count of any beyond is kept.
 TERM_LIST_MAX = 64

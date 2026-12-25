@@ -121,7 +121,9 @@ def _field(kind: str, value: str) -> str | None:
         return None if value.lower() in ("nan", "+inf", "-inf", "inf") else value
     if kind == "boolean":
         return value
-    return _esc_str(value)
+    # InfluxDB writes a line break in a CSV field as CR LF (any other CR it
+    # leaves out).
+    return _esc_str(value.replace("\r\n", "\n"))
 
 
 def lines_of(chunks: Iterator[bytes]) -> Iterator[str]:

@@ -550,18 +550,34 @@ read what it holds of every probe (`fleet/history.py`). It is off by
 default, because it opens the measurements of every probe, while the
 registry copy that a standby always takes holds none.
 
-- **Who may read**: a lead on this lead's list, whatever its role, with its
-  lead client certificate. A probe's certificate gets `unauthenticated`. A
-  lead that never led has nothing to share and answers `not_current_lead`.
-  One that led and is a standby again answers.
+- **Who may read**: a lead on the fleet's current list, whatever its role,
+  with its lead client certificate. A probe's certificate gets
+  `unauthenticated`.
+- **Who has that list**: the active lead. A lead that handed the role over
+  asks it (`POST /fleet/lead/state`), at most every 30 s. A lead removed
+  after the move therefore reads nothing, and one that joined after it
+  reads. When the active lead does not answer, the old one answers
+  `leads_unconfirmed` and nothing else.
+- **When the lead that took the role is lost** and a third one took it with
+  `--old-lead-gone`, the old lead does not know whom to ask. On the active
+  lead, run `smoking-pi fleet lead standby LEAD` with the old lead's name.
+  The old lead has the new list within 10 minutes, with its next registry
+  copy.
+- **Which leads answer**: one that leads or led, also once it is a standby
+  again. One that never led has nothing to share and answers
+  `not_current_lead`.
 - **What it reads**: each probe's bucket, whether or not the probe left or
   was revoked, and the `fleet` bucket. The lead's own bucket is not among
   them. A lead that measures sends its own data to the next lead as any
   probe does.
 - **How**: `/fleet/lead/history` lists the buckets, with the periods this
-  lead does not hold itself (`lacks`). Asked about one bucket, it adds the
-  hours of the first and the last point. `/count` and `/points` answer for
-  one hour of one bucket.
+  lead does not hold itself (`lacks`). The time after it handed the role
+  over is one of them. Asked about one bucket, it adds the hours of the
+  first and the last point. `/count` and `/points` answer for one hour of
+  one bucket.
+- **What a copy keeps**: every value as it is stored, except a carriage
+  return in a text, which InfluxDB leaves out of its answers. Line breaks
+  are kept.
 - **What it costs**: one read at a time, for at most half of the wall time,
   and none while the host has less than 256 MiB of memory available. A
   caller that comes too early waits up to 10 s, or gets `unavailable` with
@@ -569,7 +585,7 @@ registry copy that a standby always takes holds none.
   values took 38 ms to count and 174 ms to read and encode (medians of 10),
   and is 55 kB on the wire. It was not measured on a Pi.
 - **Nothing is written or deleted** on the lead that answers. Its log says
-  which lead read which bucket.
+  which lead reads which bucket, once an hour for each.
 
 ## Taking the role without the old lead
 
@@ -1990,8 +2006,8 @@ A period of a probe's history the answering lead does not hold, because another 
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
-| `since` | time | yes | Its start. |
-| `until` | time | no | Its end. Absent: the probe has not reported to the answering lead since. |
+| `since` | time | yes | Its start: the probe's last report to the answering lead before it, or a time before the probe joined. |
+| `until` | time | no | Its end. Absent: the probe has not reported to the answering lead since: it does not lead, or did not hear from it yet. |
 
 #### LeadHistoryHourRequest
 
@@ -2021,13 +2037,13 @@ Every non-2xx body. ``message`` is a fixed sentence chosen by ``code``, never de
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
 | `protocol` | integer | yes | Version of this answer. (1..65535) |
-| `code` | token | yes | What went wrong (open; unknown = internal). (known: `bad_request`, `protocol_unsupported`, `unauthenticated`, `token_invalid`, `revoked`, `node_exists`, `duplicate_node`, `lead_exists`, `lead_removed`, `history_not_shared`, `not_current_lead`, `too_large`, `rate_limited`, `internal`, `unavailable`) |
+| `code` | token | yes | What went wrong (open; unknown = internal). (known: `bad_request`, `protocol_unsupported`, `unauthenticated`, `token_invalid`, `revoked`, `node_exists`, `duplicate_node`, `lead_exists`, `lead_removed`, `history_not_shared`, `leads_unconfirmed`, `not_current_lead`, `too_large`, `rate_limited`, `internal`, `unavailable`) |
 | `message` | string | yes | A fixed, human sentence. (≤ 300 chars) |
 | `error_id` | string | yes | Find the detail in the sender's log. |
 | `reasons` | list of string | no | bad_request: which fields failed (schema paths). (0..32 items) |
 | `supported_min` | integer | no | protocol_unsupported: lowest the lead speaks. (1..65535) |
 | `supported_max` | integer | no | protocol_unsupported: highest the lead speaks. (1..65535) |
-| `retry_after` | integer | no | rate_limited, unavailable: seconds to wait. (1..86400) |
+| `retry_after` | integer | no | rate_limited, leads_unconfirmed, unavailable: seconds to wait. (1..86400) |
 | `lead_endpoints` | `LeadEndpoints` | no | not_current_lead: where the lead is. |
 
 #### Error codes
@@ -2044,6 +2060,7 @@ Every non-2xx body. ``message`` is a fixed sentence chosen by ``code``, never de
 | `lead_exists` | 409 | stop | That lead id or address is already one of this fleet's leads. |
 | `lead_removed` | 403 | stop | This lead was removed from the fleet's leads. |
 | `history_not_shared` | 403 | stop | This lead does not share its history with other leads. |
+| `leads_unconfirmed` | 503 | backoff | This lead could not ask the active lead which leads the fleet has. |
 | `not_current_lead` | 421 | next_lead | This lead is not the current one. |
 | `too_large` | 413 | fix_request | The request body is too large. |
 | `rate_limited` | 429 | backoff | Too many requests. |

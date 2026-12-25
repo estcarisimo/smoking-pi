@@ -38,6 +38,8 @@ MAX_HOLD_SECONDS = 10.0
 BUSY_SECONDS = 5
 AWAY_SECONDS = 30
 NO_MEMORY_SECONDS = 60
+#: The reason of the refusal of a bucket this lead does not have.
+UNKNOWN_BUCKET = "bucket: not one of this lead's"
 
 
 class Later(Exception):
@@ -68,12 +70,19 @@ class History:
 
     def buckets(self) -> dict[str, protocol.HistoryBucket]:
         """Every bucket another lead may read, by name."""
+        registry = self.store.registry
         names = {FLEET_BUCKET: ()}
-        for node_id, row in self.store.registry.node_stores().items():
+        for node_id, row in registry.node_stores().items():
+            since = row["gap_since"]
+            if since is None and row["closed_at"] is not None:
+                # It takes nothing more here: as Registry._open_gap will say
+                # it when this lead has the role again.
+                since = min(row["closed_at"],
+                            registry.node(node_id)["last_seen"] or row["closed_at"])
             names[bucket_name(node_id)] = tuple(
-                protocol.HistoryPeriod(since=reconcile._iso(since), until=reconcile._iso(until))
-                for since, until in gaps_of(row)) + (() if row["gap_since"] is None else (
-                    protocol.HistoryPeriod(since=reconcile._iso(row["gap_since"])),))
+                protocol.HistoryPeriod(since=reconcile._iso(a), until=reconcile._iso(b))
+                for a, b in gaps_of(row)) + (() if since is None else (
+                    protocol.HistoryPeriod(since=reconcile._iso(since)),))
         return {name: protocol.HistoryBucket(name=name, lacks=lacks)
                 for name, lacks in names.items()}
 

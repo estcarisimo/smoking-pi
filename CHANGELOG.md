@@ -37,9 +37,11 @@ version gets a matching GitHub release and git tag.
   replacing its disk or its Pi loses it. A lead with
   `FLEET_LEAD_SHARE_HISTORY=true` now answers a lead of the same fleet with
   one hour of one bucket at a time: each probe's bucket, those of probes
-  that left or were revoked, and the `fleet` bucket. The setting is off by
-  default, and nothing is written or deleted on the lead that answers. The
-  command that copies with it comes next. See [The history another lead
+  that left or were revoked, and the `fleet` bucket. A lead that handed the
+  role over asks the active lead who the fleet's leads are, so one removed
+  since reads nothing. The setting is off by default, and nothing is written
+  or deleted on the lead that answers. The command that copies with it comes
+  next. See [The history another lead
   reads](fleet-reference.md#the-history-another-lead-reads).
 
 ### Changed
@@ -89,10 +91,12 @@ version gets a matching GitHub release and git tag.
   values than the probe has, so it sent that hour three times and reported
   it `unrepairable`. It also doubled a backslash in a tag, a field key or a
   measurement name, which made another series on the lead. A series made
-  that way stays there. The copy now reads the values as InfluxDB stores
-  them, and a copy written to a real InfluxDB 2.9.1 matched its source value
-  by value. An hour reported `unrepairable` is tried again once a day, so it
-  clears by itself.
+  that way stays there. A line break in a text became a carriage return and
+  a line break. The copy now reads the values as InfluxDB stores them. One
+  written to a real InfluxDB 2.9.1 matched its source value by value, except
+  a carriage return in a text, which InfluxDB leaves out of its answers. An
+  hour reported `unrepairable` is tried again once a day, so it clears by
+  itself.
 - **Moving the lead no longer hides that a probe's history stayed behind.**
   A probe with no store sends each point once and keeps none, so when the
   lead role moves its history stays on the old lead. Nothing said so: the

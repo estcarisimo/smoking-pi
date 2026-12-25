@@ -7,6 +7,7 @@ clock."""
 from __future__ import annotations
 
 import gzip
+import json
 import time
 
 from common.spool import Spool, SpoolWriteApi
@@ -16,11 +17,12 @@ from test_agent_lead import join_string, node_cfg
 from test_data_joint import _WsgiConn
 from test_standby import STANDBY_URL, Wsgi, run_join, standby_cfg, token
 
-from fleet import admin, join, lead, promote
+from fleet import admin, join, lead, promote, protocol
 from fleet.agent import Agent
 from fleet.layout import node_paths
 
 HOUR = 3600
+THIRD_URL = "https://third.example:8443"
 
 
 def iso(ts: float) -> str:
@@ -57,11 +59,12 @@ class Home:
     node_id = NODE
 
     def __init__(self, tmp_path, store_ready=True, store_env=None):
-        self.store_env = store_env
+        self.root, self.store_env = tmp_path, store_env
         self.clock = Clock()
         apaths, l1 = make_lead(tmp_path / "active", clock=self.clock)
         self.fakes = {url: PointInflux(self.clock) for url in (LEAD_URL, STANDBY_URL)}
         self.leads = {LEAD_URL: l1}
+        self.connect(l1)
         if store_ready:
             self.start_store()
         spaths, *_ = run_join(tmp_path, apaths, l1, token(apaths))
@@ -73,6 +76,24 @@ class Home:
         self.env = {"SMOKING_PI_VERSION": "2.69.0", "SPOOL_PATH": str(tmp_path / "s.db"),
                     "COMPOSE_PROFILES": "fleet", "MEASUREMENT_SINK": "spool"}
         self.start_agent()
+
+    def connect(self, service) -> None:
+        """The lead reaches the others where they are at that moment."""
+        service.transport = Wsgi()
+        service.transport.leads = self.leads
+        service.monotonic = self.clock
+
+    def join_lead(self, url: str, name: str, to: str = LEAD_URL) -> None:
+        """One more host joins the active lead at ``to`` as a standby."""
+        text, _about = admin.lead_token(self.paths[to], standby_cfg((to,)), HOUR, name)
+        self.paths[url], *_ = run_join(
+            self.root / name, self.paths[to], self.leads[to],
+            protocol.LeadJoinString.parse(text), name=name, urls=(url,), at=to,
+            root_key=self.paths[LEAD_URL].root_key.read_bytes())
+        self.fakes[url] = PointInflux(self.clock)
+
+    def lead_id(self, url: str) -> str:
+        return json.loads(self.paths[url].fleet.read_text())["lead_id"]
 
     def start_store(self) -> None:
         attach_store(self.leads[LEAD_URL], self.fakes[LEAD_URL], env=self.store_env,
@@ -99,6 +120,7 @@ class Home:
         """The lead's service started after a promote, as its restart does."""
         service, *_ = lead.build(standby_cfg((url,)), self.paths[url])
         service.clock = service.registry.clock = self.clock
+        self.connect(service)
         since = getattr(service.store, "active_since", None)
         store = attach_store(service, self.fakes[url], env=self.store_env, clock=self.clock)
         store.active_since = since
@@ -114,6 +136,15 @@ class Home:
                               now=self.clock)
         assert out["promoted"] and not out["already"]
         return self.start_lead(to) if start else out
+
+    def take(self, url: str):
+        """`fleet lead promote --old-lead-gone` on ``url``, then its service
+        started."""
+        out = promote.promote_unplanned(
+            standby_cfg((url,)), self.paths[url], Wsgi(**self.leads), lambda _text: None,
+            "Home fleet", now=self.clock, accept_risk=True)
+        assert out["promoted"]
+        return self.start_lead(url)
 
     def view(self, url: str) -> dict:
         service = self.leads[url]
