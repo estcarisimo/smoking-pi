@@ -42,9 +42,30 @@ version gets a matching GitHub release and git tag.
   where the others do, and the stack renders byte for byte as before.
   `smoking-pi url` then prints the SSH tunnel that opens Grafana, and the
   doctor's `public-address` and `listen-address` checks know the new state.
+- **A dedicated lead installed over SSH.** `smoking-pi fleet lead install
+  USER@HOST --listen tailscale --init`, run on your own machine, turns a
+  Linux host into a dedicated lead. By hand it took an apt repository, a
+  package, an install and a `fleet init` typed on the server. A wrong order
+  or a missing `--listen` there opens Grafana and InfluxDB to the Internet.
+  The command checks the host first, and `--plan` does only that. It
+  installs its own release with the role and the address set before the first
+  start. It creates a fleet, or joins yours as a standby with `--join`. Then
+  it tries the ports from your machine, and fails if Grafana or InfluxDB
+  answers on a public address. A lead join string crosses on SSH's standard
+  input only. The host's key is shown once and pinned
+  (docs/install-lead-over-ssh.md).
 
 ### Changed
 
+- **`install --role lead` and `fleet init` can be run again.** An install cut
+  after it wrote the env file refused to run a second time, and `fleet init`
+  refused a fleet it had just created. A person had to know which later step
+  was missing. On a dedicated lead, `install --role lead` now keeps the
+  settings and finishes the rest. When the first run stopped before it
+  started any container, it sets that env file aside and begins again.
+  `fleet init` with the same `--url` finishes the lead it finds, and with
+  another one it names `fleet lead addresses`. An install that ran, on any
+  other host, is refused as before.
 - **The `.local` name follows the listen address.** The mDNS responder is on
   the host network, so it kept UDP 5353 open on every address of a host
   whose ports were bound to one. With `SMOKING_PI_LISTEN_ADDRESS` set, it

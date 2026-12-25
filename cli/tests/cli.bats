@@ -181,6 +181,8 @@ case "$*" in
         cat >> "$DOCKER_LOG.lead-stdin"
         printf '%s\n' "${STUB_LEAD_JOIN:-}"
         exit "${STUB_LEAD_JOIN_RC:-0}" ;;
+    # Every volume of the project (STUB_PROJECT_VOLUMES; unset = none).
+    "volume ls -q --filter label=com.docker.compose.project=pro") printf '%b' "${STUB_PROJECT_VOLUMES:-}" ;;
     *"volume ls -q "*"com.docker.compose.volume=fleet-lead-state"*)
         if [ -n "${STUB_LEAD_VOLUME:-}" ] || [ -f "$DOCKER_LOG.lead-stdin" ]; then
             echo pro_fleet-lead-state
@@ -8998,6 +9000,433 @@ STUB
     grep -qx 'SMOKING_PI_ROLE=lead' "$SMOKING_PI_ENV_FILE"
     grep -qx 'SMOKING_PI_LISTEN_ADDRESS=100.64.0.7' "$SMOKING_PI_ENV_FILE"
     [[ "$output" != *"Installed:"* ]]
+}
+
+@test "install --role lead again on that lead: nothing is generated, what a cut run left is finished" {
+    fresh_setup
+    run "$CLI" install --yes --role lead --listen public
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.first"
+    : > "$DOCKER_LOG"
+    run "$CLI" install --yes --role lead --listen public
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    [[ "$output" == *"already a dedicated lead"* ]]
+    [[ "$output" == *"nothing to change"* ]]
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.first"
+    compose_calls | grep -q ' up -d'
+    # Another --listen moves it; the passwords stay.
+    run "$CLI" install --yes --role lead --listen tailscale
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    grep -qx 'SMOKING_PI_LISTEN_ADDRESS=100.64.0.7' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_LISTEN_ADDRESS=' "$SMOKING_PI_ENV_FILE"
+    [ "$(grep PASSWORD "$SMOKING_PI_ENV_FILE")" = "$(grep PASSWORD "$BATS_TEST_TMPDIR/env.first")" ]
+    # Without --role lead, an existing install is refused as before.
+    run "$CLI" install --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"already installed"* ]]
+}
+
+@test "install --role lead over an install cut before anything started: set aside, and begun again" {
+    fresh_setup
+    # The password generator was cut: the template, half filled.
+    cp "$REPO/editions/pro/.env.template" "$SMOKING_PI_ENV_FILE"
+    run "$CLI" install --yes --role lead --listen tailscale
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    [[ "$output" == *"stopped before it started anything"* ]]
+    grep -qx 'SMOKING_PI_ROLE=lead' "$SMOKING_PI_ENV_FILE"
+    grep -q '^POSTGRES_PASSWORD=.' "$SMOKING_PI_ENV_FILE"
+    cmp "$SMOKING_PI_ENV_FILE".backup.* "$REPO/editions/pro/.env.template"
+}
+
+@test "install --role lead over an install that ran, or when Docker does not say: refused, untouched" {
+    fresh_setup
+    printf 'COMPOSE_PROFILES=influxdb\nPOSTGRES_PASSWORD=kept\n' > "$SMOKING_PI_ENV_FILE"
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.first"
+    STUB_PROJECT_VOLUMES='pro_influxdb-data\n' run "$CLI" install --yes --role lead --listen tailscale
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"already installed"* ]]
+    STUB_ALL_IDS='c1\n' run "$CLI" install --yes --role lead --listen tailscale
+    [ "$status" -eq 1 ]
+    # (The stub itself, behind fresh_setup's logging one.)
+    sed -i 's|^case "$\*" in|&\n    *"volume ls"*) exit 1 ;;|' "$BATS_TEST_TMPDIR/bin/docker.stub"
+    run "$CLI" install --yes --role lead --listen tailscale
+    [ "$status" -eq 1 ]
+    cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.first"
+}
+
+@test "fleet init again, same addresses: nothing created, the env file and the lead service finished" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_INFLUX_TOKEN=t\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_LEAD_SELF='{"state": "lead", "role": "active", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "urls": ["https://lead.example:8443"]}'
+    # Cut after the fleet was made, before its address was written.
+    run "$CLI" fleet init --yes --url https://lead.example:8443
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    [[ "$output" == *"already leads fleet 0b1e2f3a-0000-4000-8000-000000000001"*"nothing to create"* ]]
+    grep -qx 'FLEET_LEAD_URLS=https://lead.example:8443' "$SMOKING_PI_ENV_FILE"
+    compose_calls | grep -q 'up -d --no-deps --force-recreate fleet-lead'
+    if grep -q 'fleet.admin init' "$DOCKER_LOG"; then false; fi
+    # Finished and serving: nothing is touched.
+    : > "$DOCKER_LOG"
+    STUB_FLEET_LEAD='{"state": "serving"}' run "$CLI" fleet init --yes --url https://lead.example:8443
+    [ "$status" -eq 0 ]
+    if compose_calls | grep -q ' up -d'; then false; fi
+    # Other addresses are not taken from here.
+    run "$CLI" fleet init --yes --url https://other.example:8443
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"fleet lead addresses https://other.example:8443"*"Nothing was changed"* ]]
+    grep -qx 'FLEET_LEAD_URLS=https://lead.example:8443' "$SMOKING_PI_ENV_FILE"
+}
+
+# --- fleet lead install: another host, over a simulated ssh --------------------
+
+lead_host_setup() {
+    # A host that answers the four things the command runs there, and keeps
+    # what they changed in $SIM: the package, the settings and role, the
+    # fleet. Every ssh call's arguments are in $SSH_LOG, its standard input in
+    # $SSH_LOG.stdin.N, and the environment it was given in $SSH_LOG.env.
+    # SIM_CUT names a step whose connection drops once, half-way through it.
+    # SIM_OPEN lists the address:port pairs that answer from here.
+    export SIM="$BATS_TEST_TMPDIR/sim" SSH_LOG="$BATS_TEST_TMPDIR/ssh.log" HOME="$BATS_TEST_TMPDIR/me"
+    export SIM_ADDR=203.0.113.7 SIM_OPEN="203.0.113.7:8443" SIM_VERSIONS="9.9.8 9.9.9"
+    unset XDG_STATE_HOME SMOKING_PI_APT_URL SIM_CUT SUDO_USER
+    KNOWN="$HOME/.local/state/smoking-pi/known_hosts"
+    mkdir -p "$SIM" "$HOME" "$BATS_TEST_TMPDIR/bin8"
+    : > "$SSH_LOG"; : > "$SSH_LOG.env"
+    printf 'system debian:13\nsystem_name Debian GNU/Linux 13 (trixie)\narch amd64\nsudo yes\nram_mb 3900\ndisk_mb 35000\nlistening 0016\nuplink 203.0.113.7\naddresses 127.0.0.1 203.0.113.7 100.64.0.7\ntailnet 100.64.0.7\n' > "$SIM/base"
+    ssh-keygen -q -t ed25519 -N '' -C sim -f "$SIM/hostkey"
+    cat > "$BATS_TEST_TMPDIR/bin8/ssh" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >> "$SSH_LOG"
+env >> "$SSH_LOG.env"
+case "$1" in -G) echo "user admin"; echo "hostname $SIM_ADDR"; exit 0 ;; esac
+known=""; for a; do case "$a" in UserKnownHostsFile=*) known="${a#*=}"; known="${known#\"}"; known="${known%\"}" ;; esac; done
+for cmd; do :; done
+n=$(cat "$SSH_LOG.n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$SSH_LOG.n"
+cat > "$SSH_LOG.stdin.$n"
+[ -s "$known" ] || echo "$SIM_ADDR $(cut -d' ' -f1,2 "$SIM/hostkey.pub")" >> "$known"
+[ ! -f "$SIM/down" ] || { echo "admin@$SIM_ADDR: Permission denied (publickey)." >&2; exit 255; }
+cut_here() { [ "${SIM_CUT:-}" = "$1" ] && [ ! -f "$SIM/was_cut" ] && touch "$SIM/was_cut"; }
+case "$cmd" in
+    "sh -s")
+        echo "a line some login shell prints"
+        cat "$SIM/base"
+        [ ! -f "$SIM/package" ] || echo "package $(cat "$SIM/package")"
+        [ ! -f "$SIM/volumes" ] || echo "volumes $(cat "$SIM/volumes")"
+        if [ -f "$SIM/role" ]; then
+            echo "env yes"; echo "edition pro"; echo "role $(cat "$SIM/role")"
+            [ ! -f "$SIM/fleet" ] || echo "fleet {\"lead\": {\"role\": \"$(cat "$SIM/fleet")\", \"state\": \"serving\", \"fleet_id\": \"0b1e2f3a-0000-4000-8000-000000000001\"}}"
+        fi ;;
+    *"bash -s -- '"*)
+        cut_here package && exit 255
+        echo "$cmd" | sed "s/.*bash -s -- '\([^']*\)'.*/\1/" > "$SIM/package" ;;
+    *"smoking-pi install --role lead "*)
+        if [ ! -f "$SIM/role" ] || [ "$(cat "$SIM/role")" != lead ]; then echo "$n" >> "$SIM/generated"; fi
+        if cut_here install; then echo all > "$SIM/role"; exit 255; fi
+        echo lead > "$SIM/role"; echo pro_influxdb-data > "$SIM/volumes" ;;
+    *"smoking-pi fleet init "*)
+        [ -f "$SIM/fleet" ] || echo "$n" >> "$SIM/created"
+        echo active > "$SIM/fleet"
+        cut_here fleet && exit 255 ;;
+    *"smoking-pi fleet lead join "*)
+        cut_here fleet && exit 255
+        echo standby > "$SIM/fleet" ;;
+    *) echo "the simulated host does not know: $cmd" >&2; exit 97 ;;
+esac
+exit 0
+STUB
+    # The two ways this machine looks out: the repository's index, a port.
+    cat > "$BATS_TEST_TMPDIR/bin8/curl" <<'STUB'
+#!/bin/sh
+echo "curl $*" >> "$SSH_LOG"
+[ -n "$SIM_VERSIONS" ] || { echo "curl: (22) The requested URL returned error: 404" >&2; exit 22; }
+for v in $SIM_VERSIONS; do printf 'Package: smoking-pi\nVersion: %s\nFilename: pool/x.deb\n\n' "$v"; done
+STUB
+    cat > "$BATS_TEST_TMPDIR/bin8/timeout" <<'STUB'
+#!/bin/sh
+for p; do prev="$last"; last="$p"; done
+case " $SIM_OPEN " in *" $prev:$last "*) exit 0 ;; esac
+exit 1
+STUB
+    chmod +x "$BATS_TEST_TMPDIR/bin8/"*
+    export PATH="$BATS_TEST_TMPDIR/bin8:$PATH"
+}
+
+# The simulated host as it was before anything was installed on it.
+sim_new_host() {
+    local f
+    for f in package role volumes fleet was_cut generated created; do rm -f "${SIM:?}/$f"; done
+    : > "$SSH_LOG"
+}
+
+# What the command ran on the host, one line each, without ssh's own options.
+lead_host_ran() { sed -n 's/.* -- admin@192\.0\.2\.10 //p' "$SSH_LOG" | grep -vx 'sh -s' || true; }
+
+lead_install() { run "$CLI" fleet lead install admin@192.0.2.10 "$@" < /dev/null; }
+
+@test "fleet lead install: what it needs is asked for before any connection" {
+    lead_host_setup
+    lead_install
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"--listen says where"*"--init creates a fleet"* ]]
+    lead_install --init
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"tailscale (recommended), public (8443 only)"* ]]
+    lead_install --listen public
+    [ "$status" -eq 2 ]
+    lead_install --listen public --init --join
+    [ "$status" -eq 2 ]
+    lead_install --listen wan --init
+    [ "$status" -eq 2 ]
+    lead_install --listen all --init
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"--url https://ADDRESS:8443"* ]]
+    lead_install --listen public --init --url 'https://lead.example:8443/$(id)'"'"
+    [ "$status" -eq 2 ]
+    lead_install --listen public --init --name "it's"
+    [ "$status" -eq 2 ]
+    lead_install --listen public --init --version latest
+    [ "$status" -eq 2 ]
+    lead_install --listen public --join spfleetlead1_abc
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"Not as an argument"* ]]
+    run "$CLI" fleet lead install -oProxyCommand=id --listen public --init
+    [ "$status" -eq 2 ]
+    run "$CLI" fleet lead install 'admin@h;id' --listen public --init
+    [ "$status" -eq 2 ]
+    # Piped in, a join string that is no lead's.
+    run "$CLI" fleet lead install admin@192.0.2.10 --listen public --join <<< "spfleet1_notalead"
+    [ "$status" -eq 2 ]
+    [ ! -s "$SSH_LOG" ]
+}
+
+@test "fleet lead install --plan: the checks and the steps, the key shown once, nothing run on the host" {
+    lead_host_setup
+    lead_install --listen public --init --name "Home (2)" --plan
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    [[ "$output" == *"First connection to admin@192.0.2.10"*"SHA256:"*"(ED25519)"* ]]
+    [[ "$output" == *"$(ssh-keygen -l -f "$SIM/hostkey.pub" | cut -d' ' -f2)"* ]]
+    [[ "$output" == *"ok  system      Debian GNU/Linux 13 (trixie)"* ]]
+    [[ "$output" == *"ok  listen      8443 on the public address 203.0.113.7, the others on the host's loopback"* ]]
+    [[ "$output" == *"ok  version     smoking-pi 9.9.9 is in the apt repository"* ]]
+    [[ "$output" == *"install smoking-pi=9.9.9"* ]]
+    [[ "$output" == *"smoking-pi install --role lead --listen public --yes"* ]]
+    [[ "$output" == *"smoking-pi fleet init --yes --url 'https://203.0.113.7:8443' --name 'Home (2)'"* ]]
+    [[ "$output" == *"Nothing was changed on the host."* ]]
+    [ -z "$(lead_host_ran)" ]
+    [ "$(wc -l < "$KNOWN")" -eq 1 ]
+    # ssh asks nobody anything, lends no agent, and trusts only this file.
+    grep -q -- '-o BatchMode=yes' "$SSH_LOG"
+    grep -q -- '-o ForwardAgent=no' "$SSH_LOG"
+    grep -q -- '-o ControlPath=none' "$SSH_LOG"
+    grep -qF -- "-o UserKnownHostsFile=\"$KNOWN\"" "$SSH_LOG"
+    lead_install --listen tailscale --init --plan
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"First connection"* ]]
+    [[ "$output" == *"--url 'https://100.64.0.7:8443'"* ]]
+}
+
+@test "fleet lead install: a host it cannot use is refused with every reason, and left alone" {
+    lead_host_setup
+    says_no() {  # says_no FACT VALUE TEXT [arguments]: that fact alone refuses
+        local fact="$1" value="$2" text="$3"; shift 3
+        cp "$SIM/base" "$SIM/base.good"
+        sed -i "/^$fact /d" "$SIM/base"; echo "$fact $value" >> "$SIM/base"
+        lead_install --init "$@"
+        cp "$SIM/base.good" "$SIM/base"
+        [ "$status" -eq 1 ] || { echo "$fact=$value was taken"; false; }
+        [[ "$output" == *"no  "*"$text"*"1 of these must change first. Nothing was changed on the host."* ]] || { echo "$output"; false; }
+        [ -z "$(lead_host_ran)" ]
+    }
+    says_no system debian:11 "not a supported host" --listen public
+    says_no arch armhf "amd64 and arm64 only" --listen public
+    says_no sudo no "no sudo without a password" --listen public
+    says_no ram_mb 1024 "1024 MB (a lead needs 1800)" --listen public
+    says_no ram_mb "a[\$(touch $SIM/ran)]" "(a lead needs 1800)" --listen public
+    [ ! -e "$SIM/ran" ]
+    says_no disk_mb 4000 "4000 MB free" --listen public
+    says_no listening "0016 0BB8" "in use by something else: 3000" --listen public
+    says_no volumes "pro_influxdb-data" "whose settings are not here" --listen public
+    says_no tailnet "" "Tailscale is not connected there. This command does not install it" --listen tailscale
+    says_no uplink 10.0.0.5 "not a public one" --listen public
+    says_no uplink 203.0.113.7 "203.0.113.7 is public, and Grafana and InfluxDB would be there too" --listen 203.0.113.7
+    says_no uplink 203.0.113.7 "one of its addresses is public (203.0.113.7)" --listen all --url https://203.0.113.7:8443
+    says_no addresses 10.0.0.5 "192.0.2.77 is not an address of this host" --listen 192.0.2.77
+    # A version nobody published, and an index that does not answer.
+    lead_install --init --listen public --version 9.9.7
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"smoking-pi 9.9.7 is not in the apt repository"* ]]
+    SIM_VERSIONS="" lead_install --init --listen public
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"the apt repository did not answer"* ]]
+    # A host that measures.
+    echo all > "$SIM/role"; echo pro_influxdb-data > "$SIM/volumes"
+    lead_install --init --listen public
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"a Smoking Pi with the role all"* ]]
+    # No key that logs in.
+    touch "$SIM/down"
+    lead_install --init --listen public
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"asks for no password"* ]]
+    [ -z "$(lead_host_ran)" ]
+}
+
+@test "fleet lead install: a clone off a release says which version, a candidate is spelled as its package" {
+    lead_host_setup
+    mkdir "$STUB_HOME/.git"
+    printf '#!/bin/sh\nexit 0\n' > "$BATS_TEST_TMPDIR/bin8/git"; chmod +x "$BATS_TEST_TMPDIR/bin8/git"
+    lead_install --init --listen public --plan
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"This checkout is not on a release"*"--version X.Y.Z"* ]]
+    SIM_VERSIONS="9.9.9~rc.2" lead_install --init --listen public --version 9.9.9-rc.2 --plan
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    [[ "$output" == *"install smoking-pi=9.9.9~rc.2"* ]]
+}
+
+@test "fleet lead install --init: package, dedicated lead, fleet, then the ports, with no env file read" {
+    lead_host_setup
+    lock_env dir
+    lead_install --listen public --init --name Home
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    [ "$(lead_host_ran)" = "sudo -n bash -s -- '9.9.9' 'https://estcarisimo.github.io/smoking-pi/apt'
+sudo -n smoking-pi install --role lead --listen public --yes
+sudo -n smoking-pi fleet init --yes --url 'https://203.0.113.7:8443' --name 'Home'" ]
+    [[ "$output" == *"203.0.113.7 answers on: 8443 (not on: 3000 8086)"* ]]
+    [[ "$output" == *"the lead answers at https://203.0.113.7:8443"* ]]
+    [[ "$output" == *"ssh admin@192.0.2.10 sudo smoking-pi fleet token --name NAME"* ]]
+    [[ "$output" == *"ssh -L 3000:localhost:3000 admin@192.0.2.10"* ]]
+    [[ "$output" != *promote* ]]
+    # The host's standard input gets the package script, and nothing after it.
+    [ -s "$SSH_LOG.stdin.2" ]
+    [ ! -s "$SSH_LOG.stdin.3" ]
+    [ ! -s "$SSH_LOG.stdin.4" ]
+    # As root there is no sudo to go through.
+    sim_new_host
+    sed -i 's/^sudo yes/sudo root/' "$SIM/base"
+    lead_install --listen public --init
+    [ "$status" -eq 0 ]
+    if lead_host_ran | grep -q sudo; then false; fi
+}
+
+@test "fleet lead install --join: the string reaches the host on standard input and nowhere else" {
+    lead_host_setup
+    js="$(lead_join_string 0b1e2f3a-0000-4000-8000-000000000001)"
+    export SIM_OPEN=100.64.0.7:8443
+    run "$CLI" fleet lead install admin@192.0.2.10 --listen tailscale --join <<< "$js"
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    lead_host_ran | grep -qx "sudo -n smoking-pi fleet lead join --yes --url 'https://100.64.0.7:8443'"
+    [ "$(cat "$SSH_LOG.stdin.4")" = "$js" ]
+    if grep -q "$js" "$SSH_LOG" "$SSH_LOG.env" "$SSH_LOG.stdin.1" "$SSH_LOG.stdin.2" "$SSH_LOG.stdin.3"; then false; fi
+    if grep -rq "$js" "$HOME" "$SIM"; then false; fi
+    [[ "$output" != *"$js"* ]]
+    [[ "$output" == *"is a standby lead"*"This command promotes no lead"* ]]
+    # Again: it is a standby already, and nothing is asked of the fleet.
+    : > "$SSH_LOG"
+    run "$CLI" fleet lead install admin@192.0.2.10 --listen tailscale --join <<< "$js"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"standby lead of fleet 0b1e2f3a-0000-4000-8000-000000000001 already"* ]]
+    [ "$(lead_host_ran)" = "sudo -n smoking-pi install --role lead --listen tailscale --yes" ]
+    # And it does not create one.
+    lead_install --listen tailscale --init
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"so it creates none: --join"* ]]
+}
+
+@test "fleet lead install cut at any step: the same command again finishes, and does nothing twice" {
+    lead_host_setup
+    for step in package install fleet; do
+        sim_new_host
+        SIM_CUT=$step lead_install --listen public --init
+        [ "$status" -eq 1 ] || { echo "$step: $output"; false; }
+        [[ "$output" == *"failed or dropped"*"run the same command again"* ]]
+        [ -f "$SIM/was_cut" ]
+        SIM_CUT=$step lead_install --listen public --init
+        [ "$status" -eq 0 ] || { echo "$step: $output"; false; }
+        [ "$(cat "$SIM/package") $(cat "$SIM/role") $(cat "$SIM/fleet")" = "9.9.9 lead active" ]
+        [ "$(wc -l < "$SIM/created")" -eq 1 ]
+        # A third time: the package and the settings stay as they are.
+        : > "$SSH_LOG"; : > "$SIM/generated"
+        lead_install --listen public --init
+        [ "$status" -eq 0 ]
+        [[ "$output" == *"a dedicated lead already, smoking-pi 9.9.9"* ]]
+        if lead_host_ran | grep -q 'bash -s'; then false; fi
+        [ ! -s "$SIM/generated" ]
+        [ "$(wc -l < "$SIM/created")" -eq 1 ]
+    done
+}
+
+@test "fleet lead install: a port nobody asked for on a public address fails the run" {
+    lead_host_setup
+    # The provider translates 203.0.113.7 to the host's 10.0.0.5, all ports.
+    sed -i 's/^uplink .*/uplink 10.0.0.5/; s/^addresses .*/addresses 127.0.0.1 10.0.0.5/' "$SIM/base"
+    SIM_OPEN="203.0.113.7:8443 203.0.113.7:3000" lead_install --listen 10.0.0.5 --init --url https://203.0.113.7:8443
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Open to the Internet, and --listen 10.0.0.5 did not ask for it: 203.0.113.7:3000"* ]]
+    [[ "$output" != *"fleet token"* ]]
+    # The lead's own port there is the operator's to open.
+    SIM_OPEN="203.0.113.7:8443" lead_install --listen 10.0.0.5 --init --url https://203.0.113.7:8443
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    # Not even with every address asked for: none of the host's is public.
+    SIM_OPEN="203.0.113.7:8443 203.0.113.7:8086" lead_install --listen all --init --url https://203.0.113.7:8443
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"every address, none of them public"* ]]
+    [[ "$output" == *"--listen all did not ask for it: 203.0.113.7:8086"* ]]
+    # A public IPv6 address counts.
+    echo "public_v6 2001:db8::7" >> "$SIM/base"
+    lead_install --listen all --init --url https://203.0.113.7:8443
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"one of its addresses is public (2001:db8::7)"* ]]
+}
+
+@test "fleet lead install: a lead that does not answer from here is an error only on a public address" {
+    lead_host_setup
+    SIM_OPEN="" lead_install --listen public --init
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"Open port 8443 in the provider's firewall"* ]]
+    sim_new_host
+    SIM_OPEN="" lead_install --listen tailscale --init
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"this machine may not be on that network"* ]]
+}
+
+@test "fleet lead install checks for the systems the packaging guide lists" {
+    systems="$(sed -n 's/^LEAD_HOST_SYSTEMS="\(.*\)"$/\1/p' "$REPO/cli/lib/leadhost.sh")"
+    listed="$(sed -n '/^## Supported hosts/,/^## /p' "$REPO/docs/packaging.md" | grep '^| ' | grep -v 'No, without\|Not supported' \
+        | grep -o 'Debian [0-9][0-9]*\|Ubuntu [0-9.]*[0-9]' | sort -u | tr 'A-Z ' 'a-z:' | tr '\n' ' ')"
+    [ "$systems " = "$listed" ] || { echo "command: $systems"; echo "guide: $listed"; false; }
+}
+
+@test "fleet lead install's look at the host runs under sh and reads every fact" {
+    lead_host_setup
+    # sudo that asks for a password.
+    printf '#!/bin/sh\nexit 1\n' > "$BATS_TEST_TMPDIR/bin8/sudo"; chmod +x "$BATS_TEST_TMPDIR/bin8/sudo"
+    printf '#!/bin/sh\nexit 1\n' > "$BATS_TEST_TMPDIR/bin8/tailscale"; chmod +x "$BATS_TEST_TMPDIR/bin8/tailscale"
+    bash -c '. "$1"; lead_host_facts_script' _ "$REPO/cli/lib/leadhost.sh" > "$BATS_TEST_TMPDIR/facts.sh"
+    run sh -s < "$BATS_TEST_TMPDIR/facts.sh"
+    [ "$status" -eq 0 ]
+    for key in system system_name arch sudo ram_mb disk_mb listening uplink addresses tailnet package volumes; do
+        [[ "$output" == *"$key "* ]] || { echo "no $key"; echo "$output"; false; }
+    done
+    [[ "$output" == *"uplink 192.0.2.10"* ]]
+    grep -Eqx 'ram_mb [0-9]+' <<< "$output"
+    grep -Eqx 'disk_mb [0-9]+' <<< "$output"
+}
+
+@test "fleet lead install waits for another apt on the host, and for nothing else that fails" {
+    lead_host_setup
+    # dpkg's own words while a run whose connection dropped still installs.
+    cat > "$BATS_TEST_TMPDIR/bin8/dpkg" <<'STUB'
+#!/bin/sh
+echo "dpkg $*" >> "$SSH_LOG"
+[ "$(grep -c '^dpkg ' "$SSH_LOG")" -ge 3 ] || { echo "dpkg: error: dpkg frontend lock was locked by <unknown> process with pid 3915" >&2; exit 2; }
+STUB
+    printf '#!/bin/sh\necho "apt-get $*" >> "$SSH_LOG"\necho "E: The repository is not signed." >&2\nexit 100\n' > "$BATS_TEST_TMPDIR/bin8/apt-get"
+    chmod +x "$BATS_TEST_TMPDIR/bin8/"*
+    bash -c '. "$1"; lead_host_package_script' _ "$REPO/cli/lib/leadhost.sh" > "$BATS_TEST_TMPDIR/package.sh"
+    run bash -s -- 9.9.9 http://192.0.2.9 < "$BATS_TEST_TMPDIR/package.sh"
+    [ "$status" -ne 0 ]
+    [ "$output" = "E: The repository is not signed." ]
+    [ "$(grep -c '^dpkg --configure -a' "$SSH_LOG")" -eq 3 ]
+    [ "$(grep -c '^apt-get ' "$SSH_LOG")" -eq 1 ]
 }
 
 # --- the lead's own InfluxDB credential (fleet/credential.py) -----------------

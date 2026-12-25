@@ -17,8 +17,10 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      backend and optional profiles, start the stack, print what
                      to open. Interactive unless --yes. Refuses to run over an
                      existing env file (it would rotate the secrets the data
-                     volumes already hold). Pro asks whether this Pi is part
-                     of a fleet (default: no, which changes nothing); the
+                     volumes already hold); with --role lead, a host that is
+                     a dedicated lead already is finished instead. Pro asks
+                     whether this Pi is part of a fleet (default: no, which
+                     changes nothing); the
                      --fleet-* flags answer it: create one with this Pi as the
                      lead (fleet init), or join one (fleet join; the join
                      string on stdin or in FILE, chmod 600, never an argument).
@@ -157,6 +159,17 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
   fleet lead token [--name NAME] [--ttl MINUTES]
                      On the active lead: a lead join string for a host that
                      becomes a standby lead (single use, an hour by default).
+  fleet lead install USER@HOST --listen tailscale|public|ADDRESS|all
+          --init | --join [--url URL] [--name NAME] [--version V] [--plan]
+                     On your own machine, without sudo: make another Linux host
+                     a dedicated lead over SSH. Checks the host, installs this
+                     release there with its ports where --listen says from the
+                     first start, creates a fleet (--init, called --name) or
+                     joins yours as a standby lead (--join: the lead join
+                     string pasted when asked, or piped in), then looks at
+                     which ports answer from here. --plan only checks. Again
+                     after a cut, it goes on. SSH as you have it set up (agent,
+                     ~/.ssh/config); never a password. docs/install-lead-over-ssh.md
   fleet lead join --url URL [--url URL] [--name NAME] [--wait SECONDS]
                      On that host: paste the lead join string; it waits until
                      the request is approved on the active lead. Before or
