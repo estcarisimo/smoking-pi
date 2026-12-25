@@ -50,12 +50,12 @@ version gets a matching GitHub release and git tag.
   replacing its disk or its Pi loses it. A lead with
   `FLEET_LEAD_SHARE_HISTORY=true` now answers a lead of the same fleet with
   one hour of one bucket at a time: each probe's bucket, those of probes
-  that left or were revoked, and the `fleet` bucket. A lead that handed the
-  role over asks the active lead who the fleet's leads are, so one removed
-  since reads nothing. The setting is off by default, and nothing is written
-  or deleted on the lead that answers. The command that copies with it comes
-  next. See [The history another lead
-  reads](fleet-reference.md#the-history-another-lead-reads).
+  that left or were revoked, and the `fleet` bucket. It first asks the fleet's
+  other leads who leads, so a lead removed since the move reads nothing, and
+  neither does one that was replaced and still believes that it leads. The
+  setting is off by default, and nothing is written or deleted on the lead
+  that answers. The command that copies with it comes next. See [The history
+  another lead reads](fleet-reference.md#the-history-another-lead-reads).
 - **Only the lead's port on a public address.** One setting,
   `SMOKING_PI_LISTEN_ADDRESS`, placed every published port. A lead that
   probes reach over the Internet had to put Grafana and InfluxDB on the

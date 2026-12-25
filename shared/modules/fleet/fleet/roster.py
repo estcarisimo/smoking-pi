@@ -965,10 +965,13 @@ def adopt(paths, state: LeadState, leads: list, lead_list: dict) -> bool:
             return False
         # The same epoch with another roster: a role changed and the list
         # did not (a retired lead made a standby again: `fleet lead
-        # standby`; both are listed and pinned alike).
-        roles = [(e["lead_id"], e["role"]) for e in fresh]
-        if new_list.epoch == state.endpoints.epoch and roles == [
-                (e["lead_id"], e["role"]) for e in state.roster]:
+        # standby`; both are listed and pinned alike), or this lead lacks the
+        # active one's signing certificate, which only a copy carries (without
+        # it, the active lead's requests are refused).
+        def known(leads: list[dict]) -> list[tuple]:
+            return [(e["lead_id"], e["role"], bool(e.get("intermediate_pem"))) for e in leads]
+
+        if new_list.epoch == state.endpoints.epoch and known(fresh) == known(state.roster):
             return False
         read = statefile.read_object(paths.fleet)
         if not isinstance(read, dict):

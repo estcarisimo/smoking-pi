@@ -33,11 +33,13 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from typing import NamedTuple
 
 from . import pki, protocol, roster
 from .layout import LeadPaths
 from .registry import Registry
-from .transport import HttpsTransport, Tls, Transport, TransportError
+from .transport import (BadAnswer, HttpsTransport, LeadError, Tls, Transport, TransportError,
+                        call)
 
 log = logging.getLogger("fleet")
 
@@ -69,31 +71,78 @@ def _request(state: roster.LeadState, stepped_down: bool = False, revoked: tuple
         revoked=revoked, registry=registry, published_epoch=published)
 
 
-def leads_now(paths: LeadPaths, state: roster.LeadState, ca: pki.CA,
-              transport: Transport) -> list[dict] | None:
-    """The fleet's leads, asked of the lead that serves: for one that does
-    not, and holds the list as it was when it stopped (or at its last registry
-    copy). It asks the lead its own list names, then the one that lead names
-    when the role moved on since: only a lead that the one before it names is
-    believed. None when that finds no serving lead."""
-    pki.ensure_lead_client(paths, ca, state.lead_id)
-    leads, wanted, asked = state.roster, state.endpoints.lead_id, {state.lead_id}
-    while wanted not in asked:
-        asked.add(wanted)
-        entry = next((e for e in leads if e["lead_id"] == wanted), None)
-        if entry is None:
-            return None
-        tls = Tls(root=paths.root_cert, chain=paths.lead_client, key=paths.lead_client,
-                  pins=(entry["intermediate_sha256"],))
-        answer = next(filter(None, (_ask(transport, url, tls, _request(state))
-                                    for url in entry["urls"])), None)
-        if answer is None:
-            return None
-        leads = [protocol.encode(e) for e in answer.leads]
-        if answer.serving:
-            return leads
-        wanted = answer.lead_endpoints.lead_id
+class LeadsUnknown(Exception):
+    """Which leads the fleet has cannot be told; the text says why."""
+
+
+class _Word(NamedTuple):
+    """What a lead says of itself and of the fleet's leads."""
+
+    serving: bool
+    epoch: int
+    since: int | None
+    leads: list[dict]
+
+
+def _word(paths: LeadPaths, state: roster.LeadState, transport: Transport,
+          entry: dict) -> _Word | None:
+    """The word of another lead, or None when it does not answer. Raises
+    LeadsUnknown when it says that this one was removed."""
+    tls = Tls(root=paths.root_cert, chain=paths.lead_client, key=paths.lead_client,
+              pins=(entry["intermediate_sha256"],))
+    for url in entry["urls"]:
+        try:
+            said = call(transport, url, "POST", protocol.LEAD_STATE_PATH, _request(state),
+                        protocol.LeadStateResponse, tls)
+        except LeadError as err:
+            if err.code == "lead_removed":
+                raise LeadsUnknown(f"lead {entry['lead_id']} says that this one was removed from "
+                                   "the fleet") from None
+        except (TransportError, BadAnswer):
+            pass
+        else:
+            return _Word(said.serving and said.lead_endpoints.lead_id == said.lead_id,
+                         said.lead_endpoints.epoch, said.active_since_epoch,
+                         [protocol.encode(e) for e in said.leads])
     return None
+
+
+def leads_now(paths: LeadPaths, state: roster.LeadState, ca: pki.CA,
+              transport: Transport) -> list[dict]:
+    """The fleet's leads, for a lead to decide who may read what it holds.
+    Raises LeadsUnknown.
+
+    A lead that was replaced while it was off goes on believing that it leads,
+    so none is taken at its word alone, this one included. Every lead that
+    this one knows of is asked, and every one that an answer names. The list
+    is that of the lead that serves, with the highest epoch, once every lead
+    on it answered: one that does not may have taken the role since."""
+    pki.ensure_lead_client(paths, ca, state.lead_id)
+    known = {e["lead_id"]: e for e in state.roster}
+    words = {state.lead_id: _Word(state.serving, state.endpoints.epoch, state.active_since,
+                                  state.roster)}
+    while ask := [e for lead_id, e in known.items() if lead_id not in words]:
+        for entry in ask:
+            word = words[entry["lead_id"]] = _word(paths, state, transport, entry)
+            for e in word.leads if word else ():
+                known.setdefault(e["lead_id"], e)
+    given = {lead_id: word for lead_id, word in words.items() if word is not None}
+    leader, best = max(((lead_id, w) for lead_id, w in given.items() if w.serving),
+                       key=lambda item: item[1].epoch, default=(None, None))
+    if best is None:
+        raise LeadsUnknown("no lead answers that it serves")
+    for lead_id, word in given.items():
+        if word.epoch > best.epoch:
+            raise LeadsUnknown(f"lead {lead_id} has a newer list than lead {leader}, which serves")
+        if word.serving and lead_id != leader and not (
+                word.epoch < best.epoch and word.since and best.since
+                and word.since < best.since):
+            raise LeadsUnknown(f"leads {lead_id} and {leader} both serve, and which one took the "
+                               "role last is not clear")
+    silent = [e["lead_id"] for e in best.leads if e["lead_id"] not in given]
+    if silent:
+        raise LeadsUnknown("no answer from lead " + ", ".join(silent))
+    return best.leads
 
 
 #: How many nodes of each kind the record of a step-down lists (term_list);

@@ -17,7 +17,7 @@ from test_agent_lead import join_string, node_cfg
 from test_data_joint import _WsgiConn
 from test_standby import STANDBY_URL, Wsgi, run_join, standby_cfg, token
 
-from fleet import admin, join, lead, promote, protocol
+from fleet import admin, join, lead, promote, protocol, standby
 from fleet.agent import Agent
 from fleet.layout import node_paths
 
@@ -49,6 +49,15 @@ class _Upstream:
     def connect(self, base_url, tls):
         base = next(b for b in self.leads if base_url.startswith(b))
         return _WsgiConn(self.leads[base], self.paths.chain.read_text()), base_url[len(base):]
+
+
+def copy_registry(service, own_urls: tuple[str, ...]) -> str:
+    """A lead that does not serve takes its next registry copy
+    (standby.copy_loop): what became of it."""
+    copy = standby.CopyState()
+    standby.copy_once(service.paths, service.lead, service.fleet.fleet_id, service.ca,
+                      service.transport, copy, own_urls)
+    return copy.state
 
 
 class Home:
@@ -91,6 +100,8 @@ class Home:
             protocol.LeadJoinString.parse(text), name=name, urls=(url,), at=to,
             root_key=self.paths[LEAD_URL].root_key.read_bytes())
         self.fakes[url] = PointInflux(self.clock)
+        self.start_lead(url)
+        assert copy_registry(self.leads[url], (url,)) == "ok"
 
     def lead_id(self, url: str) -> str:
         return json.loads(self.paths[url].fleet.read_text())["lead_id"]

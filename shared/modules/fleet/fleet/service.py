@@ -85,8 +85,7 @@ STORE_PASSED_HEADERS = ("Content-Type", "Retry-After", "X-Platform-Error-Code",
 STORE_LOG_EVERY = 60
 #: What a lead reads of the history is logged once per this long per bucket.
 HISTORY_LOG_EVERY = 3600
-#: How long a lead that does not serve goes by the fleet's leads as the active
-#: one named them, or by its silence.
+#: How long a lead goes by what the fleet's leads told it of each other.
 LEADS_FRESH_SECONDS = 30
 _PRECISIONS = ("ns", "us", "ms", "s")
 _AUTH = re.compile(r"Token [A-Za-z0-9_=+/.-]{16,256}", re.ASCII)
@@ -251,7 +250,8 @@ class LeadService:
         self.history = History(store) if store is not None else None
         self._history_logged: dict[tuple[str, str], float] = {}
         self.transport: Transport = HttpsTransport(timeout=stepdown.TIMEOUT_SECONDS)
-        self._leads: tuple[float, list | None] | None = None  # (when, leads_now)
+        #: (when, the fleet's leads, or None and why)
+        self._leads: tuple[float, list[dict] | None, str] | None = None
         self._leads_lock = threading.Lock()
         #: The loss episodes of those probes (fleet/episodes.py), set by the
         #: worker that reads them; None answers nothing about them.
@@ -949,21 +949,26 @@ class LeadService:
         return req, version, buckets
 
     def _fleet_leads(self, version: int) -> list[dict]:
-        """The fleet's leads, to decide who may read its history. The lead
-        that serves keeps that list. One that does not asks it: a lead removed
-        since the role moved reads nothing here, and one that joined since
-        reads it."""
-        if self.lead.serving:
-            return self.lead.roster
+        """The fleet's leads, to decide who may read its history
+        (stepdown.leads_now): a lead removed since this one last heard of the
+        fleet reads nothing here, and one that joined since reads it."""
+        if self.lead.role == "active" and not self.lead.serving:
+            raise Refused("leads_unconfirmed", "history: another lead has the role, and this one "
+                          "has not stepped down yet", retry_after=LEADS_FRESH_SECONDS,
+                          _version=version)
         with self._leads_lock:
-            now = self.monotonic()
-            if self._leads is None or now - self._leads[0] >= LEADS_FRESH_SECONDS:
-                self._leads = now, stepdown.leads_now(self.paths, self.lead, self.ca,
-                                                      self.transport)
-            leads = self._leads[1]
+            if (self._leads is None
+                    or self.monotonic() - self._leads[0] >= LEADS_FRESH_SECONDS):
+                leads, why = None, ""
+                try:
+                    leads = stepdown.leads_now(self.paths, self.lead, self.ca, self.transport)
+                except stepdown.LeadsUnknown as err:
+                    why = err.args[0]
+                self._leads = self.monotonic(), leads, why
+            _when, leads, why = self._leads
         if leads is None:
-            raise Refused("leads_unconfirmed", "history: the active lead did not say which leads "
-                          "the fleet has", retry_after=LEADS_FRESH_SECONDS, _version=version)
+            raise Refused("leads_unconfirmed", f"history: {why}",
+                          retry_after=LEADS_FRESH_SECONDS, _version=version)
         return leads
 
     def _history_log(self, lead_id: str, bucket: str) -> None:

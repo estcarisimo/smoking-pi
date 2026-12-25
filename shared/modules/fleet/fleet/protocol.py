@@ -1613,7 +1613,7 @@ ERROR_MESSAGE: dict[str, str] = {
     "lead_exists": "That lead id or address is already one of this fleet's leads.",
     "lead_removed": "This lead was removed from the fleet's leads.",
     "history_not_shared": "This lead does not share its history with other leads.",
-    "leads_unconfirmed": "This lead could not ask the active lead which leads the fleet has.",
+    "leads_unconfirmed": "This lead could not confirm with the others which leads the fleet has.",
     "not_current_lead": "This lead is not the current one.",
     "too_large": "The request body is too large.",
     "rate_limited": "Too many requests.",
