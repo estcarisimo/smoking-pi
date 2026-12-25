@@ -130,6 +130,13 @@ def lead_alerts(env: dict[str, str] | None = None) -> bool:
     return role != "lead" and "alerts" in profiles and backend == "influxdb"
 
 
+def shares_history(env: dict[str, str] | None = None) -> bool:
+    """Whether this lead lets the other leads of its fleet read the history
+    it holds of every probe (FLEET_LEAD_SHARE_HISTORY; fleet/history.py)."""
+    env = os.environ if env is None else env
+    return (env.get("FLEET_LEAD_SHARE_HISTORY") or "").strip().lower() in ("true", "1")
+
+
 # ---------------------------------------------------------------------------
 # The data plane (docs/fleet-reference.md, "Data: what a node sends")
 # ---------------------------------------------------------------------------

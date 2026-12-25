@@ -1440,6 +1440,7 @@ commands change them. `smoking-pi config describe KEY` explains each.
 | `FLEET_STORE_RETENTION_DAYS` | `0` (forever) | lead | **Setting it deletes older data on the lead.** |
 | `FLEET_STORE_QUEUE_MB` | `256` | lead | Each probe's queue for the lead, in MiB. |
 | `FLEET_STORE_SEED_DAYS` | `30` | lead | Days of history a probe copies when it joins. |
+| `FLEET_LEAD_SHARE_HISTORY` | `false` | lead | Lets the fleet's other leads read the history this one holds of its probes. |
 | `FLEET_SEED_KIBPS` | `64` | probe | The history copy's top speed, in KiB/s. |
 
 Fleet's services are `fleet-agent` on a probe (profile `fleet`, turned on

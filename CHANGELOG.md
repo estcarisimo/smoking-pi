@@ -31,6 +31,16 @@ version gets a matching GitHub release and git tag.
   or `all`, and works without `--role`. On a host with a public address,
   `--role lead` without `--listen` is refused. An install without the two
   flags runs the same commands as before.
+- **A lead can let the fleet's other leads read its history.** When the
+  lead role moves, the new lead has no way to get what a probe with no
+  store measured before the move. The old lead holds the only copy, so
+  replacing its disk or its Pi loses it. A lead with
+  `FLEET_LEAD_SHARE_HISTORY=true` now answers a lead of the same fleet with
+  one hour of one bucket at a time: each probe's bucket, those of probes
+  that left or were revoked, and the `fleet` bucket. The setting is off by
+  default, and nothing is written or deleted on the lead that answers. The
+  command that copies with it comes next. See [The history another lead
+  reads](fleet-reference.md#the-history-another-lead-reads).
 
 ### Changed
 

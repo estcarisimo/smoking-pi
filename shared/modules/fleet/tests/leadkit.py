@@ -153,7 +153,7 @@ def attach_store(service, fake, env=None, lead_node_id=None, clock=None, own_nod
     """Give ``service`` a store on the fake InfluxDB ``fake``; returns it."""
     from fakeinflux import ADMIN_TOKEN
 
-    from fleet import pki, store as store_mod
+    from fleet import history, nodeinflux, pki, store as store_mod
     from fleet.influx import Influx
 
     values = dict(STORE_ENV, INFLUX_TOKEN=ADMIN_TOKEN)
@@ -165,6 +165,10 @@ def attach_store(service, fake, env=None, lead_node_id=None, clock=None, own_nod
                         influx=Influx(fake.send), connect=fake.connect,
                         clock=clock or service.clock)
     service.store = s
+    if hasattr(fake, "open"):  # tests/pointinflux.py
+        service.history = history.History(
+            s, nodeinflux.Influx(scfg.url, scfg.token, scfg.org, scfg.local_bucket, fake),
+            timer=lambda: 0.0, sleep=lambda _seconds: None)
     return s
 
 

@@ -10,8 +10,8 @@ import gzip
 import time
 
 from common.spool import Spool, SpoolWriteApi
-from fakeinflux import FakeInflux
 from leadkit import LEAD_URL, NODE, Clock, attach_store, make_lead
+from pointinflux import PointInflux
 from test_agent_lead import join_string, node_cfg
 from test_data_joint import _WsgiConn
 from test_standby import STANDBY_URL, Wsgi, run_join, standby_cfg, token
@@ -60,7 +60,7 @@ class Home:
         self.store_env = store_env
         self.clock = Clock()
         apaths, l1 = make_lead(tmp_path / "active", clock=self.clock)
-        self.fakes = {LEAD_URL: FakeInflux(), STANDBY_URL: FakeInflux()}
+        self.fakes = {url: PointInflux(self.clock) for url in (LEAD_URL, STANDBY_URL)}
         self.leads = {LEAD_URL: l1}
         if store_ready:
             self.start_store()

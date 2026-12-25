@@ -167,6 +167,9 @@ LEAD_ENROLL_PATH = "/fleet/lead/enroll"
 LEAD_SNAPSHOT_PATH = "/fleet/lead/snapshot"
 LEAD_HANDOVER_PATH = "/fleet/lead/handover"
 LEAD_STATE_PATH = "/fleet/lead/state"
+LEAD_HISTORY_PATH = "/fleet/lead/history"
+LEAD_HISTORY_COUNT_PATH = LEAD_HISTORY_PATH + "/count"
+LEAD_HISTORY_POINTS_PATH = LEAD_HISTORY_PATH + "/points"
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.ASCII)
 _TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", re.ASCII)
@@ -1494,6 +1497,87 @@ class LeadStateResponse:
         required=False)
 
 
+#: The buckets one lead reads of another: a probe's, and the fleet's own
+#: (the node directory and the alerts, fleet/directory.py).
+_HISTORY_BUCKET = r"fleet|node-" + _UUID.pattern
+
+
+@dataclass(frozen=True, kw_only=True)
+class LeadHistoryRequest:
+    """``POST /fleet/lead/history``, over mTLS with the caller's lead client
+    certificate, to a lead that leads or led: the buckets of the fleet's
+    history it holds. Answered only while that lead shares its history
+    (``FLEET_LEAD_SHARE_HISTORY``)."""
+
+    protocol: int = _protocol_field()
+    protocol_min: int = _protocol_min_field()
+    lead_id: str = spec("uuid", "The caller's lead id (its certificate names it too).")
+    bucket: str | None = spec("str", "Only this bucket, with its first and last hour. Absent: "
+                              "every bucket, without them (each costs two queries).",
+                              pattern=_HISTORY_BUCKET, required=False)
+
+    _validate = _check_range
+
+
+@dataclass(frozen=True, kw_only=True)
+class HistoryPeriod:
+    """A period of a probe's history the answering lead does not hold,
+    because another lead led then."""
+
+    since: str = spec("time", "Its start.")
+    until: str | None = spec("time", "Its end. Absent: the probe has not reported to the "
+                             "answering lead since.", required=False)
+
+
+@dataclass(frozen=True, kw_only=True)
+class HistoryBucket:
+    """One bucket of the answering lead's history."""
+
+    name: str = spec("str", "`node-<node id>`, whatever became of the probe, or `fleet`.",
+                     pattern=_HISTORY_BUCKET)
+    lacks: tuple = spec("list", "What the answering lead does not hold either.",
+                        of=Spec("object", "", of=HistoryPeriod), required=False, max=256)
+    first_hour: str | None = spec("time", "Asked about this bucket: the hour of its first "
+                                  "point. Absent: it holds none.", required=False)
+    last_hour: str | None = spec("time", "The hour of its last point.", required=False)
+
+
+@dataclass(frozen=True, kw_only=True)
+class LeadHistoryResponse:
+    """The buckets, the caller's to read one hour at a time."""
+
+    protocol: int = spec("int", "Version of this answer.", min=1, max=65535)
+    role: str = spec("token", "The answering lead's role. On a retired one nothing writes to "
+                     "these buckets any more.", values=("active", "retired"))
+    buckets: tuple = spec("list", "", of=Spec("object", "", of=HistoryBucket), max=1024)
+
+
+@dataclass(frozen=True, kw_only=True)
+class LeadHistoryHourRequest:
+    """``POST /fleet/lead/history/count`` and ``POST /fleet/lead/history/points``:
+    one hour of one bucket. The points come as gzip line protocol in
+    nanoseconds, one line per point, at most 32 MiB of it."""
+
+    protocol: int = _protocol_field()
+    protocol_min: int = _protocol_min_field()
+    lead_id: str = spec("uuid", "The caller's lead id (its certificate names it too).")
+    bucket: str = spec("str", "The bucket.", pattern=_HISTORY_BUCKET)
+    hour: str = spec("time", "The hour's start, on the hour (the hour is [hour, hour + 1 h)).")
+
+    def _validate(self) -> list[str]:
+        return _check_range(self) + (
+            [] if self.hour.endswith(":00:00Z") else ["hour: must be on the hour"])
+
+
+@dataclass(frozen=True, kw_only=True)
+class LeadHistoryCount:
+    """How much the answering lead holds of the hour."""
+
+    protocol: int = spec("int", "Version of this answer.", min=1, max=65535)
+    counts: tuple = spec("list", "Per measurement; none: the hour is empty.",
+                         of=Spec("object", "", of=MeasurementCount), max=64)
+
+
 #: Error code -> HTTP status.
 ERROR_STATUS: dict[str, int] = {
     "bad_request": 400,
@@ -1505,6 +1589,7 @@ ERROR_STATUS: dict[str, int] = {
     "duplicate_node": 409,
     "lead_exists": 409,
     "lead_removed": 403,
+    "history_not_shared": 403,
     "not_current_lead": 421,
     "too_large": 413,
     "rate_limited": 429,
@@ -1523,6 +1608,7 @@ ERROR_MESSAGE: dict[str, str] = {
     "duplicate_node": "Two installations are using this node id.",
     "lead_exists": "That lead id or address is already one of this fleet's leads.",
     "lead_removed": "This lead was removed from the fleet's leads.",
+    "history_not_shared": "This lead does not share its history with other leads.",
     "not_current_lead": "This lead is not the current one.",
     "too_large": "The request body is too large.",
     "rate_limited": "Too many requests.",
@@ -1545,6 +1631,7 @@ ERROR_ACTION: dict[str, str] = {
     "duplicate_node": "stop",
     "lead_exists": "stop",
     "lead_removed": "stop",
+    "history_not_shared": "stop",
     "not_current_lead": "next_lead",
     "too_large": "fix_request",
     "rate_limited": "backoff",
@@ -1606,7 +1693,8 @@ REFERENCE: tuple[type, ...] = (
     RenewRequest, RenewResponse, LeaveRequest, LeaveResponse,
     LeadJoinString, LeadEnrollRequest, LeadEnrollResponse, RosterEntry,
     LeadHandoverRequest, LeadStateRequest, RevokedNode, RegistryEntry, LeadStateResponse,
-    NoStoreProbe, ErrorResponse,
+    NoStoreProbe, LeadHistoryRequest, LeadHistoryResponse, HistoryBucket, HistoryPeriod,
+    LeadHistoryHourRequest, LeadHistoryCount, ErrorResponse,
 )
 
 _KIND_TEXT = {

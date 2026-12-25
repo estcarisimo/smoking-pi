@@ -250,7 +250,8 @@ does not pin.
 
 A standby, a retired, a superseded lead and one missing from its own
 roster answer only `GET /fleet/root`, `POST /fleet/lead/handover` and
-`POST /fleet/lead/state`. They refuse the rest:
+`POST /fleet/lead/state`. A retired lead can also
+[share its history](#the-history-another-lead-reads). They refuse the rest:
 
 | Route | Answer | The node |
 | --- | --- | --- |
@@ -356,6 +357,7 @@ leaves no lead key on the host.
 | `GET /fleet/lead/snapshot` | the active lead | a standby | the registry copy |
 | `POST /fleet/lead/handover` | the active lead | a standby, or a retired lead moving back | the final registry copy |
 | `POST /fleet/lead/state` | every lead | any roster lead | `LeadStateResponse` |
+| `POST /fleet/lead/history`, `/count` and `/points` | the active lead or a retired one, when it [shares its history](#the-history-another-lead-reads) | any roster lead | `LeadHistoryResponse`, `LeadHistoryCount`, line protocol |
 
 All but enrollment need a lead client certificate, issued by the caller's
 own intermediate, which names a lead (`urn:smoking-pi:lead:<id>`). A node's
@@ -540,6 +542,33 @@ other.
   leading, so the scope starts at the move back and no period is named. A
   probe of this release on a lead of v2.71.1 or older answers its
   `start_seed` with `ignored` and counts its verified copy from there.
+
+### The history another lead reads
+
+A lead with `FLEET_LEAD_SHARE_HISTORY=true` lets another lead of its fleet
+read what it holds of every probe (`fleet/history.py`). It is off by
+default, because it opens the measurements of every probe, while the
+registry copy that a standby always takes holds none.
+
+- **Who may read**: a lead on this lead's list, whatever its role, with its
+  lead client certificate. A probe's certificate gets `unauthenticated`. A
+  lead that never led has nothing to share and answers `not_current_lead`.
+- **What it reads**: each probe's bucket, whether or not the probe left or
+  was revoked, and the `fleet` bucket. The lead's own bucket is not among
+  them. A lead that measures sends its own data to the next lead as any
+  probe does.
+- **How**: `/fleet/lead/history` lists the buckets, with the periods this
+  lead does not hold itself (`lacks`). Asked about one bucket, it adds the
+  hours of the first and the last point. `/count` and `/points` answer for
+  one hour of one bucket.
+- **What it costs**: one read at a time, for at most half of the wall time,
+  and none while the host has less than 256 MiB of memory available. A
+  caller that comes too early waits up to 10 s, or gets `unavailable` with
+  the seconds to wait. On a desktop with InfluxDB 2.9.1, an hour of 25,560
+  values took 38 ms to count and 174 ms to read and encode (medians of 10),
+  and is 55 kB on the wire. It was not measured on a Pi.
+- **Nothing is written or deleted** on the lead that answers. Its log says
+  which lead read which bucket.
 
 ## Taking the role without the old lead
 
@@ -1355,6 +1384,9 @@ HTTPS with JSON bodies. Any answer other than the one listed is an
 | `POST /fleet/lead/handover` | mTLS, lead client certificate | `LeadHandoverRequest` → the final registry copy |
 | `GET /fleet/lead/snapshot` | mTLS, a standby's lead client certificate | → the registry copy |
 | `POST /fleet/lead/state` | mTLS, lead client certificate | `LeadStateRequest` → `LeadStateResponse` |
+| `POST /fleet/lead/history` | mTLS, lead client certificate | `LeadHistoryRequest` → `LeadHistoryResponse` |
+| `POST /fleet/lead/history/count` | mTLS, lead client certificate | `LeadHistoryHourRequest` → `LeadHistoryCount` |
+| `POST /fleet/lead/history/points` | mTLS, lead client certificate | `LeadHistoryHourRequest` → gzip line protocol, in nanoseconds |
 
 ### The store route
 
@@ -1919,6 +1951,68 @@ A probe that cannot send its history to another lead.
 | `node_name` | name | yes | Its name on the answering lead. |
 | `keeps_history` | boolean | no | False: it keeps no measurements (capability `replication` without `seed`). Absent: the answering lead has no heartbeat from it and cannot tell. |
 
+#### LeadHistoryRequest
+
+``POST /fleet/lead/history``, over mTLS with the caller's lead client certificate, to a lead that leads or led: the buckets of the fleet's history it holds. Answered only while that lead shares its history (``FLEET_LEAD_SHARE_HISTORY``).
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `protocol` | integer | yes | Highest protocol version the sender speaks. (1..65535) |
+| `protocol_min` | integer | yes | Lowest protocol version the sender speaks. (1..65535) |
+| `lead_id` | UUID | yes | The caller's lead id (its certificate names it too). |
+| `bucket` | string | no | Only this bucket, with its first and last hour. Absent: every bucket, without them (each costs two queries). |
+
+#### LeadHistoryResponse
+
+The buckets, the caller's to read one hour at a time.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `protocol` | integer | yes | Version of this answer. (1..65535) |
+| `role` | token | yes | The answering lead's role. On a retired one nothing writes to these buckets any more. (known: `active`, `retired`) |
+| `buckets` | list of `HistoryBucket` | yes | 0..1024 items |
+
+#### HistoryBucket
+
+One bucket of the answering lead's history.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `name` | string | yes | `node-<node id>`, whatever became of the probe, or `fleet`. |
+| `lacks` | list of `HistoryPeriod` | no | What the answering lead does not hold either. (0..256 items) |
+| `first_hour` | time | no | Asked about this bucket: the hour of its first point. Absent: it holds none. |
+| `last_hour` | time | no | The hour of its last point. |
+
+#### HistoryPeriod
+
+A period of a probe's history the answering lead does not hold, because another lead led then.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `since` | time | yes | Its start. |
+| `until` | time | no | Its end. Absent: the probe has not reported to the answering lead since. |
+
+#### LeadHistoryHourRequest
+
+``POST /fleet/lead/history/count`` and ``POST /fleet/lead/history/points``: one hour of one bucket. The points come as gzip line protocol in nanoseconds, one line per point, at most 32 MiB of it.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `protocol` | integer | yes | Highest protocol version the sender speaks. (1..65535) |
+| `protocol_min` | integer | yes | Lowest protocol version the sender speaks. (1..65535) |
+| `lead_id` | UUID | yes | The caller's lead id (its certificate names it too). |
+| `bucket` | string | yes | The bucket. |
+| `hour` | time | yes | The hour's start, on the hour (the hour is [hour, hour + 1 h)). |
+
+#### LeadHistoryCount
+
+How much the answering lead holds of the hour.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `protocol` | integer | yes | Version of this answer. (1..65535) |
+| `counts` | list of `MeasurementCount` | yes | Per measurement; none: the hour is empty. (0..64 items) |
+
 #### ErrorResponse
 
 Every non-2xx body. ``message`` is a fixed sentence chosen by ``code``, never derived from an exception; ``error_id`` finds the detail in the sender's log. The optional fields belong to specific codes.
@@ -1926,7 +2020,7 @@ Every non-2xx body. ``message`` is a fixed sentence chosen by ``code``, never de
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
 | `protocol` | integer | yes | Version of this answer. (1..65535) |
-| `code` | token | yes | What went wrong (open; unknown = internal). (known: `bad_request`, `protocol_unsupported`, `unauthenticated`, `token_invalid`, `revoked`, `node_exists`, `duplicate_node`, `lead_exists`, `lead_removed`, `not_current_lead`, `too_large`, `rate_limited`, `internal`, `unavailable`) |
+| `code` | token | yes | What went wrong (open; unknown = internal). (known: `bad_request`, `protocol_unsupported`, `unauthenticated`, `token_invalid`, `revoked`, `node_exists`, `duplicate_node`, `lead_exists`, `lead_removed`, `history_not_shared`, `not_current_lead`, `too_large`, `rate_limited`, `internal`, `unavailable`) |
 | `message` | string | yes | A fixed, human sentence. (≤ 300 chars) |
 | `error_id` | string | yes | Find the detail in the sender's log. |
 | `reasons` | list of string | no | bad_request: which fields failed (schema paths). (0..32 items) |
@@ -1948,6 +2042,7 @@ Every non-2xx body. ``message`` is a fixed sentence chosen by ``code``, never de
 | `duplicate_node` | 409 | stop | Two installations are using this node id. |
 | `lead_exists` | 409 | stop | That lead id or address is already one of this fleet's leads. |
 | `lead_removed` | 403 | stop | This lead was removed from the fleet's leads. |
+| `history_not_shared` | 403 | stop | This lead does not share its history with other leads. |
 | `not_current_lead` | 421 | next_lead | This lead is not the current one. |
 | `too_large` | 413 | fix_request | The request body is too large. |
 | `rate_limited` | 429 | backoff | Too many requests. |

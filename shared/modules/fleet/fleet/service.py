@@ -31,14 +31,15 @@ import sqlite3
 import threading
 import time
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable
 from urllib.parse import parse_qs
 
 from cryptography import x509
 
-from . import differences, pki, protocol, roster, settings
+from . import differences, pki, protocol, reconcile, roster, settings
 from . import registry as registry_mod
+from .history import History, Later, TooLarge
 from .registry import Registry
 from .store import Store
 
@@ -239,6 +240,9 @@ class LeadService:
         #: for the probes that keep no store (settings.lead_alerts). Read
         #: from the environment once: a change of it recreates the container.
         self.lead_alerts = settings.lead_alerts(env)
+        #: Whether another lead may read the history this one holds.
+        self.shares_history = settings.shares_history(env)
+        self.history = History(store) if store is not None else None
         #: The loss episodes of those probes (fleet/episodes.py), set by the
         #: worker that reads them; None answers nothing about them.
         self.episodes: Any = None
@@ -252,7 +256,14 @@ class LeadService:
             ("GET", protocol.LEAD_SNAPSHOT_PATH): self.lead_snapshot,
             ("POST", protocol.LEAD_HANDOVER_PATH): self.lead_handover,
             ("POST", protocol.LEAD_STATE_PATH): self.lead_state_route,
+            ("POST", protocol.LEAD_HISTORY_PATH): self.lead_history,
+            ("POST", protocol.LEAD_HISTORY_COUNT_PATH): self.lead_history_count,
+            ("POST", protocol.LEAD_HISTORY_POINTS_PATH): self.lead_history_points,
         }
+        #: Also answered by a lead that does not serve.
+        self.any_role = {"/fleet/root", protocol.LEAD_HANDOVER_PATH, protocol.LEAD_STATE_PATH,
+                         protocol.LEAD_HISTORY_PATH, protocol.LEAD_HISTORY_COUNT_PATH,
+                         protocol.LEAD_HISTORY_POINTS_PATH}
 
     # -- WSGI ---------------------------------------------------------------
 
@@ -263,9 +274,7 @@ class LeadService:
             return self.store_write(environ, start_response)
         handler = self.routes.get((method, path))
         route = path if handler else "?"
-        if (handler is not None and path not in ("/fleet/root", protocol.LEAD_HANDOVER_PATH,
-                                                 protocol.LEAD_STATE_PATH)
-                and not self.lead.serving):
+        if handler is not None and path not in self.any_role and not self.lead.serving:
             handler = self.not_current
         version = protocol.PROTOCOL_MAX
         try:
@@ -287,10 +296,14 @@ class LeadService:
             # fixed "internal" sentence with the id to find it.
             log.exception("%s: internal error (error_id %s)", route, error_id)
             status, body = protocol.error("internal", error_id=error_id)
-        payload = (json.dumps(body, separators=(",", ":"), sort_keys=True)
-                   if isinstance(body, dict) else protocol.encode_json(body)).encode()
-        start_response(f"{status} {_REASONS.get(status, 'Error')}", [
-            ("Content-Type", "application/json"),
+        if isinstance(body, bytes):  # an hour of history
+            payload = body
+            kind = [("Content-Type", "text/plain; charset=utf-8"), ("Content-Encoding", "gzip")]
+        else:
+            payload = (json.dumps(body, separators=(",", ":"), sort_keys=True)
+                       if isinstance(body, dict) else protocol.encode_json(body)).encode()
+            kind = [("Content-Type", "application/json")]
+        start_response(f"{status} {_REASONS.get(status, 'Error')}", kind + [
             ("Content-Length", str(len(payload))),
             ("Cache-Control", "no-store"),
         ])
@@ -884,6 +897,67 @@ class LeadService:
                 and (kept := registry_mod.keeps_history(n)) is not True]
         # The known ones first: what is cut off a long list is the rest.
         return tuple(sorted(left, key=lambda p: p.keeps_history is None))
+
+    def _history_request(self, environ: dict, cls: type):
+        """A request for this lead's history, the caller's right to it, and
+        the bucket asked about: read only, for a lead of this roster, and
+        only while this lead's operator shares it."""
+        req, version = self._request(environ, cls)
+        lead_id, _entry = self._lead_client(environ, ("active", "standby", "retired"))
+        if lead_id != req.lead_id:
+            raise Refused("unauthenticated", "history: the certificate names another lead",
+                          _version=version)
+        if self.lead.role not in ("active", "retired"):
+            raise Refused("not_current_lead", "history asked of a lead that never led",
+                          lead_endpoints=self.endpoints, _version=version)
+        if not self.shares_history:
+            raise Refused("history_not_shared", f"history asked by lead {lead_id}: "
+                          "FLEET_LEAD_SHARE_HISTORY is off", _version=version)
+        if self.store is None or not self.store.ready():
+            raise Refused("unavailable", "history: this lead's InfluxDB is not available",
+                          retry_after=STORE_RETRY_AFTER["influx"], _version=version)
+        buckets = self.history.buckets()
+        if req.bucket is not None and req.bucket not in buckets:
+            raise Refused("bad_request", "history: a bucket this lead does not have",
+                          reasons=("bucket: not one of this lead's",), _version=version)
+        return req, version, buckets
+
+    @staticmethod
+    def _history(read: Callable[[], Any], version: int) -> Any:
+        try:
+            return read()
+        except Later as later:
+            raise Refused("unavailable", f"history: {later.why}",
+                          retry_after=later.retry_after, _version=version) from None
+        except TooLarge:
+            raise Refused("too_large", "history: an hour over the limit",
+                          _version=version) from None
+
+    def lead_history(self, environ: dict):
+        """``POST /fleet/lead/history``: the buckets this lead holds of the
+        fleet's history, or one of them with its first and last hour."""
+        req, version, buckets = self._history_request(environ, protocol.LeadHistoryRequest)
+        listed = list(buckets.values())
+        if req.bucket is not None:
+            hours = self._history(lambda: self.history.hours(req.bucket), version)
+            listed = [replace(buckets[req.bucket], **{} if hours is None else {
+                "first_hour": reconcile._iso(hours[0]),
+                "last_hour": reconcile._iso(hours[1])})]
+            log.info("lead %s reads the history in %s", req.lead_id, req.bucket)
+        return 200, protocol.LeadHistoryResponse(protocol=version, role=self.lead.role,
+                                                 buckets=tuple(listed))
+
+    def lead_history_count(self, environ: dict):
+        req, version, _ = self._history_request(environ, protocol.LeadHistoryHourRequest)
+        hour = int(protocol.parse_time(req.hour).timestamp())
+        counts = self._history(lambda: self.history.count(req.bucket, hour), version)
+        return 200, protocol.LeadHistoryCount(protocol=version, counts=tuple(
+            protocol.MeasurementCount(m=m, n=n) for m, n in sorted(counts.items())))
+
+    def lead_history_points(self, environ: dict):
+        req, version, _ = self._history_request(environ, protocol.LeadHistoryHourRequest)
+        hour = int(protocol.parse_time(req.hour).timestamp())
+        return 200, self._history(lambda: self.history.points(req.bucket, hour), version)
 
     def _differences(self, lead_id: str, req, pending_ids: list[str]) -> None:
         """What the lead that stepped down had that this one does not, from
