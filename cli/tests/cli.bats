@@ -8605,6 +8605,150 @@ STUB
 }
 
 
+# --- install --role lead and --listen: the first start is already the one asked for ---
+
+fresh_setup() {
+    # A host with a public uplink and a tailnet address, and no env file:
+    # the real setup.sh, password generator and template, the stubbed docker.
+    # Each compose call is logged with the role and address the env file has
+    # when it runs.
+    listen_setup
+    rm -f "$SMOKING_PI_ENV_FILE"
+    cp "$REPO/editions/pro/setup.sh" "$REPO/editions/pro/.env.template" "$STUB_HOME/editions/pro/"
+    cp "$REPO/shared/scripts/generate-passwords.sh" "$STUB_HOME/shared/scripts/"
+    printf '#!/bin/sh\n' > "$BATS_TEST_TMPDIR/bin7/sleep"
+    chmod +x "$BATS_TEST_TMPDIR/bin7/sleep" "$STUB_HOME/editions/pro/setup.sh" "$STUB_HOME/shared/scripts/generate-passwords.sh"
+    mv "$BATS_TEST_TMPDIR/bin/docker" "$BATS_TEST_TMPDIR/bin/docker.stub"
+    cat > "$BATS_TEST_TMPDIR/bin/docker" <<'STUB'
+#!/bin/sh
+echo "AT $(sed -n 's/^SMOKING_PI_ROLE=/role=/p; s/^SMOKING_PI_LISTEN_ADDRESS=/listen=/p' "$SMOKING_PI_ENV_FILE" 2>/dev/null | tr '\n' ' ')docker $*" >> "$DOCKER_LOG.at"
+exec "$(dirname "$0")/docker.stub" "$@"
+STUB
+    chmod +x "$BATS_TEST_TMPDIR/bin/docker"
+    : > "$DOCKER_LOG.at"
+}
+
+@test "install --role lead --listen tailscale: nothing starts before the role and the address are set" {
+    fresh_setup
+    run "$CLI" install --yes --role lead --listen tailscale
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    grep -qx 'SMOKING_PI_ROLE=lead' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'FLEET_LEAD_MODE=dedicated' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'SMOKING_PI_LISTEN_ADDRESS=100.64.0.7' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'COMPOSE_PROFILES=influxdb,fleet-lead' "$SMOKING_PI_ENV_FILE"
+    # Every start or one-off run, the first included, has both overlays and both settings.
+    grep -E ' (up|run|start|create) ' "$DOCKER_LOG.at" > "$BATS_TEST_TMPDIR/starts"
+    [ -s "$BATS_TEST_TMPDIR/starts" ]
+    if grep -v 'role=lead .*listen=100.64.0.7 .*-f docker-compose.role-lead.yml .*-f docker-compose.listen.yml' "$BATS_TEST_TMPDIR/starts" \
+        | grep -v 'listen=100.64.0.7 .*role=lead .*-f docker-compose.role-lead.yml .*-f docker-compose.listen.yml'; then false; fi
+    [[ "$output" == *"as a dedicated lead. It measures nothing."* ]]
+    [[ "$output" == *"Published on 100.64.0.7, this host's tailnet address"*"the fleet lead 8443"* ]]
+    [[ "$output" == *"fleet init --url https://100.64.0.7:8443"*"fleet lead join --url https://100.64.0.7:8443"* ]]
+    [[ "$output" != *"first measurements"* ]] && [[ "$output" != *"open to the Internet"* ]]
+}
+
+@test "install --role lead --listen, packaged: the packaged file stays after the listen one" {
+    fresh_setup
+    export SMOKING_PI_DEFAULTS="$BATS_TEST_TMPDIR/defaults"
+    printf 'SMOKING_PI_PACKAGED=1\n' > "$SMOKING_PI_DEFAULTS"
+    printf '#!/bin/sh\necho "systemctl $*" >> "%s"\n' "$DOCKER_LOG" > "$BATS_TEST_TMPDIR/bin7/systemctl"
+    chmod +x "$BATS_TEST_TMPDIR/bin7/systemctl"
+    run "$CLI" install --yes --role lead --listen 100.64.0.7
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    compose_calls | grep ' up ' > "$BATS_TEST_TMPDIR/ups"
+    [ -s "$BATS_TEST_TMPDIR/ups" ]
+    if grep -v 'role-lead.yml .*-f docker-compose.listen.yml -f docker-compose.packaged.yml' "$BATS_TEST_TMPDIR/ups"; then false; fi
+    # The unit waits for the address at boot: no note about that.
+    [[ "$output" != *"no smoking-pi unit is enabled"* ]]
+}
+
+@test "install --listen on a host that measures: setup.sh's own first start has the address, packaged last" {
+    fresh_setup
+    run "$CLI" install --yes --listen 100.64.0.7
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    grep -qx 'SMOKING_PI_ROLE=' "$SMOKING_PI_ENV_FILE"
+    grep ' up ' "$DOCKER_LOG.at" | head -1 | grep -q 'listen=100.64.0.7 .*-f docker-compose.yml -f docker-compose.listen.yml up -d'
+    if grep ' up ' "$DOCKER_LOG.at" | grep -v 'docker-compose.listen.yml'; then false; fi
+    # SmokePing's page is on the host network, and said to stay open.
+    [[ "$output" == *"SmokePing's own page (port 80) does not follow that address"*"203.0.113.7"* ]]
+    # ClickHouse and packaged: the order cli/lib/core.sh uses.
+    rm -f "$SMOKING_PI_ENV_FILE"; : > "$DOCKER_LOG"
+    export SMOKING_PI_DEFAULTS="$BATS_TEST_TMPDIR/defaults"
+    printf 'SMOKING_PI_PACKAGED=1\n' > "$SMOKING_PI_DEFAULTS"
+    run "$CLI" install --yes --listen 100.64.0.7 --database clickhouse
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    compose_calls | grep -m1 ' up ' | grep -q -- '-f docker-compose.clickhouse.yml -f docker-compose.listen.yml -f docker-compose.packaged.yml up -d'
+}
+
+@test "install without --role or --listen writes and runs what it always did" {
+    fresh_setup
+    run "$CLI" install --yes
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    grep -qx 'SMOKING_PI_ROLE=' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'SMOKING_PI_LISTEN_ADDRESS=' "$SMOKING_PI_ENV_FILE"
+    compose_calls | grep -q -- "--env-file $SMOKING_PI_ENV_FILE -f docker-compose.yml up -d\$"
+    if grep -q 'docker-compose.listen.yml\|docker-compose.role-lead.yml' "$DOCKER_LOG"; then false; fi
+    # --listen all is that default, said out loud.
+    rm -f "$SMOKING_PI_ENV_FILE"
+    run "$CLI" install --yes --listen all
+    [ "$status" -eq 0 ]
+    grep -qx 'SMOKING_PI_LISTEN_ADDRESS=' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"public address 203.0.113.7"*"open to the Internet"* ]]
+}
+
+@test "install --role lead with a public uplink and no --listen is refused; behind NAT it is not" {
+    fresh_setup
+    run "$CLI" install --yes --role lead
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"--listen tailscale"*"--listen all"*"Nothing was changed."* ]]
+    [ ! -e "$SMOKING_PI_ENV_FILE" ]
+    [ ! -s "$DOCKER_LOG.at" ]
+    run "$CLI" install --yes --role lead --listen all
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    [[ "$output" == *"its ports are open"*"the fleet lead 8443"* ]]
+    [[ "$output" != *"the web admin 8080"* ]]
+    rm -f "$SMOKING_PI_ENV_FILE"
+    export STUB_V4=192.168.1.10
+    run "$CLI" install --yes --role lead
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    [[ "$output" != *"open to the Internet"* ]]
+}
+
+@test "install --role and --listen refuse what cannot work, before anything is written" {
+    fresh_setup
+    refused() {
+        run "$CLI" install --yes "$@"
+        [ "$status" -ne 0 ] || { echo "accepted: $*"; return 1; }
+        [ ! -e "$SMOKING_PI_ENV_FILE" ] && [ ! -s "$DOCKER_LOG.at" ] || { echo "changed something: $*"; return 1; }
+    }
+    refused --role probe; [[ "$output" == *"fleet join"*"role probe"* ]]
+    refused --role leader
+    refused --role
+    refused --listen 0.0.0.0; [[ "$output" == *"install --listen all"* ]]
+    refused --listen 192.0.2.99; [[ "$output" == *"not an address of this host"* ]]
+    refused --listen eth0
+    refused --edition basic --listen 100.64.0.7; [[ "$output" == *"Pro edition"* ]]
+    refused --edition standard --role lead --listen 100.64.0.7
+    refused --role lead --listen 100.64.0.7 --database clickhouse; [[ "$output" == *InfluxDB* ]]
+    refused --role lead --listen 100.64.0.7 --profiles mcp
+    refused --role lead --listen 100.64.0.7 --fleet-init --fleet-url 100.64.0.7; [[ "$output" == *"fleet lead join"* ]]
+    # Logged out of the tailnet: said, with the way on.
+    unset STUB_TS_IP
+    refused --role lead --listen tailscale; [[ "$output" == *"no tailnet address"* ]]
+}
+
+@test "install --role lead whose first start fails names the command that goes on, never one that measures" {
+    fresh_setup
+    export STUB_UP_FAILS=9
+    run "$CLI" install --yes --role lead --listen 100.64.0.7
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"The install did not finish"*"'smoking-pi up' starts the stack"* ]]
+    # `up` is right: the role and the address are already written.
+    grep -qx 'SMOKING_PI_ROLE=lead' "$SMOKING_PI_ENV_FILE"
+    grep -qx 'SMOKING_PI_LISTEN_ADDRESS=100.64.0.7' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" != *"Installed:"* ]]
+}
+
 # --- the lead's own InfluxDB credential (fleet/credential.py) -----------------
 
 lead_env() {

@@ -1872,11 +1872,12 @@ fleet_listen_check_urls() {
     [ "$reach" = 1 ]
 }
 
-# The host's tailnet IPv4 address, or why not (status 1).
+# The host's tailnet IPv4 address, or why not (status 1). $1: the command
+# an address is given to instead.
 fleet_tailscale_v4() {
     local a
     if ! command -v tailscale >/dev/null 2>&1; then
-        echo "Tailscale is not installed on this host. Install it (https://tailscale.com/download) and sign in (sudo tailscale up), then run this again; or name an address: $(cli_name) fleet lead listen ADDRESS." >&2
+        echo "Tailscale is not installed on this host. Install it (https://tailscale.com/download) and sign in (sudo tailscale up), then run this again; or name an address: $1 ADDRESS." >&2
         return 1
     fi
     a="$(tailscale ip -4 2>/dev/null | head -1)" || a=""
@@ -1949,6 +1950,43 @@ fleet_listen_notice() {
     return 0
 }
 
+# fleet_listen_resolve WANT COMMAND: the address `tailscale`, `all` or an
+# IPv4 address of this host stands for (`all`: an empty line), or why not
+# (status 1 or 2). COMMAND is what the caller's person typed before WANT.
+fleet_listen_resolve() {
+    local want="$1" cmd="$2"
+    case "$want" in
+        all) echo ;;
+        tailscale) fleet_tailscale_v4 "$cmd" ;;
+        *)
+            if ! ipv4_valid "$want"; then
+                echo "'$want' is not tailscale, all or an IPv4 address of this host (like 100.64.0.7). Nothing was changed." >&2
+                return 2
+            fi
+            if [ "$want" = 0.0.0.0 ]; then
+                echo "0.0.0.0 is every address: $cmd all. Nothing was changed." >&2
+                return 2
+            fi
+            if ! host_has_v4 "$want"; then
+                echo "$want is not an address of this host ('ip -4 addr' lists them): Docker could publish nothing on it. Nothing was changed." >&2
+                return 2
+            fi
+            printf '%s\n' "$want" ;;
+    esac
+}
+
+# What a person who chose listen address $1 should know: that it is public,
+# and that nothing waits for it at boot when no unit does.
+fleet_listen_caveats() {
+    [ -n "$1" ] || return 0
+    if v4_is_public "$1"; then
+        echo "Note: $1 is a public address: those ports are open to the Internet, as you chose. Allow only your own addresses in the provider's firewall or the host's DOCKER-USER chain (docs/doctor.md, \"public-address\")."
+    fi
+    if ! systemctl is-enabled --quiet smoking-pi 2>/dev/null; then
+        echo "Note: no smoking-pi unit is enabled here, so nothing waits for $1 at boot: if Docker starts first, the services publishing on it stay down until '$(cli_name) up'. A package install has the unit: sudo systemctl enable smoking-pi"
+    fi
+}
+
 fleet_lead_listen() {
     local want="" force=0 apply=1 new cur urls pub
     while [ $# -gt 0 ]; do
@@ -1963,24 +2001,7 @@ fleet_lead_listen() {
     done
     # (Pro only: cmd_fleet refuses the other editions before this.)
     if [ -z "$want" ]; then fleet_listen_show; return 0; fi
-    case "$want" in
-        all) new="" ;;
-        tailscale) new="$(fleet_tailscale_v4)" || return 1 ;;
-        *)
-            if ! ipv4_valid "$want"; then
-                echo "'$want' is not tailscale, all or an IPv4 address of this host (like 100.64.0.7). Nothing was changed." >&2
-                return 2
-            fi
-            if [ "$want" = 0.0.0.0 ]; then
-                echo "0.0.0.0 is every address: $(cli_name) fleet lead listen all. Nothing was changed." >&2
-                return 2
-            fi
-            if ! host_has_v4 "$want"; then
-                echo "$want is not an address of this host ('ip -4 addr' lists them): Docker could publish nothing on it. Nothing was changed." >&2
-                return 2
-            fi
-            new="$want" ;;
-    esac
+    new="$(fleet_listen_resolve "$want" "$(cli_name) fleet lead listen")" || return
     cur="$(listen_address)"
     if [ "$new" = "$cur" ]; then
         echo "The published ports already listen on $([ -z "$new" ] && echo "every address of this host" || fleet_listen_described "$new"); nothing to change."
@@ -2021,13 +2042,8 @@ fleet_lead_listen() {
     pub="$(public_uplink_v4)"
     if [ -z "$new" ] && [ -n "$pub" ]; then
         echo "Warning: this host's uplink holds the public address $pub: those ports are now open to the Internet. To undo: $(cli_name) fleet lead listen tailscale" >&2
-    elif [ -n "$new" ] && v4_is_public "$new"; then
-        echo "Note: $new is a public address: those ports are open to the Internet, as you chose. Allow only your own addresses in the provider's firewall or the host's DOCKER-USER chain (docs/doctor.md, \"public-address\")."
     fi
-    if [ -n "$new" ] && ! systemctl is-enabled --quiet smoking-pi 2>/dev/null; then
-        echo "Note: no smoking-pi unit is enabled here, so nothing waits for $new at boot: if Docker starts first, the services publishing on it stay down until '$(cli_name) up'. A package install has the unit: sudo systemctl enable smoking-pi"
-    fi
-    return 0
+    fleet_listen_caveats "$new"
 }
 
 fleet_lead() {

@@ -196,11 +196,11 @@ install_fleet_join_string() {
 
 # A step of the install that failed: say that the install stopped, and what
 # is already in place, after the step's own error (Docker's last line read
-# as the whole story).
+# as the whole story). $2: the command that goes on from here (default up).
 install_failed() {
     echo >&2
     echo "The install did not finish: $1 (the error is above)." >&2
-    echo "Once it is fixed, '$(cli_name) up' starts the stack; the settings and passwords" >&2
+    echo "Once it is fixed, '$(cli_name) ${2:-up}' starts the stack; the settings and passwords" >&2
     echo "are already written." >&2
     # `up` does not enable the unit (a person may have disabled it on
     # purpose), so an install that stopped here must say how.
@@ -210,17 +210,38 @@ install_failed() {
     exit 1
 }
 
-# Once, at the end of a Pro install: the same warning as the doctor's
-# public-address check. At home the router's NAT keeps the published ports
+# Once, at the end of a Pro install: where --listen put the ports, or
+# without it the same warning as the doctor's public-address check. At home the router's NAT keeps the published ports
 # in the house; a host whose uplink holds a public IPv4 address (a hosting
 # provider, a network without NAT) publishes them to the Internet. Nothing is
 # changed: which address the ports listen on is `fleet lead listen`'s, the
 # firewall the operator's. Advisory: it never fails the install (no route,
 # no `ip`: the warning is simply not printed).
-public_address_warning() {
-    local a
+install_exposure() {
+    local a listen
     a="$(public_uplink_v4)"
+    listen="$(listen_address)"
+    if [ -n "$listen" ]; then
+        echo
+        echo "Published on $(fleet_listen_described "$listen"), and on this host's loopback, only:"
+        echo "$(fleet_published_ports)."
+        fleet_listen_caveats "$listen"
+        # SmokePing is on the host network: its page is no published port.
+        if [ -n "$a" ] && [ "$(host_role)" != lead ]; then
+            echo "Warning: SmokePing's own page (port 80) does not follow that address, and this"
+            echo "host's uplink holds the public address $a: allow port 80 only from your own"
+            echo "addresses in the provider's firewall."
+        fi
+        return 0
+    fi
     [ -n "$a" ] || return 0
+    if [ "$(host_role)" = lead ]; then
+        echo
+        echo "Warning: this host's uplink holds the public address $a, and its ports are open"
+        echo "to the Internet, as --listen all asks: $(fleet_published_ports)."
+        echo "To publish them on its tailnet address only: $(cli_name) fleet lead listen tailscale"
+        return 0
+    fi
     echo
     echo "Warning: this host's uplink holds the public address $a, so ports 3000"
     echo "(Grafana), 8080 (the web admin) and 8086 (InfluxDB) are open to the Internet,"
@@ -232,8 +253,28 @@ public_address_warning() {
     echo "docs/doctor.md says more."
 }
 
+# What `install --role lead` cannot be combined with, before anything is
+# asked or changed. A dedicated lead creates or joins a fleet once it runs:
+# both commands need its lead service.
+install_check_lead() {
+    local database="$1" profiles="$2" fleet_flags="$3"
+    if [ "$fleet_flags" = 1 ]; then
+        echo "--role lead makes a dedicated lead, and the --fleet-* flags set up a host that measures. Install the lead, then: $(cli_name) fleet init, or $(cli_name) fleet lead join." >&2
+        return 2
+    fi
+    if [ -n "$profiles" ]; then
+        echo "--profiles: a dedicated lead measures nothing, so it runs none of them ($profiles)." >&2; return 2
+    fi
+    if [ "$database" = clickhouse ]; then
+        echo "A dedicated lead keeps its fleet's data in InfluxDB: --role lead goes without --database clickhouse." >&2; return 2
+    fi
+}
+
 cmd_install() {
     local edition="$SMOKING_PI_EDITION" database=influxdb profiles="" yes=0
+    # What this host is for and where its ports listen, from the first start
+    # on (docs/fleet.md, "A lead outside your home"). Pro only.
+    local role=all listen="" listen_given=0 setup_args=()
     # Fleet (docs/fleet.md): "" (standalone, the default), lead or join, and
     # what each needs. The join string stays in this shell's memory only.
     local fleet="" fleet_flags=0 fleet_urls="" fleet_name="" node_name="" site="" \
@@ -244,6 +285,13 @@ cmd_install() {
             --database) database="$2"; shift 2 ;;
             --profiles) profiles="$2"; shift 2 ;;
             --yes|-y) yes=1; shift ;;
+            --role|--listen)
+                [ $# -ge 2 ] && [ -n "$2" ] || { echo "$1 needs a value" >&2; exit 2; }
+                case "$1" in
+                    --role) role="$2" ;;
+                    --listen) listen="$2"; listen_given=1 ;;
+                esac
+                shift 2 ;;
             --fleet-init) fleet_init_flag=1; fleet_flags=1; shift ;;
             --fleet-join) fleet_join_flag=1; fleet_flags=1; shift ;;
             --fleet-url|--fleet-name|--fleet-node-name|--fleet-site|--fleet-join-file)
@@ -264,6 +312,22 @@ cmd_install() {
         esac
     done
     # Contradictions, before anything is asked or changed.
+    case "$role" in
+        all) ;;
+        lead) install_check_lead "$database" "$profiles" "$fleet_flags" || exit 2 ;;
+        probe) echo "A light probe is a probe of a fleet first: install, then $(cli_name) fleet join, then $(cli_name) role probe." >&2; exit 2 ;;
+        *) echo "--role takes all (it measures; the default) or lead (a dedicated lead, which measures nothing)." >&2; exit 2 ;;
+    esac
+    if [ "$listen_given" = 1 ]; then
+        listen="$(fleet_listen_resolve "$listen" "$(cli_name) install --listen")" || exit
+    elif [ "$role" = lead ] && [ -n "$(public_uplink_v4)" ]; then
+        echo "This host's uplink holds the public address $(public_uplink_v4): say where the lead's ports listen, before they do." >&2
+        echo "  --listen tailscale   this host's tailnet address only (recommended)" >&2
+        echo "  --listen ADDRESS     one IPv4 address this host holds" >&2
+        echo "  --listen all         every address: open to the Internet" >&2
+        echo "Nothing was changed." >&2
+        exit 2
+    fi
     if [ "$fleet_init_flag" = 1 ] && [ "$fleet_join_flag" = 1 ]; then
         echo "--fleet-init and --fleet-join: this Pi either creates a fleet or joins one, not both." >&2; exit 2
     fi
@@ -305,7 +369,8 @@ cmd_install() {
     for pr in ${profiles//,/ }; do
         case "$pr" in mcp|alerts|dns) ;; *) echo "unknown profile: $pr (mcp, alerts, dns)" >&2; exit 2 ;; esac
     done
-    if [ "$yes" = 0 ] && command -v whiptail >/dev/null; then
+    # A dedicated lead has nothing to choose: Pro, InfluxDB, no service.
+    if [ "$yes" = 0 ] && [ "$role" = all ] && command -v whiptail >/dev/null; then
         # Pro preselected: the guide recommends it, and Enter should agree.
         edition=$(whiptail --title "Smoking Pi" --default-item pro --menu "Which edition?" 15 70 3 \
             basic "SmokePing only" standard "+ web admin and PostgreSQL" \
@@ -327,6 +392,10 @@ cmd_install() {
     fi
     if [ "$fleet_flags" = 1 ] && [ "$edition" != pro ]; then
         echo "Fleet is part of the Pro edition; this install is $edition (docs/fleet.md)." >&2
+        exit 2
+    fi
+    if [ "$edition" != pro ] && { [ "$role" = lead ] || [ "$listen_given" = 1 ]; }; then
+        echo "--role lead and --listen are for the Pro edition; this install is $edition." >&2
         exit 2
     fi
     if [ "$edition" != pro ] && [ -n "$profiles" ]; then
@@ -354,7 +423,7 @@ cmd_install() {
     # Fleet: one question, "no" by default, and then nothing else is asked
     # or changed (docs/fleet.md, "At install"). Pro only: Basic and
     # Standard have no fleet agent.
-    if [ "$yes" = 0 ] && [ "$edition" = pro ] && [ "$fleet_flags" = 0 ] && command -v whiptail >/dev/null; then
+    if [ "$yes" = 0 ] && [ "$edition" = pro ] && [ "$role" = all ] && [ "$fleet_flags" = 0 ] && command -v whiptail >/dev/null; then
         fleet=$(whiptail --title "Smoking Pi" --default-item standalone --menu \
             "Is this Pi part of a fleet?\n\nA fleet is several Smoking Pis, in one place or many, shown together on one of them, the lead. You can create or join one later just as well." 16 76 3 \
             standalone "No, it runs on its own" \
@@ -436,8 +505,19 @@ cmd_install() {
     # compose_up: a host without /etc/localtime stops here, not halfway.
     host_ready || install_failed "this host is not ready"
     if [ "$edition" = pro ]; then
-        ( cd "$EDITION_DIR" && SMOKING_PI_INSTALL=1 ./setup.sh --database "$database" --env-file "$ENV_FILE" ) \
+        [ -z "$listen" ] || setup_args+=(--listen-address "$listen")
+        [ "$role" != lead ] || setup_args+=(--no-start)
+        ( cd "$EDITION_DIR" && SMOKING_PI_INSTALL=1 ./setup.sh --database "$database" --env-file "$ENV_FILE" "${setup_args[@]}" ) \
             || install_failed "setting up the $edition edition failed"
+        # A dedicated lead's first start is `role lead`'s, over settings no
+        # service has started on: nothing that measures ever runs here.
+        if [ "$role" = lead ]; then
+            if ! role_to_lead 1; then
+                # Without the role written, `up` would start measuring.
+                [ "$(host_role)" = lead ] || install_failed "making this host a lead failed" "role lead"
+                install_failed "starting the lead failed"
+            fi
+        fi
         if [ -n "$profiles" ]; then
             # setup.sh records the backend profile; append the optional ones
             # and start them. `alerts` needs settings the env file does not
@@ -519,13 +599,18 @@ cmd_install() {
     # at the end of an install it buried the one line that matters, the
     # address, under a hundred lines of troubleshooting.
     echo
-    echo "Installed: the $edition edition. The first measurements arrive after one"
-    echo "300-second step; then '$(cli_name) doctor --live' checks that they do."
+    if [ "$role" = lead ]; then
+        echo "Installed: the $edition edition, as a dedicated lead. It measures nothing."
+        echo "'$(cli_name) doctor --live' checks it."
+    else
+        echo "Installed: the $edition edition. The first measurements arrive after one"
+        echo "300-second step; then '$(cli_name) doctor --live' checks that they do."
+    fi
     if [ -n "$todo" ]; then
         echo "Still to do:"
         printf '%s\n' "$todo"
     fi
-    [ "$edition" != pro ] || public_address_warning || true
+    [ "$edition" != pro ] || install_exposure || true
     # From a clone, the command those lines name must exist by name
     # (setup.sh links it too; this one is for whoever skipped it).
     link_cli --quiet

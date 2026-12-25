@@ -9,6 +9,27 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Added
+
+- **A dedicated lead from its first start.** `smoking-pi install --role lead
+  --listen tailscale` writes the role and the listen address before any
+  container starts. Until now both were set after the install. On a rented
+  server, Grafana, InfluxDB and the web admin were therefore open to the
+  Internet until the second command ran, and the host started to measure
+  before the third stopped it. `--listen` also takes an address of the host,
+  or `all`, and works without `--role`. On a host with a public address,
+  `--role lead` without `--listen` is refused. An install without the two
+  flags runs the same commands as before.
+
+### Changed
+
+- **The `.local` name follows the listen address.** The mDNS responder is on
+  the host network, so it kept UDP 5353 open on every address of a host
+  whose ports were bound to one. With `SMOKING_PI_LISTEN_ADDRESS` set, it
+  answers only on the LAN interface that holds that address. When the
+  address is on the tailnet, it opens no socket and `smoking-pi.local` is
+  not announced. `MDNS_INTERFACES` still chooses the interfaces by name.
+
 ### Fixed
 
 - **`fleet lead join` works after `role lead`.** `role lead` turns the lead

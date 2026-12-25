@@ -10,6 +10,7 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
 
   install [--edition basic|standard|pro] [--database influxdb|clickhouse]
           [--profiles mcp,alerts,dns] [--yes]
+          [--role all|lead] [--listen tailscale|ADDRESS|all]
           [--fleet-init --fleet-url URL [--fleet-name NAME] | --fleet-join
           | --fleet-join-file FILE] [--fleet-node-name NAME] [--fleet-site SITE]
                      First install only: generate secrets, choose the edition,
@@ -22,6 +23,12 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      lead (fleet init), or join one (fleet join; the join
                      string on stdin or in FILE, chmod 600, never an argument).
                      A join or lead that fails leaves a standalone install.
+                     --role lead (Pro): a dedicated lead from its first start
+                     ('role lead'), so nothing that measures ever runs; then
+                     'fleet init' or 'fleet lead join'. --listen (Pro): the one
+                     address the published ports are on, before any is
+                     published ('fleet lead listen'). On a host with a public
+                     address, --role lead needs --listen.
   up | down | restart | status | logs [service]
                      The Compose stack, with the profiles recorded in the env file.
                      'restart' is in place (a changed file needs down + up);

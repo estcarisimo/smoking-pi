@@ -148,7 +148,7 @@ checkout's `cli/smoking-pi` in `/usr/local/bin`, else `~/.local/bin`, and
 | Start over | `sudo smoking-pi purge` | Deletes the volumes; `--config` also the env file and config |
 | Remove | `sudo apt remove` or `sudo apt purge` | See [Uninstalling](upgrades.md#uninstalling) |
 
-`install [--edition E] [--database D] [--profiles mcp,alerts,dns] [--yes]`
+`install [--edition E] [--database D] [--profiles mcp,alerts,dns] [--role lead] [--listen A] [--yes]`
 asks with menus or takes flags. It refuses to run over an existing env file:
 `setup.sh` would generate new secrets, and the PostgreSQL and InfluxDB
 volumes keep the old ones. It records the edition in `/etc/smoking-pi/edition`.
