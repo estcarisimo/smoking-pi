@@ -327,7 +327,7 @@ class Copy:
                 f"{_minute(oldest)}. Set it to 0 (keep everything) with 'sudo smoking-pi config "
                 "set FLEET_STORE_RETENTION_DAYS 0', then run this again. Nothing was copied.")
         copied = {name: self.ledger.summary(name)["done"] for name in self.ledger.buckets()}
-        need = sum(((span[1] - span[0]) // HOUR + 1 - copied.get(name, 0)) * HOUR_BYTES
+        need = sum(max(0, (span[1] - span[0]) // HOUR + 1 - copied.get(name, 0)) * HOUR_BYTES
                    for name, span in spans.items() if span and name.startswith("node-"))
         free = shutil.disk_usage(self.paths.root).free
         if free < need + RESERVE_BYTES:
