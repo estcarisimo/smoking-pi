@@ -1,8 +1,9 @@
 name: Cloud modules
 
-# The OpenTofu modules in shared/cloud, on every PR. Nothing here has a
-# credential or reaches a cloud provider: `tofu test` mocks the provider, and
-# pytest runs the real one against a fake API on loopback.
+# The OpenTofu modules in shared/cloud, and the `smoking-pi cloud` commands
+# that read them, on every PR. Nothing here has a credential or reaches a cloud
+# provider: `tofu test` mocks the provider, and pytest and bats run the real
+# one against a fake API on loopback.
 on:
   push:
     branches: [main]
@@ -45,7 +46,7 @@ jobs:
       - name: tofu fmt and ruff
         run: |
           tofu fmt -check -diff -recursive .
-          uvx ruff check --select E9,F63,F7,F82 tests
+          uvx ruff check --select E9,F63,F7,F82 tests ../../../cli/lib
       # The init also fills TF_PLUGIN_CACHE_DIR, where the next step finds the
       # provider without the network.
       - name: tofu validate and tofu test
@@ -57,3 +58,11 @@ jobs:
           done
       - name: The modules against a fake Hetzner API
         run: uvx --with-requirements tests/requirements.txt pytest tests -ra -q
+      - name: Install bats
+        # The commit that ci.yml pins. It says there why not from apt.
+        run: |
+          git init -q "$RUNNER_TEMP/bats-core"
+          git -C "$RUNNER_TEMP/bats-core" fetch -q --depth 1 https://github.com/bats-core/bats-core 3bca150ec86275d6d9d5a4fd7d48ab8b6c6f3d87
+          git -C "$RUNNER_TEMP/bats-core" checkout -q FETCH_HEAD
+      - name: smoking-pi cloud against the same fake
+        run: '"$RUNNER_TEMP/bats-core/bin/bats" ../../../cli/tests/cloud.bats'

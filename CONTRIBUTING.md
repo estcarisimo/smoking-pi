@@ -73,11 +73,13 @@ python -m doctor --repo-root . --live         # ...and against the running stack
 
 # The OpenTofu modules, in shared/cloud/hetzner. This needs OpenTofu 1.12 or
 # later. `tofu init` downloads the provider into the cache directory. The
-# pytest suite reads it there, and skips its tests when it is missing.
+# pytest suite, and the bats suite of `smoking-pi cloud`, read it there, and
+# skip their tests when it is missing.
 export TF_PLUGIN_CACHE_DIR=~/.cache/tofu-plugins; mkdir -p "$TF_PLUGIN_CACHE_DIR"
 tofu fmt -check -recursive .
 for m in keep host; do tofu -chdir=$m init -backend=false -lockfile=readonly && tofu -chdir=$m test; done
 uvx --with-requirements tests/requirements.txt pytest tests
+bats ../../../cli/tests/cloud.bats
 ```
 
 CI runs, on every PR: ruff (critical rules), shell syntax for every `.sh`,
