@@ -201,14 +201,16 @@ the unit first.
 
 ## Supported hosts
 
-Every release installs the package with each host's own `apt`. The
-`Proven by` column says how far that goes. For a given release, read its run
-rather than this table.
+Every pull request and every release installs the package in a container of
+each supported Debian and Ubuntu, with that host's own `apt`. Both call
+`.github/workflows/package-hosts.yml`. A release also starts Basic on Ubuntu
+VMs, because that needs the published images. The `Proven by` column says how
+far that goes. For a given release, read its run rather than this table.
 
 | Host | Install | Proven by |
 | --- | --- | --- |
-| Raspberry Pi OS (Debian 12), arm64 | Install Docker's repository first: Debian 12 has no Compose v2 | Release CI, Debian 12 container, package level; the stack on the reference Pi |
-| Debian 13, arm64 and amd64 | From Debian's own archive | Release CI, Debian 13 container, package level |
+| Raspberry Pi OS (Debian 12), arm64 | Install Docker's repository first: Debian 12 has no Compose v2 | CI, Debian 12 container, package level; the stack on the reference Pi |
+| Debian 13, arm64 and amd64 | From Debian's own archive | CI, Debian 13 container, package level |
 | Ubuntu 22.04, amd64 and arm64 | Yes | Release CI, VM: Basic started with the release's images |
 | Ubuntu 24.04, amd64 and arm64 | Yes | Release CI, VM, as above; one run with Docker's own engine |
 | Ubuntu 26.04, amd64 and arm64 | Yes; Pro needs v2.62.1 or later | Release CI, VM, as above |
@@ -252,8 +254,16 @@ docker run --rm -v "$PWD:/repo:ro" debian:trixie bash -c \
    /repo/packaging/tests/check-package.sh /repo/dist/smoking-pi_0.0.0~local_all.deb --expect-engine docker.io'
 ```
 
-For Debian 12, add Docker's repository first, as `release.yml` does, and
-expect `docker-ce`. `packaging/deb/build.sh` builds from the committed tree
+For Debian 12, add Docker's repository first, as `package-hosts.yml` does, and
+expect `docker-ce`.
+
+Before it renders an edition, the check writes `dummy` into the empty keys
+of `.env.template`, so that required variables have a value.
+`check-package.sh --fill-env TEMPLATE` prints the result, and CI's Compose
+jobs use it too. A key with a type on its `#:` line, such as `ipv4` or
+`int`, stays empty.
+
+`packaging/deb/build.sh` builds from the committed tree
 at `HEAD`, never the working tree.
 
 ## Homebrew

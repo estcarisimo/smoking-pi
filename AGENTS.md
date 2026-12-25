@@ -36,12 +36,14 @@ Python 3.14. **Every PR runs CI, and a check that can run on a PR runs on
 the PR** (decision of 2026-09-23, reversing "CI only for releases": what is
 deferred to the tag becomes a pile of release blockers). PR CI: ruff, shell
 syntax, compose config ×3 with the packaging guards, doctor, every module's
-tests, the strict docs build, CodeQL, and **every image built for arm64 and
-amd64** (not pushed; `Images build (all)` is the required check). All must be
+tests, the strict docs build, CodeQL, **every image built for arm64 and
+amd64** (not pushed; `Images build (all)` is the required check), and the
+`.deb` built and installed in Debian and Ubuntu containers
+(`package-hosts.yml`, which `release.yml` calls too). All must be
 green; CodeQL on a PR is diff-only, so "0 results" on a PR means *no new
 alerts*, not "fixed". The release adds what only a release can prove:
-`release.yml` publishes the fourteen images to GHCR from the tag, builds the
-`.deb` and installs it across the OS matrix, and `docs.yml` deploys the site.
+`release.yml` publishes the fourteen images to GHCR from the tag, starts the
+installed `.deb` with them on Ubuntu VMs, and `docs.yml` deploys the site.
 Where each image builds from is `packaging/image-context.sh`, read by both
 workflows. A Dockerfile change is still deployed on the reference Pi before
 merge: CI proves it builds, the Pi proves it runs.
@@ -226,7 +228,7 @@ triggers `release.yml` — fourteen images × two architectures to
 disagrees with `CITATION.cff`), then the `.deb` built from the tagged tree
 and installed with each supported host's own `apt` (Ubuntu 22.04/24.04/26.04
 VMs, both architectures, Basic started with the release's images; Debian
-12/13 containers, package-level — `docs/packaging.md`, *Supported hosts*).
+and Ubuntu containers, package-level — `docs/packaging.md`, *Supported hosts*).
 That same publish is the only one: `mcp-server` is in the matrix, and its
 image carries `io.modelcontextprotocol.server.name` (the Dockerfile label,
 repeated on the release build). `server.json` names that image and is not

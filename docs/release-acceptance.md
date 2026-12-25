@@ -16,13 +16,14 @@ rollback path below are what protect its data. Do not skip them.
 Every PR already runs every check that can run on a PR: lint, shell syntax,
 the module and CLI tests, Compose for the three editions, Grafana
 provisioning, the docs build, the apt repository, the Homebrew formula,
-every image built for arm64 and amd64, and CodeQL. A release adds only what
-a release alone can show:
+every image built for arm64 and amd64, CodeQL, and the `.deb` built and
+installed in Debian and Ubuntu containers. A release adds only what a release
+alone can show:
 
 | Only a release shows | Where |
 | --- | --- |
 | Every image published to GHCR as one multi-arch manifest, from the tagged commit | `release.yml`: `build`, `merge` |
-| The `.deb` from the tagged tree installs with each host's own `apt` | `release.yml`: `package`, `debian` |
+| The `.deb` from the tagged tree, the file that ships, installs with each host's own `apt` | `release.yml`: `package`, `debian` |
 | It installs, starts Basic, and upgrades from the previous release keeping its secrets | `release.yml`: `host` (Ubuntu VMs) |
 | `backup`, `purge --config` and `restore` bring back the same secrets, config and data | `release.yml`: `host`, `check-package.sh` steps 6b and 8 |
 | The stack comes back by itself when Docker restarts, or stops and starts | `release.yml`: `host`, `check-package.sh` step 6c |

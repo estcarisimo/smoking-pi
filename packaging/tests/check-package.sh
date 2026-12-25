@@ -4,8 +4,10 @@
 # it has -- and checks what an installed package must satisfy here. The
 # release workflow runs it on every supported host (docs/packaging.md,
 # "Supported hosts"): Ubuntu VMs, where it also starts an edition with the
-# release's images, and Debian containers, where there is no daemon and it
-# stops at what a package can prove without one.
+# release's images (--start), and Debian and Ubuntu containers, where there
+# is no daemon and it stops at what a package can prove without one. That
+# second half needs nothing published, so it also runs on every PR: both
+# workflows call .github/workflows/package-hosts.yml.
 #
 #   sudo packaging/tests/check-package.sh dist/smoking-pi_<ver>_all.deb [options]
 #     --version V        the version the package must report (a 0.0.0~ throwaway
@@ -27,10 +29,42 @@
 #                        `smoking-pi upgrade` -- the secrets must survive and
 #                        the containers must run the new images
 #
+#   packaging/tests/check-package.sh --fill-env TEMPLATE
+#                        print that .env.template with its empty free-text
+#                        keys filled in, and do nothing else: no root, no
+#                        package. The one placeholder fill, for step 4 below
+#                        and for ci.yml's compose-config job.
+#
 # Runs as root and leaves the host without the package. Local use: any
 # distro container on the Pi (mount the .deb), or a scratch VM.
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+fill_env() (
+    # $1 a .env.template, printed with `dummy` in every empty key whose
+    # value is free text, so that ${VAR:?} passes. The template says which
+    # those are: a key with a type on its `#:` line (ipv4, int, enum, url...)
+    # stays empty, because `dummy` is no value of any of them and empty is
+    # what a fresh install has there. Read by the command's own parser, in
+    # a subshell: its functions must not replace this script's.
+    template="$1"
+    [ -f "$template" ] || { echo "no template at $template" >&2; exit 2; }
+    # shellcheck source=cli/lib/config.sh
+    . "$ROOT/cli/lib/config.sh"
+    template_file() { echo "$template"; }
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [[ "$line" =~ ^([A-Z][A-Z0-9_]*)=$ ]] && [ "$(setting_type "${BASH_REMATCH[1]}")" = string ]; then
+            line+=dummy
+        fi
+        printf '%s\n' "$line"
+    done < "$template"
+)
+if [ "${1:-}" = --fill-env ]; then
+    [ $# = 2 ] || { echo "usage: $0 --fill-env TEMPLATE" >&2; exit 2; }
+    fill_env "$2"; exit
+fi
 
 DEB="" VERSION="" ENGINE="" START="" IMAGE_TAG="" OLD_DEB="" OLD_IMAGE_TAG=""
 while [ $# -gt 0 ]; do
@@ -197,9 +231,7 @@ grep -q ' ok, 0 warn, 0 fail' /tmp/check-package.doctor.out || fail "doctor did 
 # the state mounts must have left /opt.
 mkdir -p /etc/smoking-pi
 for ed in basic standard pro; do
-    # SMOKING_PI_LISTEN_ADDRESS stays empty, as in ci.yml's compose-config
-    # job: "dummy" is no IP address to publish a port on.
-    sed '/^SMOKING_PI_LISTEN_ADDRESS=$/!s/^\([A-Z_]*\)=$/\1=dummy/' "/opt/smoking-pi/editions/$ed/.env.template" > /tmp/check-package.env
+    fill_env "/opt/smoking-pi/editions/$ed/.env.template" > /tmp/check-package.env
     files=(-f docker-compose.yml)
     [ -f "/opt/smoking-pi/editions/$ed/docker-compose.packaged.yml" ] && files+=(-f docker-compose.packaged.yml)
     # shellcheck disable=SC1091
@@ -221,8 +253,8 @@ done
 # port is published on that address and no other in these two files (a
 # real lead also loads docker-compose.listen.yml, which adds loopback).
 # 192.0.2.10 is a documentation address (RFC 5737); nothing is started.
-sed -e 's/^SMOKING_PI_LISTEN_ADDRESS=$/SMOKING_PI_LISTEN_ADDRESS=192.0.2.10/' \
-    -e 's/^\([A-Z_]*\)=$/\1=dummy/' /opt/smoking-pi/editions/pro/.env.template > /tmp/check-package.env
+fill_env /opt/smoking-pi/editions/pro/.env.template \
+    | sed 's/^SMOKING_PI_LISTEN_ADDRESS=$/&192.0.2.10/' > /tmp/check-package.env
 # shellcheck disable=SC1091
 ( cd /opt/smoking-pi/editions/pro && set -a && . /etc/default/smoking-pi && set +a \
     && docker compose --env-file /tmp/check-package.env -f docker-compose.yml -f docker-compose.packaged.yml \
