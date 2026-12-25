@@ -35,7 +35,7 @@ setup() {
 #!/bin/sh
 echo "tofu \$*" >> "$CALLS"
 [ -z "\$OLD_TOFU" ] || { echo "{\"terraform_version\": \"\$OLD_TOFU\"}"; exit; }
-exec "$REAL_TOFU" "\$@"
+exec "${REAL_TOFU:-false}" "\$@"
 STUB
     cat > python3 <<STUB
 #!/bin/sh
@@ -47,7 +47,7 @@ STUB
 echo "curl $*" >> "$CALLS"
 case "$*" in
     *cdn-cgi/trace*) printf 'fl=1\nip=%s\n' "$OWN_V4" ;;
-    */Packages) printf 'Package: smoking-pi\nVersion: 9.9.9\n' ;;
+    */Packages) printf 'Package: smoking-pi\nVersion: 9.9.%s\n\n' 8 9 ;;
     *"-o "*github.com/opentofu/*) while [ "$1" != -o ]; do shift; done; cp "$ARCHIVE" "$2" ;;
     *) exit 97 ;;
 esac
@@ -300,8 +300,13 @@ This release does not have that command yet." ] || { echo "$output"; false; }
     OWN_V4=198.51.100.7 cloud plan office
     exits 0
     says "22 from 203.0.113.9/32 only"
-    says "OpenTofu would change nothing. The lead is as asked for."
+    says "OpenTofu would change nothing. What exists at Hetzner is as asked for."
     says_not "cloud apply"
+    # The release that the lead runs is not at Hetzner.
+    cloud plan office --version 9.9.8
+    exits 0
+    says "version  not read or changed here. On the server: sudo smoking-pi upgrade"
+    says_not 9.9.8
     cloud plan office --type cx33
     exits 0
     says "host     update   server"
@@ -310,6 +315,21 @@ This release does not have that command yet." ] || { echo "$output"; false; }
     says "keep     create   IPv4"
     says "host     replace  server"
     says "A replaced server is a new machine. The volume stays."
+    says "version  smoking-pi 9.9.9, the same as this command"
+    # Hetzner's documentation refuses these three (docs/plan-lead-on-hetzner.md).
+    cloud plan office --type cax11
+    exits 1
+    [ "$output" = "Hetzner does not change this server to cax11: cx23 is amd64, and cax11 is arm64." ] || { echo "$output"; false; }
+    cloud plan office --type cx13
+    exits 1
+    [ "$output" = "Hetzner does not change this server to cx13: its disk has 40 GB, and cx13 has 20 GB." ] || { echo "$output"; false; }
+    cloud plan office --type cx13-net
+    exits 1
+    [ "$output" = "Hetzner does not change this server to cx13-net: cx23 has local storage, and cx13-net has network storage." ] || { echo "$output"; false; }
+    # A new server can be of any type.
+    cloud plan office --type cax11 --listen public
+    exits 0
+    says "host     replace  server"
     cloud plan office --location hel1
     exits 1
     says "The lead's volume is in nbg1, and Hetzner does not move a volume to another location."
@@ -405,6 +425,21 @@ It is as the modules of this release ask for." ] || { echo "$output"; false; }
     only_read
 }
 
+@test "cloud status: with only the volume's state lost, nothing else is said to differ" {
+    local mode
+    for mode in "" public; do
+        hetzner
+        rm -rf "$STATES"
+        create_lead office $mode
+        rm -rf "$STATES/office/keep"
+        OPEN_PORTS=22 cloud status office
+        exits 1
+        says "This machine has no state for: volume office-data"
+        says_not "as asked for"
+        only_read
+    done
+}
+
 @test "cloud status: no such lead, or the token of another project" {
     hetzner
     cloud status office
@@ -460,6 +495,25 @@ Set HCLOUD_TOKEN to look for leads in its Hetzner project too." ] || { echo "$ou
     says "https://opentofu.org/docs/intro/install/"
     says "--get-tofu"
     if grep -q github.com "$CALLS"; then false; fi
+}
+
+@test "cloud: without an OpenTofu that runs, it says how to get one, and nothing else" {
+    local needs="This command needs OpenTofu 1.12 or later, and this machine has none that runs."
+    # As a version manager's, with no version chosen.
+    printf '#!/bin/sh\necho "no version is set" >&2\nexit 126\n' > bin/tofu
+    cloud plan office
+    exits 1
+    [ "${lines[0]}" = "no version is set" ]
+    [ "${lines[1]}" = "$needs" ] || { echo "$output"; false; }
+    says_not Traceback
+    # And with none at all, unless this machine's is where its other tools are.
+    rm bin/tofu
+    PATH="$BATS_TEST_TMPDIR/bin:/usr/bin:/bin"
+    if ! command -v tofu; then
+        cloud plan office
+        exits 1
+        [ "${lines[0]}" = "$needs" ] || { echo "$output"; false; }
+    fi
 }
 
 @test "cloud plan --get-tofu: a download that does not match its checksum is deleted, and never run" {
@@ -534,11 +588,21 @@ Set HCLOUD_TOKEN to look for leads in its Hetzner project too." ] || { echo "$ou
     says "a whole number from 10 to 10240"
     run "$CLI" cloud plan office --listen everywhere < /dev/null
     exits 2
-    # The private key, by mistake.
-    run "$CLI" cloud plan office --ssh-key "$HOME/.ssh/id_ed25519" < /dev/null
-    exits 2
-    says "never the private key"
+    # The private key, by mistake; and a file with no key, which is not the
+    # same as no option.
+    : > empty.pub; printf '\n%s\n' "$(cat "$HOME/.ssh/id_ed25519.pub")" > second-line.pub
+    local file
+    for file in "$HOME/.ssh/id_ed25519" empty.pub second-line.pub; do
+        run "$CLI" cloud plan office --ssh-key "$file" < /dev/null
+        exits 2
+        [ "$output" = "The first line of $file is not an SSH public key. Give the .pub file, never the private key." ] || { echo "$output"; false; }
+    done
+}
+
+@test "cloud plan: a release that the server could not install is refused" {
+    hetzner
     cloud plan office --version 8.0.0
     exits 1
     says "smoking-pi 8.0.0 is not in the apt repository"
+    not_asked
 }

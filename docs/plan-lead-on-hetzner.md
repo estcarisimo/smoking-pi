@@ -79,10 +79,20 @@ These options change the plan:
 | `--listen public`, which opens port 8443 to every address, for probes outside your tailnet | `tailscale`: no port open for the probes |
 | `--ssh-from 198.51.100.7`, who can reach port 22. Repeat it for more than one address or network | The public IPv4 address of this machine, as 1.1.1.1 sees it |
 | `--ssh-key FILE.pub` | See [Before you start](#before-you-start) |
-| `--version X.Y.Z`, the release for the server | The release of this command |
+| `--version X.Y.Z`, the release for a new server | The release of this command |
 
 For a lead that exists, the command keeps what the lead was created with, and
-shows what each option you give would change.
+shows what each option you give would change at Hetzner. Two options have
+limits there:
+
+- `--type`: Hetzner stops the server to change its type. The new type needs
+  the same architecture, the same kind of storage, and a disk at least as large
+  as the server's. The command refuses any other type. These rules are the ones
+  in [Hetzner's FAQ](https://docs.hetzner.com/cloud/servers/faq/) and API
+  documentation. This project has not tried one on a real server yet.
+- `--version` matters only when the server is new. The command does not read
+  or change the release that a lead runs. To change it,
+  [upgrade on the server](upgrades.md).
 
 ## When it refuses
 

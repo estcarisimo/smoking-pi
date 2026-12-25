@@ -126,6 +126,8 @@ class ServerType:
     location: str
     cores: int
     memory: float
+    disk: int
+    storage: str
     arch: str
     price: Decimal
     available: bool
@@ -137,6 +139,8 @@ class ServerType:
             location=location,
             cores=raw["cores"],
             memory=raw["memory"],
+            disk=raw["disk"],
+            storage=raw["storage_type"],
             arch={"x86": "amd64", "arm": "arm64"}.get(
                 raw["architecture"], raw["architecture"]
             ),
@@ -213,7 +217,15 @@ class State:
         volume, address = self.get("hcloud_volume"), self.get("hcloud_primary_ip")
         server, firewall = self.get("hcloud_server"), self.get("hcloud_firewall")
         key = self.get("hcloud_ssh_key")
+        attachment = self.get("hcloud_volume_attachment")
         known: dict = {}
+        # The ids that host was given, for when the state of keep is lost.
+        if server:
+            known |= {k: server[k] for k in ("server_type", "location")}
+            if kept := server["public_net"][0]["ipv4"]:
+                known["ipv4_id"] = kept
+        if attachment:
+            known["volume_id"] = attachment["volume_id"]
         if volume:
             known |= {
                 "location": volume["location"],
@@ -223,8 +235,6 @@ class State:
             }
         if address:
             known["ipv4_id"] = address["id"]
-        if server:
-            known |= {k: server[k] for k in ("server_type", "location")}
         if firewall:
             sources = {rule["port"]: rule["source_ips"] for rule in firewall["rule"]}
             known["ssh_from"] = sources.get("22", [])
@@ -367,6 +377,26 @@ def no_stock(
     )
 
 
+def obstacle(server: dict, to: ServerType) -> str:
+    """Why Hetzner would not make a server another type, or nothing.
+
+    What it documents: docs.hetzner.com/cloud/servers/faq, and the change_type
+    action in its API's description.
+    """
+    now = ServerType.read(server["server_type"], server["location"]["name"])
+    disk = server["primary_disk_size"]
+    if now.arch != to.arch:
+        return f"{now.name} is {now.arch}, and {to.name} is {to.arch}"
+    if now.storage != to.storage:
+        return (
+            f"{now.name} has {now.storage} storage, and {to.name} has"
+            f" {to.storage} storage"
+        )
+    if to.disk < disk:
+        return f"its disk has {disk:g} GB, and {to.name} has {to.disk:g} GB"
+    return ""
+
+
 def plan(args: argparse.Namespace) -> int:
     api, state = Hetzner(), State(args.dir / args.name)
     given = {
@@ -382,13 +412,14 @@ def plan(args: argparse.Namespace) -> int:
     settings |= {k: v for k, v in given.items() if v is not None}
     location, public = settings["location"], settings["public"]
 
-    if strangers := not_in_state(state, find(api, state, args.name)):
+    found = find(api, state, args.name)
+    if strangers := not_in_state(state, found):
         raise Refused(
             f'This project already has a lead "{args.name}", and this machine has no'
             f" state for: {strangers}. Creating it again would fail."
             f" See it with: smoking-pi cloud status {args.name}"
         )
-    if "volume_id" in known:
+    if "volume_gb" in known:
         if location != known["location"]:
             raise Refused(
                 f"The lead's volume is in {known['location']}, and Hetzner does not"
@@ -422,11 +453,16 @@ def plan(args: argparse.Namespace) -> int:
         raise no_stock(*asked, types, prices)
     tofu = Tofu(args.tofu, args.modules, state.home)
     changes = {module: tofu.plan(module, settings) for module in MODULES}
+    server_change = changes["host"].get("server")
+    new_server = server_change in ("create", "replace")
+    if server_change == "update":
+        for current in found["servers"]:
+            if reason := obstacle(current, server):
+                raise Refused(
+                    f"Hetzner does not change this server to {server.name}: {reason}."
+                )
     # A new server takes one from the stock, and so does another type.
-    takes_one = (
-        changes["host"].get("server") in ("create", "replace")
-        or known["server_type"] != server.name
-    )
+    takes_one = new_server or known["server_type"] != server.name
     if takes_one and not server.available:
         raise no_stock(*asked, types, prices)
 
@@ -451,17 +487,18 @@ def plan(args: argparse.Namespace) -> int:
     for ports in opened or ["nothing"]:
         print(f"  open     {ports} (listen: {listen})")
     print("  SSH key  " + " ".join([key[0], f"...{key[1][-12:]}", *key[2:]]))
-    print(f"  version  {args.version_text}")
+    upgrade = "not read or changed here. On the server: sudo smoking-pi upgrade"
+    print(f"  version  {args.version_text if new_server else upgrade}")
 
     if not any(changes.values()):
-        print("OpenTofu would change nothing. The lead is as asked for.")
+        print("OpenTofu would change nothing. What exists at Hetzner is as asked for.")
         return 0
     print("OpenTofu would, in the lead's two states:")
     for module, actions in changes.items():
         for action in sorted(set(actions.values())):
             things = ", ".join(w for w, a in actions.items() if a == action)
             print(f"  {module}     {action:9}{things}")
-    if changes["host"].get("server") == "replace":
+    if server_change == "replace":
         print("A replaced server is a new machine. The volume stays.")
     if changes["keep"].get("IPv4") == "delete":
         print("Probes that reach the lead at its kept IPv4 will lose it.")

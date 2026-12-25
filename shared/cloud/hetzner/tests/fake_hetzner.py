@@ -43,22 +43,27 @@ def price(net: str) -> Resource:
 
 
 def server_type(
-    id: int, name: str, architecture: str, size: tuple[int, int], net: dict[str, str]
+    id: int,
+    name: str,
+    architecture: str,
+    size: tuple[int, int, int],
+    net: dict[str, str],
+    storage: str = "local",
 ) -> Resource:
     """`net` is the monthly price in each location that has the type."""
-    cores, memory = size
+    cores, memory, disk = size
     return {
         "id": id,
         "name": name,
         "description": "",
         "cores": cores,
         "memory": float(memory),
-        "disk": 40,
+        "disk": disk,
         "prices": [
             {"location": location, "price_monthly": price(monthly)}
             for location, monthly in net.items()
         ],
-        "storage_type": "local",
+        "storage_type": storage,
         "cpu_type": "shared",
         "architecture": architecture,
         "locations": [
@@ -70,10 +75,11 @@ def server_type(
 
 # Invented prices, no two alike, so that a test sees which one was read.
 SERVER_TYPES = [
-    server_type(21, "cx13", "x86", (1, 2), {"nbg1": "3.1000"}),
-    server_type(22, "cx23", "x86", (2, 4), {"nbg1": "5.4900", "hel1": "5.7900"}),
-    server_type(23, "cax11", "arm", (2, 4), {"nbg1": "5.9900"}),
-    server_type(24, "cx33", "x86", (4, 8), {"nbg1": "8.4900"}),
+    server_type(21, "cx13", "x86", (1, 2, 20), {"nbg1": "3.1000"}),
+    server_type(22, "cx23", "x86", (2, 4, 40), {"nbg1": "5.4900", "hel1": "5.7900"}),
+    server_type(23, "cax11", "arm", (2, 4, 40), {"nbg1": "5.9900"}),
+    server_type(24, "cx33", "x86", (4, 8, 80), {"nbg1": "8.4900"}),
+    server_type(25, "cx13-net", "x86", (1, 2, 40), {"nbg1": "3.9000"}, "network"),
 ]
 PRICING = {
     "currency": "EUR",
@@ -413,9 +419,9 @@ class FakeHetzner:
             included_traffic=1,
             volumes=[],
             load_balancers=[],
-            primary_disk_size=40,
             placement_group=None,
         )
+        server["primary_disk_size"] = server["server_type"]["disk"]
         address["assignee_id"] = server["id"]
         return server
 

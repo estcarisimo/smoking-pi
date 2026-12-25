@@ -42,13 +42,13 @@ cloud_find_tofu() {
     local oldest have="" pinned="$CLOUD_CACHE/tofu-$CLOUD_TOFU_VERSION"
     oldest="$(sed -n 's/.*required_version = ">= \(.*\)".*/\1/p' "$SMOKING_PI_HOME/shared/cloud/hetzner/keep/versions.tf")"
     if CLOUD_TOFU="$(command -v tofu)"; then
-        have="$("$CLOUD_TOFU" version -json | python3 -c 'import json, sys; print(json.load(sys.stdin)["terraform_version"])')" || have=""
+        have="$("$CLOUD_TOFU" version -json | sed -n 's/.*"terraform_version": *"\([^"]*\)".*/\1/p')" || have=""
         if [ -n "$have" ] && [ "$(printf '%s\n' "$oldest" "$have" | sort -V | head -n 1)" = "$oldest" ]; then return 0; fi
     fi
     CLOUD_TOFU="$pinned"
     [ ! -x "$pinned" ] || return 0
     if [ "$1" = 1 ]; then cloud_get_tofu; return; fi
-    echo "This command needs OpenTofu $oldest or later, and this machine has ${have:-none}." >&2
+    echo "This command needs OpenTofu $oldest or later, and this machine has ${have:-none that runs}." >&2
     echo "Install it (https://opentofu.org/docs/intro/install/), or run this again with --get-tofu:" >&2
     echo "it downloads OpenTofu $CLOUD_TOFU_VERSION (35 MB) from its GitHub release into $CLOUD_CACHE," >&2
     echo "for this command only, and checks its SHA-256 first." >&2
@@ -121,6 +121,11 @@ cloud_public_key() {
     ssh-add -L 2>/dev/null | head -n 1 || true
 }
 
+# As the module takes it (shared/cloud/hetzner/host/variables.tf).
+cloud_key_valid() {
+    [[ "$1" =~ ^(ssh-|ecdsa-sha2-|sk-)[a-z0-9@.-]+\ [A-Za-z0-9+/]+=*(\ .*)?$ ]]
+}
+
 cloud_name_valid() {
     [[ "$1" =~ ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$ ]] && return 0
     echo "'$1' is not a lead's name: 1 to 40 lowercase letters, digits and hyphens, and no hyphen at either end." >&2
@@ -139,7 +144,8 @@ cloud_plan() {
                     --ssh-from) from+=("$1" "$2") ;;
                     --ssh-key)
                         [ -r "$2" ] || { echo "--ssh-key $2: no such file here." >&2; return 2; }
-                        key="$(head -n 1 "$2")" ;;
+                        key="$(head -n 1 "$2")"
+                        cloud_key_valid "$key" || { echo "The first line of $2 is not an SSH public key. Give the .pub file, never the private key." >&2; return 2; } ;;
                     --version) version="$2" ;;
                     --volume-gb)
                         { [[ "$2" =~ ^[1-9][0-9]{1,4}$ ]] && [ "$2" -le 10240 ]; } \
@@ -164,14 +170,9 @@ cloud_plan() {
     [ "${#from[@]}" = 0 ] || networks="$(cloud_py networks "${from[@]}")" || return 2
     if [ -z "$key" ] && ! cloud_state_has "$name" hcloud_ssh_key; then
         key="$(cloud_public_key)"
-        [[ "$key" == *-* ]] || { echo "No SSH key of yours in ~/.ssh or in the SSH agent. Say which public key logs in to the server: --ssh-key FILE.pub" >&2; return 2; }
+        cloud_key_valid "$key" || { echo "No SSH key of yours in ~/.ssh or in the SSH agent. Say which public key logs in to the server: --ssh-key FILE.pub" >&2; return 2; }
     fi
-    # (As the module takes it: shared/cloud/hetzner/host/variables.tf.)
-    if [ -n "$key" ]; then
-        [[ "$key" =~ ^(ssh-|ecdsa-sha2-|sk-)[a-z0-9@.-]+\ [A-Za-z0-9+/]+=*(\ .*)?$ ]] \
-            || { echo "That is not an SSH public key. Give the .pub file, never the private key: --ssh-key FILE.pub" >&2; return 2; }
-        args+=(--ssh-public-key "$key")
-    fi
+    [ -z "$key" ] || args+=(--ssh-public-key "$key")
     own="$(lead_host_own_version)"; own="${own/-rc./\~rc.}"
     version="${version:-$own}"; version="${version/-rc./\~rc.}"
     if [ -z "$version" ]; then
