@@ -47,8 +47,10 @@ fill_env() (
     # value is free text, so that ${VAR:?} passes. The template says which
     # those are: a key with a type on its `#:` line (ipv4, int, enum, url...)
     # stays empty, because `dummy` is no value of any of them and empty is
-    # what a fresh install has there. Read by the command's own parser, in
-    # a subshell: its functions must not replace this script's.
+    # what a fresh install has there. So a key without a type must render
+    # with any text in it: one that Compose parses needs its type in the
+    # template. Read by the command's own parser, in a subshell: its
+    # functions must not replace this script's.
     template="$1"
     [ -f "$template" ] || { echo "no template at $template" >&2; exit 2; }
     # shellcheck source=cli/lib/config.sh

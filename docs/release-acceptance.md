@@ -2,8 +2,8 @@
 
 The release checklist: how a release is cut, what it must show on real
 Raspberry Pi hardware before it is tagged, and how the result is recorded.
-The release workflow proves the package on Ubuntu VMs and Debian containers
-([Supported hosts](packaging.md#supported-hosts)). Only a Pi shows the
+The release workflow proves the package on Ubuntu VMs and in Debian and Ubuntu
+containers ([Supported hosts](packaging.md#supported-hosts)). Only a Pi shows the
 kernel, the Wi-Fi driver, the first hop, boot order against
 `docker.service`, and whether the measurements are still right.
 

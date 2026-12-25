@@ -201,11 +201,13 @@ the unit first.
 
 ## Supported hosts
 
-Every pull request and every release installs the package in a container of
-each supported Debian and Ubuntu, with that host's own `apt`. Both call
+Every pull request and every release installs the package in containers, with
+each host's own `apt`: Debian 12 and 13 on arm64 and amd64, and Ubuntu 22.04,
+24.04, and 26.04 on amd64 only. Both call
 `.github/workflows/package-hosts.yml`. A release also starts Basic on Ubuntu
-VMs, because that needs the published images. The `Proven by` column says how
-far that goes. For a given release, read its run rather than this table.
+VMs of both architectures, because that needs the published images. The
+`Proven by` column says how far that goes. For a given release, read its run
+rather than this table.
 
 | Host | Install | Proven by |
 | --- | --- | --- |
