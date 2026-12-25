@@ -15,7 +15,9 @@
 # The smoking-pi command adds it when SMOKING_PI_LISTEN_ADDRESS is set
 # (cli/lib/core.sh), and only then: unset, the stack renders exactly from
 # docker-compose.yml as before. Compose appends these to the service's own
-# ports (two bindings of one port on two addresses).
+# ports (two bindings of one port on two addresses; with the listen address
+# itself on 127.0.0.1, as `fleet lead listen public` sets it, the two are
+# one and Compose keeps one).
 #
 # By hand: docker compose -f docker-compose.yml -f docker-compose.listen.yml up -d
 services:

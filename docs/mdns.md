@@ -52,10 +52,10 @@ what keeps it from fighting itself.
 | `MDNS_INTERFACES` | Every LAN interface | Comma-separated interfaces to answer on, such as `wlan0,eth0` |
 | `SMOKING_PI_LISTEN_ADDRESS` | Unset | On Pro, the one address the ports are published on. The service then answers only on the LAN interface that holds it, unless `MDNS_INTERFACES` is set |
 
-With `SMOKING_PI_LISTEN_ADDRESS` on the tailnet, no LAN interface holds the
-address. The service then opens no socket, so UDP 5353 stays closed on a
-host with a public address, and `smoking-pi url` prints no `.local` name.
-The address is set with `smoking-pi install --listen` or
+With `SMOKING_PI_LISTEN_ADDRESS` on the tailnet or on `127.0.0.1`, no LAN
+interface holds the address. The service then opens no socket, so UDP 5353
+stays closed on a host with a public address, and `smoking-pi url` prints no
+`.local` name. The address is set with `smoking-pi install --listen` or
 `smoking-pi fleet lead listen`. With both settings, a `MDNS_INTERFACES` that
 names no interface with an IPv4 address leaves the container `unhealthy`,
 and its log says so.

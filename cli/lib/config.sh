@@ -340,8 +340,8 @@ cmd_config() {
             fi
             # Where every port listens: its command checks the address is
             # this host's and that the lead URLs still reach it.
-            if [ "$key" = SMOKING_PI_LISTEN_ADDRESS ]; then
-                echo "Where the published ports listen is set with $(cli_name) fleet lead listen tailscale | ADDRESS | all, which checks the address is this host's and that the lead URLs still reach it." >&2
+            if [ "$key" = SMOKING_PI_LISTEN_ADDRESS ] || [ "$key" = FLEET_LEAD_LISTEN_ADDRESS ]; then
+                echo "Where the published ports listen is set with $(cli_name) fleet lead listen tailscale | public | ADDRESS | all, which checks the address is this host's and that the lead URLs still reach it." >&2
                 return 2
             fi
             if [ "$key" = FLEET_LEAD_MODE ] && [ "$(host_role)" = lead ] && [ "$sub" = set ] && [ "${value,,}" != dedicated ]; then

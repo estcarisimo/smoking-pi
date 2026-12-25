@@ -151,7 +151,9 @@ checkout's `cli/smoking-pi` in `/usr/local/bin`, else `~/.local/bin`, and
 `install [--edition E] [--database D] [--profiles mcp,alerts,dns] [--role lead] [--listen A] [--yes]`
 asks with menus or takes flags. It refuses to run over an existing env file:
 `setup.sh` would generate new secrets, and the PostgreSQL and InfluxDB
-volumes keep the old ones. It records the edition in `/etc/smoking-pi/edition`.
+volumes keep the old ones. With `--role lead`, a host that is already a
+dedicated lead keeps its env file, and the command finishes what an earlier
+run left. It records the edition in `/etc/smoking-pi/edition`.
 
 `upgrade [--skip-doctor]` pulls the release's images when a version is set,
 and runs `compose build --pull` from a clone off any tag. Then it runs

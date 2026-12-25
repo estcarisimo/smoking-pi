@@ -25,6 +25,7 @@ ENV_FILE="${SMOKING_PI_ENV_FILE:-$SCRIPT_DIR/.env}"
 # What `smoking-pi install --listen` and `--role lead` pass, so that the
 # first start is already the one asked for.
 LISTEN_ADDRESS=""
+LEAD_LISTEN_ADDRESS=""
 START=1
 
 # Parse command line arguments
@@ -40,6 +41,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --listen-address)
             LISTEN_ADDRESS="$2"
+            shift 2
+            ;;
+        --lead-listen-address)
+            LEAD_LISTEN_ADDRESS="$2"
             shift 2
             ;;
         --no-start)
@@ -65,6 +70,7 @@ while [[ $# -gt 0 ]]; do
             echo "                      also read from SMOKING_PI_ENV_FILE)"
             echo "  --listen-address <ip>  Publish every port on this address of the host only"
             echo "                      (smoking-pi install --listen checks it first)"
+            echo "  --lead-listen-address <ip>  Publish the fleet lead's port on this one instead"
             echo "  --no-start          Write the settings and passwords, start nothing"
             echo "  -h, --help         Show this help message"
             echo ""
@@ -118,6 +124,9 @@ if [ -f "$ENV_FILE" ]; then
     sed -i "s/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=$DATABASE/" "$ENV_FILE"
     if [ -n "$LISTEN_ADDRESS" ]; then
         sed -i "s/^SMOKING_PI_LISTEN_ADDRESS=.*/SMOKING_PI_LISTEN_ADDRESS=$LISTEN_ADDRESS/" "$ENV_FILE"
+    fi
+    if [ -n "$LEAD_LISTEN_ADDRESS" ]; then
+        sed -i "s/^FLEET_LEAD_LISTEN_ADDRESS=.*/FLEET_LEAD_LISTEN_ADDRESS=$LEAD_LISTEN_ADDRESS/" "$ENV_FILE"
     fi
 fi
 if [ "$START" = 0 ]; then

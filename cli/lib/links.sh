@@ -44,6 +44,21 @@ ipv6_base() {
     echo "[$addr]${port:+:$port}"
 }
 
+# With Grafana and the web admin on loopback (`fleet lead listen public`), a
+# host in PUBLIC_BASE_HOST opens neither. One with a scheme or a port of its
+# own is a proxy's.
+links_dead_lan() {
+    local pub
+    case "$(listen_address)" in 127.*) ;; *) return 0 ;; esac
+    pub="$(env_get PUBLIC_BASE_HOST)"
+    case "$pub" in
+        ""|*://*|\[*\]:*) return 0 ;;
+        \[*\]|*:*:*) ;;
+        *:*) return 0 ;;
+    esac
+    echo "Warning: links in alerts use PUBLIC_BASE_HOST=$pub, and nothing listens there: Grafana and the web admin are on this host's loopback only. $(cli_name) links --tunnel https://... for a tunnel to them, or $(cli_name) links --off."
+}
+
 cmd_links() {
     local lan="" tunnel="" off=0 changed_lan=0 changed_tunnel=0 lead_grafana="" changed_lead=0
     while [ $# -gt 0 ]; do
@@ -68,6 +83,11 @@ cmd_links() {
         echo "Links are made by the alerter and the MCP server, Pro services; the $SMOKING_PI_EDITION edition has neither." >&2
         return 1
     fi
+    case "$lan:$(listen_address)" in
+        auto:127.*|mdns:127.*)
+            echo "Grafana and the web admin listen on this host's loopback only ($(cli_name) fleet lead listen), so no address of this host opens them from a phone. For a tunnel to them: $(cli_name) links --tunnel https://... (docs/cloudflare-tunnel-setup.md). Nothing was changed." >&2
+            return 1 ;;
+    esac
     if [ -n "$lead_grafana" ]; then
         if [ "$lead_grafana" = off ]; then
             lead_grafana=""
@@ -131,8 +151,12 @@ cmd_links() {
             *) echo "  at home:       http://$pub:3000/ (Grafana), http://$pub:8080/ (web admin)" ;;
         esac
     else
-        echo "  at home:       none (smoking-pi links --lan auto)"
+        case "$(listen_address)" in
+            127.*) echo "  at home:       none (Grafana and the web admin are on this host's loopback only)" ;;
+            *) echo "  at home:       none (smoking-pi links --lan auto)" ;;
+        esac
     fi
+    links_dead_lan
     case "$pub" in
         *.local|*.local:*|*://*.local|*://*.local:*)
             local held; held="$(mdns_name)"
