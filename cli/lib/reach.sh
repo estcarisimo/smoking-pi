@@ -189,8 +189,11 @@ cmd_url() {
     # IP above does not. The mdns service's name first: it says which name
     # it holds. `hostname`.local is only a guess -- Avahi renames itself to
     # <hostname>-2 on a conflict, and the reference Pi did, twice.
-    local name; name="$(mdns_name)"
-    if [ -z "$name" ] && command -v systemctl >/dev/null && systemctl is-active --quiet avahi-daemon 2>/dev/null; then
+    # Either name leads to a LAN address, so none is offered when the ports
+    # listen elsewhere, as on the tailnet.
+    local name=""
+    if listen_on_lan; then name="$(mdns_name)"; fi
+    if [ -z "$name" ] && listen_on_lan && command -v systemctl >/dev/null && systemctl is-active --quiet avahi-daemon 2>/dev/null; then
         name="$(hostname -s).local"
     fi
     if [ -n "$name" ]; then

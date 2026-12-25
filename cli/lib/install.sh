@@ -253,6 +253,15 @@ install_exposure() {
     echo "docs/doctor.md says more."
 }
 
+# --role lead and --listen are Pro's (what `--edition` or the guided screens chose).
+install_check_edition() {
+    local edition="$1" role="$2" listen_given="$3"
+    [ "$edition" != pro ] || return 0
+    [ "$role" = lead ] || [ "$listen_given" = 1 ] || return 0
+    echo "--role lead and --listen are for the Pro edition; this install is $edition." >&2
+    return 2
+}
+
 # What `install --role lead` cannot be combined with, before anything is
 # asked or changed. A dedicated lead creates or joins a fleet once it runs:
 # both commands need its lead service.
@@ -311,7 +320,9 @@ cmd_install() {
             *) echo "unknown option $1" >&2; exit 2 ;;
         esac
     done
-    # Contradictions, before anything is asked or changed.
+    # Contradictions, before anything is asked or changed. The edition
+    # first: what the others advise is Pro's.
+    install_check_edition "$edition" "$role" "$listen_given" || exit 2
     case "$role" in
         all) ;;
         lead) install_check_lead "$database" "$profiles" "$fleet_flags" || exit 2 ;;
@@ -394,10 +405,8 @@ cmd_install() {
         echo "Fleet is part of the Pro edition; this install is $edition (docs/fleet.md)." >&2
         exit 2
     fi
-    if [ "$edition" != pro ] && { [ "$role" = lead ] || [ "$listen_given" = 1 ]; }; then
-        echo "--role lead and --listen are for the Pro edition; this install is $edition." >&2
-        exit 2
-    fi
+    # Again: the guided screens may have chosen another edition.
+    install_check_edition "$edition" "$role" "$listen_given" || exit 2
     if [ "$edition" != pro ] && [ -n "$profiles" ]; then
         echo "note: --profiles applies to the pro edition only; ignored for $edition" >&2; profiles=""
     fi

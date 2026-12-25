@@ -141,10 +141,17 @@ def test_the_listen_address_chooses_the_interface(monkeypatch, env, names):
     assert sorted(main.answering_interfaces(env)) == names
 
 
-def test_no_socket_while_no_lan_interface_holds_the_listen_address(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("interfaces,listen,state,reason,check", [
+    ("", "192.168.1.10", "off", main.NOT_ON_LAN, 0),
+    # MDNS_INTERFACES overrides the listen address: the fault is its own.
+    ("eth1", "100.64.0.7", "no_interface", main.NO_SUCH_INTERFACE, 1),
+])
+def test_no_socket_while_there_is_no_interface_to_answer_on(
+        tmp_path, monkeypatch, capsys, interfaces, listen, state, reason, check):
     """The socket binds UDP 5353 on every address, a public one included, so
-    it is not opened at all; it is once the address appears."""
-    env = {"SMOKING_PI_LISTEN_ADDRESS": "192.168.1.10", "MDNS_STATE_DIR": str(tmp_path)}
+    it is not opened at all; it is once the interface has its address."""
+    env = {"SMOKING_PI_LISTEN_ADDRESS": listen, "MDNS_INTERFACES": interfaces,
+           "MDNS_STATE_DIR": str(tmp_path)}
     seen = []
 
     class Opened(Exception):
@@ -169,12 +176,13 @@ def test_no_socket_while_no_lan_interface_holds_the_listen_address(tmp_path, mon
     monkeypatch.setattr(main.signal, "signal", lambda *_: None)
     monkeypatch.setattr(main.threading, "Event", Clock)
     monkeypatch.setattr(net, "MulticastSocket", open_socket)
-    monkeypatch.setattr(net, "lan_interfaces", lambda only=None: (
-        TWO_UPLINKS if len(seen) >= 2 else {"eth0": TWO_UPLINKS["eth0"]}))
+    monkeypatch.setattr(net, "lan_interfaces", lambda only=None: {
+        n: i for n, i in TWO_UPLINKS.items()
+        if (n == "eth0" or len(seen) >= 2) and (not only or n in only)})
     with pytest.raises(Opened):
         main.run(env)
-    assert [(s["state"], s["reason"]) for s in seen] == [("off", main.NOT_ON_LAN)] * 2
+    assert [(s["state"], s["reason"]) for s in seen] == [(state, reason)] * 2
     monkeypatch.setenv("MDNS_STATE_DIR", str(tmp_path))
-    assert status.main(["--check"]) == 0
-    assert status.main([]) == 0
-    assert main.NOT_ON_LAN in capsys.readouterr().out
+    assert status.main(["--check"]) == check
+    assert status.main([]) == check
+    assert reason in capsys.readouterr().out

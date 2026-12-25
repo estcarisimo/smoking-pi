@@ -44,6 +44,7 @@ NAME_RULE = "MDNS_NAME must be letters, digits and inner hyphens, at most 58"
 # the status file or a stop.
 BATCH = 64
 NOT_ON_LAN = "the published ports listen on an address no LAN interface holds"
+NO_SUCH_INTERFACE = "no interface MDNS_INTERFACES names is up with an IPv4 address"
 NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,56}[a-z0-9])?$")
 
 
@@ -109,16 +110,23 @@ def answering_interfaces(env: dict) -> dict[str, dict]:
 
 
 def wait_for_interface(env: dict, path: str) -> bool:
-    """Until an interface holds the listen address, no socket: False when
-    told to stop first. A LAN address can come up after Docker does."""
+    """With a listen address set, no socket until there is an interface to
+    answer on: False when told to stop first. A LAN address can come up
+    after Docker does. A listen address off the LAN is a choice, so the name
+    is ``off``; MDNS_INTERFACES naming nothing usable is a fault, and
+    ``no_interface`` is not healthy."""
     if not env.get("SMOKING_PI_LISTEN_ADDRESS") or answering_interfaces(env):
         return True
-    log.info("%s: not answering for any name until one does", NOT_ON_LAN)
+    if configured_interfaces(env):
+        body = {"state": "no_interface", "reason": NO_SUCH_INTERFACE}
+    else:
+        body = {"state": "off", "reason": NOT_ON_LAN}
+    log.info("%s: not answering for any name until one does", body["reason"])
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     while not stop.is_set():
-        write_status(path, {"state": "off", "reason": NOT_ON_LAN})
+        write_status(path, body)
         stop.wait(STATUS_SECONDS)
         if answering_interfaces(env):
             return True

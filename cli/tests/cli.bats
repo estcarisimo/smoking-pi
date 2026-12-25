@@ -1419,6 +1419,36 @@ install_on_a_tty() {
     [[ "$output" != *".local"* ]]
 }
 
+@test "url offers a .local name only when the ports listen on the LAN" {
+    # Avahi runs here, and the mdns service holds a name (MDNS_INTERFACES can
+    # keep it on the LAN): both lead to the LAN address.
+    printf '#!/bin/sh\nexit 0\n' > "$BATS_TEST_TMPDIR/bin/systemctl"
+    chmod +x "$BATS_TEST_TMPDIR/bin/systemctl"
+    held='{\n "name": "smoking-pi.local",\n "state": "announced"\n}\n'
+    run "$CLI" url
+    [[ "$output" == *"Also, from most computers on this network: http://$(hostname -s).local:8080/"* ]]
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
+    echo SMOKING_PI_LISTEN_ADDRESS=100.64.0.7 >> "$SMOKING_PI_ENV_FILE"
+    export STUB_ADDR_LATE=100.64.0.7
+    for role in all lead; do
+        echo "SMOKING_PI_ROLE=$role" >> "$SMOKING_PI_ENV_FILE"
+        for STUB_MDNS in "" "$held"; do
+            STUB_MDNS="$STUB_MDNS" run "$CLI" url
+            [ "$status" -eq 0 ]
+            [[ "$output" == *"http://100.64.0.7:"* ]] && [[ "$output" != *".local"* ]]
+        done
+    done
+    # One LAN address chosen: the name still leads there.
+    cp "$BATS_TEST_TMPDIR/before" "$SMOKING_PI_ENV_FILE"
+    echo SMOKING_PI_LISTEN_ADDRESS=192.0.2.10 >> "$SMOKING_PI_ENV_FILE"
+    STUB_MDNS="$held" run "$CLI" url
+    [[ "$output" == *"http://smoking-pi.local:8080/"* ]]
+    # The same interfaces the responder leaves out.
+    for prefix in $(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import net; print(*net.VIRTUAL_PREFIXES)' "$REPO/shared/modules/mdns"); do
+        grep -A12 '^listen_on_lan()' "$REPO/cli/lib/core.sh" | grep -qF "|$prefix*" || { echo "$prefix"; false; }
+    done
+}
+
 @test "url over SSH: the address the client connected to, named as theirs, with a tunnel fallback" {
     SSH_CONNECTION="203.0.113.5 50000 192.0.2.44 22" run "$CLI" url
     [ "$status" -eq 0 ]
@@ -8782,12 +8812,15 @@ STUB
     refused --listen eth0
     refused --edition basic --listen 100.64.0.7; [[ "$output" == *"Pro edition"* ]]
     refused --edition standard --role lead --listen 100.64.0.7
+    # The edition is refused before any advice on where to listen.
+    refused --edition basic --role lead; [[ "$output" == *"Pro edition"* ]] && [[ "$output" != *"--listen all"* ]]
     refused --role lead --listen 100.64.0.7 --database clickhouse; [[ "$output" == *InfluxDB* ]]
     refused --role lead --listen 100.64.0.7 --profiles mcp
     refused --role lead --listen 100.64.0.7 --fleet-init --fleet-url 100.64.0.7; [[ "$output" == *"fleet lead join"* ]]
     # Logged out of the tailnet: said, with the way on.
     unset STUB_TS_IP
     refused --role lead --listen tailscale; [[ "$output" == *"no tailnet address"* ]]
+    refused --edition basic --listen tailscale; [[ "$output" == *"Pro edition"* ]] && [[ "$output" != *"tailnet"* ]]
 }
 
 @test "install --role lead whose first start fails names the command that goes on, never one that measures" {

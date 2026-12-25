@@ -29,6 +29,8 @@ version gets a matching GitHub release and git tag.
   answers only on the LAN interface that holds that address. When the
   address is on the tailnet, it opens no socket and `smoking-pi.local` is
   not announced. `MDNS_INTERFACES` still chooses the interfaces by name.
+  `smoking-pi url` then offers no `.local` address either, Avahi's
+  included, because nothing listens where that name leads.
 
 ### Fixed
 

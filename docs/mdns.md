@@ -56,7 +56,9 @@ With `SMOKING_PI_LISTEN_ADDRESS` on the tailnet, no LAN interface holds the
 address. The service then opens no socket, so UDP 5353 stays closed on a
 host with a public address, and `smoking-pi url` prints no `.local` name.
 The address is set with `smoking-pi install --listen` or
-`smoking-pi fleet lead listen`.
+`smoking-pi fleet lead listen`. With both settings, a `MDNS_INTERFACES` that
+names no interface with an IPv4 address leaves the container `unhealthy`,
+and its log says so.
 
 ```bash
 sudo smoking-pi config set MDNS_NAME smoking-pi-lab
