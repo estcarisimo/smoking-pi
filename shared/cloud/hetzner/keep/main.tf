@@ -28,11 +28,12 @@ locals {
   }
 }
 
+# No format: `smoking-pi fleet lead install --data-device` formats a volume that
+# is blank, and refuses one that holds a filesystem it did not make.
 resource "hcloud_volume" "data" {
   name              = "${var.name}-data"
   location          = var.location
   size              = var.volume_gb
-  format            = "ext4"
   labels            = local.labels
   delete_protection = var.protect_volume
 
