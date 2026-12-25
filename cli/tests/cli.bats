@@ -9272,61 +9272,7 @@ lead_host_setup() {
     : > "$SSH_LOG"; : > "$SSH_LOG.env"
     printf 'system debian:13\nsystem_name Debian GNU/Linux 13 (trixie)\narch amd64\nsudo yes\nram_mb 3900\ndisk_mb 35000\nlistening 0016\nuplink 203.0.113.7\naddresses 127.0.0.1 203.0.113.7 100.64.0.7\ntailnet 100.64.0.7\n' > "$SIM/base"
     ssh-keygen -q -t ed25519 -N '' -C sim -f "$SIM/hostkey"
-    cat > "$BATS_TEST_TMPDIR/bin8/ssh" <<'STUB'
-#!/bin/sh
-printf '%s\n' "$*" >> "$SSH_LOG"
-env >> "$SSH_LOG.env"
-case "$1" in -G) echo "user admin"; echo "hostname $SIM_ADDR"; exit 0 ;; esac
-known=""; for a; do case "$a" in UserKnownHostsFile=*) known="${a#*=}"; known="${known#\"}"; known="${known%\"}" ;; esac; done
-for cmd; do :; done
-n=$(cat "$SSH_LOG.n" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$SSH_LOG.n"
-cat > "$SSH_LOG.stdin.$n"
-[ -s "$known" ] || echo "$SIM_ADDR $(cut -d' ' -f1,2 "$SIM/hostkey.pub")" >> "$known"
-[ ! -f "$SIM/down" ] || { echo "admin@$SIM_ADDR: Permission denied (publickey)." >&2; exit 255; }
-cut_here() { [ "${SIM_CUT:-}" = "$1" ] && [ ! -f "$SIM/was_cut" ] && touch "$SIM/was_cut"; }
-case "$cmd" in
-    "sh -s"|"sh -s -- '/dev/"*)
-        echo "a line some login shell prints"
-        cat "$SIM/base"
-        [ ! -f "$SIM/disk" ] || printf 'data %s\ndata_size 10G\n' "$(cat "$SIM/disk")"
-        [ ! -f "$SIM/mounted" ] || echo "data_ready yes"
-        [ ! -f "$SIM/package" ] || echo "package $(cat "$SIM/package")"
-        [ ! -f "$SIM/package" ] || [ -f "$SIM/older" ] || echo "settles yes"
-        [ ! -f "$SIM/volumes" ] || echo "traces $(cat "$SIM/volumes")"
-        if [ -f "$SIM/role" ]; then
-            echo "env yes"; echo "edition pro"; echo "role $(cat "$SIM/role")"
-            [ ! -f "$SIM/urls" ] || echo "urls $(cat "$SIM/urls")"
-            [ ! -f "$SIM/release" ] || echo "data_release $(cat "$SIM/release")"
-            [ ! -f "$SIM/fleet" ] || [ ! -f "$SIM/up" ] || echo "fleet {\"lead\": {\"role\": \"$(cat "$SIM/fleet")\", \"state\": \"serving\", \"fleet_id\": \"0b1e2f3a-0000-4000-8000-000000000001\"}}"
-        fi ;;
-    *"bash -s -- '/dev/"*)
-        [ "$(cat "$SIM/disk")" != blank ] || echo "$n" >> "$SIM/formatted"
-        echo ours > "$SIM/disk"
-        cut_here format && exit 255
-        touch "$SIM/mounted"
-        cut_here mount && exit 255 ;;
-    *"bash -s -- '"*)
-        cut_here package && exit 255
-        echo "$cmd" | sed "s/.*bash -s -- '\([^']*\)'.*/\1/" > "$SIM/package"
-        [ ! -f "$SIM/older" ] || { echo "smoking-pi $(cat "$SIM/package") is too old" >&2; exit 1; } ;;
-    *"smoking-pi install --role lead "*)
-        if [ ! -f "$SIM/role" ] || [ "$(cat "$SIM/role")" != lead ]; then echo "$n" >> "$SIM/generated"; fi
-        if cut_here install; then echo all > "$SIM/role"; exit 255; fi
-        echo lead > "$SIM/role"; echo pro_influxdb-data > "$SIM/volumes"; touch "$SIM/up"
-        [ ! -f "$SIM/disk" ] || cp "$SIM/package" "$SIM/release"
-        cut_here start && exit 255 ;;
-    *"smoking-pi fleet lead listen "*) ;;
-    *"smoking-pi fleet init "*)
-        [ -f "$SIM/fleet" ] || echo "$n" >> "$SIM/created"
-        echo active > "$SIM/fleet"; echo "$cmd" | sed "s/.*--url '\([^']*\)'.*/\1/" > "$SIM/urls"
-        cut_here fleet && exit 255 ;;
-    *"smoking-pi fleet lead join "*)
-        cut_here fleet && exit 255
-        echo standby > "$SIM/fleet" ;;
-    *) echo "the simulated host does not know: $cmd" >&2; exit 97 ;;
-esac
-exit 0
-STUB
+    cp "$REPO/cli/tests/fake_ssh.sh" "$BATS_TEST_TMPDIR/bin8/ssh"
     # The two ways this machine looks out: the repository's index, a port.
     cat > "$BATS_TEST_TMPDIR/bin8/curl" <<'STUB'
 #!/bin/sh
