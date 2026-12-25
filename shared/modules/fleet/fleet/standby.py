@@ -233,8 +233,9 @@ def join(js: protocol.LeadJoinString, cfg: settings.Settings, paths: LeadPaths,
                 raise StandbyFailed(
                     "not_approved" if resp is not None else "unreachable",
                     ("Nobody approved this lead in time. Nothing was kept here, and the "
-                     "token is still unused until it expires: run 'smoking-pi fleet lead "
-                     "join' again (a new request: approve that one).") if resp is not None
+                     "token is spent on this request: print a new string on the active lead "
+                     "('smoking-pi fleet lead token'), then run 'smoking-pi fleet lead join' "
+                     "again.") if resp is not None
                     else (f"The active lead did not answer ({why}). Nothing was kept; run "
                           "the same join again."))
             sleep(float(resp.retry_after or 10) if resp is not None else 10.0)

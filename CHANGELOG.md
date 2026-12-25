@@ -41,8 +41,9 @@ version gets a matching GitHub release and git tag.
   holds no fleet yet does not stop it. Either order ends on the same
   settings. Both commands can be run again: on a standby of the same fleet,
   `fleet lead join` joins nothing, exits 0, and finishes a join that
-  stopped before its settings were written. A join string for another fleet
-  is refused by name.
+  stopped before its settings, its lead service or its InfluxDB credential
+  were in place. It takes the join string there too, pasted or piped. One
+  for another fleet is refused by name, and one cut short is an error.
 - **A GitHub Actions cache export no longer fails an image build.**
   On `main`, after the merge that taught a probe with no store to trace
   during a loss episode, `Image build (alerter, arm64)` built the image

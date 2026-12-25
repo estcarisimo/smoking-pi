@@ -838,8 +838,12 @@ active lead's port.
     ```
 
     It shows its lead id and key SHA-256, and waits up to 30 minutes
-    (`--wait SECONDS`). If it stops after the approval, run it again: on a
-    standby it only finishes what is missing.
+    (`--wait SECONDS`). If it stops, run it again. On a host that is
+    already a standby it finishes what is missing, and a used string will
+    do. If the active lead refuses the string instead, the stopped join
+    kept nothing and its string is spent. On the active lead, run
+    `sudo smoking-pi fleet lead remove Staging` if `fleet lead list` names
+    the new lead, then print a new string.
 
 3. On the active lead, while the standby waits:
 
