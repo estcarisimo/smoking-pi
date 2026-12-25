@@ -122,17 +122,25 @@ module() {
     unset HCLOUD_TOKEN TF_DATA_DIR
 }
 
-# create_lead NAME: a lead with the defaults, as `cloud apply` will make one.
+# create_lead NAME [public]: a lead with the defaults, as `cloud apply` will
+# make one.
 create_lead() {
-    local volume
+    local public=false vars=()
+    [ $# -eq 1 ] || public=true
     [ -r "$HOME/.ssh/$1.pub" ] || ssh-keygen -q -t ed25519 -N '' -f "$HOME/.ssh/$1"
-    module keep "$1" public=false
-    volume="$(sed -n 's/^ *"id": "\([0-9]*\)".*/\1/p' "$STATES/$1/keep/terraform.tfstate")"
-    module host "$1" public=false server_type=cx23 "volume_id=$volume" \
+    module keep "$1" "public=$public"
+    [ $# -eq 1 ] || vars+=("ipv4_id=$(output_of "$1" ipv4_id)")
+    module host "$1" "public=$public" server_type=cx23 "volume_id=$(output_of "$1" volume_id)" "${vars[@]}" \
         "ssh_public_key=$(cat "$HOME/.ssh/$1.pub")" 'ssh_from=["203.0.113.9/32"]'
     # The log shows a change when there is one, so its absence means something.
     grep -q '^POST /v1/servers$' "$LOG"
     : > "$LOG"
+}
+
+# output_of NAME OUTPUT: what lead NAME's keep module gives to host.
+output_of() {
+    "$REAL_PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))["outputs"][sys.argv[2]]["value"])' \
+        "$STATES/$1/keep/terraform.tfstate" "$2"
 }
 
 cloud() { HCLOUD_TOKEN="$TOKEN" run "$CLI" cloud "$@" < /dev/null; }
@@ -336,6 +344,27 @@ It is as the modules of this release ask for." ] || { echo "$output"; false; }
     only_read
 }
 
+@test "cloud status: a public lead's kept address is billed once, and only its port may answer" {
+    hetzner
+    create_lead office public
+    OPEN_PORTS="22 8443" cloud status office
+    exits 0
+    [[ "$output" =~ IPv4\ +203\.0\.113\.[0-9]+\ +"kept by destroy" ]]
+    says "EUR 6.56/month"
+    says_not "released by destroy"
+    says "open     8443 from everywhere"
+    says "It is as the modules of this release ask for."
+    OPEN_PORTS="22 8086 8443" cloud status office
+    exits 1
+    says "These ports answer and should not: 8086."
+    # Back to the tailnet: the kept address goes, and the plan says so.
+    cloud plan office --listen tailscale
+    exits 0
+    says "keep     delete   IPv4"
+    says "Probes that reach the lead at its kept IPv4 will lose it."
+    only_read
+}
+
 @test "cloud status: what someone changed at Hetzner, and a port that should not answer" {
     hetzner
     create_lead office
@@ -364,7 +393,8 @@ It is as the modules of this release ask for." ] || { echo "$output"; false; }
     cloud status office
     exits 1
     says "EUR 6.56/month"
-    says "This machine has no state for: volume office-data (id 101), SSH key office-operator (id 102), firewall office-lead (id 103), server office (id 105)."
+    # (OpenTofu creates the key and the firewall at once, so either id is 102.)
+    [[ "$output" =~ "This machine has no state for: volume office-data (id 101), SSH key office-operator (id "10[23]"), firewall office-lead (id "10[23]"), server office (id 105)." ]]
     cloud status
     exits 0
     [ "$output" = "  office           no state on this machine, EUR 6.56/month" ] || { echo "$output"; false; }

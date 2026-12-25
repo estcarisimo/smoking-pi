@@ -142,9 +142,7 @@ class ServerType:
             ),
             price=monthly(raw["prices"], location),
             available=any(
-                here["name"] == location
-                and here["available"]
-                and not here["deprecation"]
+                here["name"] == location and here["available"]
                 for here in raw["locations"]
             ),
         )
@@ -488,11 +486,11 @@ def costs(prices: Prices, found: dict[str, list[dict]]) -> list[tuple]:
         size = ServerType.read(server["server_type"], here)
         rows.append(("server", str(size), f"{server['status']}, {here}", size.price))
         if own := server["public_net"]["ipv4"]:
-            addresses[own["id"]] = (own["ip"], "released by destroy", here)
+            addresses[own["ip"]] = ("released by destroy", here)
+    # In public mode the server's address is this one, and is billed once.
     for kept in found["primary_ips"]:
-        here = kept["location"]["name"]
-        addresses[kept["id"]] = (kept["ip"], "kept by destroy", here)
-    for ip, note, here in addresses.values():
+        addresses[kept["ip"]] = ("kept by destroy", kept["location"]["name"])
+    for ip, (note, here) in addresses.items():
         rows.append(("IPv4", ip, note, prices.ipv4(here)))
     for volume in found["volumes"]:
         size = volume["size"]
