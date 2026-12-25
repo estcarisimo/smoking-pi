@@ -270,7 +270,7 @@ def test_more_probes_than_the_answer_holds_are_counted():
 def test_promote_plan_prints_one_json_object(tmp_path, monkeypatch, capsys):
     home = Home(tmp_path)
     home.measure(hours=2)
-    monkeypatch.setattr("fleet.transport.HttpsTransport", lambda **_k: Wsgi(**home.leads))
+    monkeypatch.setattr(admin, "HttpsTransport", lambda **_k: Wsgi(**home.leads))
     monkeypatch.setattr(admin, "lead_paths", lambda *_a, **_k: home.paths[STANDBY_URL])
     assert admin.main(["promote-plan"]) == 0
     assert "Kitchen Pi" in json.loads(capsys.readouterr().out)["risks"][0]

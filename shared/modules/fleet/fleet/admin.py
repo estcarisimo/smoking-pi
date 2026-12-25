@@ -41,10 +41,12 @@ from .directory import history_text, holes_text, verified_through
 from .influx import InfluxError
 from .layout import LeadPaths, lead_paths
 from .lead import make_store, open_state, read_fleet
+from .promote import plan as promote_plan
 from .registry import (LEAD_PICKUP_SECONDS, LEAD_TOKEN_TTL_DEFAULT, TOKEN_TTL_DEFAULT,
                        TOKEN_TTL_MAX, Registry, RegistryRetired, keeps_history)
 from .standby import StandbyFailed, valid_snapshot
 from .statefile import ABSENT, CORRUPT
+from .transport import HttpsTransport
 
 
 class Refusal(Exception):
@@ -587,9 +589,8 @@ def nodes_text(views: list[dict], now: float) -> str:
     elsewhere = [v["node_name"] for v in views if v.get("history")]
     if elsewhere:
         text += ("\nHistory not here: " + ", ".join(elsewhere) + " kept no measurements of "
-                 "its own when the lead role moved. What it measured before is on the lead "
-                 "that led then, which still has it: keep that lead's data (docs/fleet.md, "
-                 "\"Probes with no store\").")
+                 "its own when the lead role moved. What is not here is on the lead that led "
+                 "then: keep that lead's data (docs/fleet.md, \"Probes with no store\").")
     if labeled:
         text += "\n* set on this lead (smoking-pi fleet label), whatever the node calls itself"
     return text
@@ -1497,10 +1498,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "lead-self":
             print(json.dumps(lead_self(paths)))
         elif args.command == "promote-plan":
-            from .promote import plan
-            from .transport import HttpsTransport
             try:
-                print(json.dumps(plan(paths, HttpsTransport(timeout=10))))
+                print(json.dumps(promote_plan(paths, HttpsTransport(timeout=10))))
             except StandbyFailed as err:
                 raise Refusal(err.message) from None
         elif args.command == "lead-list":

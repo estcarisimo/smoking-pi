@@ -47,6 +47,7 @@ from .layout import LeadPaths, lead_paths
 from .lead import open_state, read_fleet
 from .registry import keeps_history
 from .standby import SNAPSHOT_MAX_BYTES, StandbyFailed, valid_snapshot
+from .stepdown import _ask, _request, retry_notice
 from .transport import NO_ANSWER_KINDS, HttpsTransport, Tls, Transport, TransportError
 
 
@@ -120,7 +121,6 @@ def _deliver_notice(paths, fleet: dict, me: str, entry: dict, leads: list[dict],
     rec = fleet.get("stepped_down")
     if not isinstance(rec, dict) or rec.get("notice") != "pending":
         return
-    from .stepdown import retry_notice
     state = roster.LeadState(lead_id=me, role=entry["role"], endpoints=held, roster=leads,
                              roster_ids=frozenset(e["lead_id"] for e in leads),
                              stepped_down=dict(rec))
@@ -252,7 +252,6 @@ def plan(paths: LeadPaths, transport: Transport) -> dict:
     hand over. ``risks``: to be accepted first. ``notes``: said only, when
     it cannot be known, and once that lead has already retired (a move being
     finished). Raises StandbyFailed only for an unusable state here."""
-    from .stepdown import _ask, _request
     fleet = read_fleet(paths)
     try:
         leads = roster.roster_of(fleet) if isinstance(fleet, dict) else None
@@ -400,7 +399,6 @@ def _answers(transport: Transport, paths, url: str, gone: dict, leads: list[dict
 def _who_leads_per(transport: Transport, paths, me: str, leads: list[dict], url: str,
                    held_epoch: int) -> str | None:
     """The lead list's current URL as the lead at ``url`` holds it, if it tells."""
-    from .stepdown import _ask, _request
     tls = Tls(root=paths.root_cert, chain=paths.lead_client, key=paths.lead_client,
               pins=tuple(e["intermediate_sha256"] for e in leads))
     state = roster.LeadState(lead_id=me, role="standby", endpoints=protocol.LeadEndpoints(
@@ -434,7 +432,6 @@ def _someone_leads(transport: Transport, paths, me: str, leads: list[dict], skip
                    held_epoch: int) -> dict | None:
     """Another lead of the roster (not ``skip``, the one gone) that answers
     it already serves as the active lead: another standby took the role."""
-    from .stepdown import _ask, _request
     tls = Tls(root=paths.root_cert, chain=paths.lead_client, key=paths.lead_client,
               pins=tuple(e["intermediate_sha256"] for e in leads))
     state = roster.LeadState(lead_id=me, role="standby", endpoints=protocol.LeadEndpoints(
