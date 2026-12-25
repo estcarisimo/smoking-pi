@@ -1890,11 +1890,12 @@ fleet_listen_check_urls() {
     [ "$reach" = 1 ]
 }
 
-# The host's tailnet IPv4 address, or why not (status 1).
+# The host's tailnet IPv4 address, or why not (status 1). $1: the command
+# an address is given to instead.
 fleet_tailscale_v4() {
     local a
     if ! command -v tailscale >/dev/null 2>&1; then
-        echo "Tailscale is not installed on this host. Install it (https://tailscale.com/download) and sign in (sudo tailscale up), then run this again; or name an address: $(cli_name) fleet lead listen ADDRESS." >&2
+        echo "Tailscale is not installed on this host. Install it (https://tailscale.com/download) and sign in (sudo tailscale up), then run this again; or name an address: $1 ADDRESS." >&2
         return 1
     fi
     a="$(tailscale ip -4 2>/dev/null | head -1)" || a=""
@@ -1967,6 +1968,43 @@ fleet_listen_notice() {
     return 0
 }
 
+# fleet_listen_resolve WANT COMMAND: the address `tailscale`, `all` or an
+# IPv4 address of this host stands for (`all`: an empty line), or why not
+# (status 1 or 2). COMMAND is what the caller's person typed before WANT.
+fleet_listen_resolve() {
+    local want="$1" cmd="$2"
+    case "$want" in
+        all) echo ;;
+        tailscale) fleet_tailscale_v4 "$cmd" ;;
+        *)
+            if ! ipv4_valid "$want"; then
+                echo "'$want' is not tailscale, all or an IPv4 address of this host (like 100.64.0.7). Nothing was changed." >&2
+                return 2
+            fi
+            if [ "$want" = 0.0.0.0 ]; then
+                echo "0.0.0.0 is every address: $cmd all. Nothing was changed." >&2
+                return 2
+            fi
+            if ! host_has_v4 "$want"; then
+                echo "$want is not an address of this host ('ip -4 addr' lists them): Docker could publish nothing on it. Nothing was changed." >&2
+                return 2
+            fi
+            printf '%s\n' "$want" ;;
+    esac
+}
+
+# What a person who chose listen address $1 should know: that it is public,
+# and that nothing waits for it at boot when no unit does.
+fleet_listen_caveats() {
+    [ -n "$1" ] || return 0
+    if v4_is_public "$1"; then
+        echo "Note: $1 is a public address: those ports are open to the Internet, as you chose. Allow only your own addresses in the provider's firewall or the host's DOCKER-USER chain (docs/doctor.md, \"public-address\")."
+    fi
+    if ! systemctl is-enabled --quiet smoking-pi 2>/dev/null; then
+        echo "Note: no smoking-pi unit is enabled here, so nothing waits for $1 at boot: if Docker starts first, the services publishing on it stay down until '$(cli_name) up'. A package install has the unit: sudo systemctl enable smoking-pi"
+    fi
+}
+
 fleet_lead_listen() {
     local want="" force=0 apply=1 new cur urls pub
     while [ $# -gt 0 ]; do
@@ -1981,24 +2019,7 @@ fleet_lead_listen() {
     done
     # (Pro only: cmd_fleet refuses the other editions before this.)
     if [ -z "$want" ]; then fleet_listen_show; return 0; fi
-    case "$want" in
-        all) new="" ;;
-        tailscale) new="$(fleet_tailscale_v4)" || return 1 ;;
-        *)
-            if ! ipv4_valid "$want"; then
-                echo "'$want' is not tailscale, all or an IPv4 address of this host (like 100.64.0.7). Nothing was changed." >&2
-                return 2
-            fi
-            if [ "$want" = 0.0.0.0 ]; then
-                echo "0.0.0.0 is every address: $(cli_name) fleet lead listen all. Nothing was changed." >&2
-                return 2
-            fi
-            if ! host_has_v4 "$want"; then
-                echo "$want is not an address of this host ('ip -4 addr' lists them): Docker could publish nothing on it. Nothing was changed." >&2
-                return 2
-            fi
-            new="$want" ;;
-    esac
+    new="$(fleet_listen_resolve "$want" "$(cli_name) fleet lead listen")" || return
     cur="$(listen_address)"
     if [ "$new" = "$cur" ]; then
         echo "The published ports already listen on $([ -z "$new" ] && echo "every address of this host" || fleet_listen_described "$new"); nothing to change."
@@ -2039,13 +2060,8 @@ fleet_lead_listen() {
     pub="$(public_uplink_v4)"
     if [ -z "$new" ] && [ -n "$pub" ]; then
         echo "Warning: this host's uplink holds the public address $pub: those ports are now open to the Internet. To undo: $(cli_name) fleet lead listen tailscale" >&2
-    elif [ -n "$new" ] && v4_is_public "$new"; then
-        echo "Note: $new is a public address: those ports are open to the Internet, as you chose. Allow only your own addresses in the provider's firewall or the host's DOCKER-USER chain (docs/doctor.md, \"public-address\")."
     fi
-    if [ -n "$new" ] && ! systemctl is-enabled --quiet smoking-pi 2>/dev/null; then
-        echo "Note: no smoking-pi unit is enabled here, so nothing waits for $new at boot: if Docker starts first, the services publishing on it stay down until '$(cli_name) up'. A package install has the unit: sudo systemctl enable smoking-pi"
-    fi
-    return 0
+    fleet_listen_caveats "$new"
 }
 
 fleet_lead() {
@@ -2616,6 +2632,73 @@ fleet_lead_token() {
     echo "and paste it when asked. Then approve it here: '$(cli_name) fleet lead approve NAME'." >&2
 }
 
+# The fleet a lead join string names (a public field), on stdout; empty when
+# it cannot be read. On stdin, never in an environment: it holds a token.
+fleet_lead_string_fleet() {
+    printf '%s\n' "$1" | python3 -c '
+import base64, json, sys
+b = sys.stdin.readline().strip()[len("spfleetlead1_"):]
+print(json.loads(base64.urlsafe_b64decode(b + "=" * (-len(b) % 4)))["fleet_id"])
+' 2>/dev/null || true
+}
+
+# A lead join string from stdin, without spaces: asked with PROMPT ($1) and
+# not shown on a terminal, one line of a pipe otherwise.
+fleet_lead_string_read() {
+    local js=""
+    if [ -t 0 ]; then
+        printf '%s' "$1" >&2
+        IFS= read -rs js || true
+        echo >&2
+    else
+        IFS= read -r js || true
+    fi
+    printf '%s\n' "${js//[[:space:]]/}"
+}
+
+# Whether $1 is a whole lead join string; otherwise why not, status 2.
+fleet_lead_string_check() {
+    case "$1" in
+        spfleetlead1_*)
+            [ -z "$(fleet_lead_string_fleet "$1")" ] || return 0
+            echo "That lead join string names no fleet: it looks cut short. Copy all of it again from '$(cli_name) fleet lead token' on the active lead. Nothing was changed." >&2 ;;
+        "") echo "No lead join string given. Nothing was changed." >&2 ;;
+        *) echo "That is not a lead join string (it starts with spfleetlead1_). Copy it again from '$(cli_name) fleet lead token' on the active lead. Nothing was changed." >&2 ;;
+    esac
+    return 2
+}
+
+# What follows a finished lead join, whether this run made it or an earlier
+# one that stopped half-way: this Pi's own lead URLs ($1) in the env file and
+# its lead service running on them. Where both are so already, nothing is
+# touched. 3: something is left, said.
+fleet_lead_join_settle() {
+    local urls="$1" before
+    before="$(env_get FLEET_LEAD_URLS)"
+    if [ "$before" != "$urls" ]; then
+        if ! env_set FLEET_LEAD_URLS "$urls"; then
+            echo "Joined, but FLEET_LEAD_URLS could not be written: $(cli_name) config set FLEET_LEAD_URLS $urls, then $(cli_name) enable fleet-lead" >&2
+            return 3
+        fi
+        [ -z "$before" ] || ! profile_on fleet || echo "FLEET_LEAD_URLS was $before (the active lead's, for this Pi's agent); it is now this Pi's own lead address, and 'fleet lead leave' puts the agent's list back. The agent keeps using the list the active lead gave it."
+    fi
+    if ! profile_on fleet-lead; then
+        cmd_services enable fleet-lead && return 0
+    elif [ "$before" = "$urls" ] && [ "$(fleet_json_get "$(fleet_lead_status)" state)" = serving ]; then
+        # Without its own credential it serves on the operator token: an
+        # earlier run stopped before that step, or the step failed.
+        [ -n "$(env_get FLEET_LEAD_INFLUX_TOKEN)" ] || fleet_lead_credential_ensure || true
+        return 0
+    # On since `role lead`: it read "no fleet" when it started, and reads its
+    # state only then.
+    elif compose up -d --no-deps --force-recreate fleet-lead; then
+        fleet_lead_credential_ensure || true
+        return 0
+    fi
+    echo "Joined, but the lead's service did not start (see above): $(cli_name) up" >&2
+    return 3
+}
+
 # On the new host: become a standby lead of the fleet the string names.
 fleet_lead_join() {
     local urls="" url name="" wait="" yes=0 js out rc=0
@@ -2640,10 +2723,43 @@ fleet_lead_join() {
         echo "This Pi runs ClickHouse; a lead keeps the fleet's data in InfluxDB, so it cannot be a standby lead (docs/fleet.md, \"Known limits\")." >&2
         return 2
     fi
-    if profile_on fleet-lead || [ -n "$(fleet_lead_volume)" ]; then
-        echo "This Pi already has a lead's state (it leads a fleet, or is a standby, or one was left): '$(cli_name) fleet lead list' says which. A standby that should start over leaves first: '$(cli_name) fleet lead leave'." >&2
-        return 1
+    # What this host already holds decides, not whether its lead service is
+    # on: `role lead` turns that on before any fleet exists here.
+    local self state=none vol_before
+    vol_before="$(fleet_lead_volume)"
+    if profile_on fleet-lead || [ -n "$vol_before" ]; then
+        self="$(fleet_admin lead-self </dev/null 2>/dev/null)" || self=""
+        state="$(fleet_json_get "$self" state):$(fleet_json_get "$self" role):$(fleet_json_get "$self" joined_as)"
     fi
+    case "$state" in
+        none*) ;;
+        lead:standby:standby)
+            local fleet_id their
+            fleet_id="$(fleet_json_get "$self" fleet_id)"
+            # The string says which fleet the person means. Its token is not
+            # used. Enter, on a terminal that has just named the fleet, means
+            # this one.
+            js="$(fleet_lead_string_read "This Pi is already a standby lead of fleet $fleet_id. Paste the lead join string to check that it is for this fleet (a used one will do; it is not shown), or press Enter to finish this fleet's join: ")"
+            if [ -n "$js" ] || [ ! -t 0 ]; then
+                fleet_lead_string_check "$js" || return
+                their="$(fleet_lead_string_fleet "$js")"
+                js=""
+                if [ "$their" != "$fleet_id" ]; then
+                    echo "This Pi is a standby lead of fleet $fleet_id; the lead join string is for fleet $their. To change fleets it leaves first: '$(cli_name) fleet lead leave'. Nothing was changed." >&2
+                    return 1
+                fi
+            fi
+            urls="$(fleet_json_get "$self" urls)"
+            echo "This Pi is already a standby lead of fleet $fleet_id, at $urls: nothing to join. Its addresses change on the active lead ('$(cli_name) fleet lead addresses')."
+            fleet_lead_join_settle "$urls"
+            return ;;
+        ::)
+            echo "This Pi's lead state could not be read, so whether it already leads a fleet is not known ('$(cli_name) logs fleet-lead' may say more). Nothing was changed." >&2
+            return 1 ;;
+        *)
+            echo "This Pi already has a lead's state (it leads a fleet, led one, or an unfinished one was left): '$(cli_name) fleet lead list' says which. Nothing was changed." >&2
+            return 1 ;;
+    esac
     # Its own addresses, never the env file's: on a Pi that is a probe,
     # FLEET_LEAD_URLS holds the active lead's.
     if [ -z "$urls" ] && [ -t 0 ] && [ "$yes" = 0 ]; then
@@ -2656,29 +2772,12 @@ fleet_lead_join() {
     fi
     urls="$(fleet_urls_checked "$urls" --url)" || return 2
     case "$wait" in ""|[0-9]*) ;; *) echo "--wait takes seconds" >&2; return 2 ;; esac
-    fleet_ensure_node_id >&2 || return 1
-    if [ -t 0 ]; then
-        printf 'Paste the lead join string (from %s fleet lead token on the active lead; it is not shown): ' "$(cli_name)" >&2
-        IFS= read -rs js || true
-        echo >&2
-    else
-        IFS= read -r js || true
-    fi
-    js="${js//[[:space:]]/}"
-    case "$js" in
-        spfleetlead1_*) ;;
-        "") echo "No lead join string given." >&2; return 2 ;;
-        *) echo "That is not a lead join string (it starts with spfleetlead1_). Copy it again from '$(cli_name) fleet lead token' on the active lead." >&2; return 2 ;;
-    esac
+    js="$(fleet_lead_string_read "Paste the lead join string (from $(cli_name) fleet lead token on the active lead; it is not shown): ")"
+    fleet_lead_string_check "$js" || return
     # The fleet it names (a public field) against this Pi's own enrollment:
     # a probe of another fleet is not made a lead of this one.
     local their mine=""
-    # On stdin, never in an environment: the string holds a token.
-    their="$(printf '%s\n' "$js" | python3 -c '
-import base64, json, sys
-b = sys.stdin.readline().strip()[len("spfleetlead1_"):]
-print(json.loads(base64.urlsafe_b64decode(b + "=" * (-len(b) % 4)))["fleet_id"])
-' 2>/dev/null)" || their=""
+    their="$(fleet_lead_string_fleet "$js")"
     if [ -n "$(fleet_agent_volume)" ]; then
         mine="$(compose run --rm --no-deps -T fleet-agent python -c \
             'import json; from fleet.layout import node_paths; p = node_paths().enrollment; print(json.loads(p.read_text()).get("fleet_id", "") if p.exists() else "")' \
@@ -2690,6 +2789,7 @@ print(json.loads(base64.urlsafe_b64decode(b + "=" * (-len(b) % 4)))["fleet_id"])
         echo "This Pi is a probe of fleet $mine; the lead join string is for fleet $their. A Pi can be a lead only of the fleet it reports to. Nothing was changed." >&2
         return 1
     fi
+    fleet_ensure_node_id >&2 || return 1
     echo "Joining as a standby lead: the active lead's root is checked against the string, then this Pi asks for its own signing certificate (its key is made here and never leaves it)."
     local args=(--name "${name:-$(env_get FLEET_NODE_NAME)}")
     [ -n "${name:-$(env_get FLEET_NODE_NAME)}" ] || args=()
@@ -2700,9 +2800,10 @@ print(json.loads(base64.urlsafe_b64decode(b + "=" * (-len(b) % 4)))["fleet_id"])
     if [ "$rc" -ne 0 ]; then
         # Nothing of a join that did not finish is kept: the volume the
         # one-off container created goes too, but only when it positively
-        # holds no lead state (never on a guess).
-        local vol self
-        vol="$(fleet_lead_volume)"
+        # holds no lead state (never on a guess). One that was there before
+        # is the lead service's.
+        local vol=""
+        [ -n "$vol_before" ] || vol="$(fleet_lead_volume)"
         if [ -n "$vol" ]; then
             self="$(fleet_lead_self)"
             if [ "${self%% *}" = none ]; then
@@ -2719,18 +2820,12 @@ print(json.loads(base64.urlsafe_b64decode(b + "=" * (-len(b) % 4)))["fleet_id"])
     epoch="$(fleet_json_get "$out" epoch)"
     active="$(fleet_json_get "$out" active)"
     echo "Joined as a standby lead (lead id $lead_id). The active lead, $active, now hands its probes lead list epoch $epoch, with this Pi's address after its own."
-    local before
-    before="$(env_get FLEET_LEAD_URLS)"
-    if ! env_set FLEET_LEAD_URLS "$urls"; then
-        echo "Joined, but FLEET_LEAD_URLS could not be written: $(cli_name) config set FLEET_LEAD_URLS $urls, then $(cli_name) enable fleet-lead" >&2
-        return 3
+    fleet_lead_join_settle "$urls" || return 3
+    if [ "$(host_role)" = lead ]; then
+        echo "This Pi is a dedicated lead: it measures nothing."
+    else
+        echo "This Pi keeps measuring, and, if it is a probe of this fleet, keeps reporting to the active lead as before."
     fi
-    [ -z "$before" ] || [ "$before" = "$urls" ] || echo "FLEET_LEAD_URLS was $before (the active lead's, for this Pi's agent); it is now this Pi's own lead address, and 'fleet lead leave' puts the agent's list back. The agent keeps using the list the active lead gave it."
-    if ! cmd_services enable fleet-lead; then
-        echo "Joined, but the lead's service did not start (see above): $(cli_name) up" >&2
-        return 3
-    fi
-    echo "This Pi keeps measuring, and, if it is a probe of this fleet, keeps reporting to the active lead as before."
     echo "Its lead service serves no probe: it answers where the lead is, and copies the active lead's registry every 10 minutes ('$(cli_name) fleet status')."
 }
 

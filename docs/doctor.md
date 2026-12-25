@@ -256,7 +256,8 @@ but on a public address it also tells anyone that a Smoking Pi lead runs
 there.
 
 Neither the check nor the install changes anything. A Pro `smoking-pi
-install` prints the same warning once, at its end. Private (RFC 1918),
+install` prints the same warning once, at its end. `smoking-pi install
+--listen tailscale` chooses the address before any port is published. Private (RFC 1918),
 carrier-grade NAT (`100.64.0.0/10`), link-local and loopback addresses are
 not public. IPv6 is not checked, because a global IPv6 address behind a
 home router's firewall is normal.

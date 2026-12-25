@@ -322,8 +322,14 @@ guide's [A second lead](fleet.md#a-second-lead) has the commands.
 ### Joining as a standby
 
 1. `smoking-pi fleet lead join` runs `fleet/standby.py` with a lead join
-   string (`spfleetlead1_…`) on stdin. It refuses a host that has lead
-   state, runs ClickHouse, or is a probe of another fleet.
+   string (`spfleetlead1_…`) on stdin. It refuses a host that leads or has
+   led a fleet, runs ClickHouse, or is a probe of another fleet. A lead
+   service that holds no fleet yet (`role lead`, `enable fleet-lead`) is
+   not lead state. On a standby of the same fleet the command joins
+   nothing: it sets `FLEET_LEAD_URLS`, starts the lead service and makes
+   its InfluxDB credential, whichever is missing. It takes the string there
+   too, to tell the fleets apart, and refuses one from another fleet or cut
+   short. On a terminal, Enter stands for the fleet the prompt names.
 2. It checks the root against the string's SHA-256, makes its own
    intermediate key, and sends `POST /fleet/lead/enroll`. The active lead
    records the request as `pending`, and the new lead asks again every
@@ -334,8 +340,13 @@ guide's [A second lead](fleet.md#a-second-lead) has the commands.
 4. At the next ask the active lead adds the standby to the roster and
    publishes the list with both intermediates pinned.
 
-If the join stops after the approval, run `fleet lead remove` on the
-active lead and join again.
+If the join stops, run it again. When the new lead had saved its state, it
+is a standby and the command finishes the rest. Otherwise it kept nothing,
+and the active lead answers `token_invalid`: the string is tied to the lead
+id and key of the request that stopped. Then run `fleet lead remove` on the
+active lead if its `fleet lead list` names the new lead, and use a new join
+string. The key is not kept across runs, so that a join that did not finish
+leaves no lead key on the host.
 
 ### The routes between leads
 
@@ -1046,7 +1057,14 @@ lead's `FLEET_LEAD_PORT`, and ClickHouse 8123 and 9000. The config API
   unless `--force` is given for a port forward.
 
 The command recreates the services that publish ports. `--no-apply` only
-writes the setting, for a stack not started yet.
+writes the setting, for a stack not started yet. `smoking-pi install
+--listen` takes the same three values and writes the setting before the
+first start.
+
+SmokePing's web page (port 80) is not a published port. SmokePing runs on
+the host network, so on a host that measures the page stays on every
+address. A dedicated lead does not run it. The mDNS responder is on the host
+network too, and follows the address ([mDNS settings](mdns.md#settings)).
 
 With the setting on, `smoking-pi` adds `docker-compose.listen.yml`, which
 also publishes the ports on `127.0.0.1` for what uses `localhost`. If you
@@ -1961,4 +1979,5 @@ list. The technical limits:
 - A full queue is inferred, not read. A queue that fills and empties
   between two looks, one minute apart, goes unseen.
 - A failed history copy is not asked for again.
-- The install does not ask for a role. `role lead` follows a Pro install.
+- The guided install does not ask for a role. `install --role lead` sets it
+  before the first start, and `role lead` after a Pro install.

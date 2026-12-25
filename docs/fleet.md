@@ -219,6 +219,8 @@ flags:
 | `--fleet-join` | Join, with the join string on stdin. Needs `--yes`. |
 | `--fleet-join-file FILE` | Join, with the join string on the first line of `FILE`. |
 | `--fleet-node-name NAME`, `--fleet-site SITE` | This Pi's name and site. |
+| `--role lead` | A [dedicated lead](#a-dedicated-lead) from its first start. Goes without the `--fleet-*` flags. |
+| `--listen tailscale`, `ADDRESS` or `all` | Where the ports listen, from the first start ([A lead outside your home](#a-lead-outside-your-home)). |
 
 ```bash
 # The lead
@@ -561,10 +563,13 @@ the lead's own network is worth measuring.
 `192.168.1.10` stands for the address every probe can reach:
 
 ```bash
-sudo smoking-pi install --edition pro --yes
-sudo smoking-pi role lead --stop-measuring
+sudo smoking-pi install --edition pro --yes --role lead
 sudo smoking-pi fleet init --url https://192.168.1.10:8443
 ```
+
+The role is set before the first start, so nothing that measures ever runs
+on the host. On a Pi that is already installed, run
+`sudo smoking-pi role lead` instead.
 
 `role lead` sets `SMOKING_PI_ROLE=lead` and `FLEET_LEAD_MODE=dedicated`,
 turns on `fleet-lead`, and removes every container that measures. Grafana
@@ -642,13 +647,15 @@ services `role lead` turned off.
 A lead on a rented server or a hosted virtual machine usually has a public
 address, with no home router in front of it.
 
-!!! warning "Every port is open to the Internet until you choose"
+!!! warning "Unless you choose, every port is open to the Internet"
     Docker publishes every port of the stack on every address of the host:
     the lead's port 8443, Grafana 3000, InfluxDB 8086, and the web admin
     8080 on a lead that measures. A ufw or firewalld rule does not close
     them, because Docker puts its own rules first.
 
-One command chooses the address they all listen on:
+Choose at install with `--listen`, before any port is published
+([step by step](#setting-one-up-step-by-step)). Later, one command changes
+the address they all listen on:
 
 ```bash
 sudo smoking-pi fleet lead listen                # where they listen now, and whether that is public
@@ -658,7 +665,9 @@ sudo smoking-pi fleet lead listen all            # every address, the default
 ```
 
 It writes `SMOKING_PI_LISTEN_ADDRESS` and recreates what publishes ports.
-Each port also stays on `127.0.0.1` for the host itself.
+Each port also stays on `127.0.0.1` for the host itself. On a lead that
+measures, SmokePing's own page on port 80 does not follow the address. Allow
+it only from your own addresses in the provider's firewall.
 
 ### Two ways to reach it
 
@@ -679,19 +688,23 @@ Install Tailscale on the server and sign in first (`sudo tailscale up`).
 `tailscale ip -4` prints its address, `100.64.0.7` below:
 
 ```bash
-sudo smoking-pi install --edition pro --yes
-sudo smoking-pi fleet lead listen tailscale
-sudo smoking-pi role lead --stop-measuring
+sudo smoking-pi install --edition pro --yes --role lead --listen tailscale
 sudo smoking-pi fleet init --url https://100.64.0.7:8443
 sudo smoking-pi fleet token --name Cabin
 ```
 
-Run `fleet lead listen` straight after the install, because the ports are
-public until then. `fleet lead listen tailscale` refuses when Tailscale is
-not installed, is logged out or stopped, or runs in userspace networking.
-It also refuses an address that none of the lead URLs (`FLEET_LEAD_URLS`)
-leads to. `--force` goes on anyway, for a lead reached through a port
-forward.
+The first start is already a dedicated lead on that one address. No port is
+published on the public address, and nothing measures. On a host with a
+public address, `--role lead` without `--listen` is refused. To make this
+host a standby of a fleet you already have, run
+`sudo smoking-pi fleet lead join --url https://100.64.0.7:8443` instead of
+`fleet init` ([A second lead](#a-second-lead)).
+
+`--listen tailscale` and `fleet lead listen tailscale` refuse when
+Tailscale is not installed, is logged out or stopped, or runs in userspace
+networking. `fleet lead listen` also refuses an address that none of the
+lead URLs (`FLEET_LEAD_URLS`) leads to. `--force` goes on anyway, for a lead
+reached through a port forward.
 
 On each probe, sign in to the tailnet, check that
 `curl -sk -o /dev/null -w '%{http_code}\n' https://100.64.0.7:8443/fleet/root`
@@ -815,7 +828,9 @@ role. It holds its own signing certificate, signed by the fleet's root key,
 and copies the active lead's records of the probes, the **registry**,
 every 10 minutes. Every probe's list of lead addresses names it after the
 active lead. It does not take over by itself, serve probes, or receive
-their data. The standby can also be one of the fleet's probes.
+their data. The standby can also be one of the fleet's probes, or
+[a dedicated lead](#a-dedicated-lead) that measures nothing. For a dedicated
+one, run `sudo smoking-pi role lead` before or after the steps below.
 
 ### Adding one
 
@@ -837,7 +852,12 @@ active lead's port.
     ```
 
     It shows its lead id and key SHA-256, and waits up to 30 minutes
-    (`--wait SECONDS`).
+    (`--wait SECONDS`). If it stops, run it again. On a host that is
+    already a standby it finishes what is missing, and a used string will
+    do. If the active lead refuses the string instead, the stopped join
+    kept nothing and its string is spent. On the active lead, run
+    `sudo smoking-pi fleet lead remove Staging` if `fleet lead list` names
+    the new lead, then print a new string.
 
 3. On the active lead, while the standby waits:
 
@@ -1412,10 +1432,10 @@ commands change them. `smoking-pi config describe KEY` explains each.
 | `FLEET_NODE_NAME` | `node-<first 8 of the id>` | every Pi | The name it proposes. |
 | `FLEET_SITE_NAME` | `default` | every Pi | The site it proposes. |
 | `FLEET_LEAD_URLS` | empty | every Pi | On a probe, its leads. On a lead, its own addresses. |
-| `SMOKING_PI_ROLE` | `all` | every Pi | `all`, `lead` or `probe`. Set by `smoking-pi role`. |
+| `SMOKING_PI_ROLE` | `all` | every Pi | `all`, `lead` or `probe`. Set by `smoking-pi role` or `install --role lead`. |
 | `FLEET_LEAD_MODE` | `node` | lead | `node` puts the lead's own data in the Fleet views. |
 | `FLEET_LEAD_GRAFANA_URL` | empty | light probe | The lead's Grafana for alert links. Set by `links --lead-grafana`. |
-| `SMOKING_PI_LISTEN_ADDRESS` | every address | lead | Where ports listen. Set by `fleet lead listen`. |
+| `SMOKING_PI_LISTEN_ADDRESS` | every address | lead | Where ports listen. Set by `fleet lead listen` or `install --listen`. |
 | `FLEET_LEAD_PORT` | `8443` | lead | The port probes connect to. |
 | `FLEET_STORE_RETENTION_DAYS` | `0` (forever) | lead | **Setting it deletes older data on the lead.** |
 | `FLEET_STORE_QUEUE_MB` | `256` | lead | Each probe's queue for the lead, in MiB. |

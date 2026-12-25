@@ -326,6 +326,13 @@ jobs:
           done
           # The bound lead serves on its own port there too.
           SMOKING_PI_LISTEN_ADDRESS=100.64.0.7 FLEET_LEAD_PORT=9443 ports -f docker-compose.yml | grep -qx 'fleet-lead 100.64.0.7:9443'
+          # On the host network nothing is published, so nothing above sees
+          # it: a dedicated lead has mdns alone there, told the address.
+          lead="-f docker-compose.yml -f docker-compose.role-lead.yml -f docker-compose.fleet-lead.yml -f docker-compose.listen.yml -f docker-compose.packaged.yml"
+          # shellcheck disable=SC2086
+          got=$(SMOKING_PI_LISTEN_ADDRESS=100.64.0.7 COMPOSE_PROFILES=$ALL docker compose $lead config --format json \
+            | jq -r '.services | to_entries[] | select(.value.network_mode == "host") | "\(.key) \(.value.environment.SMOKING_PI_LISTEN_ADDRESS)"')
+          [ "$got" = "mdns 100.64.0.7" ] || { echo "on a lead's host network: $got"; exit 1; }
 
   grafana-provisioning:
     name: Grafana dashboards & provisioning

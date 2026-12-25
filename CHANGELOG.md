@@ -22,9 +22,26 @@ version gets a matching GitHub release and git tag.
   networks only, and public mode adds 8443. No token or password is written
   to the state or to cloud-init. CI runs the modules against a fake Hetzner
   API. They have not run against the real one.
+- **A dedicated lead from its first start.** `smoking-pi install --role lead
+  --listen tailscale` writes the role and the listen address before any
+  container starts. Until now both were set after the install. On a rented
+  server, Grafana, InfluxDB and the web admin were therefore open to the
+  Internet until the second command ran, and the host started to measure
+  before the third stopped it. `--listen` also takes an address of the host,
+  or `all`, and works without `--role`. On a host with a public address,
+  `--role lead` without `--listen` is refused. An install without the two
+  flags runs the same commands as before.
 
 ### Changed
 
+- **The `.local` name follows the listen address.** The mDNS responder is on
+  the host network, so it kept UDP 5353 open on every address of a host
+  whose ports were bound to one. With `SMOKING_PI_LISTEN_ADDRESS` set, it
+  answers only on the LAN interface that holds that address. When the
+  address is on the tailnet, it opens no socket and `smoking-pi.local` is
+  not announced. `MDNS_INTERFACES` still chooses the interfaces by name.
+  `smoking-pi url` then offers no `.local` address either, Avahi's
+  included, because nothing listens where that name leads.
 - **Every pull request installs the package.** `check-package.sh`, which
   installs the `.deb` with a host's own `apt` and checks the result, ran
   only from `release.yml`. Two release candidates lost every install job to
@@ -44,6 +61,18 @@ version gets a matching GitHub release and git tag.
 
 ### Fixed
 
+- **`fleet lead join` works after `role lead`.** `role lead` turns the lead
+  service on, and `fleet lead join` refused any host where that service was
+  on. A new host therefore had to join first and take the role second, and
+  a host that did it the other way was told that it already led a fleet,
+  with `fleet lead leave` as the way out, which a dedicated lead refuses.
+  The join now looks at what the host's lead volume holds. A service that
+  holds no fleet yet does not stop it. Either order ends on the same
+  settings. Both commands can be run again: on a standby of the same fleet,
+  `fleet lead join` joins nothing, exits 0, and finishes a join that
+  stopped before its settings, its lead service or its InfluxDB credential
+  were in place. It takes the join string there too, pasted or piped. One
+  for another fleet is refused by name, and one cut short is an error.
 - **Moving the lead no longer hides that a probe's history stayed behind.**
   A probe with no store sends each point once and keeps none, so when the
   lead role moves its history stays on the old lead. Nothing said so: the
