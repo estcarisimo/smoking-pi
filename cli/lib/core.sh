@@ -83,7 +83,31 @@ compose() {
     compose_exec "$@"
 }
 
+# Where `fleet lead install --data-device` mounts a lead's data device
+# (cli/lib/leadhost.sh); on any other host there is nothing. Overridable for
+# the tests.
+HOST_DATA="${SMOKING_PI_HOST_DATA:-/var/lib/smoking-pi-data}"
+
+data_release_record() {
+    # The newest release whose services ran on the data device, written on the
+    # device before they run, spelled as its package (X.Y.Z~rc.N): the install
+    # on a new server refuses an older one. SMOKING_PI_VERSION, the images'
+    # tag, can be a pin that differs from the package.
+    [ -d "$HOST_DATA/etc" ] || return 0
+    local file="$HOST_DATA/release" kept="" mine
+    [ ! -f "$file" ] || kept="$(head -n 1 "$file")"
+    mine="${SMOKING_PI_VERSION:-}"
+    [[ "$mine" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || mine="$(installed_version)"
+    mine="${mine/-rc./\~rc.}"
+    [ "$mine" != "$kept" ] || return 0
+    [ "$(printf '%s\n' "$kept" "$mine" | sort -V | tail -n 1)" = "$mine" ] || return 0
+    printf '%s\n' "$mine" > "$file.new" && mv "$file.new" "$file"
+}
+
 compose_exec() {
+    case "${1:-}" in
+        up|run) data_release_record || echo "warning: the release that runs now could not be recorded on the data device ($HOST_DATA/release)" >&2 ;;
+    esac
     local p; p="$(profiles)"
     # ROLE_KEPT=1: the services this host's role leaves out are rendered
     # too, by the profile their overlay gives them -- for the volumes they

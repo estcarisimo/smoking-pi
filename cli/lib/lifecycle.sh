@@ -452,6 +452,9 @@ cmd_backup() {
     local proj; proj="$(project)"
     [ -n "$proj" ] || { echo "cannot resolve the Compose project (is the env file there?)" >&2; exit 1; }
     dir="${dir:-./smoking-pi-backup-$(date +%Y%m%d-%H%M%S)}"
+    # Private before anything is in it: what follows is every secret of this
+    # install, and it takes minutes.
+    install -d -m 0700 "$dir"
     mkdir -p "$dir/volumes"
     dir="$(cd "$dir" && pwd)"
     echo "Backing up project $proj to $dir"
@@ -499,7 +502,6 @@ cmd_backup() {
     if [ -d "$(config_dir)" ]; then
         mkdir -p "$dir/config" && cp -a "$(config_dir)/." "$dir/config/"
     fi
-    chmod 0700 "$dir"
     echo "Done: $dir (mode 700; it holds every secret of this install)"
 }
 
@@ -663,11 +665,13 @@ cmd_purge() {
     # go on calling an MCP server that is gone.
     [ "$SMOKING_PI_EDITION" != pro ] || openclaw_automations_cleanup purge || true
     compose down
+    local left=0
     if [ -n "$vols" ]; then
         # Report and carry on to the --config cleanup: a volume still held
         # by a stray container is a message, not a reason to leave the env
         # file behind.
-        echo "$vols" | xargs docker volume rm >/dev/null || echo "warning: some volumes could not be removed (docker volume ls)" >&2
+        echo "$vols" | xargs docker volume rm >/dev/null \
+            || { left=1; echo "warning: some volumes could not be removed (docker volume ls)" >&2; }
     fi
     if [ "$config" = 1 ]; then
         rm -f "$ENV_FILE"
@@ -675,6 +679,8 @@ cmd_purge() {
         # writes it again, and left behind it kept /etc/smoking-pi from
         # ever being removed by apt purge.
         [ -z "$EDITION_FILE" ] || rm -f "$EDITION_FILE"
+        # With the data gone, no release is too old for the device.
+        [ "$left" = 1 ] || rm -f "$HOST_DATA/release"
         rm -rf "$(config_dir)" "$(output_dir)"
         # From a clone the directories are tracked as .gitkeep placeholders.
         # Packaged, they are not put back: an empty /etc/smoking-pi/config

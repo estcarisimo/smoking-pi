@@ -9,7 +9,9 @@ name: Package hosts
 #
 # `lead-over-ssh` goes further on one host: the runner is a VM with a Docker
 # daemon and systemd, and `fleet lead install` makes it a dedicated lead over
-# SSH, with this package and with images built from this tree.
+# SSH, with this package and with images built from this tree. Then it does it
+# again with a data device, a loop device here, and takes everything but that
+# device away: the lead that the next run brings back must be the same one.
 #
 # The caller builds the package and uploads it as `smoking-pi-deb`.
 #
@@ -165,9 +167,196 @@ jobs:
             [ "$(sudo ss -Hltn "sport = :$port" | awk '{print $4}' | sort | xargs)" = "$(printf '%s\n' "$HOST_ADDR:$port" "127.0.0.1:$port" | sort | xargs)" ]
           done
           if docker ps --format '{{.Names}}' | grep -E 'smokeping|postgres|web-admin'; then exit 1; fi
+      - name: Another server, and what the next steps share
+        run: |
+          set -e
+          cat > "$RUNNER_TEMP/device.sh" <<'EOF'
+          set -eo pipefail
+          lead() { ./cli/smoking-pi fleet lead install "$USER@$HOST_ADDR" --init --version "$DEB_VERSION" --listen "$HOST_ADDR" "$@"; }
+          drop_mounts() {
+            for at in /etc/smoking-pi /var/lib/docker/volumes /var/lib/smoking-pi-data; do
+              if sudo mountpoint -q "$at"; then sudo umount "$at"; fi
+            done
+          }
+          # The containers die as they do with their server: no clean stop.
+          new_server() {
+            sudo docker ps -q | xargs -r sudo docker kill > /dev/null
+            sudo systemctl disable -q --now smoking-pi docker.socket docker containerd
+            drop_mounts
+            # shellcheck disable=SC2046
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq $(dpkg-query -W -f '${db:Status-Status} ${Package}\n' \
+              | awk '$1 == "installed" && $2 ~ /^(smoking-pi|docker|containerd|runc|moby)/ { print $2 }') > purge.log
+            sudo rm -rf --one-file-system /etc/smoking-pi /var/lib/smoking-pi /var/lib/smoking-pi-data /var/lib/docker /var/lib/containerd \
+              /etc/docker /usr/libexec/docker /usr/local/lib/docker /etc/apt/sources.list.d/smoking-pi.list \
+              /etc/systemd/system/docker.service.d/smoking-pi-data.conf /etc/ssh/ssh_host_*
+            sudo sed -i '/smoking-pi/d' /etc/fstab
+            sudo systemctl daemon-reload
+            sudo ssh-keygen -A && sudo systemctl restart ssh
+            ssh-keygen -R "$HOST_ADDR" -f ~/.local/state/smoking-pi/known_hosts
+            if command -v docker || sudo ls /etc/smoking-pi; then exit 1; fi
+          }
+          # influx PATH DATA [CURL OPTION...]
+          influx() {
+            curl -fsS -H "Authorization: Token $(sudo sed -n 's/^INFLUX_TOKEN=//p' /etc/smoking-pi/env)" \
+              "http://$HOST_ADDR:8086/api/v2/$1" --data-binary "$2" "${@:3}"
+          }
+          # What must be the same on the next server: the points, the fleet, the settings.
+          same_lead() {
+            for _ in $(seq 60); do
+              sudo smoking-pi fleet status --json > status.json || true
+              grep -q '"state": *"serving"' status.json && break
+              sleep 2
+            done
+            influx 'query?org=smokeping' 'from(bucket: "smokeping") |> range(start: -1d) |> filter(fn: (r) => r._measurement == "kept") |> keep(columns: ["_time", "_value", "host"])' \
+              -H 'Content-Type: application/vnd.flux'
+            python3 -c 'import json; l = json.load(open("status.json"))["lead"]; print(l["role"], l["state"], l["fleet_id"], l["root_sha256"])'
+            curl -fsSk "https://$HOST_ADDR:8443/fleet/root" | sha256sum
+            sudo sha256sum /etc/smoking-pi/env
+          }
+          EOF
+          # The new Docker has the images of this tree, which no registry has.
+          for service in influxdb grafana fleet mdns; do echo "ghcr.io/estcarisimo/smoking-pi/$service:${DEB_VERSION/\~/-}"; done \
+            | xargs docker save -o "$RUNNER_TEMP/images.tar"
+          sudo mkdir -p /etc/systemd/system/docker.service.d
+          printf '[Service]\nExecStartPost=/usr/bin/docker load -q -i %s\n' "$RUNNER_TEMP/images.tar" | sudo tee /etc/systemd/system/docker.service.d/ci-images.conf
+          . "$RUNNER_TEMP/device.sh"
+          new_server
+          truncate -s 2G "$RUNNER_TEMP/data.img"
+          echo "DISK=$(sudo losetup -f --show "$RUNNER_TEMP/data.img")" >> "$GITHUB_ENV"
+      - name: A data device that is not blank is refused, and no byte of it changes
+        run: |
+          . "$RUNNER_TEMP/device.sh"
+          refused() {  # refused TEXT [OPTION...]
+            before=$(sudo sha256sum "$DISK")
+            if lead --data-device "$DISK" "${@:2}" > refused.log 2>&1; then cat refused.log; exit 1; fi
+            grep -F "$1" refused.log
+            [ "$(sudo sha256sum "$DISK")" = "$before" ]
+            if command -v smoking-pi docker; then exit 1; fi
+          }
+          # The way the refusal gives to erase it.
+          erase() { sudo wipefs -q --all "$DISK" && sudo blkdiscard --zeroout "$DISK"; }
+          if lead --data-device /dev/nothing-here > refused.log; then exit 1; fi
+          grep -F '/dev/nothing-here is not a disk of this host' refused.log
+          sudo mkfs.ext4 -q "$DISK"
+          refused 'it holds something else (ext4)'
+          # (Read-only: a new ext4 goes on writing its inode tables once mounted.)
+          sudo mount -o ro "$DISK" /mnt
+          refused 'in use, mounted on /mnt'
+          sudo umount /mnt
+          erase
+          echo 'type=83' | sudo sfdisk -q --no-tell-kernel "$DISK"
+          refused 'it holds something else (dos)'
+          erase
+          # One byte, in the middle: the plan cannot see it, the run does.
+          printf x | sudo dd of="$DISK" bs=1 seek=1G conv=notrunc status=none
+          lead --data-device "$DISK" --plan | grep -F 'it looks blank'
+          refused 'some of its bytes are not zero. Nothing was written to it.'
+          erase
+          # Blank, beside a disk with the label.
+          truncate -s 64M "$RUNNER_TEMP/other.img"
+          other=$(sudo losetup -f --show "$RUNNER_TEMP/other.img")
+          sudo mkfs.ext4 -q -L smoking-pi-data "$other"
+          refused "$other of this host has the label smoking-pi-data already"
+          sudo wipefs -q --all "$other"
+          sudo losetup -d "$other"
+      - name: A lead on a blank data device, with a connection that drops once it is mounted
+        run: |
+          . "$RUNNER_TEMP/device.sh"
+          lead --data-device "$DISK" > cut.log 2>&1 &
+          run=$!
+          for _ in $(seq 1200); do mountpoint -q /etc/smoking-pi && break; sleep 0.1; done
+          pkill -f '^ssh -T -o BatchMode=yes'
+          if wait "$run"; then cat cut.log; echo "it was not cut"; exit 1; fi
+          tail -n 5 cut.log
+          lead --data-device "$DISK"
+          now=$(date +%s)
+          influx 'write?org=smokeping&bucket=smokeping&precision=s' "$(for i in 1 2 3 4 5; do echo "kept,host=ci value=$i $((now - i * 60))"; done)"
+          same_lead | tee "$RUNNER_TEMP/lead"
+          [ "$(grep -c ',ci' "$RUNNER_TEMP/lead")" = 5 ]
+          grep -E '^active serving ' "$RUNNER_TEMP/lead"
+          [ "$(sudo cat /var/lib/smoking-pi-data/release)" = "$DEB_VERSION" ]
+          # The database is on the device, not on the host's own disk.
+          sudo du -h -d 1 /var/lib/smoking-pi-data/docker-volumes
+          [ "$(sudo findmnt -no SOURCE -T /var/lib/docker/volumes)" = "${DISK}[/docker-volumes]" ]
+          # Once more changes nothing.
+          lead --data-device "$DISK" | grep 'a dedicated lead already'
+          same_lead | diff "$RUNNER_TEMP/lead" -
+      - name: A new server with that device is the same lead
+        run: |
+          . "$RUNNER_TEMP/device.sh"
+          new_server
+          # Without the option it is not passed over.
+          if lead --plan > plan.log; then cat plan.log; exit 1; fi
+          grep -F "holds a lead's data, and nothing here uses it: --data-device $DISK" plan.log
+          before=$(sudo sha256sum "$DISK")
+          lead --data-device "$DISK" --plan | tee plan.log
+          [ "$(sudo sha256sum "$DISK")" = "$before" ]
+          grep -F "it holds a lead's data" plan.log
+          grep -F "smoking-pi $DEB_VERSION wrote the data, and $DEB_VERSION reads it" plan.log
+          lead --data-device "$DISK" | tee back.log
+          grep -F 'is back, with its data' back.log
+          grep -F "the lead answers at https://$HOST_ADDR:8443" back.log
+          same_lead | diff "$RUNNER_TEMP/lead" -
+          systemctl is-enabled smoking-pi
+      - name: Without the device Docker does not start, and with it the lead is there again
+        run: |
+          . "$RUNNER_TEMP/device.sh"
+          sudo systemctl stop smoking-pi docker.socket docker
+          drop_mounts
+          sudo losetup -d "$DISK"
+          sudo udevadm settle
+          if sudo systemctl start docker; then exit 1; fi
+          if systemctl is-active docker; then exit 1; fi
+          sudo journalctl -u docker -u 'var-lib-*' --no-pager -n 5
+          if sudo find /var/lib/docker/volumes /etc/smoking-pi -mindepth 1 | grep .; then exit 1; fi
+          SECONDS=0
+          if lead > absent.log; then cat absent.log; exit 1; fi
+          grep -F "this host's data device is not attached" absent.log
+          # It asked Docker nothing: that has no answer now, and no end.
+          [ "$SECONDS" -lt 60 ]
+          sudo losetup "$DISK" "$RUNNER_TEMP/data.img"
+          sudo udevadm settle
+          sudo systemctl start docker
+          same_lead | diff "$RUNNER_TEMP/lead" -
+      - name: Without its lines in /etc/fstab Docker does not start either, and the same command puts them back
+        timeout-minutes: 15
+        run: |
+          . "$RUNNER_TEMP/device.sh"
+          cp /etc/fstab "$RUNNER_TEMP/fstab"
+          started=""
+          no_docker() {  # no_docker STATE: Docker would create a new database in it
+            sudo systemctl daemon-reload
+            sudo systemctl reset-failed docker  # so that no refusal is systemd's limit of starts
+            if sudo systemctl start docker; then started="$started $1;"; fi
+            echo "$1: Docker's volumes are on $(sudo findmnt -no SOURCE -T /var/lib/docker/volumes)"
+          }
+          put_back() {
+            lead --data-device "$DISK"
+            same_lead | diff "$RUNNER_TEMP/lead" -
+            sort /etc/fstab | diff <(sort "$RUNNER_TEMP/fstab") -
+          }
+          sudo systemctl stop smoking-pi docker.socket docker
+          drop_mounts
+          sudo sed -i '/smoking-pi/d' /etc/fstab
+          no_docker "with none of the lines"
+          put_back
+          # systemd makes the directories that the other two lines mount, on the
+          # host's own disk.
+          sudo systemctl stop smoking-pi docker.socket docker
+          drop_mounts
+          sudo sed -i '/ \/var\/lib\/smoking-pi-data ext4 /d' /etc/fstab
+          no_docker "without the disk's line"
+          sudo systemctl stop docker.socket docker
+          sudo mount "$DISK" /var/lib/smoking-pi-data
+          no_docker "with the disk mounted by hand after that"
+          put_back
+          [ -z "$started" ] || { echo "Docker started$started"; exit 1; }
       - name: What went wrong
         if: failure()
         run: |
+          tail -n 40 ./*.log || true
+          lsblk -f; findmnt -t ext4; cat /etc/fstab
+          sudo systemctl status --no-pager docker 'var-lib-*.mount' 'etc-smoking*.mount' || true
           sudo smoking-pi status || true
           sudo journalctl -u smoking-pi --no-pager | tail -n 50
           docker ps -aq | xargs -r -n1 docker logs --tail 30
