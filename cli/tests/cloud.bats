@@ -1,9 +1,10 @@
 #!/usr/bin/env bats
 # `smoking-pi cloud` with the real OpenTofu and Hetzner provider, against the
-# fake of Hetzner's API in shared/cloud/hetzner/tests: no network, no account
-# and no token. As in that directory's pytest suite, the provider comes from
-# TF_PLUGIN_CACHE_DIR (CONTRIBUTING.md, "Development workflow"). Without it, or
-# without tofu, the tests that need them are skipped, and fail in CI.
+# fake of Hetzner's API in shared/cloud/hetzner/tests and a simulated ssh
+# (fake_ssh.sh): no network, no account and no token. As in that directory's
+# pytest suite, the provider comes from TF_PLUGIN_CACHE_DIR (CONTRIBUTING.md,
+# "Development workflow"). Without it, or without tofu, the tests that need them
+# are skipped, and fail in CI.
 # Run from the repo: bats cli/tests/cloud.bats
 
 setup() {
@@ -12,11 +13,14 @@ setup() {
     TOKEN="NotARealToken$(printf 'x%.0s' {1..51})"
     REAL_TOFU="$(command -v tofu || true)"
     REAL_PYTHON="$(command -v python3)"
+    # What Hetzner was asked and what ran on the server, in order.
     LOG="$BATS_TEST_TMPDIR/requests"
     export HOME="$BATS_TEST_TMPDIR/me" CALLS="$BATS_TEST_TMPDIR/calls"
-    # What the stubs answer: this machine's address, and the open ports.
-    export OWN_V4=203.0.113.9 OPEN_PORTS=22
-    unset XDG_STATE_HOME XDG_CACHE_HOME SUDO_USER HCLOUD_TOKEN SMOKING_PI_APT_URL \
+    # What the stubs answer: this machine's address, the open ports, and the
+    # server's address in the tailnet, when it is in one.
+    export OWN_V4=203.0.113.9 OPEN_PORTS=22 SIM_TAILNET=""
+    export SIMS="$BATS_TEST_TMPDIR/hosts" SSH_LOG="$BATS_TEST_TMPDIR/ssh" SMOKING_PI_CLOUD_WAIT=0
+    unset XDG_STATE_HOME XDG_CACHE_HOME SUDO_USER HCLOUD_TOKEN SMOKING_PI_APT_URL SSH_AUTH_SOCK SIM_CUT TOFU_CUT \
         SMOKING_PI_ENV_FILE SMOKING_PI_PACKAGED SMOKING_PI_VERSION SMOKING_PI_EDITION
     STATES="$HOME/.local/state/smoking-pi/cloud"
     : > "$LOG"; : > "$CALLS"
@@ -31,12 +35,78 @@ setup() {
     ssh-keygen -q -t ed25519 -N '' -C operator@laptop -f "$HOME/.ssh/id_ed25519"
 
     cd "$BATS_TEST_TMPDIR/bin"
+    # TOFU_CUT: the module whose apply is the last thing that the command does
+    # before something kills it; or the signal that it gets in the middle of
+    # one, once Hetzner was asked for the volume.
     cat > tofu <<STUB
 #!/bin/sh
 echo "tofu \$*" >> "$CALLS"
 [ -z "\$OLD_TOFU" ] || { echo "{\"terraform_version\": \"\$OLD_TOFU\"}"; exit; }
+case "\$TOFU_CUT:\$*" in
+    keep:*/keep\ apply*|host:*/host\ apply*) "$REAL_TOFU" "\$@"; kill -KILL \$PPID; exit ;;
+    INT:*/keep\ apply*|KILL:*/keep\ apply*)
+        trap : INT
+        "$REAL_TOFU" "\$@" &
+        until grep -q '^POST /v1/volumes\$' "$LOG"; do sleep 0.05; done
+        kill "-\$TOFU_CUT" \$PPID
+        wait; wait; exit ;;
+esac
 exec "${REAL_TOFU:-false}" "\$@"
 STUB
+    # The simulated host is the server that Hetzner has at that address. A new
+    # one has nothing of the one before but what is on the volume.
+    cat > ssh <<STUB
+#!/bin/sh
+export SIM SIM_ADDR SIM_HOSTKEY
+if [ "\$1" = -G ]; then
+    for SIM_ADDR; do :; done; SIM_ADDR="\${SIM_ADDR#*@}"
+    for key in "\$HOME"/.ssh/*.pub; do echo "identityfile \${key%.pub}"; done
+    exec "$REPO/cli/tests/fake_ssh.sh" "\$@"
+fi
+for last; do SIM_ADDR="\$cmd"; cmd="\$last"; done; SIM_ADDR="\${SIM_ADDR#*@}"
+echo "ssh \$cmd" >> "$LOG"
+world="\$(TOKEN="$TOKEN" "$REAL_PYTHON" "$BATS_TEST_TMPDIR/world.py" "\$SIM_ADDR")"
+read -r server volume <<WORLD
+\$world
+WORLD
+[ -n "\$server" ] && [ -z "\$SIM_DOWN" ] || { echo "ssh: connect to host \$SIM_ADDR port 22: Connection timed out" >&2; exit 255; }
+SIM="\$SIMS/\$volume" SIM_HOSTKEY="hostkey-\$server"
+mkdir -p "\$SIM"
+[ -f "\$SIM/disk" ] || echo blank > "\$SIM/disk"
+[ "\$(cat "\$SIM/server" 2>/dev/null)" = "\$server" ] || rm -f "\${SIM:?}/package" "\${SIM:?}/mounted" "\${SIM:?}/up"
+echo "\$server" > "\$SIM/server"
+[ -f "\$SIM/\$SIM_HOSTKEY" ] || ssh-keygen -q -t ed25519 -N '' -f "\$SIM/\$SIM_HOSTKEY"
+printf '%s\n' "system ubuntu:24.04" "system_name Ubuntu 24.04" "arch amd64" "sudo yes" "ram_mb 3800" "disk_mb 35000" "uplink \$SIM_ADDR" \
+    "addresses 127.0.0.1 \$SIM_ADDR \$SIM_TAILNET" "tailnet \$SIM_TAILNET" > "\$SIM/base"
+exec "$REPO/cli/tests/fake_ssh.sh" "\$@"
+STUB
+    # The running server at an address, when the firewall lets this machine
+    # reach port 22, and the volume that is attached to it.
+    cat > ../world.py <<'PY'
+import ipaddress, json, os, sys, urllib.request
+
+def get(path):
+    request = urllib.request.Request(
+        f"{os.environ['HCLOUD_ENDPOINT']}/{path}",
+        headers={"Authorization": f"Bearer {os.environ['TOKEN']}"})
+    return json.load(urllib.request.urlopen(request))
+
+def every(kind, page=1):
+    while page:
+        answer = get(f"{kind}?page={page}")
+        yield from answer[kind]
+        page = answer["meta"]["pagination"]["next_page"]
+
+me = ipaddress.ip_address(os.environ["OWN_V4"])
+for server in every("servers"):
+    net = server["public_net"]
+    if net["ipv4"]["ip"] == sys.argv[1] and server["status"] == "running":
+        rules = get(f"firewalls/{net['firewalls'][0]['id']}")["firewall"]["rules"]
+        if any(me in ipaddress.ip_network(source) for rule in rules
+               if rule["port"] == "22" for source in rule["source_ips"]):
+            volumes = [v["id"] for v in every("volumes") if v["server"] == server["id"]]
+            print(server["id"], *(volumes or ["none"]))
+PY
     cat > python3 <<STUB
 #!/bin/sh
 echo "python3 \$*" >> "$CALLS"
@@ -52,10 +122,12 @@ case "$*" in
     *) exit 97 ;;
 esac
 STUB
-    # tcp_open's: the last two arguments are the address and the port.
+    # tcp_open's: the last two arguments are the address and the port. In the
+    # tailnet no firewall is in between.
     cat > timeout <<'STUB'
 #!/bin/sh
 while [ $# -gt 2 ]; do shift; done
+[ "$1" != "$SIM_TAILNET" ] || exit 0
 case " $OPEN_PORTS " in *" $2 "*) exit 0 ;; esac
 exit 1
 STUB
@@ -64,7 +136,7 @@ STUB
 [ "$1" = -u ] && [ -n "$SIM_UID" ] && { echo "$SIM_UID"; exit; }
 PATH="${PATH#*:}" exec id "$@"
 STUB
-    chmod +x tofu python3 curl timeout id
+    chmod +x tofu python3 curl timeout id ssh
     PATH="$BATS_TEST_TMPDIR/bin:$PATH"
     cd "$BATS_TEST_TMPDIR"
 }
@@ -111,37 +183,38 @@ PY
     : > "$LOG"
 }
 
-# module keep|host NAME VAR=VALUE...: OpenTofu applies a module of lead NAME,
-# with its state where the command looks for it.
-module() {
-    local module="$1" state="$STATES/$2/$1/terraform.tfstate" vars=() var
-    for var in "name=$2" location=nbg1 "${@:3}"; do vars+=(-var "$var"); done
-    export HCLOUD_TOKEN="$TOKEN" TF_DATA_DIR="$BATS_TEST_TMPDIR/data-$2-$1"
-    "$REAL_TOFU" "-chdir=$SMOKING_PI_HOME/shared/cloud/hetzner/$module" init -input=false -lockfile=readonly "-backend-config=path=$state" >/dev/null
-    "$REAL_TOFU" "-chdir=$SMOKING_PI_HOME/shared/cloud/hetzner/$module" apply -input=false -auto-approve "${vars[@]}" >/dev/null
-    unset HCLOUD_TOKEN TF_DATA_DIR
-}
-
-# create_lead NAME [public]: a lead with the defaults, as `cloud apply` will
-# make one.
+# create_lead NAME [public]: a lead with the defaults, as `cloud apply` makes
+# one, with a key of its own.
 create_lead() {
-    local public=false vars=()
-    [ $# -eq 1 ] || public=true
+    local listen=tailscale open=22
+    [ $# -eq 1 ] || { listen=public; open="22 8443"; }
     [ -r "$HOME/.ssh/$1.pub" ] || ssh-keygen -q -t ed25519 -N '' -f "$HOME/.ssh/$1"
-    module keep "$1" "public=$public"
-    [ $# -eq 1 ] || vars+=("ipv4_id=$(output_of "$1" ipv4_id)")
-    module host "$1" "public=$public" server_type=cx23 "volume_id=$(output_of "$1" volume_id)" "${vars[@]}" \
-        "ssh_public_key=$(cat "$HOME/.ssh/$1.pub")" 'ssh_from=["203.0.113.9/32"]'
+    SIM_TAILNET=100.64.0.7 OPEN_PORTS="$open" cloud apply "$1" --init --listen "$listen" --ssh-key "$HOME/.ssh/$1.pub" --confirm "$1"
+    [[ "$output" == *"smoking-pi fleet token --name NAME"* ]] || { echo "$output"; false; }
     # The log shows a change when there is one, so its absence means something.
     grep -q '^POST /v1/servers$' "$LOG"
     : > "$LOG"
 }
 
-# output_of NAME OUTPUT: what lead NAME's keep module gives to host.
-output_of() {
-    "$REAL_PYTHON" -c 'import json, sys; print(json.load(open(sys.argv[1]))["outputs"][sys.argv[2]]["value"])' \
-        "$STATES/$1/keep/terraform.tfstate" "$2"
+# happened: what Hetzner was asked to change and what ran on the server, in
+# order, without what only looks.
+happened() {
+    sed -E '/^GET /d; /^ssh (true|sudo -n true|sh -s.*|timeout 600 cloud-init.*)$/d; s#/v1/##; s#/[0-9]+(/|$)#/N\1#' "$LOG"
 }
+
+# happened_in_order LINE...: each of them did, once, and in this order.
+happened_in_order() {
+    local line got want
+    want="$(printf '%s\n' "$@")"
+    got="$(happened | grep -xF -- "$want")" || true
+    [ "$got" = "$want" ] || { printf 'wanted:\n%s\n--- happened:\n%s\n' "$want" "$(happened)"; false; }
+}
+
+# What the simulated servers of the only lead have in a file ($SIM, cli.bats).
+host_file() { cat "$SIMS"/*/"$1"; }
+
+# The next SIM_CUT cuts again.
+cut_again() { rm -f "${SIMS:?}"/*/was_cut; }
 
 cloud() { HCLOUD_TOKEN="$TOKEN" run "$CLI" cloud "$@" < /dev/null; }
 
@@ -157,6 +230,9 @@ only_read() {
     grep -q '^GET ' "$LOG"
     if grep -v '^GET ' "$LOG"; then false; fi
 }
+
+# Only looked at, at Hetzner and on the server.
+only_looked() { if happened | grep .; then false; fi; }
 
 not_asked() { [ ! -s "$LOG" ] || { cat "$LOG"; false; }; }
 
@@ -175,8 +251,8 @@ not_asked() { [ ! -s "$LOG" ] || { cat "$LOG"; false; }; }
 OpenTofu would, in the lead's two states:
   keep     create   volume
   host     create   SSH key, firewall, server, volume attachment
-Nothing was created or changed. To do it: smoking-pi cloud apply office
-This release does not have that command yet." ] || { echo "$output"; false; }
+Nothing was created or changed. To do it: smoking-pi cloud apply office --init
+(--init creates a fleet. With --join in its place, the lead joins the one you have, as a standby.)" ] || { echo "$output"; false; }
     only_read
     [ ! -e "$STATES/office/keep/terraform.tfstate" ]
     [ ! -e "$STATES/office/host/terraform.tfstate" ]
@@ -186,7 +262,8 @@ This release does not have that command yet." ] || { echo "$output"; false; }
     hetzner
     ssh-keygen -q -t ed25519 -N '' -C second@laptop -f "$HOME/second"
     cloud plan office --type cax11 --volume-gb 50 --listen public \
-        --ssh-from 198.51.100.7 --ssh-from 192.0.2.0/24 --ssh-key "$HOME/second.pub" --version 9.9.9
+        --ssh-from 198.51.100.7 --ssh-from 192.0.2.0/24 --ssh-key "$HOME/second.pub" --version 9.9.9 \
+        --join --url https://lead.example:8443 --name "Server (2)"
     exits 0
     says "cax11, 2 vCPU, 4 GB, arm64"
     [[ "$output" =~ "volume   50 GB"\ +"kept by destroy  EUR 2.86/month" ]]
@@ -195,7 +272,8 @@ This release does not have that command yet." ] || { echo "$output"; false; }
     says "open     8443 from everywhere, for the probes (listen: public)"
     says "second@laptop"
     says "keep     create   volume, IPv4"
-    says "smoking-pi cloud apply office --type cax11 --volume-gb 50 --listen public --ssh-from 198.51.100.7 --ssh-from 192.0.2.0/24 --ssh-key $HOME/second.pub --version 9.9.9"
+    says "smoking-pi cloud apply office --type cax11 --volume-gb 50 --listen public --ssh-from 198.51.100.7 --ssh-from 192.0.2.0/24 --ssh-key $HOME/second.pub --version 9.9.9 --join --url https://lead.example:8443 --name Server\\ \\(2\\)"
+    says_not "--init"
     only_read
 }
 
@@ -247,11 +325,13 @@ This release does not have that command yet." ] || { echo "$output"; false; }
 @test "cloud: without a token nothing is asked of Hetzner" {
     hetzner
     local sub
-    for sub in plan status; do
-        run "$CLI" cloud "$sub" office < /dev/null
+    for sub in plan status destroy "apply --init"; do
+        # shellcheck disable=SC2086
+        run "$CLI" cloud $sub office < /dev/null
         exits 2
         says "No Hetzner Cloud API token: set HCLOUD_TOKEN"
-        HCLOUD_TOKEN="short" run "$CLI" cloud "$sub" office < /dev/null
+        # shellcheck disable=SC2086
+        HCLOUD_TOKEN="short" run "$CLI" cloud $sub office < /dev/null
         exits 2
         says "That is not a Hetzner Cloud API token"
         says_not short
@@ -310,26 +390,29 @@ This release does not have that command yet." ] || { echo "$output"; false; }
     cloud plan office --type cx33
     exits 0
     says "host     update   server"
-    cloud plan office --listen public
-    exits 0
-    says "keep     create   IPv4"
-    says "host     replace  server"
-    says "A replaced server is a new machine. The volume stays."
-    says "version  smoking-pi 9.9.9, the same as this command"
-    # Hetzner's documentation refuses these three (docs/plan-lead-on-hetzner.md).
+    says "The lead is stopped and its volume unmounted first, over SSH."
+    says "To do it: smoking-pi cloud apply office --type cx33"
+    # What Hetzner's documentation refuses (docs/lead-on-hetzner.md) takes a
+    # new server.
     cloud plan office --type cax11
-    exits 1
-    [ "$output" = "Hetzner does not change this server to cax11: cx23 is amd64, and cax11 is arm64." ] || { echo "$output"; false; }
-    cloud plan office --type cx13
-    exits 1
-    [ "$output" = "Hetzner does not change this server to cx13: its disk has 40 GB, and cx13 has 20 GB." ] || { echo "$output"; false; }
-    cloud plan office --type cx13-net
-    exits 1
-    [ "$output" = "Hetzner does not change this server to cx13-net: cx23 has local storage, and cx13-net has network storage." ] || { echo "$output"; false; }
-    # A new server can be of any type.
-    cloud plan office --type cax11 --listen public
     exits 0
-    says "host     replace  server"
+    says "host     replace  server, volume attachment"
+    says "The new server is a new machine (cx23 is amd64, and cax11 is arm64). The volume stays, and with it the lead."
+    says "version  smoking-pi 9.9.9, the same as this command"
+    cloud plan office --type cx13
+    exits 0
+    says "(its disk has 40 GB, and cx13 has 20 GB)"
+    cloud plan office --type cx13-net
+    exits 0
+    says "(cx23 has local storage, and cx13-net has network storage)"
+    cloud plan office --replace
+    exits 0
+    says "(--replace asks for it)"
+    says "In your tailnet it is a new machine too, with another address"
+    # Its probes know it by its address.
+    cloud plan office --listen public
+    exits 1
+    says "The lead was created with --listen tailscale, and its probes look for it at that address."
     cloud plan office --location hel1
     exits 1
     says "The lead's volume is in nbg1, and Hetzner does not move a volume to another location."
@@ -377,11 +460,6 @@ It is as the modules of this release ask for." ] || { echo "$output"; false; }
     OPEN_PORTS="22 8086 8443" cloud status office
     exits 1
     says "These ports answer and should not: 8086."
-    # Back to the tailnet: the kept address goes, and the plan says so.
-    cloud plan office --listen tailscale
-    exits 0
-    says "keep     delete   IPv4"
-    says "Probes that reach the lead at its kept IPv4 will lose it."
     only_read
 }
 
@@ -420,8 +498,8 @@ It is as the modules of this release ask for." ] || { echo "$output"; false; }
     [ "$output" = "  office           no state on this machine, EUR 6.56/month" ] || { echo "$output"; false; }
     cloud plan office
     exits 1
-    says 'This project already has a lead "office", and this machine has no state for: volume office-data (id 101)'
-    says "See it with: smoking-pi cloud status office"
+    says 'This project has a lead "office", and this machine has no state for: volume office-data (id 101)'
+    says "smoking-pi cloud status office"
     only_read
 }
 
@@ -567,13 +645,7 @@ Set HCLOUD_TOKEN to look for leads in its Hetzner project too." ] || { echo "$ou
     exits 0
 }
 
-@test "cloud: apply and destroy say that they are not there, and what is wrong is said before the token" {
-    local sub
-    for sub in apply destroy; do
-        cloud "$sub" office
-        exits 2
-        says "'smoking-pi cloud $sub' is not in this release."
-    done
+@test "cloud: what is wrong is said before the token" {
     run "$CLI" cloud < /dev/null
     exits 2
     says "cloud plan NAME"
@@ -605,4 +677,425 @@ Set HCLOUD_TOKEN to look for leads in its Hetzner project too." ] || { echo "$ou
     exits 1
     says "smoking-pi 8.0.0 is not in the apt repository"
     not_asked
+}
+
+# --- cloud apply ----------------------------------------------------------------
+
+@test "cloud apply: from nothing to a public lead that serves, and once more changes nothing" {
+    hetzner
+    OPEN_PORTS="22 8443" cloud apply office --init --listen public --name Home --confirm office
+    exits 0
+    says "Hetzner bills EUR 6.56/month for it, without VAT, until it is deleted, whether the lead is used or not."
+    says "$(ssh-keygen -l -f "$SIMS"/101/hostkey-*.pub | cut -d' ' -f2)"
+    says "the lead answers at https://203.0.113.102:8443"
+    says "It is as the modules of this release ask for."
+    says "Grafana: ssh -L 3000:localhost:3000 smokingpi@203.0.113.102, then http://localhost:3000/"
+    happened_in_order "POST volumes" "POST primary_ips" "POST servers" "POST volumes/N/actions/attach" \
+        "ssh sudo -n bash -s -- '/dev/disk/by-id/scsi-0HC_Volume_101'" \
+        "ssh sudo -n smoking-pi install --role lead --listen public --yes" \
+        "ssh sudo -n smoking-pi fleet init --yes --url 'https://203.0.113.102:8443' --name 'Home'"
+    # What was chosen is remembered, and nobody is asked about nothing.
+    : > "$LOG"
+    OPEN_PORTS="22 8443" cloud apply office
+    exits 0
+    says "OpenTofu would change nothing."
+    [ "$(host_file created | wc -l)" -eq 1 ]
+    if grep -v '^GET \|^ssh ' "$LOG"; then false; fi
+}
+
+@test "cloud apply cut after every step: the same command goes on, and creates nothing twice" {
+    hetzner
+    export OPEN_PORTS="22 8443"
+    local again=(apply office --init --listen public --confirm office) step
+    # Killed in the middle of the first request: OpenTofu goes on alone, and
+    # what it creates is in the state.
+    TOFU_CUT=KILL cloud "${again[@]}"
+    exits 137
+    for _ in $(seq 100); do ! grep -qs '"hcloud_primary_ip"' "$STATES/office/keep/terraform.tfstate" || break; sleep 0.1; done
+    TOFU_CUT=keep cloud "${again[@]}"
+    exits 137
+    TOFU_CUT=host cloud "${again[@]}"
+    exits 137
+    # The server is there and does not answer yet.
+    SIM_DOWN=1 cloud "${again[@]}"
+    exits 1
+    says "Connection timed out"
+    says "The server is there, and Hetzner bills it, but this machine cannot log in to it."
+    for step in format mount package install start fleet; do
+        SIM_CUT="$step" cloud "${again[@]}"
+        exits 1
+        says "failed or dropped"
+        cut_again
+    done
+    cloud "${again[@]}"
+    exits 0
+    says "It is as the modules of this release ask for."
+    [ "$(happened | grep '^POST' | sort)" = "POST firewalls
+POST primary_ips
+POST primary_ips/N/actions/change_protection
+POST servers
+POST ssh_keys
+POST volumes
+POST volumes/N/actions/attach
+POST volumes/N/actions/change_protection" ] || { happened; false; }
+    if grep '^\(DELETE\|PUT\) ' "$LOG"; then false; fi
+    [ "$(host_file formatted | wc -l)" -eq 1 ]
+    [ "$(host_file created | wc -l)" -eq 1 ]
+}
+
+@test "cloud apply stopped with Ctrl-C: OpenTofu ends its request and writes its state, and nothing else begins" {
+    hetzner
+    TOFU_CUT=INT cloud apply office --init --confirm office
+    exits 1
+    says "Stopped. What was made is in this machine's state"
+    grep -q '"name": "office-data"' "$STATES/office/keep/terraform.tfstate"
+    if happened | grep -x 'POST servers'; then false; fi
+    cloud apply office --confirm office
+    exits 4
+    [ "$(happened | grep -cx 'POST volumes')" -eq 1 ]
+}
+
+@test "cloud apply --listen tailscale: the server, then what to do, and the same command ends it" {
+    hetzner
+    cloud apply office --init --confirm office
+    exits 4
+    says "The server runs, and it is not a lead yet"
+    says "sudo tailscale up"
+    says "smoking-pi cloud apply office"
+    says "smoking-pi fleet lead install smokingpi@203.0.113.104 --listen tailscale --init --data-device /dev/disk/by-id/scsi-0HC_Volume_101 --version 9.9.9"
+    if happened | grep '^ssh'; then false; fi
+    : > "$LOG"
+    export SIM_TAILNET=100.64.0.7
+    cloud apply office
+    exits 0
+    says "Grafana: http://100.64.0.7:3000/"
+    if happened | grep -v '^ssh'; then false; fi
+    happened_in_order "ssh sudo -n smoking-pi install --role lead --listen tailscale --yes" \
+        "ssh sudo -n smoking-pi fleet init --yes --url 'https://100.64.0.7:8443'"
+}
+
+@test "cloud apply: nothing is created without the lead's name, and --yes is no answer" {
+    hetzner
+    cloud apply office --init
+    exits 2
+    says "Nobody is here to confirm that. Run it on a terminal, or add --confirm office. Nothing was changed."
+    only_read
+    : > "$LOG"
+    cloud apply office --init --confirm second
+    exits 2
+    says "--confirm second is not the name of this lead, office."
+    cloud apply office --init --yes
+    exits 2
+    says "--yes answers nothing here"
+    cloud apply office
+    exits 2
+    says "Say which lead this is: --init creates a fleet, --join"
+    cloud apply office --init --join
+    exits 2
+    cloud apply office --init --name "it's"
+    exits 2
+    cloud apply office --init --url http://lead.example
+    exits 2
+    not_asked
+    command -v script >/dev/null || skip "no script(1) for a pty"
+    {
+        for _ in $(seq 300); do ! grep -qs "Type the lead's name" screen || break; sleep 0.1; done
+        echo offcie
+    } | HCLOUD_TOKEN="$TOKEN" SHELL=/bin/bash script -qefc "'$CLI' cloud apply office --init" /dev/null > screen || status=$?
+    exits 2
+    output="$(cat screen)"
+    says "EUR 6.56/month"
+    says "Type the lead's name (office) to go on: "
+    says "That is not office. Nothing was changed."
+    only_read
+}
+
+@test "cloud apply: a key that ssh cannot use by itself is refused before anything costs money" {
+    hetzner
+    ssh-keygen -q -t ed25519 -N 'a passphrase' -C locked@laptop -f "$HOME/.ssh/locked"
+    cloud apply office --init --ssh-key "$HOME/.ssh/locked.pub" --confirm office
+    exits 1
+    says "cannot use the key"
+    says "locked@laptop"
+    says "ssh-add FILE"
+    not_asked
+    # An agent that has it.
+    printf '#!/bin/sh\n[ "$1" = -L ] && cat "$HOME/.ssh/locked.pub"\n' > bin/ssh-add; chmod +x bin/ssh-add
+    cloud apply office --init --ssh-key "$HOME/.ssh/locked.pub"
+    exits 2
+    says "Nobody is here to confirm that."
+}
+
+@test "cloud apply --join: a wrong string stops it before Hetzner, and a right one reaches the server on standard input only" {
+    hetzner
+    export OPEN_PORTS="22 8443" HCLOUD_TOKEN="$TOKEN"
+    local string id=0b1e2f3a-0000-4000-8000-000000000001
+    run "$CLI" cloud apply office --join --listen public --confirm office <<< spfleet1_notalead
+    exits 2
+    says "That is not a lead join string"
+    not_asked
+    string="spfleetlead1_$(printf '{"fleet_id": "%s"}' "$id" | base64 -w0 | tr '+/' '-_' | tr -d =)"
+    run "$CLI" cloud apply office --join --listen public --confirm office <<< "$string"
+    exits 0
+    says "is a standby lead"
+    [ "$(host_file fleet)" = standby ]
+    [ "$(grep -lxF -- "$string" "$SSH_LOG".stdin.* | wc -l)" -eq 1 ]
+    if grep -rF -- "$string" "$HOME" "$SIMS" "$CALLS" "$LOG" "$SSH_LOG" "$SSH_LOG.env"; then false; fi
+    says_not "$string"
+    # A standby already, or one that comes back on its volume, needs none.
+    cloud apply office
+    exits 0
+    says "standby lead of fleet $id already"
+    cloud destroy office --confirm office
+    exits 0
+    cloud apply office --confirm office
+    exits 0
+    says "The standby lead of fleet $id is back, with its data."
+}
+
+@test "cloud apply: what cannot change on a lead that exists is refused, and what can is changed" {
+    hetzner
+    create_lead office
+    export SIM_TAILNET=100.64.0.7
+    cloud apply office --listen public --confirm office
+    exits 1
+    says "This command does not move a lead to another one."
+    cloud apply office --location hel1 --confirm office
+    exits 1
+    not_asked
+    cloud apply office --volume-gb 20 --confirm office
+    exits 0
+    happened_in_order "POST volumes/N/actions/resize" "ssh sudo -n resize2fs '/dev/disk/by-id/scsi-0HC_Volume_101'"
+    if grep poweroff "$LOG"; then false; fi
+    cloud apply office --volume-gb 10 --confirm office
+    exits 1
+    says "The lead's volume has 20 GB, and Hetzner does not shrink one."
+    # This machine's address changed. A firewall rule costs nothing, so nobody
+    # is asked.
+    export OWN_V4=198.51.100.7
+    cloud apply office
+    exits 1
+    says "The firewall lets SSH in only from 203.0.113.9/32"
+    cloud apply office --ssh-from 198.51.100.7
+    exits 0
+    says "22 from 198.51.100.7/32"
+}
+
+# --- cloud apply: another type, another server -----------------------------------
+
+@test "cloud apply --type: a larger one in place, with the lead stopped first" {
+    hetzner
+    create_lead office
+    export SIM_TAILNET=100.64.0.7
+    cloud apply office --type cx33 --confirm office
+    exits 0
+    says "The lead is stopped and its volume unmounted first, over SSH."
+    happened_in_order "ssh sudo -n bash -s" "POST servers/N/actions/poweroff" "POST servers/N/actions/change_type" \
+        "ssh sudo -n smoking-pi install --role lead --listen tailscale --yes"
+    if grep '^DELETE' "$LOG"; then false; fi
+    # Its disk did not grow, so the smaller one is there again.
+    cloud plan office --type cx23
+    exits 0
+    says "host     update   server"
+}
+
+@test "cloud apply --type of another processor: a new server, with the same address, volume and lead" {
+    hetzner
+    create_lead office public
+    export OPEN_PORTS="22 8443"
+    cloud apply office --type cax11 --confirm office
+    exits 0
+    happened_in_order "ssh sudo -n bash -s" "POST volumes/N/actions/detach" "DELETE servers/N" "POST servers" \
+        "POST volumes/N/actions/attach" "ssh sudo -n smoking-pi install --role lead --listen public --yes"
+    says "The active lead of fleet 0b1e2f3a-0000-4000-8000-000000000001 is back, with its data."
+    [ "$(host_file created | wc -l)" -eq 1 ]
+    [ "$(host_file formatted | wc -l)" -eq 1 ]
+    if grep 'DELETE /v1/\(volumes\|primary_ips\)' "$LOG"; then false; fi
+}
+
+@test "cloud apply --replace: cut after the new server, the same command does not replace it again" {
+    hetzner
+    create_lead office
+    export SIM_TAILNET=100.64.0.7
+    # Stopped, and cut there: nothing at Hetzner changed.
+    SIM_CUT=release cloud apply office --replace --confirm office
+    exits 1
+    says "That failed, so nothing was changed at Hetzner."
+    if happened | grep -v '^ssh'; then false; fi
+    TOFU_CUT=host cloud apply office --replace --confirm office
+    exits 137
+    cloud apply office --replace --confirm office
+    exits 0
+    says "This one goes on with the new server, and does not replace it again."
+    [ "$(happened | grep -cx 'POST servers')" -eq 1 ]
+    [ "$(host_file created | wc -l)" -eq 1 ]
+    # That one ended, so another --replace is another replacement.
+    cloud apply office --replace --confirm office
+    exits 0
+    [ "$(happened | grep -cx 'POST servers')" -eq 2 ]
+}
+
+@test "cloud apply --replace: a server that does not answer, or does not let go of the volume, stays" {
+    hetzner
+    create_lead office
+    export SIM_TAILNET=100.64.0.7
+    SIM_DOWN=1 cloud apply office --replace --confirm office
+    exits 1
+    says "does not answer over SSH (above), so its lead cannot be stopped and its volume unmounted first. Nothing was changed."
+    says "The firewall lets SSH in only from 203.0.113.9/32."
+    says "add --server-gone"
+    if happened | grep -v '^ssh'; then false; fi
+    # --server-gone is for one that does not answer. This one does.
+    touch "$SIMS/101/busy"
+    cloud apply office --replace --server-gone --confirm office
+    exits 1
+    says "/var/lib/docker/volumes is in use there, and could not be unmounted."
+    if happened | grep -v '^ssh'; then false; fi
+    # A server that was powered off in Hetzner's console, and never comes back.
+    console POST servers /actions/poweroff
+    cloud apply office --replace --server-gone --confirm office
+    exits 0
+    says "this goes on without stopping its lead or unmounting the volume."
+    says "is back, with its data."
+    happened_in_order "POST volumes/N/actions/detach" "DELETE servers/N" "POST servers"
+}
+
+# --- cloud destroy ----------------------------------------------------------------
+
+@test "cloud destroy: the volume stays, and apply brings the same lead back on it" {
+    hetzner
+    export OPEN_PORTS="22 8443"
+    create_lead office public
+    cloud destroy office
+    exits 2
+    says "Nobody is here to confirm that."
+    only_looked
+    : > "$LOG"
+    cloud destroy office --confirm office
+    exits 0
+    says "This deletes: SSH key, firewall, server, volume attachment."
+    says "It keeps the volume and the IPv4, and the lead comes back on it with: smoking-pi cloud apply office"
+    [[ "$output" =~ "What is left, and Hetzner bills until it is deleted too:"$'\n'"  IPv4"\ +"203.0.113.102"\ +"kept by destroy  EUR 0.50/month"$'\n'"  volume"\ +"10 GB"\ +"kept by destroy  EUR 0.57/month"$'\n'"  total"\ +"EUR 1.07/month" ]] || { echo "$output"; false; }
+    happened_in_order "ssh sudo -n bash -s" "POST volumes/N/actions/detach" "DELETE servers/N"
+    if grep 'DELETE /v1/\(volumes\|primary_ips\)\|change_protection' "$LOG"; then false; fi
+    # There is nothing left to destroy, so nobody is asked.
+    cloud destroy office
+    exits 0
+    says "There is no server to delete."
+
+    : > "$LOG"
+    cloud apply office --confirm office
+    exits 0
+    says "The active lead of fleet 0b1e2f3a-0000-4000-8000-000000000001 is back, with its data."
+    says "the lead answers at https://203.0.113.102:8443"
+    if happened | grep -x 'POST \(volumes\|primary_ips\)'; then false; fi
+    [ "$(host_file created | wc -l)" -eq 1 ]
+    [ "$(host_file formatted | wc -l)" -eq 1 ]
+}
+
+@test "cloud destroy: a server that does not answer stays, unless the person says that it is gone" {
+    hetzner
+    create_lead office
+    SIM_DOWN=1 cloud destroy office --confirm office
+    exits 1
+    says "Nothing was changed."
+    if happened | grep -v '^ssh'; then false; fi
+    SIM_DOWN=1 cloud destroy office --server-gone --confirm office
+    exits 0
+    says "server's IPv4"
+    [[ "$output" =~ "  total"\ +"EUR 0.57/month" ]]
+    if grep 'DELETE /v1/volumes' "$LOG"; then false; fi
+}
+
+@test "cloud destroy --with-data: says what is lost, needs the name, and only then lifts the protection" {
+    hetzner
+    create_lead office public
+    cloud destroy office --with-data
+    exits 2
+    says "With the volume this is lost, and Hetzner has no copy: the lead's keys"
+    says "The IPv4 address is lost too"
+    says "Nobody is here to confirm that."
+    cloud destroy office --with-data --yes
+    exits 2
+    cloud destroy office --with-data --confirm offcie
+    exits 2
+    only_looked
+    : > "$LOG"
+    # Cut once the server is gone: the volume is there, and still protected.
+    TOFU_CUT=host cloud destroy office --with-data --confirm office
+    exits 137
+    if grep 'DELETE /v1/volumes\|change_protection' "$LOG"; then false; fi
+    cloud destroy office --with-data --confirm office
+    exits 0
+    says 'Hetzner has nothing of the lead "office" now, and bills nothing.'
+    happened_in_order "ssh sudo -n bash -s" "DELETE servers/N" "DELETE volumes/N"
+    [ "$(happened | grep -cx 'POST volumes/N/actions/change_protection')" -eq 1 ]
+    [ ! -e "$STATES/office" ]
+    cloud destroy office --confirm office
+    exits 1
+    says 'This Hetzner project has no lead "office"'
+}
+
+@test "the volume is deleted by one command only: no other asks OpenTofu for less than its protection" {
+    hetzner
+    create_lead office
+    export SIM_TAILNET=100.64.0.7
+    cloud apply office --replace --confirm office
+    exits 0
+    cloud destroy office --confirm office
+    exits 0
+    # What OpenTofu was told, by every command so far.
+    grep -q 'protect_volume=true' "$CALLS"
+    if grep 'protect_\(volume\|ipv4\)=false' "$CALLS"; then false; fi
+    if grep 'keep .*-destroy' "$CALLS"; then false; fi
+    [ "$(sed -n 's/.*"delete_data": //p' "$REPO/cli/lib/cloud_hetzner.py" | wc -l)" -eq 1 ]
+}
+
+@test "cloud apply and destroy: a lead that this machine has no state for is refused, with what to do" {
+    hetzner
+    create_lead office
+    mv "$STATES/office" "$BATS_TEST_TMPDIR/lost"
+    local sub
+    for sub in "apply --init" destroy "destroy --with-data"; do
+        # shellcheck disable=SC2086
+        cloud $sub office --confirm office
+        exits 1
+        says 'This project has a lead "office", and this machine has no state for: volume office-data (id 101)'
+        says "copy its $STATES/office here"
+    done
+    only_read
+    # With the directory of the machine that created it, it goes on.
+    mv "$BATS_TEST_TMPDIR/lost" "$STATES/office"
+    cloud destroy office --confirm office
+    exits 0
+}
+
+@test "what stops the lead and unmounts its volume does it in order, and says when it could not" {
+    local at="$BATS_TEST_TMPDIR/host"
+    mkdir "$at"
+    # Three mounts, each a file that umount removes, and Docker's two units.
+    printf '#!/bin/sh\necho "systemctl $*" >> "%s/log"\n[ "$1 $2" != "stop docker.socket" ] || rm -f "%s/docker"\n[ "$1" != is-active ] || [ -e "%s/docker" ]\n' "$at" "$at" "$at" > bin/systemctl
+    printf '#!/bin/sh\n[ -e "%s/$(echo "$2" | tr / _)" ]\n' "$at" > bin/mountpoint
+    printf '#!/bin/sh\necho "umount $1" >> "%s/log"\n[ ! -e "%s/busy" ] || exit 32\nrm "%s/$(echo "$1" | tr / _)"\n' "$at" "$at" "$at" > bin/umount
+    chmod +x bin/*
+    released() {
+        run bash -c '. "$1"; lead_host_release_script | sed "s#/run/#$2/#" | bash' _ "$REPO/cli/lib/leadhost.sh" "$at"
+    }
+    touch "$at/docker" "$at/_etc_smoking-pi" "$at/_var_lib_docker_volumes" "$at/_var_lib_smoking-pi-data"
+    released
+    exits 0
+    [ "$(cat "$at/log")" = "systemctl stop smoking-pi.service
+systemctl stop docker.socket docker.service
+systemctl is-active -q docker.service
+umount /etc/smoking-pi
+umount /var/lib/docker/volumes
+umount /var/lib/smoking-pi-data" ] || { cat "$at/log"; false; }
+    # Again, with nothing left to do.
+    released
+    exits 0
+    says "The lead is stopped, and the volume is unmounted."
+    touch "$at/_var_lib_docker_volumes" "$at/busy"
+    released
+    exits 1
+    says "/var/lib/docker/volumes is in use there, and could not be unmounted."
 }

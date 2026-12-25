@@ -11,6 +11,23 @@ version gets a matching GitHub release and git tag.
 
 ### Added
 
+- **A dedicated lead on Hetzner with one command.** `smoking-pi cloud apply
+  NAME` creates the volume, the firewall and the server, waits for SSH, and
+  installs the lead on it. Until now an operator created the server by hand,
+  attached the volume, and gave its device name to `fleet lead install`. A
+  mistake there left SSH open to the Internet, or the history on a disk that
+  goes away with the server. Before anything costs money the command shows the
+  price for a month and asks for the lead's name. `--yes` does not answer that,
+  and `--confirm NAME` does it from a script. The same command goes on after a
+  cut and creates nothing twice. `--replace`, or a `--type` that Hetzner does
+  not give to a server that exists, puts the lead on a new server with the same
+  volume. `smoking-pi cloud destroy NAME` deletes the server and keeps the
+  volume, and `cloud apply NAME` brings the same lead back on it. Before a
+  server goes, the lead is stopped and its volume unmounted over SSH. Only
+  `cloud destroy --with-data` deletes the volume. With `--listen tailscale`,
+  the command creates the server, says how to put it in the tailnet, and exits
+  4: the same command then installs the lead. None of this has run against
+  Hetzner's real API (docs/lead-on-hetzner.md).
 - **What a dedicated lead on Hetzner would cost, before paying for it.**
   `smoking-pi cloud plan NAME`, run on your own machine, reads the prices and
   the stock from Hetzner and shows the server, the IPv4, the volume, the open
@@ -22,10 +39,10 @@ version gets a matching GitHub release and git tag.
   machine that lost its OpenTofu state does not create, and pay for, a second
   one. Neither command can create, change or delete anything. The token comes
   from `HCLOUD_TOKEN` or a prompt that does not show it, and is written
-  nowhere. `cloud apply` and `cloud destroy` are not there yet, and neither
-  command has run against Hetzner's real API (docs/plan-lead-on-hetzner.md).
-- **OpenTofu modules for a dedicated lead on Hetzner Cloud.** `cloud plan`
-  and `cloud status` read them, and no command applies them yet. A lead on
+  nowhere. Neither command has run against Hetzner's real API
+  (docs/lead-on-hetzner.md).
+- **OpenTofu modules for a dedicated lead on Hetzner Cloud.** The
+  `smoking-pi cloud` commands apply them. A lead on
   a rented server had to be created by hand, and one mistake there loses the
   history or opens SSH to the internet. `shared/cloud/hetzner/keep` holds
   the data volume and, in public mode, the IPv4. `shared/cloud/hetzner/host`

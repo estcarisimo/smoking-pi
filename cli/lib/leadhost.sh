@@ -57,6 +57,13 @@ lead_host_own_version() {
     if [ -e "$SMOKING_PI_HOME/.git" ]; then clone_release; else installed_version; fi
 }
 
+# --name, as a fleet takes one.
+lead_host_name_valid() {
+    fleet_valid name "$1" && return 0
+    echo "Fleet names: 1 to 64 letters, digits, spaces and . _ - ( ), no quotes or other signs." >&2
+    return 2
+}
+
 # Whether the apt repository has smoking-pi $1. Status 2: it did not answer.
 lead_host_published() {
     local index
@@ -574,6 +581,31 @@ echo "$device is mounted for /var/lib/docker/volumes and /etc/smoking-pi, and Do
 SH
 }
 
+# The lead stopped and its data device let go, for a server that is about to
+# lose it (cloud_carry_out, cli/lib/cloud.sh). Each step may be done already.
+lead_host_release_script() {
+    cat <<'SH'
+{
+set -euo pipefail
+export LC_ALL=C
+no() { printf '%s\n' "$*" >&2; exit 1; }
+# Nothing is printed until the end: a dropped connection would stop the script
+# at its next line, half-way.
+exec 9>/run/smoking-pi-data.lock
+flock -w 300 9 || no "Another run of this command is still at work on the data device."
+systemctl stop smoking-pi.service >/dev/null 2>&1 || true
+# (The socket too: a question to Docker would start it again.)
+systemctl stop docker.socket docker.service >/dev/null 2>&1 || true
+! systemctl is-active -q docker.service || no "Docker is running and does not stop."
+for where in /etc/smoking-pi /var/lib/docker/volumes /var/lib/smoking-pi-data; do
+    ! mountpoint -q "$where" || umount "$where" || no "$where is in use there, and could not be unmounted."
+done
+sync
+echo "The lead is stopped, and the volume is unmounted."
+} </dev/null
+SH
+}
+
 # The package, on the host: this project's apt repository, and first Docker's
 # on Debian 12, which has no Compose v2 of its own (docs/packaging.md).
 # Arguments: the version, and the repository's URL.
@@ -700,14 +732,18 @@ lead_host_ports() {
     echo "  (this machine may not be on that network; every probe must be)"
 }
 
+# How to reach Grafana on a lead that listens as $1 says.
+lead_host_grafana() {
+    case "$1" in
+        tailscale) echo "http://$LEAD_HOST_AT:3000/" ;;
+        *) echo "ssh -L 3000:localhost:3000 $LEAD_HOST_SSH, then http://localhost:3000/" ;;
+    esac
+}
+
 # What to do next, by hand: none of it is this command's.
 lead_host_next() {
-    local mode="$1" urls="$2" listen="$3" run="ssh $LEAD_HOST_SSH ${LEAD_HOST_SUDO:+sudo }smoking-pi" at=""
+    local mode="$1" urls="$2" listen="$3" run="ssh $LEAD_HOST_SSH ${LEAD_HOST_SUDO:+sudo }smoking-pi"
     echo
-    case "$listen" in
-        tailscale) at="http://$LEAD_HOST_AT:3000/" ;;
-        *) at="ssh -L 3000:localhost:3000 $LEAD_HOST_SSH, then http://localhost:3000/" ;;
-    esac
     if [ "$mode" = --init ]; then
         echo "$LEAD_HOST_SSH leads a fleet at $urls, and measures nothing. Next:"
         echo "  $run fleet token --name NAME     a join string for each probe"
@@ -716,7 +752,7 @@ lead_host_next() {
         echo "  $run fleet lead promote          when it is to take over (docs/fleet.md)"
     fi
     echo "  $run passwords --show-secrets    Grafana's password"
-    echo "  Grafana: $at"
+    echo "  Grafana: $(lead_host_grafana "$listen")"
     [ "$mode" != --init ] || [ "$(fleet_json_get "${LEAD_HOST[fleet]:-}" lead root_key_online)" = False ] \
         || echo "The fleet's root key is on the host. Take it offline (docs/fleet.md, \"The root key\")."
 }
@@ -794,8 +830,7 @@ fleet_lead_install() {
     [ "$listen" != 0.0.0.0 ] || listen=all
     [ -z "$LEAD_HOST_DEVICE" ] || [[ "$LEAD_HOST_DEVICE" =~ ^/dev/[A-Za-z0-9_.:+@/-]+$ ]] \
         || { echo "--data-device $LEAD_HOST_DEVICE: a disk of the host, like /dev/disk/by-id/scsi-0HC_Volume_12345." >&2; return 2; }
-    [ -z "$name" ] || fleet_valid name "$name" \
-        || { echo "Fleet names: 1 to 64 letters, digits, spaces and . _ - ( ), no quotes or other signs." >&2; return 2; }
+    [ -z "$name" ] || lead_host_name_valid "$name" || return
     if [ "$listen" = all ] && [ -z "$urls" ]; then
         echo "--listen all: say where probes reach the lead, --url https://ADDRESS:8443" >&2; return 2
     fi
@@ -814,8 +849,9 @@ fleet_lead_install() {
     done
     # Piped in, the join string is checked before anything is touched. On a
     # terminal it is asked for when it is needed: it lasts an hour, and
-    # nobody makes one before the host is ready.
-    if [ "$mode" = --join ] && [ "$plan" = 0 ] && [ ! -t 0 ]; then
+    # nobody makes one before the host is ready. (`cloud apply` sets
+    # LEAD_HOST_IN_FLEET after it saw that the host's lead needs none.)
+    if [ "$mode" = --join ] && [ "$plan" = 0 ] && [ ! -t 0 ] && [ -z "${LEAD_HOST_IN_FLEET:-}" ]; then
         js="$(fleet_lead_string_read "")"
         fleet_lead_string_check "$js" || return
     fi
