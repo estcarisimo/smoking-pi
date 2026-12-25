@@ -9244,9 +9244,10 @@ STUB
 # --- fleet lead install: another host, over a simulated ssh --------------------
 
 lead_host_setup() {
-    # A host that answers the four things the command runs there, and keeps
-    # what they changed in $SIM: the package, the settings and role, the
-    # fleet. Every ssh call's arguments are in $SSH_LOG, its standard input in
+    # A host that answers what the command runs there, and keeps what that
+    # changed in $SIM: the package, the settings and role, the fleet. With a
+    # data device ($SIM/disk, what is on it) the settings and the fleet are
+    # on that, and sim_new_server leaves them. Every ssh call's arguments are in $SSH_LOG, its standard input in
     # $SSH_LOG.stdin.N, and the environment it was given in $SSH_LOG.env.
     # SIM_CUT names a step whose connection drops once, half-way through it.
     # SIM_OPEN lists the address:port pairs that answer from here.
@@ -9271,26 +9272,39 @@ cat > "$SSH_LOG.stdin.$n"
 [ ! -f "$SIM/down" ] || { echo "admin@$SIM_ADDR: Permission denied (publickey)." >&2; exit 255; }
 cut_here() { [ "${SIM_CUT:-}" = "$1" ] && [ ! -f "$SIM/was_cut" ] && touch "$SIM/was_cut"; }
 case "$cmd" in
-    "sh -s")
+    "sh -s"|"sh -s -- '/dev/"*)
         echo "a line some login shell prints"
         cat "$SIM/base"
+        [ ! -f "$SIM/disk" ] || printf 'data %s\ndata_size 10G\n' "$(cat "$SIM/disk")"
+        [ ! -f "$SIM/mounted" ] || echo "data_ready yes"
         [ ! -f "$SIM/package" ] || echo "package $(cat "$SIM/package")"
         [ ! -f "$SIM/volumes" ] || echo "traces $(cat "$SIM/volumes")"
         if [ -f "$SIM/role" ]; then
             echo "env yes"; echo "edition pro"; echo "role $(cat "$SIM/role")"
             [ -f "$SIM/older" ] || echo "settles yes"
-            [ ! -f "$SIM/fleet" ] || echo "fleet {\"lead\": {\"role\": \"$(cat "$SIM/fleet")\", \"state\": \"serving\", \"fleet_id\": \"0b1e2f3a-0000-4000-8000-000000000001\"}}"
+            [ ! -f "$SIM/urls" ] || echo "urls $(cat "$SIM/urls")"
+            [ ! -f "$SIM/release" ] || echo "data_release $(cat "$SIM/release")"
+            [ ! -f "$SIM/fleet" ] || [ ! -f "$SIM/up" ] || echo "fleet {\"lead\": {\"role\": \"$(cat "$SIM/fleet")\", \"state\": \"serving\", \"fleet_id\": \"0b1e2f3a-0000-4000-8000-000000000001\"}}"
         fi ;;
+    *"bash -s -- '/dev/"*)
+        [ "$(cat "$SIM/disk")" != blank ] || echo "$n" >> "$SIM/formatted"
+        echo ours > "$SIM/disk"
+        cut_here format && exit 255
+        touch "$SIM/mounted"
+        cut_here mount && exit 255 ;;
     *"bash -s -- '"*)
         cut_here package && exit 255
         echo "$cmd" | sed "s/.*bash -s -- '\([^']*\)'.*/\1/" > "$SIM/package" ;;
     *"smoking-pi install --role lead "*)
         if [ ! -f "$SIM/role" ] || [ "$(cat "$SIM/role")" != lead ]; then echo "$n" >> "$SIM/generated"; fi
         if cut_here install; then echo all > "$SIM/role"; exit 255; fi
-        echo lead > "$SIM/role"; echo pro_influxdb-data > "$SIM/volumes" ;;
+        echo lead > "$SIM/role"; echo pro_influxdb-data > "$SIM/volumes"; touch "$SIM/up"
+        [ ! -f "$SIM/disk" ] || cp "$SIM/package" "$SIM/release"
+        cut_here start && exit 255 ;;
+    *"smoking-pi fleet lead listen "*) ;;
     *"smoking-pi fleet init "*)
         [ -f "$SIM/fleet" ] || echo "$n" >> "$SIM/created"
-        echo active > "$SIM/fleet"
+        echo active > "$SIM/fleet"; echo "$cmd" | sed "s/.*--url '\([^']*\)'.*/\1/" > "$SIM/urls"
         cut_here fleet && exit 255 ;;
     *"smoking-pi fleet lead join "*)
         cut_here fleet && exit 255
@@ -9319,12 +9333,15 @@ STUB
 # The simulated host as it was before anything was installed on it.
 sim_new_host() {
     local f
-    for f in package role volumes fleet was_cut generated created; do rm -f "${SIM:?}/$f"; done
+    for f in package role volumes fleet urls release up disk mounted formatted was_cut generated created; do rm -f "${SIM:?}/$f"; done
     : > "$SSH_LOG"
 }
 
+# A new server with the old one's data device.
+sim_new_server() { rm -f "${SIM:?}/package" "$SIM/mounted" "$SIM/up" "$SIM/was_cut"; : > "$SSH_LOG"; }
+
 # What the command ran on the host, one line each, without ssh's own options.
-lead_host_ran() { sed -n 's/.* -- admin@192\.0\.2\.10 //p' "$SSH_LOG" | grep -vx 'sh -s' || true; }
+lead_host_ran() { sed -n 's/.* -- admin@192\.0\.2\.10 //p' "$SSH_LOG" | grep -vx "sh -s\( -- '/dev/.*'\)\?" || true; }
 
 lead_install() { run "$CLI" fleet lead install admin@192.0.2.10 "$@" < /dev/null; }
 
@@ -9621,6 +9638,189 @@ STUB
         [ ! -s "$SIM/generated" ]
         [ "$(wc -l < "$SIM/created")" -eq 1 ]
     done
+}
+
+DISK=/dev/disk/by-id/scsi-0HC_Volume_12345
+
+@test "fleet lead install --data-device: any disk but a blank one or a lead's own is refused, and never touched" {
+    lead_host_setup
+    says_no() {  # says_no TEXT FACT...: those facts alone refuse
+        local text="$1"; shift
+        cp "$SIM/base" "$SIM/base.good"; printf '%s\n' "$@" >> "$SIM/base"
+        for more in --plan ""; do
+            lead_install --init --listen public --data-device "$DISK" $more
+            [ "$status" -eq 1 ] || { echo "$*: was taken"; false; }
+            [[ "$output" == *"no  data "*"$text"*"1 of these must change first. Nothing was changed on the host."* ]] || { echo "$output"; false; }
+        done
+        cp "$SIM/base.good" "$SIM/base"
+        [ -z "$(lead_host_ran)" ]
+    }
+    says_no "$DISK is not a disk of this host" "data missing"
+    says_no "$DISK, 10G: in use, mounted on /srv" "data mounted /srv" "data_size 10G"
+    says_no "it has partitions" "data divided"
+    says_no "it holds something else (ext4)" "data foreign ext4"
+    says_no "sudo wipefs --all $DISK && sudo blkdiscard --zeroout $DISK" "data foreign ext4"
+    says_no "it is not blank, and what it holds is not known" "data content"
+    says_no "this host keeps its lead's data on /dev/sdc already" "data another /dev/sdc"
+    says_no "the host's own disk has data already (/etc/smoking-pi/env)" "data blank" "own /etc/smoking-pi/env"
+    says_no "Docker keeps its data in /srv/docker there" "data blank" "docker_root /srv/docker"
+    # An answer with no word of the disk.
+    says_no "it is not blank" "data_size 10G"
+    # A name that could be anything else on the host's command line.
+    : > "$SSH_LOG"
+    for bad in sdb /dev/ "/dev/sdb'; id #" '/dev/$(id)' "/dev/sd b"; do
+        lead_install --init --listen public --data-device "$bad"
+        [ "$status" -eq 2 ] || { echo "$bad: $output"; false; }
+    done
+    [ ! -s "$SSH_LOG" ]
+}
+
+@test "fleet lead install --data-device: a blank disk is prepared before the package, and --plan only says so" {
+    lead_host_setup
+    echo blank > "$SIM/disk"
+    lead_install --init --listen public --data-device "$DISK" --plan
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    [[ "$output" == *"ok  data        $DISK, 10G: it looks blank, so it is read to its end and then formatted"* ]]
+    [[ "$output" == *"read $DISK to its end, and format it (ext4) if every byte is zero"*"mount $DISK"*"install smoking-pi=9.9.9"* ]]
+    [ -z "$(lead_host_ran)" ]
+    lead_install --init --listen public --data-device "$DISK"
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    [ "$(lead_host_ran)" = "sudo -n bash -s -- '$DISK'
+sudo -n bash -s -- '9.9.9' 'https://estcarisimo.github.io/smoking-pi/apt' data-device
+sudo -n smoking-pi install --role lead --listen public --yes
+sudo -n smoking-pi fleet init --yes --url 'https://203.0.113.7:8443'" ]
+}
+
+@test "fleet lead install --data-device cut at any step: the same command again finishes, and formats once" {
+    lead_host_setup
+    for step in format mount package install fleet; do
+        sim_new_host; echo blank > "$SIM/disk"
+        SIM_CUT=$step lead_install --listen public --init --data-device "$DISK"
+        [ "$status" -eq 1 ] || { echo "$step: $output"; false; }
+        [[ "$output" == *"failed or dropped"*"run the same command again"* ]]
+        [ -f "$SIM/was_cut" ]
+        for again in 2 3; do
+            SIM_CUT=$step lead_install --listen public --init --data-device "$DISK"
+            [ "$status" -eq 0 ] || { echo "$step, run $again: $output"; false; }
+            [ "$(cat "$SIM/package") $(cat "$SIM/role") $(cat "$SIM/fleet")" = "9.9.9 lead active" ]
+            [ "$(wc -l < "$SIM/formatted")" -eq 1 ]
+            [ "$(wc -l < "$SIM/created")" -eq 1 ]
+        done
+    done
+}
+
+@test "fleet lead install --data-device on a new server: the lead on the disk starts, and no fleet is made" {
+    lead_host_setup
+    echo blank > "$SIM/disk"
+    lead_install --listen public --init --data-device "$DISK"
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    for step in none mount package start; do
+        sim_new_server
+        lead_install --listen public --init --data-device "$DISK" --plan
+        [ "$status" -eq 0 ] || { echo "$output"; false; }
+        [[ "$output" == *"it holds a lead's data"*"a dedicated lead, on the data device"*"smoking-pi 9.9.9 wrote the data, and 9.9.9 reads it"* ]]
+        [[ "$output" == *"none is created or joined"* && "$output" != *"fleet init"* && "$output" != *"format it"* ]]
+        [ -z "$(lead_host_ran)" ]
+        if [ "$step" != none ]; then
+            SIM_CUT=$step lead_install --listen public --init --data-device "$DISK"
+            [ "$status" -eq 1 ]
+            [ -f "$SIM/was_cut" ]
+        fi
+        SIM_CUT=$step lead_install --listen public --init --data-device "$DISK"
+        [ "$status" -eq 0 ] || { echo "$step: $output"; false; }
+        [ "$step" = start ] || [[ "$output" == *"The active lead of fleet 0b1e2f3a-0000-4000-8000-000000000001 is back, with its data."* ]]
+        [[ "$output" == *"the lead answers at https://203.0.113.7:8443"* ]]
+        [ "$(wc -l < "$SIM/formatted") $(wc -l < "$SIM/created") $(wc -l < "$SIM/generated")" = "1 1 1" ]
+    done
+    # The memory, the disk and the ports are looked at again: it is a new server.
+    sim_new_server
+    sed -i 's/^ram_mb .*/ram_mb 900/' "$SIM/base"
+    lead_install --listen public --init --data-device "$DISK"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"900 MB (a lead needs 1800)"* ]]
+}
+
+@test "fleet lead install on a new server: a package older than the data is refused, before the disk is mounted" {
+    lead_host_setup
+    export SIM_VERSIONS="9.9.8 9.9.9~rc.2 9.9.9 9.10.0"
+    echo ours > "$SIM/disk"; echo lead > "$SIM/role"; echo active > "$SIM/fleet"; echo https://203.0.113.7:8443 > "$SIM/urls"
+    try() {  # try DATA PACKAGE STATUS
+        echo "$1" > "$SIM/release"; sim_new_server
+        lead_install --listen public --init --data-device "$DISK" --version "$2"
+        [ "$status" -eq "$3" ] || { echo "$*: $output"; false; }
+    }
+    try 9.9.9 9.9.8 1
+    [[ "$output" == *"no  release     smoking-pi 9.9.9 wrote the data, and 9.9.8 is older: --version 9.9.9, or a newer one"* ]]
+    [ -z "$(lead_host_ran)" ]
+    try 9.9.9 9.9.9-rc.2 1
+    try 9.10.0 9.9.9 1
+    try 9.9.9~rc.2 9.9.9 0
+    try 9.9.9 9.10.0 0
+    # Its package is there already, and older than the data.
+    echo 9.10.0 > "$SIM/release"; sim_new_server; echo 9.9.9 > "$SIM/package"
+    lead_install --listen public --init --data-device "$DISK"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"9.9.9, installed there, is older"* ]]
+    [ -z "$(lead_host_ran)" ]
+}
+
+@test "fleet lead install on a new server at another address: refused, or told that the lead's address leads there" {
+    lead_host_setup
+    echo ours > "$SIM/disk"; echo lead > "$SIM/role"; echo standby > "$SIM/fleet"; echo https://lead.example:8443,https://198.51.100.4:8443 > "$SIM/urls"
+    lead_install --listen public --join --plan --data-device "$DISK"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no  address     probes reach this lead at https://lead.example:8443, https://198.51.100.4:8443, and here it would be at https://203.0.113.7:8443"* ]]
+    lead_install --listen public --init --url https://lead.example:8443 --data-device "$DISK"
+    [ "$status" -ne 1 ] || { echo "$output"; false; }
+    [ "$(lead_host_ran | tail -n 2)" = "sudo -n smoking-pi fleet lead listen public --force --no-apply
+sudo -n smoking-pi install --role lead --listen public --yes" ]
+    # What it is comes from its data, not from --init.
+    [[ "$output" == *"The standby lead of fleet"*"is back, with its data."* ]]
+}
+
+@test "fleet lead install without --data-device: a disk that holds a lead's data is said, not passed over" {
+    lead_host_setup
+    echo "data unused /dev/sdb" >> "$SIM/base"
+    lead_install --listen public --init
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"/dev/sdb holds a lead's data, and nothing here uses it: --data-device /dev/sdb"* ]]
+    # A host prepared for one that is gone: nothing is installed in its place.
+    sed -i 's/^data .*/data absent/' "$SIM/base"
+    lead_install --listen public --init
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"this host's data device is not attached"* ]]
+    [ -z "$(lead_host_ran)" ]
+}
+
+@test "a data device keeps the newest release that ran on it, and purge --config forgets it" {
+    export SMOKING_PI_HOST_DATA="$BATS_TEST_TMPDIR/hostdata"
+    kept() { cat "$SMOKING_PI_HOST_DATA/release"; }
+    run "$CLI" up
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    [ ! -e "$SMOKING_PI_HOST_DATA" ]
+    mkdir -p "$SMOKING_PI_HOST_DATA/etc"
+    printf 'version: 2.72.0-rc.2\n' > "$STUB_HOME/CITATION.cff"
+    "$CLI" up
+    [ "$(kept)" = "2.72.0~rc.2" ]
+    printf 'version: 2.72.0\n' > "$STUB_HOME/CITATION.cff"
+    "$CLI" up
+    [ "$(kept)" = 2.72.0 ]
+    printf 'version: 2.72.0-rc.3\n' > "$STUB_HOME/CITATION.cff"
+    "$CLI" up
+    [ "$(kept)" = 2.72.0 ]
+    printf 'version: 2.100.1\n' > "$STUB_HOME/CITATION.cff"
+    "$CLI" up
+    [ "$(kept)" = 2.100.1 ]
+    run "$CLI" purge --yes --config
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    [ ! -e "$SMOKING_PI_HOST_DATA/release" ]
+}
+
+@test "fleet lead install knows a package that records itself by its own help text" {
+    said="$(sed -n '/fleet --help/,/esac/s/.*\*"\(.*\)"\*) ;;.*/\1/p' "$REPO/cli/lib/leadhost.sh")"
+    [ "$said" = --data-device ]
+    run "$CLI" fleet --help
+    [[ "$output" == *"$said"* ]]
 }
 
 @test "fleet lead install: a port nobody asked for on a public address fails the run" {

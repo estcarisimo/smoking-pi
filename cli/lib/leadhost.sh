@@ -9,6 +9,13 @@
 # lead`, then `fleet init` or `fleet lead join`. Each of those goes on from
 # what it finds, so the same command again finishes a run that was cut.
 #
+# With --data-device the lead's data is on a disk of its own, mounted before
+# Docker is there: Docker's named volumes, /etc/smoking-pi (the env file's
+# tokens are the ones that InfluxDB holds) and the newest release that ran on
+# them (data_release_record, cli/lib/core.sh). A new server with that disk is
+# the same lead. Tailscale's identity is not on it: Tailscale has to be signed
+# in before this command runs.
+#
 # One secret crosses, a lead join string, and only on SSH's standard input.
 # Everything else is in the remote command line, where anyone on the host can
 # read it: only values checked here against a list of plain characters.
@@ -59,7 +66,12 @@ lead_host_published() {
 
 # What the host is, as "KEY VALUE" lines. It only reads. POSIX sh, since the
 # host may be one this command refuses, and in braces: the shell reads all of
-# it before it runs any, and nothing in it can swallow the rest.
+# it before it runs any, and nothing in it can swallow the rest. Argument: the
+# data device, or nothing.
+#
+# `data` is one of: missing, another (is in use already), mounted (elsewhere),
+# divided, foreign, content, blank, ours, unused (ours, and nobody named it),
+# or absent (this host's own, not attached), with a detail.
 lead_host_facts_script() {
     cat <<'SH'
 {
@@ -81,28 +93,91 @@ say addresses "$(ip -4 -o addr show 2>/dev/null | awk '{ sub("/.*", "", $4); pri
 say public_v6 "$(ip -6 -o addr show scope global 2>/dev/null | awk '$4 ~ /^[23]/ { sub("/.*", "", $4); print $4 }' | head -n 1)"
 say tailnet "$(tailscale ip -4 2>/dev/null | head -n 1)"
 say package "$(dpkg-query -W -f '${db:Status-Status} ${Version}' smoking-pi 2>/dev/null | sed -n 's/^installed //p')"
+at=/var/lib/smoking-pi-data rule=/etc/systemd/system/docker.service.d/smoking-pi-data.conf
+on="$(findmnt -nro SOURCE -M "$at")"
+# (A run whose connection dropped may be formatting the device now.)
+[ ! -e /run/smoking-pi-data.lock ] || $as flock -s -w 10 /run/smoking-pi-data.lock true
+data_kind() {
+    [ -b "$dev" ] || { echo missing; return; }
+    mounts="$(findmnt -nro TARGET -S "$dev")"
+    other="$(printf '%s\n' "$mounts" | grep -vxF -e "$at" -e /var/lib/docker/volumes -e /etc/smoking-pi | head -n 1)"
+    known="$($as blkid -p -o value -s TYPE -s PTTYPE "$dev" 2>/dev/null | tr '\n' ' ')"
+    if [ -n "$on" ] && [ "$on" != "$dev" ]; then echo "another $on"
+    elif [ -n "$other" ]; then echo "mounted $other"
+    elif [ "$(lsblk -nro NAME "$dev" | wc -l)" -gt 1 ]; then echo divided
+    elif [ "$($as blkid -p -o value -s LABEL "$dev" 2>/dev/null)" = smoking-pi-data ]; then echo ours
+    elif [ -n "$known" ]; then echo "foreign $known"
+    elif [ -n "$($as wipefs -n "$dev" 2>&1)" ]; then echo "foreign more than one"
+    elif $as cmp -s -n 1048576 "$dev" /dev/zero; then echo blank
+    else echo content
+    fi
+}
+data="" dev=""
+if [ -n "${1:-}" ]; then
+    dev="$(readlink -f "$1")"
+    data="$(data_kind)"
+elif [ -n "$on" ]; then data=ours
+elif [ -e /dev/disk/by-label/smoking-pi-data ]; then data="unused $(readlink -f /dev/disk/by-label/smoking-pi-data)"
+elif [ -e "$rule" ]; then data=absent
+fi
+say data "$data"
+[ ! -b "$dev" ] || say data_size "$(lsblk -dnro SIZE "$dev")"
+ask() { $as docker "$@"; }
+if [ -e "$rule" ]; then
+    if $as mountpoint -q /var/lib/docker/volumes && $as mountpoint -q /etc/smoking-pi; then
+        say data_ready yes
+    else
+        # docker.socket listens all the same, and a question there waits for a
+        # Docker that cannot start.
+        ask() { false; }
+    fi
+elif [ -z "$on" ]; then
+    # What the mounts would hide. With Docker's rule there, nothing is.
+    say own "$($as find /etc/smoking-pi/env /var/lib/docker/volumes /var/lib/docker/containers -maxdepth 1 \
+        \( -type f -name env -o -type d -path '/var/lib/docker/*/*' \) 2>/dev/null | head -n 1)"
+fi
+# A lead's settings: here, or on its device, which debugfs reads without
+# mounting it.
+kept() { $as cat "/etc/smoking-pi/${1#etc/}"; }
+kept_volumes() { :; }
+if [ "$data" = ours ] && [ -n "$on" ]; then
+    kept() { $as cat "$at/$1"; }
+    kept_volumes() { $as find "$at/docker-volumes" -mindepth 1 -maxdepth 1 -type d | sed 's/.*\///'; }
+elif [ "$data" = ours ]; then
+    kept() { $as debugfs -R "cat /$1" "$dev"; }
+    kept_volumes() { $as debugfs -R "ls -p /docker-volumes" "$dev" | awk -F/ '$3 ~ /^04/ && $6 !~ /^[.]/ { print $6 }'; }
+fi
 projects=""
-if $as test -f /etc/smoking-pi/env; then
+env="$(kept etc/env 2>/dev/null)"
+if [ -n "$env" ]; then
     say env yes
-    edition="$($as head -n 1 /etc/smoking-pi/edition 2>/dev/null)"
+    edition="$(kept etc/edition 2>/dev/null | head -n 1)"
     say edition "$edition"
-    projects="$($as sed -n 's/^COMPOSE_PROJECT_NAME=//p' /etc/smoking-pi/env | tail -n 1 | tr -cd 'a-z0-9_-')"
+    setting() { printf '%s\n' "$env" | sed -n "s/^$1=//p" | tail -n 1; }
+    projects="$(setting COMPOSE_PROJECT_NAME | tr -cd 'a-z0-9_-')"
     projects="${projects:-$edition}"
-    role="$($as sed -n 's/^SMOKING_PI_ROLE=//p' /etc/smoking-pi/env | tail -n 1)"
+    role="$(setting SMOKING_PI_ROLE)"
     say role "${role:-all}"
+    say urls "$(setting FLEET_LEAD_URLS)"
+    say data_release "$(kept release 2>/dev/null)"
     if [ "$role" = lead ]; then
         case "$(smoking-pi install --help 2>/dev/null)" in *"a dedicated lead already is finished"*) say settles yes ;; esac
         say fleet "$($as smoking-pi fleet status --json 2>/dev/null | tr -d '\n')"
     fi
 fi
 # What Docker holds of it, by Compose's own label: volume names differ by edition.
-if command -v docker >/dev/null 2>&1 || [ -d /var/lib/docker ]; then
-    if $as docker version >/dev/null 2>&1; then say docker yes; else say docker no; fi
+# (/var/lib/docker with nothing but the mounted volumes: Docker is not here yet.)
+if command -v docker >/dev/null 2>&1 || $as ls -A /var/lib/docker 2>/dev/null | grep -qvx volumes; then
+    if ask version >/dev/null 2>&1; then say docker yes
+    elif [ -e "$rule" ]; then say docker waits
+    else say docker no
+    fi
+    say docker_root "$(ask info -f '{{.DockerRootDir}}' 2>/dev/null)"
 fi
-say traces "$(for p in ${projects:-basic standard pro}; do
-    $as docker ps -a --filter "label=com.docker.compose.project=$p" --format '{{.Names}}'
-    $as docker volume ls -q --filter "label=com.docker.compose.project=$p"
-done 2>/dev/null | tr '\n' ' ')"
+say traces "$({ kept_volumes; for p in ${projects:-basic standard pro}; do
+    ask ps -a --filter "label=com.docker.compose.project=$p" --format '{{.Names}}'
+    ask volume ls -q --filter "label=com.docker.compose.project=$p"
+done; } 2>/dev/null | sort -u | tr '\n' ' ')"
 } </dev/null
 SH
 }
@@ -112,10 +187,11 @@ SH
 lead_host_read() {
     local out key value
     LEAD_HOST=()
-    out="$(lead_host_facts_script | lead_ssh 'sh -s')" || return
+    out="$(lead_host_facts_script | lead_ssh "sh -s${LEAD_HOST_DEVICE:+ -- '$LEAD_HOST_DEVICE'}")" || return
     while read -r key value; do
         case "$key" in
-            system|system_name|arch|sudo|ram_mb|disk_mb|listening|uplink|addresses|public_v6|tailnet|package|env|edition|role|settles|fleet|docker|traces)
+            system|system_name|arch|sudo|ram_mb|disk_mb|listening|uplink|addresses|public_v6|tailnet|package|env|edition|role|settles|fleet|docker|traces|\
+            data|data_size|data_ready|data_release|docker_root|own|urls)
                 LEAD_HOST[$key]="$value" ;;
         esac
     done <<< "$(printf '%s\n' "$out" | LC_ALL=C tr -cd '[:print:]\n')"
@@ -142,6 +218,97 @@ lead_host_row() {
     [ "$1" = ok ] || LEAD_HOST_REFUSED=$((LEAD_HOST_REFUSED + 1))
 }
 
+# Whether the host still needs the package: any but a lead's. `upgrade` there
+# takes a backup and waits for what runs. A lead that came with its data
+# device has none yet.
+lead_host_needs_package() {
+    [ "${LEAD_HOST[role]:-}" != lead ] || { [ -z "${LEAD_HOST[package]:-}" ] && [ "${LEAD_HOST[data]:-}" = ours ]; }
+}
+
+# Whether this run installs the package there: $1 is the version.
+lead_host_installs_package() { lead_host_needs_package && [ "${LEAD_HOST[package]:-}" != "$1" ]; }
+
+# Whether the data device holds a lead that has a fleet (its addresses are
+# written after the fleet), and nothing serves it: a new server with an old
+# one's device.
+lead_host_returns() {
+    [ "${LEAD_HOST[data]:-}:${LEAD_HOST[role]:-}" = ours:lead ] && [ -n "${LEAD_HOST[urls]:-}" ] \
+        && [ -z "$(fleet_json_get "${LEAD_HOST[fleet]:-}" lead role)" ]
+}
+
+# The addresses that lead has already, when each of $1 is one of them.
+lead_host_kept_urls() {
+    local have="${LEAD_HOST[urls]:-}" u us
+    [[ "$have" =~ ^[]A-Za-z0-9:/.,_[-]+$ ]] || return 1
+    IFS=, read -ra us <<< "$1"
+    for u in "${us[@]}"; do case ",$have," in *",$u,"*) ;; *) return 1 ;; esac; done
+    printf '%s\n' "$have"
+}
+
+# --data-device. Only a device that reads as blank is ever formatted, and that
+# is read to its end only then (lead_host_data_script).
+lead_host_check_data() {
+    local data="${LEAD_HOST[data]:-}" at="${LEAD_HOST[data_size]:-}" detail
+    detail="${data#* }"
+    if [ -z "$LEAD_HOST_DEVICE" ]; then
+        case "${data%% *}:${LEAD_HOST[role]:-}" in
+            *:lead) ;;
+            unused:*) lead_host_row no data "$detail holds a lead's data, and nothing here uses it: --data-device $detail" ;;
+            absent:*) lead_host_row no data "this host's data device is not attached: attach it, and give --data-device" ;;
+        esac
+        return 0
+    fi
+    at="$LEAD_HOST_DEVICE${at:+, $at}"
+    if [ -n "${LEAD_HOST[own]:-}" ]; then
+        lead_host_row no data "the host's own disk has data already (${LEAD_HOST[own]}), and this command moves none: use a new host"
+        return 0
+    elif [ "${LEAD_HOST[docker_root]:-/var/lib/docker}" != /var/lib/docker ]; then
+        lead_host_row no data "Docker keeps its data in ${LEAD_HOST[docker_root]} there, not in /var/lib/docker: use a host without Docker"
+        return 0
+    fi
+    case "${data%% *}" in
+        blank) lead_host_row ok data "$at: it looks blank, so it is read to its end and then formatted" ;;
+        ours)
+            if [ "${LEAD_HOST[role]:-}" = lead ]; then lead_host_row ok data "$at: it holds a lead's data"
+            else lead_host_row ok data "$at: formatted by this command, with no lead on it yet"
+            fi ;;
+        missing) lead_host_row no data "$LEAD_HOST_DEVICE is not a disk of this host. 'lsblk' there lists them" ;;
+        another) lead_host_row no data "$at: this host keeps its lead's data on $detail already" ;;
+        mounted) lead_host_row no data "$at: in use, mounted on $detail" ;;
+        divided) lead_host_row no data "$at: it has partitions, or something else is built on it: give a whole disk that is blank" ;;
+        foreign) lead_host_row no data "$at: it holds something else ($detail), and only a blank disk is formatted. $(lead_host_blank_hint)" ;;
+        *) lead_host_row no data "$at: it is not blank, and what it holds is not known. $(lead_host_blank_hint)" ;;
+    esac
+}
+
+lead_host_blank_hint() {
+    echo "To erase it, on the host: sudo wipefs --all $LEAD_HOST_DEVICE && sudo blkdiscard --zeroout $LEAD_HOST_DEVICE"
+}
+
+# Never a release older than the data: $1 is the one that will run on it.
+lead_host_check_release() {
+    local runs="$1" wrote="${LEAD_HOST[data_release]:-}"
+    [ -n "$wrote" ] || return 0
+    if [ "$(printf '%s\n' "$wrote" "$runs" | sort -V | tail -n 1)" = "$runs" ]; then
+        lead_host_row ok release "smoking-pi $wrote wrote the data, and $runs reads it"
+    elif lead_host_needs_package; then
+        lead_host_row no release "smoking-pi $wrote wrote the data, and $runs is older: --version $wrote, or a newer one"
+    else
+        lead_host_row no release "smoking-pi $wrote wrote the data, and $runs, installed there, is older: on the host, sudo apt update && sudo apt install smoking-pi"
+    fi
+}
+
+# A lead that returns is where its probes look for it, or it is not back. $1:
+# the addresses this command would give a new one.
+lead_host_check_address() {
+    local have="${LEAD_HOST[urls]}"
+    if lead_host_kept_urls "$1" >/dev/null; then
+        lead_host_row ok address "probes reach this lead at ${have//,/, }"
+    else
+        lead_host_row no address "probes reach this lead at ${have//,/, }, and here it would be at ${1//,/, }. Give the host that address back. If $have leads here all the same (a name, a translated address), say so: --url ${have//,/ --url }"
+    fi
+}
+
 # What is installed there. A host that measures, or that holds another
 # installation's data, is not made a lead by this command.
 lead_host_check_installed() {
@@ -150,7 +317,9 @@ lead_host_check_installed() {
     if [ "$installed" = yes ] && [ "$edition" != pro ]; then
         lead_host_row no installed "the $edition edition is installed here, and a lead needs Pro: install the lead on another host"
     elif [ "$installed" = yes ] && [ "$role" = lead ]; then
-        if [ "${LEAD_HOST[settles]:-}" = yes ]; then
+        if lead_host_needs_package; then
+            lead_host_row ok installed "a dedicated lead, on the data device: its settings and passwords stay"
+        elif [ "${LEAD_HOST[settles]:-}" = yes ]; then
             lead_host_row ok installed "a dedicated lead already, smoking-pi $package: its settings stay"
         else
             lead_host_row no installed "a dedicated lead already, but smoking-pi $package is too old for this command: on the host, sudo apt update && sudo apt upgrade && sudo smoking-pi upgrade"
@@ -263,9 +432,9 @@ lead_host_check_fleet() {
 
 # Every check, one line each. Status 1 when any says no.
 lead_host_check() {
-    local listen="$1" version="$2" mode="$3" their="$4" installed=0
+    local listen="$1" version="$2" mode="$3" their="$4" urls="$5" installed=1
     LEAD_HOST_REFUSED=0
-    [ "${LEAD_HOST[role]:-}" != lead ] || installed=1
+    ! lead_host_needs_package || installed=0
     echo "Host $LEAD_HOST_SSH:"
     case " $LEAD_HOST_SYSTEMS " in
         *" ${LEAD_HOST[system]:-none} "*) lead_host_row ok system "${LEAD_HOST[system_name]:-}" ;;
@@ -288,20 +457,106 @@ lead_host_check() {
         lead_host_check_ports
     fi
     # (Without sudo the host's settings cannot be read, so nothing is said of them.)
-    [ "${LEAD_HOST[sudo]:-no}" = no ] || lead_host_check_installed
+    if [ "${LEAD_HOST[sudo]:-no}" != no ]; then
+        lead_host_check_data
+        lead_host_check_installed
+    fi
     lead_host_check_listen "$listen"
-    if [ "$installed" = 0 ]; then lead_host_check_version "$version"; else lead_host_check_fleet "$mode" "$their"; fi
+    if [ "$installed" = 0 ]; then
+        lead_host_check_version "$version"
+        lead_host_check_release "$version"
+    else
+        lead_host_check_release "${LEAD_HOST[package]:-}"
+        lead_host_check_fleet "$mode" "$their"
+    fi
+    ! lead_host_returns || [ -z "$urls$LEAD_HOST_AT" ] || lead_host_check_address "${urls:-https://$LEAD_HOST_AT:8443}"
     [ "$LEAD_HOST_REFUSED" = 0 ]
+}
+
+# The data device, on the host: formatted when it is blank, mounted where the
+# lead's data goes, and Docker made to wait for it. Before Docker is there, or
+# with nothing in it. Argument: the device.
+lead_host_data_script() {
+    cat <<'SH'
+{
+set -euo pipefail
+export LC_ALL=C
+device="$1" at=/var/lib/smoking-pi-data
+no() { printf '%s\n' "$*" >&2; exit 1; }
+exec 9>/run/smoking-pi-data.lock
+flock -n 9 || { echo "An earlier run is still preparing the device. Waiting for it."; flock 9; }
+dev="$(readlink -f "$device")"
+[ -b "$dev" ] || no "$device is not a disk of this host."
+mounts() { awk -v w="$1" '$1 !~ /^#/ && $2 == w { print $1; exit }' /etc/fstab; }
+if [ "$(blkid -p -o value -s LABEL "$dev" || true)" != smoking-pi-data ]; then
+    for where in "$at" /var/lib/docker/volumes /etc/smoking-pi; do
+        [ -z "$(mounts "$where")" ] || no "/etc/fstab already mounts $(mounts "$where") on $where."
+    done
+    # The one step that destroys. A signature tells what is known to be there;
+    # only the bytes tell that nothing is. A new volume reads as zeros.
+    size="$(blockdev --getsize64 "$dev")"
+    echo "Reading all $(numfmt --to=iec "$size") of $device: it is formatted only if every byte is zero."
+    cmp -s -n "$size" "$dev" /dev/zero || no "$device is not blank: some of its bytes are not zero. Nothing was written to it."
+    mkfs.ext4 -q -L smoking-pi-data "$dev"
+    udevadm trigger --settle "$dev"
+    echo "Formatted: ext4, with the label smoking-pi-data."
+fi
+# First Docker's own rule. Over an empty directory it would create an empty
+# database, and the lead would look new.
+install -d -m 0755 /etc/systemd/system/docker.service.d
+cat > /etc/systemd/system/docker.service.d/smoking-pi-data.conf <<'UNIT'
+# Smoking Pi's data device (smoking-pi fleet lead install --data-device):
+# Docker does not start without it.
+[Unit]
+RequiresMountsFor=/var/lib/docker/volumes /etc/smoking-pi
+UNIT
+# By UUID: a device's name can change at any boot. nofail: without the device
+# the host still boots, and answers SSH.
+new=""
+while read -r what where rest; do
+    have="$(mounts "$where")"
+    if [ -z "$have" ]; then new="$new$what $where $rest"$'\n'
+    elif [ "$have" != "$what" ]; then no "/etc/fstab already mounts $have on $where."
+    fi
+done <<FSTAB
+UUID=$(blkid -p -o value -s UUID "$dev") $at ext4 defaults,nofail 0 2
+$at/docker-volumes /var/lib/docker/volumes none bind,nofail 0 0
+$at/etc /etc/smoking-pi none bind,nofail 0 0
+FSTAB
+# (After a last line without an end, a new one would be part of it.)
+if [ -n "$new" ] && [ -n "$(tail -c 1 /etc/fstab)" ]; then new=$'\n'"$new"; fi
+printf '%s' "$new" >> /etc/fstab
+systemctl daemon-reload
+# Nothing is printed from here to the end: a dropped connection would stop the
+# script at its next line, with Docker down.
+docker_here() { [ "$(systemctl show -p LoadState --value docker.service)" = loaded ]; }
+if ! mountpoint -q /var/lib/docker/volumes && docker_here; then
+    systemctl stop docker.socket docker.service >/dev/null 2>&1 || true
+    ! systemctl is-active -q docker.service || no "Docker is running and does not stop."
+fi
+install -d -m 0755 "$at"
+mountpoint -q "$at" || mount "$at"
+chmod 0700 "$at"
+install -d -m 0701 "$at/docker-volumes"
+install -d -m 0750 "$at/etc"
+[ -d /var/lib/docker ] || install -d -m 0710 /var/lib/docker
+for where in /var/lib/docker/volumes /etc/smoking-pi; do
+    mountpoint -q "$where" || { mkdir -p "$where"; mount "$where"; }
+done
+! docker_here || systemctl start docker.service
+echo "$device is mounted for /var/lib/docker/volumes and /etc/smoking-pi, and Docker waits for it at every boot."
+} </dev/null
+SH
 }
 
 # The package, on the host: this project's apt repository, and first Docker's
 # on Debian 12, which has no Compose v2 of its own (docs/packaging.md).
-# Arguments: the version, the repository's URL.
+# Arguments: the version, the repository's URL, and `data-device` with one.
 lead_host_package_script() {
     cat <<'SH'
 {
 set -euo pipefail
-version="$1" repo="$2"
+version="$1" repo="$2" data="${3:-}"
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C
 get() { apt-get -q -o DPkg::Lock::Timeout=300 "$@"; }
 # A new machine updates itself at its first boot, and a run whose connection
@@ -335,6 +590,10 @@ get install -y --allow-downgrades "smoking-pi=$version"
 case "$(smoking-pi install --help)" in
     *"--role all|lead"*) ;;
     *) echo "smoking-pi $version cannot install a dedicated lead: give a newer one with --version." >&2; exit 1 ;;
+esac
+[ -z "$data" ] || case "$(smoking-pi fleet --help)" in
+    *"--data-device"*) ;;
+    *) echo "smoking-pi $version does not record itself on a data device: give a newer one with --version." >&2; exit 1 ;;
 esac
 } </dev/null
 SH
@@ -435,23 +694,49 @@ lead_host_next() {
     fi
     echo "  $run passwords --show-secrets    Grafana's password"
     echo "  Grafana: $at"
-    [ "$mode" != --init ] || echo "The fleet's root key is on the host. Take it offline (docs/fleet.md, \"The root key\")."
+    [ "$mode" != --init ] || [ "$(fleet_json_get "${LEAD_HOST[fleet]:-}" lead root_key_online)" = False ] \
+        || echo "The fleet's root key is on the host. Take it offline (docs/fleet.md, \"The root key\")."
+}
+
+# The lead that came with the data device, once it is started: which one it is.
+# Sets LEAD_HOST_ROLE. $1: the fleet of a join string piped in, or nothing.
+lead_host_returned() {
+    local their="$1" id="" tries
+    for tries in $(seq 20); do
+        [ "$tries" = 1 ] || sleep 3
+        lead_host_read || { lead_ssh_failed 255 "asking the lead for its fleet"; return 1; }
+        LEAD_HOST_ROLE="$(fleet_json_get "${LEAD_HOST[fleet]:-}" lead role)"
+        [ -z "$LEAD_HOST_ROLE" ] || break
+    done
+    if [ -z "$LEAD_HOST_ROLE" ]; then
+        echo "It is started, but does not say yet which fleet it leads: ssh $LEAD_HOST_SSH ${LEAD_HOST_SUDO:+sudo }smoking-pi fleet status" >&2
+        return 1
+    fi
+    id="$(fleet_json_get "${LEAD_HOST[fleet]:-}" lead fleet_id)"
+    echo "The $LEAD_HOST_ROLE lead of fleet $id is back, with its data."
+    if [ -n "$their" ] && [ "$their" != "$id" ]; then
+        echo "The lead join string is for fleet $their, and it was not used: this lead's data is on the device." >&2
+        return 1
+    fi
 }
 
 fleet_lead_install() {
-    local listen="" urls="" name="" version="" mode="" plan=0 arg js="" step known pins rc=0
+    local listen="" urls="" name="" version="" mode="" plan=0 arg js="" step known pins rc=0 \
+        their="" given="" kept returns=0 checks
     # Shared with the functions above, for this command only.
-    local LEAD_HOST_SSH="" LEAD_HOST_KNOWN="" LEAD_HOST_SUDO="" LEAD_HOST_AT="" LEAD_HOST_REFUSED=0
+    local LEAD_HOST_SSH="" LEAD_HOST_KNOWN="" LEAD_HOST_SUDO="" LEAD_HOST_AT="" LEAD_HOST_REFUSED=0 \
+        LEAD_HOST_DEVICE="" LEAD_HOST_ROLE=""
     local -A LEAD_HOST=()
     while [ $# -gt 0 ]; do
         case "$1" in
-            --listen|--url|--name|--version)
+            --listen|--url|--name|--version|--data-device)
                 [ $# -ge 2 ] && [ -n "$2" ] || { echo "$1 needs a value" >&2; return 2; }
                 case "$1" in
                     --listen) listen="$2" ;;
                     --url) urls="${urls:+$urls,}$2" ;;
                     --name) name="$2" ;;
                     --version) version="$2" ;;
+                    --data-device) LEAD_HOST_DEVICE="$2" ;;
                 esac
                 shift 2 ;;
             --init|--join)
@@ -473,7 +758,7 @@ fleet_lead_install() {
     fi
     if [ -z "$LEAD_HOST_SSH" ] || [ -z "$listen" ] || [ -z "$mode" ]; then
         {
-            echo "Usage: smoking-pi fleet lead install USER@HOST --listen WHERE --init | --join [--plan]"
+            echo "Usage: smoking-pi fleet lead install USER@HOST --listen WHERE --init | --join [--data-device DEVICE] [--plan]"
             [ -n "$listen" ] || echo "  --listen says where the lead's ports listen, before they do: tailscale (recommended), public (8443 only), a private ADDRESS of the host, or all"
             [ -n "$mode" ] || echo "  --init creates a fleet, --join makes the host a standby lead of the one you have"
         } >&2
@@ -484,6 +769,8 @@ fleet_lead_install() {
     [[ "$listen" =~ ^(tailscale|public|all)$ ]] || ipv4_valid "$listen" \
         || { echo "--listen $listen: tailscale, public, all, or an IPv4 address of the host." >&2; return 2; }
     [ "$listen" != 0.0.0.0 ] || listen=all
+    [ -z "$LEAD_HOST_DEVICE" ] || [[ "$LEAD_HOST_DEVICE" =~ ^/dev/[A-Za-z0-9_.:+@/-]+$ ]] \
+        || { echo "--data-device $LEAD_HOST_DEVICE: a disk of the host, like /dev/disk/by-id/scsi-0HC_Volume_12345." >&2; return 2; }
     [ -z "$name" ] || fleet_valid name "$name" \
         || { echo "Fleet names: 1 to 64 letters, digits, spaces and . _ - ( ), no quotes or other signs." >&2; return 2; }
     if [ "$listen" = all ] && [ -z "$urls" ]; then
@@ -520,42 +807,80 @@ fleet_lead_install() {
         echo "Could not look at $LEAD_HOST_SSH over SSH (above). This command uses your SSH agent and ~/.ssh/config, and asks for no password: 'ssh $LEAD_HOST_SSH true' must work without one." >&2
         return 1
     fi
-    if ! lead_host_check "$listen" "$version" "$mode" "$([ -z "$js" ] || fleet_lead_string_fleet "$js")"; then
+    [ -z "$js" ] || their="$(fleet_lead_string_fleet "$js")"
+    if ! lead_host_check "$listen" "$version" "$mode" "$their" "$urls"; then
         echo "$LEAD_HOST_REFUSED of these must change first. Nothing was changed on the host." >&2
         return 1
     fi
-    urls="${urls:-https://$LEAD_HOST_AT:8443}"
+
+    if [ "$plan" = 0 ] && [ -n "$LEAD_HOST_DEVICE" ] && [ "${LEAD_HOST[data_ready]:-}" != yes ]; then
+        echo; echo "== Preparing $LEAD_HOST_DEVICE on $LEAD_HOST_SSH"
+        lead_host_data_script | lead_ssh "${LEAD_HOST_SUDO}bash -s -- '$LEAD_HOST_DEVICE'" || rc=$?
+        [ "$rc" = 0 ] || { lead_ssh_failed "$rc" "preparing the data device"; return 1; }
+        # Mounted, it is read again: a disk that lost its server shows what was
+        # written last only then.
+        lead_host_read || { lead_ssh_failed 255 "looking at the host again"; return 1; }
+        if ! checks="$(lead_host_check "$listen" "$version" "$mode" "$their" "$urls")"; then
+            printf '%s\n' "$checks"
+            echo "The device is mounted, and nothing else was changed on the host." >&2
+            return 1
+        fi
+    fi
+
+    ! lead_host_returns || returns=1
+    given="$urls"
+    urls="${given:-https://$LEAD_HOST_AT:8443}"
+    # A lead that has a fleet keeps every address it has.
+    kept="$(lead_host_kept_urls "$urls")" && urls="$kept"
 
     # What runs there, as root. A name is in single quotes: it holds none.
     local install="${LEAD_HOST_SUDO}smoking-pi install --role lead --listen $listen --yes"
+    local move="${LEAD_HOST_SUDO}smoking-pi fleet lead listen $listen --force --no-apply"
     local fleet="${LEAD_HOST_SUDO}smoking-pi fleet init --yes" url us=()
     [ "$mode" = --init ] || fleet="${LEAD_HOST_SUDO}smoking-pi fleet lead join --yes"
     IFS=, read -ra us <<< "$urls"
     for url in "${us[@]}"; do fleet="$fleet --url '$url'"; done
     [ -z "$name" ] || fleet="$fleet --name '$name'"
-    # Never the package of a host that is a lead already: `upgrade` there
-    # takes a backup and waits for what runs.
-    local package=1
-    if [ "${LEAD_HOST[role]:-}" = lead ] || [ "${LEAD_HOST[package]:-}" = "$version" ]; then package=0; fi
     if [ "$plan" = 1 ]; then
         echo "Without --plan, on the host:"
-        [ "$package" = 0 ] || echo "  add the apt repository $LEAD_HOST_APT, and install smoking-pi=$version"
-        echo "  $install"
-        echo "  $fleet$([ "$mode" = --init ] || echo "   (the join string on standard input)")"
+        if [ -n "$LEAD_HOST_DEVICE" ] && [ "${LEAD_HOST[data_ready]:-}" != yes ]; then
+            [ "${LEAD_HOST[data]:-}" = ours ] || echo "  read $LEAD_HOST_DEVICE to its end, and format it (ext4) if every byte is zero"
+            echo "  mount $LEAD_HOST_DEVICE for /var/lib/docker/volumes and /etc/smoking-pi, and make Docker wait for it"
+        fi
+        ! lead_host_installs_package "$version" || echo "  add the apt repository $LEAD_HOST_APT, and install smoking-pi=$version"
+        if [ "$returns" = 1 ]; then
+            [ -z "$given" ] || echo "  $move"
+            echo "  $install"
+            echo "  (its fleet is on the data device: none is created or joined)"
+        else
+            echo "  $install"
+            echo "  $fleet$([ "$mode" = --init ] || echo "   (the join string on standard input)")"
+        fi
         echo "and from this machine, look at which ports answer. Nothing was changed on the host."
         return 0
     fi
 
-    if [ "$package" = 1 ]; then
+    if lead_host_installs_package "$version"; then
         echo; echo "== Installing smoking-pi $version on $LEAD_HOST_SSH"
-        lead_host_package_script | lead_ssh "${LEAD_HOST_SUDO}bash -s -- '$version' '$LEAD_HOST_APT'" || rc=$?
+        lead_host_package_script | lead_ssh "${LEAD_HOST_SUDO}bash -s -- '$version' '$LEAD_HOST_APT'${LEAD_HOST_DEVICE:+ data-device}" || rc=$?
         [ "$rc" = 0 ] || { lead_ssh_failed "$rc" "installing the package"; return 1; }
     fi
-    echo; echo "== Making it a dedicated lead (it pulls the images: some minutes)"
+    if [ "$returns" = 1 ] && [ -n "$given" ]; then
+        # The person said that these addresses lead here, wherever it listens.
+        lead_ssh "$move" </dev/null || rc=$?
+        [ "$rc" = 0 ] || { lead_ssh_failed "$rc" "smoking-pi fleet lead listen"; return 1; }
+    fi
+    if [ "$returns" = 1 ]; then echo; echo "== Starting the lead that is on the data device (it pulls the images: some minutes)"
+    else echo; echo "== Making it a dedicated lead (it pulls the images: some minutes)"
+    fi
     lead_ssh "$install" </dev/null || rc=$?
     [ "$rc" = 0 ] || { lead_ssh_failed "$rc" "smoking-pi install"; return 1; }
 
-    if [ "$mode" = --join ] && [ "$(fleet_json_get "${LEAD_HOST[fleet]:-}" lead role):$(fleet_json_get "${LEAD_HOST[fleet]:-}" lead state)" = standby:serving ]; then
+    if [ "$returns" = 1 ]; then
+        lead_host_returned "$their" || return 1
+        step=""
+        mode=--init; [ "$LEAD_HOST_ROLE" = active ] || mode=--join
+    elif [ "$mode" = --join ] && [ "$(fleet_json_get "${LEAD_HOST[fleet]:-}" lead role):$(fleet_json_get "${LEAD_HOST[fleet]:-}" lead state)" = standby:serving ]; then
         step=""
     elif [ "$mode" = --join ]; then
         echo; echo "== Joining the fleet as a standby lead"

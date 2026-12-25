@@ -25,6 +25,8 @@ The host needs:
 - A user with `sudo` that asks for no password, or root.
 - Tailscale, signed in, when the probes reach the lead over your tailnet.
   This command does not install it.
+- A blank disk, such as a provider's volume, when you want to be able to
+  [replace the server](#keep-the-data-on-its-own-disk) and keep the lead.
 
 ## Choose where the lead listens
 
@@ -67,8 +69,12 @@ smoking-pi fleet lead install admin@203.0.113.7 --listen tailscale --init --plan
 The first connection prints the fingerprint of the host's key. Compare it with
 the one in your provider's console. The command keeps that key in
 `~/.local/state/smoking-pi/known_hosts`, apart from your own `known_hosts`,
-and refuses the host if its key ever changes. If you reinstalled the host
-yourself, delete its line from that file.
+and refuses the host if its key ever changes. If you reinstalled or replaced
+the host yourself, delete its line from that file:
+
+```bash
+ssh-keygen -R 203.0.113.7 -f ~/.local/state/smoking-pi/known_hosts
+```
 
 Each check prints `ok` or `no`. A `no` says what to change.
 
@@ -126,6 +132,90 @@ sudo smoking-pi fleet lead approve Server
 The host is then a standby. To hand it the lead role, see
 [Moving the lead](fleet.md#moving-the-lead). This command promotes no lead.
 
+## Keep the data on its own disk
+
+By default the lead's data is on the server's disk, and it is lost with the
+server. With `--data-device`, the data is on a second disk, the data device.
+Delete the server, attach that disk to a new one, and run the same command:
+the new server is the same lead, with the same fleet, history, settings and
+passwords.
+
+Attach a blank disk to the new host, and give its stable name:
+
+```bash
+smoking-pi fleet lead install admin@203.0.113.7 --listen tailscale --init \
+    --data-device /dev/disk/by-id/scsi-0HC_Volume_12345
+```
+
+`ls -l /dev/disk/by-id/` on the host lists the names. A name such as
+`/dev/sdb` works too, but it can belong to another disk after a reboot. The
+host itself mounts the disk by its UUID.
+
+The command formats a disk only when every byte of it is zero. It reads the
+whole disk to know that. It refuses a disk that has a filesystem, partitions
+or any other data, one that is mounted, and one that it does not find. If
+nothing on a refused disk matters, the refusal says how to erase it.
+
+Three things are on the data device:
+
+- Docker's volumes: InfluxDB, Grafana and the fleet's state.
+- `/etc/smoking-pi`: the settings and the passwords.
+- The newest release that ran on the data.
+
+Docker does not start while the data device is missing. Without that rule, it
+would start the lead on an empty database. The server still boots and answers
+SSH, but a `docker` command there waits and prints nothing. Attach the disk
+again, and run `sudo systemctl start docker` on the host.
+
+The command moves no data. It refuses `--data-device` on a host that already
+has a lead, or any Docker volume, on its own disk.
+
+To see how full the data device is, run `df -h /var/lib/smoking-pi-data` on
+the host. The doctor's `disk-free` check does not look at it.
+
+### Replace the server
+
+1. Shut the old server down, and detach the data device from it.
+2. Create the new server, and attach the data device.
+3. Give the new server the address that your probes know. For
+   `--listen tailscale`, remove the old machine from your tailnet, sign the
+   new one in, and give it the old address in Tailscale's admin console.
+4. Delete the old host key on your machine
+   ([Check the host first](#check-the-host-first)).
+5. Run the command that you ran the first time, first with `--plan`.
+
+The command finds the lead on the data device, and creates or joins no fleet.
+It refuses a release older than the one that wrote the data, and it
+says which `--version` to give. If the new server has another address, it
+refuses too, because no probe would find the lead there. When a name in the
+lead's address already leads to the new server, give that address with
+`--url`.
+
+These things are not on the data device, so set them up again if you use them:
+
+- Tailscale's identity. A new server is a new machine in your tailnet.
+- The [watchdog](watchdog.md), and your changes to `/etc/default/smoking-pi`.
+- The images. The new server downloads them.
+
+### A data device is not a backup
+
+The data device survives the server. It does not survive its own failure, a
+deleted volume, or a mistake that deletes data on it. Keep a second copy of
+the lead somewhere else. Either is enough:
+
+- [A standby lead](fleet.md#a-second-lead) on another host. You promote it when
+  the first lead is lost.
+- A backup, copied off the server. `sudo smoking-pi backup` stops the lead
+  while it copies. Without a directory, it writes to the current one, on the
+  server.
+
+```bash
+ssh -t admin@203.0.113.7 sudo smoking-pi backup /var/tmp/lead-backup
+ssh admin@203.0.113.7 sudo tar -C /var/tmp -cz lead-backup > lead-backup.tar.gz
+```
+
+The backup holds the lead's passwords. Store it as you store those.
+
 ## Read the last check
 
 At the end, your machine tries ports 3000, 8086 and 8443 at the address where
@@ -160,6 +250,10 @@ waits for the package install, the containers and `fleet init` of the first
 one. If the first one waits for its approval as a standby, the new run shows
 that request again and waits with it. Approve that one. The new run uses its
 own join string only if the first request ends without a join.
+
+A run that was cut while it prepared a data device either left the disk blank
+or finished the filesystem. A server that lost power in the middle can leave a
+disk that is neither. The command refuses that disk, and says how to erase it.
 
 On a host that is a dedicated lead already, the command leaves the package
 alone. It refuses a lead whose release is too old for it. To upgrade that

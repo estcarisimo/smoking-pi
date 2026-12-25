@@ -675,6 +675,8 @@ cmd_purge() {
         # writes it again, and left behind it kept /etc/smoking-pi from
         # ever being removed by apt purge.
         [ -z "$EDITION_FILE" ] || rm -f "$EDITION_FILE"
+        # With the data gone, no release is too old for the device.
+        rm -f "$HOST_DATA/release"
         rm -rf "$(config_dir)" "$(output_dir)"
         # From a clone the directories are tracked as .gitkeep placeholders.
         # Packaged, they are not put back: an empty /etc/smoking-pi/config
