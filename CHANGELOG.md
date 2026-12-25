@@ -23,8 +23,11 @@ version gets a matching GitHub release and git tag.
   `--yes` needs `--accept-risk` too when there is such a probe.** Afterwards
   `fleet nodes`, `fleet status`, Fleet – Nodes and the doctor say from when
   the new lead has each one, and nothing before that is called verified. A
-  move made with v2.68.0 to v2.71.1 is shown correctly at the probe's next report after
-  the upgrade. `fleet delete-data` says when it is about to delete the only
+  move made with v2.68.0 to v2.71.1 is shown correctly at the probe's next
+  report after the upgrade, with one exception: a move back to a lead that
+  has `FLEET_STORE_SEED_DAYS=0`. That lead kept no record of the period it
+  lacks, so it verifies the copy from the move back on and does not name the
+  period. `fleet delete-data` says when it is about to delete the only
   copy. No data moves or is deleted by this change. See [Probes with no
   store](fleet.md#probes-with-no-store).
 - **A GitHub Actions cache export no longer fails an image build.**

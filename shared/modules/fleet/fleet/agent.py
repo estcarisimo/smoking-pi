@@ -1185,14 +1185,7 @@ class Agent:
             out["seed"]["as_of"] = iso(self.clock())
         # Verifying the lead's copy: None until a lead asked for it (a lead
         # of an older release never does).
-        rec = out["reconcile"] = (self.reconciler.facts() if self.reconciler is not None
-                                  else None)
-        if rec is not None and rec.get("spool") and self.local is not None:
-            # The lead's copy starts after this probe joined: another lead
-            # led then, and has what came before.
-            joined = protocol.parse_time(self.local.enrollment["enrolled_at"])
-            started = protocol.parse_time(rec["since"])
-            rec["starts_late"] = (started - joined).total_seconds() > reconcile.WINDOW_SECONDS
+        out["reconcile"] = self.reconciler.facts() if self.reconciler is not None else None
         return out
 
     # -- renewal -----------------------------------------------------------------

@@ -73,7 +73,9 @@ def test_every_view_says_where_the_history_here_starts(moved):
     said = f"replicating, history here starts {starts[:16].replace('T', ' ')}"
     assert directory.data_text(view) == said
     text = admin.nodes_text([view], moved.clock())
-    assert said in text and "History not here: Kitchen Pi" in text
+    assert said in text and "History not here: Kitchen Pi kept no measurements of its own" in text
+    text = admin.nodes_text([view, dict(view, node_name="Attic")], moved.clock())
+    assert "History not here: Kitchen Pi, Attic kept no measurements of their own when" in text
     assert '"Probes with no store"' in text
     # The lead that handed over still has every point, and says no gap.
     assert moved.view(LEAD_URL)["history"] is None
@@ -135,6 +137,35 @@ def test_a_probe_with_no_store_that_never_saw_a_move_has_no_gap(tmp_path):
     assert home.agent.data_report()["reconcile"]["starts_late"] is False
 
 
+@pytest.mark.parametrize("seed_days", ["30", "0"])
+def test_a_lead_whose_influxdb_was_away_at_the_join_has_the_whole_copy(tmp_path, seed_days):
+    """The spool kept every point since the join and sends it here: no other
+    lead has any of it."""
+    home = Home(tmp_path, store_ready=False, store_env={"FLEET_STORE_SEED_DAYS": seed_days})
+    home.measure(hours=5)
+    home.start_store()
+    home.measure(hours=5)
+    assert min(home.stored(LEAD_URL)) == home.joined_at
+    assert home.view(LEAD_URL)["history"] is None
+    facts = home.agent.data_report()["reconcile"]
+    assert not facts["starts_late"]
+    assert ts(facts["since"]) <= home.joined_at + HOUR
+
+
+def test_a_bucket_made_again_is_not_history_on_another_lead(tmp_path):
+    """The lead lost its InfluxDB: its copy starts at the new bucket, and no
+    other lead led."""
+    home = Home(tmp_path)
+    home.measure(hours=5)
+    home.fakes[LEAD_URL] = FakeInflux()
+    home.start_store()
+    lost_at = int(home.clock())
+    home.leads[LEAD_URL].registry.update_store(NODE, closed_at=lost_at)
+    home.measure(hours=5)
+    facts = home.agent.data_report()["reconcile"]
+    assert ts(facts["since"]) >= lost_at and not facts["starts_late"]
+
+
 def test_a_probe_with_a_store_is_asked_for_its_history_as_before(fleet2):
     _ap, active, spaths, _res, resp, clock = fleet2
     attach_store(active, FakeInflux(), clock=clock).check(force=True)
@@ -167,6 +198,23 @@ def test_a_row_v2_68_0_left_at_ignored_is_mended_after_the_upgrade(moved):
     assert ts(moved.view(STANDBY_URL)["reconcile"]["since"]) >= moved.moved_at
 
 
+def test_a_move_by_v2_68_0_with_no_history_copy_is_mended_too(tmp_path):
+    """FLEET_STORE_SEED_DAYS=0 there: no request was sent, so no answer
+    tells. The row is as that release wrote it at the first report."""
+    home = Home(tmp_path, store_env={"FLEET_STORE_SEED_DAYS": "0"})
+    home.measure(hours=48)
+    home.move(STANDBY_URL)
+    home.measure(hours=1)
+    reg = home.leads[STANDBY_URL].registry
+    reg.update_store(NODE, gaps=None, gap_since=None, seed_since=home.joined_at)
+    created = reg.node_store(NODE)["created_at"]
+    home.measure(hours=3)
+    view = home.view(STANDBY_URL)
+    assert ts(view["history"]["starts"]) == created
+    assert ts(view["reconcile"]["since"]) >= created
+    assert home.agent.data_report()["reconcile"]["starts_late"] is True
+
+
 def test_a_v2_68_0_lead_asks_and_the_probe_claims_nothing_from_before(tmp_path, monkeypatch):
     """That lead asks a probe with no store for its history and puts the
     verified scope's start before it."""
@@ -178,7 +226,7 @@ def test_a_v2_68_0_lead_asks_and_the_probe_claims_nothing_from_before(tmp_path, 
     home.measure(hours=6)
     assert home.leads[STANDBY_URL].registry.node_store(NODE)["seed_result"] == "ignored"
     facts = home.agent.data_report()["reconcile"]
-    assert ts(facts["since"]) >= moved_at and facts["starts_late"] is True
+    assert ts(facts["since"]) >= moved_at and not facts["starts_late"]  # it does not say
     # What the lead gets is its own scope, as it sent it.
     assert ts(home.view(STANDBY_URL)["reconcile"]["since"]) < moved_at
     home.start_agent()  # kept across a restart

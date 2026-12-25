@@ -536,6 +536,13 @@ class Store:
                 # Enrolled before this lead had a store (or InfluxDB failed
                 # then): the bucket now; the token below.
                 row = self.ensure_bucket(node_id)
+                if row["gap_since"] is None and "seed" not in req.inventory.capabilities:
+                    # A probe that keeps no history held every point since it
+                    # joined in its spool, and sends them all here.
+                    self.registry.update_store(
+                        node_id, seed_wanted=0,
+                        seed_since=self.registry.node(node_id)["enrolled_at"])
+                    row = self.registry.node_store(node_id)
             holds_one = row["closed_at"] is None and row["auth_id"] is not None
             if req.store_id != store_id or not holds_one:
                 # Not replicating here, or holding no token that writes here
@@ -561,10 +568,21 @@ class Store:
             if row.get("seed_directive") and r.id == row["seed_directive"]:
                 self.registry.update_store(node_id, seed_result=r.status)
 
-    @staticmethod
-    def _unsettled(row: dict) -> bool:
+    def _unsettled(self, row: dict) -> bool:
         return (row.get("gap_since") is not None or row["seed_result"] == "ignored"
-                or bool(row["seed_wanted"] and row["seed_sent_at"] is None))
+                or bool(row["seed_wanted"] and row["seed_sent_at"] is None)
+                or self._moved_unasked(row))
+
+    def _moved_unasked(self, row: dict) -> bool:
+        """v2.68.0 to v2.71.1 with FLEET_STORE_SEED_DAYS=0 took a probe in
+        after a move without asking for its history: the bucket was made in
+        this lead's term, the row claims the copy from before that, and the
+        probe joined before the term."""
+        return (bool(self.active_since) and not row["seed_wanted"]
+                and row["seed_sent_at"] is None and not gaps_of(row)
+                and int(row["seed_since"]) < int(row["created_at"])
+                and int(row["created_at"]) >= self.active_since
+                and self.registry.node(row["node_id"])["enrolled_at"] < self.active_since)
 
     def _settle_gap(self, node_id: str, row: dict, now: int) -> dict:
         """A probe that keeps no measurements (it cannot seed) sends here
@@ -589,6 +607,8 @@ class Store:
                 node = self.registry.node(node_id)
                 if self.active_since and node["enrolled_at"] < self.active_since:
                     since = row["seed_since"]
+            elif since is None and self._moved_unasked(row):
+                since, until = row["seed_since"], int(row["created_at"])
             fields: dict[str, Any] = dict(
                 gap_since=None, seed_wanted=0, seed_until=None, seed_directive=None,
                 seed_sent_at=None, seed_result=None)
@@ -657,6 +677,7 @@ class Store:
         return [protocol.Reconcile(
             id=new_id(), store_id=store_id, since=since,
             max_bytes_per_second=SEED_BYTES_PER_SECOND,
+            earlier_elsewhere=bool(gaps_of(row)) or None,
             verdicts=tuple(protocol.WindowVerdict(
                 start=_rfc(v["start"]), status=v["verdict"], probe_total=int(v["total"]),
                 lead_total=int(v["lead_total"]) if v["lead_total"] is not None else None)

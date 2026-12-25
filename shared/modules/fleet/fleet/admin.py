@@ -589,7 +589,7 @@ def nodes_text(views: list[dict], now: float) -> str:
     elsewhere = [v["node_name"] for v in views if v.get("history")]
     if elsewhere:
         text += ("\nHistory not here: " + ", ".join(elsewhere) + " kept no measurements of "
-                 "its own when the lead role moved. What is not here is on the lead that led "
+                 + ("its own" if len(elsewhere) == 1 else "their own") + " when the lead role moved. What is not here is on the lead that led "
                  "then: keep that lead's data (docs/fleet.md, \"Probes with no store\").")
     if labeled:
         text += "\n* set on this lead (smoking-pi fleet label), whatever the node calls itself"

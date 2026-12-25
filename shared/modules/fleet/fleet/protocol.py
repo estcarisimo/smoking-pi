@@ -930,6 +930,10 @@ class Reconcile:
     max_bytes_per_second: int = spec("int", "Rate limit for repairs.", min=1024, max=1 << 30)
     verdicts: tuple = spec("list", "Verdicts on hours the node counted.",
                            of=Spec("object", "", of=WindowVerdict), required=False, max=64)
+    earlier_elsewhere: bool = spec(
+        "bool", "True: another lead led before `since` and has what the node measured then, "
+        "which the node cannot send again. Absent: no such period, or an older release, "
+        "which does not say. Added without a version bump.", required=False)
 
     TYPE: typing.ClassVar[str] = "reconcile"
 

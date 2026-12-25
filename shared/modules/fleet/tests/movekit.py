@@ -50,18 +50,22 @@ class _Upstream:
 
 
 class Home:
-    """The fleet: ``old`` leads, ``new`` is its standby, one probe."""
+    """The fleet: ``old`` leads, ``new`` is its standby, one probe. With
+    ``store_ready`` false, the lead's InfluxDB is away while the probe joins
+    (:meth:`start_store`). ``store_env``: every lead's store settings."""
 
     node_id = NODE
 
-    def __init__(self, tmp_path):
+    def __init__(self, tmp_path, store_ready=True, store_env=None):
+        self.store_env = store_env
         self.clock = Clock()
         apaths, l1 = make_lead(tmp_path / "active", clock=self.clock)
         self.fakes = {LEAD_URL: FakeInflux(), STANDBY_URL: FakeInflux()}
-        attach_store(l1, self.fakes[LEAD_URL], clock=self.clock).check(force=True)
+        self.leads = {LEAD_URL: l1}
+        if store_ready:
+            self.start_store()
         spaths, *_ = run_join(tmp_path, apaths, l1, token(apaths))
         self.paths = {LEAD_URL: apaths, STANDBY_URL: spaths}
-        self.leads = {LEAD_URL: l1}
         self.npaths = node_paths(tmp_path / "node")
         join.enroll(join_string(l1), node_cfg(), self.npaths, Wsgi(**self.leads))
         self.joined_at = int(self.clock())
@@ -69,6 +73,10 @@ class Home:
         self.env = {"SMOKING_PI_VERSION": "2.69.0", "SPOOL_PATH": str(tmp_path / "s.db"),
                     "COMPOSE_PROFILES": "fleet", "MEASUREMENT_SINK": "spool"}
         self.start_agent()
+
+    def start_store(self) -> None:
+        attach_store(self.leads[LEAD_URL], self.fakes[LEAD_URL], env=self.store_env,
+                     clock=self.clock).check(force=True)
 
     def start_agent(self) -> None:
         self.agent = Agent(node_cfg(), self.npaths, Wsgi(**self.leads), clock=self.clock,
@@ -92,7 +100,7 @@ class Home:
         service, *_ = lead.build(standby_cfg((url,)), self.paths[url])
         service.clock = service.registry.clock = self.clock
         since = getattr(service.store, "active_since", None)
-        store = attach_store(service, self.fakes[url], clock=self.clock)
+        store = attach_store(service, self.fakes[url], env=self.store_env, clock=self.clock)
         store.active_since = since
         store.check(force=True)
         self.leads[url] = service

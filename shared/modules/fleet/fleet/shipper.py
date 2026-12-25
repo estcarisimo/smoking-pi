@@ -498,11 +498,13 @@ class SpoolVerifier:
         self.clock = clock
         self._unmet = unmet
         self.scope: tuple[str, int] | None = None  # (store id, since)
+        self.earlier_elsewhere = False
 
     def configure(self, d: protocol.Reconcile, applied_store_id: str | None) -> bool:
         if d.store_id != applied_store_id:
             return False
         self.scope = (d.store_id, reconcile.hour_ceil(protocol.parse_time(d.since).timestamp()))
+        self.earlier_elsewhere = bool(d.earlier_elsewhere)
         return True
 
     def note_queue(self, now: float, remaining: int | None) -> None:
@@ -539,7 +541,8 @@ class SpoolVerifier:
 
     def facts(self) -> dict | None:
         """The ``verified:`` line of `fleet status`, in the ledger's keys;
-        ``verified_through`` null until the first hour of the scope settles."""
+        ``verified_through`` null until the first hour of the scope settles.
+        ``starts_late``: the lead says another lead has what came before."""
         if self.scope is None:
             return None
         store_id, since = self.scope
@@ -547,6 +550,7 @@ class SpoolVerifier:
         if unmet is not None:
             since = max(since, reconcile.hour_ceil(protocol.parse_time(unmet).timestamp()))
         out = {"store_id": store_id, "since": _iso(since), "spool": True,
+               "starts_late": self.earlier_elsewhere,
                "as_of": _iso(self.clock()), "counted_through": None, "missing": 0}
         try:
             st = self._stats()

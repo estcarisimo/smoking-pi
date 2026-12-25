@@ -516,12 +516,19 @@ other.
   settled. With `seed`, the mark goes and the history copy is asked for as
   always. Without it, no `start_seed` is sent, the period goes into `gaps`,
   and the scope of [`reconcile`](#verifying-the-leads-copy) starts there.
+  The directive's `earlier_elsewhere` tells the probe that another lead has
+  what came before.
+- **When no lead moved**, there is no gap. A probe that joined while the
+  lead's InfluxDB was away held its points in the spool, so the scope starts
+  at the join.
 - **Across releases**, `gaps` and `gap_since` are columns added without a
   new schema number, and v2.71.1 ignores them. A row that v2.68.0 to
   v2.71.1 left as `replicating` after such a move is corrected at the
-  probe's next heartbeat. A probe of this release on a lead of v2.71.1 or
-  older answers its `start_seed` with `ignored` and counts its verified
-  copy from there.
+  probe's next heartbeat. The exception is a move back to a lead with
+  `FLEET_STORE_SEED_DAYS=0`. Its row no longer says when that lead stopped
+  leading, so the scope starts at the move back and no period is named. A
+  probe of this release on a lead of v2.71.1 or older answers its
+  `start_seed` with `ignored` and counts its verified copy from there.
 
 ## Taking the role without the old lead
 
@@ -1710,6 +1717,7 @@ Verify this node's copy on the store from ``since`` on, hour by hour (the node s
 | `since` | time | yes | Where the lead's copy is meant to start (an hour's start). |
 | `max_bytes_per_second` | integer | yes | Rate limit for repairs. (1024..1073741824) |
 | `verdicts` | list of `WindowVerdict` | no | Verdicts on hours the node counted. (0..64 items) |
+| `earlier_elsewhere` | boolean | no | True: another lead led before `since` and has what the node measured then, which the node cannot send again. Absent: no such period, or an older release, which does not say. Added without a version bump. |
 
 #### WindowVerdict
 
