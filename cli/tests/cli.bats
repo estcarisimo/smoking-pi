@@ -945,6 +945,19 @@ stub_installed_skill() {
     [ "$(stat -c %a "$BATS_TEST_TMPDIR/bk")" = 700 ]
 }
 
+@test "backup: no other user of the host can read it while it runs, nor after it failed" {
+    umask 022
+    fail_docker_on 'tar czf'
+    mkdir -m 755 "$BATS_TEST_TMPDIR/there"
+    for dir in made/for/it there; do
+        run "$CLI" backup "$BATS_TEST_TMPDIR/$dir"
+        [ "$status" -ne 0 ]
+        [ -f "$BATS_TEST_TMPDIR/$dir/postgres.sql" ]
+        [ "$(stat -c %a "$BATS_TEST_TMPDIR/$dir")" = 700 ] || { stat -c '%a %n' "$BATS_TEST_TMPDIR/$dir"; false; }
+    done
+    [ "$(stat -c %a "$BATS_TEST_TMPDIR/made")" = 755 ]
+}
+
 @test "backup --online never stops the stack and says so in the manifest" {
     run "$CLI" backup "$BATS_TEST_TMPDIR/bk" --online
     [ "$status" -eq 0 ]

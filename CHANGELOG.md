@@ -128,6 +128,10 @@ version gets a matching GitHub release and git tag.
 
 ### Fixed
 
+- **Other users of the host could read a backup while it was written.**
+  `smoking-pi backup` made its directory private only at the end, so the
+  database dump and the volumes were readable for minutes, or for good when
+  the backup failed. The directory is now private before anything is in it.
 - **`fleet lead join` works after `role lead`.** `role lead` turns the lead
   service on, and `fleet lead join` refused any host where that service was
   on. A new host therefore had to join first and take the role second, and

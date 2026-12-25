@@ -452,6 +452,9 @@ cmd_backup() {
     local proj; proj="$(project)"
     [ -n "$proj" ] || { echo "cannot resolve the Compose project (is the env file there?)" >&2; exit 1; }
     dir="${dir:-./smoking-pi-backup-$(date +%Y%m%d-%H%M%S)}"
+    # Private before anything is in it: what follows is every secret of this
+    # install, and it takes minutes.
+    install -d -m 0700 "$dir"
     mkdir -p "$dir/volumes"
     dir="$(cd "$dir" && pwd)"
     echo "Backing up project $proj to $dir"
@@ -499,7 +502,6 @@ cmd_backup() {
     if [ -d "$(config_dir)" ]; then
         mkdir -p "$dir/config" && cp -a "$(config_dir)/." "$dir/config/"
     fi
-    chmod 0700 "$dir"
     echo "Done: $dir (mode 700; it holds every secret of this install)"
 }
 

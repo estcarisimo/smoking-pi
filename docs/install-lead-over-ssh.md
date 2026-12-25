@@ -213,8 +213,14 @@ the lead somewhere else. Either is enough:
   server.
 
 ```bash
-ssh -t admin@203.0.113.7 sudo smoking-pi backup /var/tmp/lead-backup
-ssh admin@203.0.113.7 sudo tar -C /var/tmp -cz lead-backup > lead-backup.tar.gz
+ssh -t admin@203.0.113.7 sudo smoking-pi backup /root/lead-backup
+ssh admin@203.0.113.7 sudo tar -C /root -cz lead-backup > lead-backup.tar.gz
+```
+
+If both commands ended without an error, delete the copy on the server:
+
+```bash
+ssh admin@203.0.113.7 sudo rm -r /root/lead-backup
 ```
 
 The backup holds the lead's passwords. Store it as you store those.
