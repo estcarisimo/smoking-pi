@@ -1384,6 +1384,16 @@ def check_fleet_probe_verified(docker: Docker | None = None, now=time.time) -> C
                 f"{rec.get('oldest_hole')}), so they are the spool's dead letters. They are "
                 "kept on this node and never deleted, and the agent does not send them "
                 "again." + look)], "", status=Status.WARN)
+        # What went to a lead that led before is not on this one, and this
+        # probe cannot send it again: said here, never a warning (nothing on
+        # this host ends it).
+        earlier = ("; what this probe measured before that is on the lead of that time, not on "
+                   "this one" if rec.get("starts_late") else "")
+        if not rec.get("verified_through"):
+            return result(name, [], f"the lead's copy counts from {rec.get('since')}, and its "
+                                    f"first hour has not settled{earlier}")
+        return result(name, [], f"the lead's copy is complete from {rec.get('since')} up to "
+                                f"{rec.get('verified_through')}{earlier}")
     if rec.get("unrepairable"):
         return result(name, [Finding(
             f"{rec['unrepairable']} hour(s) of this probe's data are still missing on the lead "

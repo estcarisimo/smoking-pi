@@ -363,7 +363,9 @@ class Agent:
             from .shipper import Shipper, SpoolVerifier
             self.shipper = Shipper(self.data.spool_path, self.forwarder,
                                    self.paths.store_token, clock)
-            self.reconciler = SpoolVerifier(self.shipper.stats, clock)
+            self.reconciler = SpoolVerifier(
+                self.shipper.stats, clock,
+                lambda store_id: nodestate.unmet_until(self.local.enrollment, store_id))
         elif self.data.capable:
             from .shipper import Shipper
             self.leftover = Shipper(self.data.spool_path, self.forwarder,
@@ -858,8 +860,9 @@ class Agent:
                 self.token_refused = None  # a new token: writes resume
             self._result(d.id, "done" if ok else "failed", error_id)
         elif isinstance(d, protocol.StartSeed):
-            kept = nodestate.save_seed(local.enrollment, protocol.encode(d),
-                                       iso(self.clock()))
+            kept = nodestate.save_seed(
+                local.enrollment, protocol.encode(d), iso(self.clock()),
+                unmet_by=self._replicating_to() if self.shipper is not None else None)
             if kept is not local.enrollment:
                 local.enrollment = kept
                 nodestate.write_enrollment(self.paths, kept)

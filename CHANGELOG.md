@@ -30,6 +30,25 @@ version gets a matching GitHub release and git tag.
 
 ### Fixed
 
+- **Moving the lead no longer hides that a probe's history stayed behind.**
+  A probe with no store sends each point once and keeps none, so when the
+  lead role moves its history stays on the old lead. Nothing said so: the
+  new lead asked the probe for a copy, the probe could not give one, and
+  the new lead then showed `replicating` while the probe called the copy
+  complete from 30 days before it joined. The cost: an owner who trusted
+  that and wiped the old lead would have deleted the only copy. Now
+  `smoking-pi fleet lead promote` names those probes before it changes
+  anything and asks you to accept it. **A script that moves the lead with
+  `--yes` needs `--accept-risk` too when there is such a probe.** Afterwards
+  `fleet nodes`, `fleet status`, Fleet – Nodes and the doctor say from when
+  the new lead has each one, and nothing before that is called verified. A
+  move made with v2.68.0 to v2.71.1 is shown correctly at the probe's next
+  report after the upgrade, with one exception: a move back to a lead that
+  has `FLEET_STORE_SEED_DAYS=0`. That lead kept no record of the period it
+  lacks, so it verifies the copy from the move back on and does not name the
+  period. `fleet delete-data` says when it is about to delete the only
+  copy. No data moves or is deleted by this change. See [Probes with no
+  store](fleet.md#probes-with-no-store).
 - **A GitHub Actions cache export no longer fails an image build.**
   On `main`, after the merge that taught a probe with no store to trace
   during a loss episode, `Image build (alerter, arm64)` built the image

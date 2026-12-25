@@ -201,6 +201,11 @@ case "$*" in
             *"fleet.admin token"*)
                 n=$(cat "$DOCKER_LOG.token" 2>/dev/null || echo 0); echo $((n + 1)) > "$DOCKER_LOG.token"
                 [ -z "${STUB_FLEET_TOKEN:-}" ] || { printf '%s\n' "$STUB_FLEET_TOKEN"; exit 0; } ;;
+            # What a planned promote would leave behind (STUB_PROMOTE_PLAN;
+            # unset = a lead image older than the command).
+            *"fleet.admin promote-plan"*)
+                [ -n "${STUB_PROMOTE_PLAN:-}" ] || { echo "invalid choice: 'promote-plan'" >&2; exit 2; }
+                printf '%s\n' "$STUB_PROMOTE_PLAN"; exit 0 ;;
             *"fleet.admin revoke"*) [ -z "${STUB_FLEET_REVOKE_RC:-}" ] || exit "$STUB_FLEET_REVOKE_RC" ;;
         esac
         case "$*" in *-root-key*) cat >> "$DOCKER_LOG.stdin" ;; esac
@@ -5926,6 +5931,26 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     compose_calls | grep -q 'fleet.admin label 6f1c2a3b --reset'
 }
 
+@test "fleet delete-data: a node with no store has no copy of its own, and the prompt says so" {
+    local about='{"node_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "node_name": "Attic", "bucket_name": "node-x", "bucket_id": "0123456789abcdef", "deleted": false, "keeps_history": KEEPS}'
+    STUB_FLEET_ADMIN_OUT="${about/KEEPS/false}" run "$CLI" fleet delete-data Attic --yes
+    [[ "$output" == *"THE ONLY COPY"* && "$output" != *"own measurements, on the node, are not touched"* ]]
+    STUB_FLEET_ADMIN_OUT="${about/KEEPS/null}" run "$CLI" fleet delete-data Attic --yes
+    [[ "$output" == *"this may be the only copy"* ]]
+    STUB_FLEET_ADMIN_OUT="${about/KEEPS/true}" run "$CLI" fleet delete-data Attic --yes
+    [[ "$output" == *"own measurements, on the node, are not touched"* && "$output" != *"only copy"* ]]
+}
+
+@test "fleet status on a probe with no store: from when the lead's copy counts, and nothing verified before its first hour" {
+    printf 'COMPOSE_PROFILES=fleet\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\nFLEET_LEAD_URLS=https://a.example\n' > "$SMOKING_PI_ENV_FILE"
+    local rec='{"state": "enrolled", "enrolled": true, "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_link": "ok", "data": {"capable": true, "store_id": "a5e1e000-0000-4000-8000-0000000000b1", "store_url": "https://a.example/fleet/store", "bucket_name": "node-x", "applied": true, "applied_at": "2026-11-30T21:48:50Z", "local": false, "reconcile": {"spool": true, "since": "2026-12-03T00:00:00Z", "verified_through": THROUGH, "missing": 0, "unrepairable": 0, "starts_late": true, "as_of": "2026-12-03T05:00:00Z"}}}'
+    STUB_FLEET_AGENT="${rec/THROUGH/null}" run "$CLI" fleet status
+    [[ "$output" == *"verified:   nothing yet: the lead's copy counts from 2026-12-03T00:00:00Z"*"went to the lead of that time"* ]]
+    [[ "$output" != *"complete up to"* ]]
+    STUB_FLEET_AGENT="${rec/THROUGH/\"2026-12-03T04:00:00Z\"}" run "$CLI" fleet status
+    [[ "$output" == *"complete up to 2026-12-03T04:00:00Z (from 2026-12-03T00:00:00Z"*"went to the lead of that time"* ]]
+}
+
 @test "fleet delete-data asks for the node's name, and deletes by id only then" {
     export STUB_FLEET_ADMIN_OUT='{"node_id": "6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "node_name": "Kitchen Pi", "bucket_name": "node-6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b", "bucket_id": "0123456789abcdef", "deleted": false}\n'
     run "$CLI" fleet delete-data
@@ -6236,6 +6261,57 @@ FLEET_MADE='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead_id": "0b1
     tail -1 "$BATS_TEST_TMPDIR/order" | grep -q 'force-recreate fleet-lead'
     grep -q 'fleet.dropstore --force' "$BATS_TEST_TMPDIR/order"
     grep -qx 'FLEET_LEAD_URLS=https://192.0.2.20:8443' "$SMOKING_PI_ENV_FILE"
+}
+
+PROMOTE_STANDBY='{"state": "lead", "role": "standby", "name": "Second", "urls": ["https://192.0.2.20:8443"]}'
+PROMOTE_DONE='{"promoted": true, "already": false, "epoch": 7, "urls": ["https://192.0.2.20:8443"], "old_lead": {"lead_id": "0ca55c2b-1111-4222-8333-444455556666", "name": "First", "urls": ["https://192.0.2.10:8443"], "described": "First at https://192.0.2.10:8443"}}'
+PLAN_RISK='{"risks": ["1 probe(s) keep no measurements of their own: Attic (971408b3). What they sent to First is only there"], "notes": []}'
+
+@test "fleet lead promote: the probes whose history stays behind are named, and --yes alone is refused" {
+    export STUB_FLEET_LEAD_ID=abc123 STUB_FLEET_LEAD_SELF="$PROMOTE_STANDBY" STUB_PROMOTE="$PROMOTE_DONE" STUB_PROMOTE_PLAN="$PLAN_RISK"
+    run bash -c "'$CLI' fleet lead promote --yes < /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"RISK: 1 probe(s) keep no measurements of their own: Attic (971408b3)"* ]]
+    [[ "$output" == *"nothing changed"*"--yes --accept-risk"* ]]
+    if grep -q 'fleet.promote\|stop fleet-lead' "$DOCKER_LOG"; then false; fi
+    run bash -c "'$CLI' fleet lead promote --yes --accept-risk < /dev/null"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"This Pi is the fleet's lead (lead list epoch 7)"* ]]
+    [[ "$output" == *"their history before this stays on the old lead"* ]]
+    compose_calls | grep -q 'fleet.promote'
+}
+
+@test "fleet lead promote: on a terminal the risk is typed, after the word promote" {
+    command -v script >/dev/null || skip "no script(1)"
+    export STUB_FLEET_LEAD_ID=abc123 STUB_FLEET_LEAD_SELF="$PROMOTE_STANDBY" STUB_PROMOTE="$PROMOTE_DONE" STUB_PROMOTE_PLAN="$PLAN_RISK"
+    run bash -c "printf 'promote\nno\n' | script -qec \"'$CLI' fleet lead promote\" /dev/null"
+    [[ "$output" == *"Type 'accept the risk'"*"Nothing changed."* ]]
+    if grep -q 'fleet.promote' "$DOCKER_LOG"; then false; fi
+    run bash -c "printf 'promote\naccept the risk\n' | script -qec \"'$CLI' fleet lead promote\" /dev/null"
+    [[ "$output" == *"This Pi is the fleet's lead (lead list epoch 7)"* ]]
+    compose_calls | grep -q 'fleet.promote'
+}
+
+@test "fleet lead promote: nothing left behind says nothing; what cannot be asked is a note" {
+    export STUB_FLEET_LEAD_SELF="$PROMOTE_STANDBY" STUB_PROMOTE="$PROMOTE_DONE"
+    STUB_PROMOTE_PLAN='{"risks": [], "notes": []}' run "$CLI" fleet lead promote --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"RISK:"* && "$output" != *"NOTE:"* && "$output" != *"stays on the old lead"* ]]
+    STUB_PROMOTE_PLAN='{"risks": [], "notes": ["First runs a release that does not say which"]}' run "$CLI" fleet lead promote --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"NOTE: First runs a release that does not say which"* ]]
+    # A lead image older than promote-plan.
+    run "$CLI" fleet lead promote --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"NOTE: which probes keep no measurements of their own could not be asked"* ]]
+    [[ "$output" != *"invalid choice"* ]]
+}
+
+@test "fleet status on a lead: the probes whose history is not all here, and where the rest is" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {"active": 2}, "store": {"state": "ready", "retention_days": 0, "directory": {"state": "ok", "no_new_data": [], "history": [{"node_id": "971408b3", "node_name": "Attic", "starts": "2026-12-02T21:15:00Z", "missing": []}, {"node_id": "1a2b3c4d", "node_name": "Shed", "starts": null, "missing": [{"since": "2026-12-01T08:00:00Z", "until": "2026-12-02T21:15:00Z"}]}]}}}}'
+    run "$CLI" fleet status
+    [[ "$output" == *"history:    not all here for Attic (starts 2026-12-02 21:15), Shed (lacks 2026-12-01 08:00 to 2026-12-02 21:15)"*"keep its data"* ]]
 }
 
 @test "fleet lead promote: a failed drop of the agent's old store is said, with the command to finish" {

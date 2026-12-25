@@ -37,14 +37,16 @@ from . import differences, pki, protocol, roster, settings, statefile
 from . import store as store_mod
 from .agent import software_version
 from .directory import DATA_TEXT as _DATA_TEXT
-from .directory import holes_text
+from .directory import history_text, holes_text, verified_through
 from .influx import InfluxError
 from .layout import LeadPaths, lead_paths
 from .lead import make_store, open_state, read_fleet
+from .promote import plan as promote_plan
 from .registry import (LEAD_PICKUP_SECONDS, LEAD_TOKEN_TTL_DEFAULT, TOKEN_TTL_DEFAULT,
-                       TOKEN_TTL_MAX, Registry, RegistryRetired)
-from .standby import valid_snapshot
+                       TOKEN_TTL_MAX, Registry, RegistryRetired, keeps_history)
+from .standby import StandbyFailed, valid_snapshot
 from .statefile import ABSENT, CORRUPT
+from .transport import HttpsTransport
 
 
 class Refusal(Exception):
@@ -264,6 +266,20 @@ def data_state(node: dict, row: dict | None, store_id: str | None,
     return "pending"
 
 
+def history(row: dict | None) -> dict | None:
+    """The periods of a probe's history that are not on this lead (they are
+    on the lead that led then), and ``starts``: where the copy here starts,
+    when nothing from before the first period is here. None: none known."""
+    gaps = store_mod.gaps_of(row or {})
+    if not gaps:
+        return None
+    starts = None
+    if gaps[0][0] < row["created_at"]:  # the bucket was made by the move
+        starts, gaps = gaps[0][1], gaps[1:]
+    return {"starts": _rfc(starts),
+            "missing": [{"since": _rfc(a), "until": _rfc(b)} for a, b in gaps]}
+
+
 def node_view(node: dict, now: float, row: dict | None = None,
               store_id: str | None = None, silent: dict | None = None,
               checked: bool = True, serving: bool = False,
@@ -317,6 +333,11 @@ def node_view(node: dict, now: float, row: dict | None = None,
         # null for a probe that does not verify (an older release, or not asked yet).
         "reconcile": (last or {}).get("reconcile") if isinstance(
             (last or {}).get("reconcile"), dict) else None,
+        # False: a probe with no store (registry.keeps_history).
+        "keeps_history": keeps_history(node),
+        # What this lead's copy lacks because another lead led then and the
+        # probe keeps no measurements to send again (Store._settle_gap).
+        "history": history(row),
         "seed_requested": ({"since": _rfc(row["seed_since"]), "until": _rfc(row["seed_until"]),
                             "sent_at": _rfc(row["seed_sent_at"]),
                             "result": row.get("seed_result")}
@@ -345,7 +366,7 @@ def lead_view(view: dict | None, cfg: settings.Settings, store: store_mod.Store)
             "last_seen": None, "version": None, "edition": "pro", "lead_epoch": None,
             "cert_not_after": None,
             "instance_id": None, "last_heartbeat": None, "replication": None, "seed": None,
-            "seed_requested": None, "reconcile": None}
+            "seed_requested": None, "reconcile": None, "history": None, "keeps_history": True}
     local = store.cfg.backend == "influxdb"
     bucket_id = store.local_bucket_id() if local else None
     running = software_version()
@@ -558,13 +579,19 @@ def nodes_text(views: list[dict], now: float) -> str:
         site = v["site_name"] + (" *" if v.get("site_set_by") == "operator" else "")
         labeled = labeled or name.endswith(" *") or site.endswith(" *")
         data = (_DATA_TEXT.get((v.get("data") or {}).get("state") or "none", "-")
-                + holes_text(v))
-        verified = (v.get("reconcile") or {}).get("verified_through")
+                + holes_text(v) + history_text(v))
+        verified = verified_through(v)
         verified = verified[:16].replace("T", " ") if isinstance(verified, str) else "-"
         rows.append((v["node_id"][:8], name, site, state, seen, v["version"] or "?", data,
                      verified, (v["cert_not_after"] or "-")[:10]))
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     text = "\n".join("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows)
+    elsewhere = [v["node_name"] for v in views if v.get("history")]
+    if elsewhere:
+        whose = "its" if len(elsewhere) == 1 else "their"
+        text += (f"\nHistory not here: {', '.join(elsewhere)} kept no measurements of {whose} "
+                 "own when the lead role moved. What is not here is on the lead that led "
+                 "then: keep that lead's data (docs/fleet.md, \"Probes with no store\").")
     if labeled:
         text += "\n* set on this lead (smoking-pi fleet label), whatever the node calls itself"
     return text
@@ -754,7 +781,9 @@ def delete_data(paths: LeadPaths, cfg: settings.Settings, ref: str,
                       "lead's store.")
     about = {"node_id": node["node_id"], "node_name": node["node_name"],
              "bucket_name": row["bucket_name"], "bucket_id": row["bucket_id"],
-             "deleted": False, "frozen": frozen}
+             "deleted": False, "frozen": frozen,
+             # A probe with no store has no copy of its own (None: not known).
+             "keeps_history": keeps_history(node)}
     if confirm is None:
         return about
     if confirm != node["node_id"]:
@@ -1408,6 +1437,7 @@ def _parser() -> argparse.ArgumentParser:
     lu.add_argument("--apply", action="store_true")
     sub.add_parser("lead-list")
     sub.add_parser("lead-self")
+    sub.add_parser("promote-plan")
     cu = sub.add_parser("catch-up")
     cu.add_argument("--confirm")
     dd_ = sub.add_parser("dismiss-differences")
@@ -1468,6 +1498,11 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(lead_addresses(paths, args.ref, urls, args.apply)))
         elif args.command == "lead-self":
             print(json.dumps(lead_self(paths)))
+        elif args.command == "promote-plan":
+            try:
+                print(json.dumps(promote_plan(paths, HttpsTransport(timeout=10))))
+            except StandbyFailed as err:
+                raise Refusal(err.message) from None
         elif args.command == "lead-list":
             print(json.dumps(lead_list(paths), indent=1))
         elif args.command == "catch-up":
