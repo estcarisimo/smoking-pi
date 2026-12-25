@@ -864,7 +864,6 @@ def refresh_files(directory, ipv6: bool = False, table: bool = True, ixp: bool =
     from changed. ``reached``: whether CAIDA answered the table check;
     ``failed``: the downloads that failed. Never raises for a download."""
     import logging
-import os
 
     log = logging.getLogger("common.asn")
     directory = Path(directory)
@@ -1155,7 +1154,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     # A fixed level: an environment read here would be a setting of every
     # service that imports this module, declared by none of them.
-    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+    logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     args.directory.mkdir(parents=True, exist_ok=True)
     with _Lock(args.directory):
