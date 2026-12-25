@@ -58,7 +58,7 @@ variable "public" {
 }
 
 variable "ipv4_id" {
-  description = "The `ipv4_id` output of ../keep. Null outside public mode, where the server gets an address that is released with it."
+  description = "The `ipv4_id` output of ../keep. Null outside public mode, where the server gets an address that is released with it. A change replaces the server."
   type        = number
   default     = null
   validation {

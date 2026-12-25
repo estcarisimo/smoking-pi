@@ -46,6 +46,8 @@ jobs:
         run: |
           tofu fmt -check -diff -recursive .
           uvx ruff check --select E9,F63,F7,F82 tests
+      # The init also fills TF_PLUGIN_CACHE_DIR, where the next step finds the
+      # provider without the network.
       - name: tofu validate and tofu test
         run: |
           for module in keep host; do

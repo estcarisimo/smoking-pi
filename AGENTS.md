@@ -28,6 +28,12 @@ pip install -e shared/modules/doctor                            # once; the doct
 python -m doctor --repo-root .                                  # static checks (CI runs this)
 python -m doctor --repo-root . --live                           # ...against the running stack
 
+# The OpenTofu modules, from shared/cloud/hetzner; init downloads the provider
+export TF_PLUGIN_CACHE_DIR=~/.cache/tofu-plugins; mkdir -p "$TF_PLUGIN_CACHE_DIR"
+tofu fmt -check -recursive .
+for m in keep host; do tofu -chdir=$m init -backend=false -lockfile=readonly && tofu -chdir=$m test; done
+uvx --with-requirements tests/requirements.txt pytest tests     # offline; skips without the provider
+
 # Deploy one service, from editions/pro
 docker compose build <service> && docker compose up -d <service>
 ```
@@ -39,7 +45,8 @@ syntax, compose config ×3 with the packaging guards, doctor, every module's
 tests, the strict docs build, CodeQL, **every image built for arm64 and
 amd64** (not pushed; `Images build (all)` is the required check), and the
 `.deb` built and installed in Debian and Ubuntu containers
-(`package-hosts.yml`, which `release.yml` calls too). All must be
+(`package-hosts.yml`, which `release.yml` calls too), and the OpenTofu
+modules against a fake Hetzner API (`cloud-modules.yml`). All must be
 green; CodeQL on a PR is diff-only, so "0 results" on a PR means *no new
 alerts*, not "fixed". The release adds what only a release can prove:
 `release.yml` publishes the fourteen images to GHCR from the tag, starts the

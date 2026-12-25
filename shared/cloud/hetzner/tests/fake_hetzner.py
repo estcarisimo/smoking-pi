@@ -3,9 +3,9 @@
 It keeps the resources in memory, on a loopback port, and answers the calls
 that provider 1.72.0 makes for these modules. It follows Hetzner's documented
 rules where a test depends on one: names and SSH keys are unique in a
-project, a protected resource is not deleted, an address made with the server
-goes away with it, and a deleted server lets go of its volume. It proves
-nothing about the real API.
+project, a server names keys that exist, a protected resource is not deleted,
+an address made with the server goes away with it, and a deleted server lets
+go of its volume. It proves nothing about the real API.
 """
 
 import json
@@ -283,6 +283,8 @@ class FakeHetzner:
         return {kind.removesuffix("s"): resource, **answer}
 
     def create_server(self, name: str, labels: Resource, body: Resource) -> Resource:
+        for key in body.get("ssh_keys") or []:
+            self.find("ssh_keys", key)
         kept = body["public_net"].get("ipv4")
         address = (
             self.find("primary_ips", kept)

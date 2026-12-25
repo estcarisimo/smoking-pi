@@ -11,8 +11,15 @@
 # provider 1.72.0 does not lift Hetzner's protection, although its
 # documentation says it does:
 #
-#   tofu apply   -var delete_protection=false ...
-#   tofu destroy -var delete_protection=false ...
+#   tofu apply   -var protect_volume=false -var protect_ipv4=false ...
+#   tofu destroy -var protect_volume=false -var protect_ipv4=false ...
+#
+# To leave public mode, apply ../host with public=false first, so that the
+# server no longer uses the kept address. Then release the address, also in
+# two steps:
+#
+#   tofu apply -var protect_ipv4=false -var public=true ...
+#   tofu apply -var protect_ipv4=false -var public=false ...
 
 locals {
   labels = {
@@ -27,10 +34,10 @@ resource "hcloud_volume" "data" {
   size              = var.volume_gb
   format            = "ext4"
   labels            = local.labels
-  delete_protection = var.delete_protection
+  delete_protection = var.protect_volume
 
   lifecycle {
-    prevent_destroy = var.delete_protection
+    prevent_destroy = var.protect_volume
   }
 }
 
@@ -41,9 +48,9 @@ resource "hcloud_primary_ip" "lead" {
   location          = var.location
   auto_delete       = false
   labels            = local.labels
-  delete_protection = var.delete_protection
+  delete_protection = var.protect_ipv4
 
   lifecycle {
-    prevent_destroy = var.delete_protection
+    prevent_destroy = var.protect_ipv4
   }
 }

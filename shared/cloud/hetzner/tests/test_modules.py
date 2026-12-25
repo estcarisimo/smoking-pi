@@ -1,6 +1,5 @@
 """What the modules do to a Hetzner project, seen from a fake of its API."""
 
-import os
 import shutil
 import subprocess
 import zipfile
@@ -8,6 +7,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from conftest import require
 
 KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampleExa operator@example"
 KEY_WITHOUT_COMMENT = KEY.removesuffix(" operator@example")
@@ -131,6 +131,7 @@ def test_a_new_ssh_key_replaces_the_server_with_a_whole_cloud_init(api, lead):
     host.apply(ssh_public_key=OTHER_KEY)
 
     first, second = server_requests(api)
+    assert second["ssh_keys"] == [api.only("ssh_keys")["id"]] != first["ssh_keys"]
     assert second["user_data"] == first["user_data"].replace(
         KEY_WITHOUT_COMMENT, OTHER_KEY
     )
@@ -186,6 +187,39 @@ def test_a_plan_that_would_delete_what_is_kept_sends_nothing(api, lead, change):
     assert api.requests == before
 
 
+def test_leaving_public_mode_releases_the_address_and_nothing_else(api, lead):
+    """The server must be off the kept address before `keep` releases it."""
+    keep, host = lead(public=True)
+    kept, volume = api.only("primary_ips"), api.only("volumes")
+
+    del host.variables["ipv4_id"]
+    host.variables["public"] = "false"
+    host.apply()
+    assert host.output("ssh_address") != kept["ip"]
+    assert kept["assignee_id"] is None
+    assert open_ports(api).keys() == {"22"}
+
+    keep.apply(protect_ipv4="false")
+    keep.apply(protect_ipv4="false", public="false")
+    assert api.only("primary_ips")["ip"] == host.output("ssh_address")
+    assert api.only("volumes") == volume
+    assert volume["protection"]["delete"]
+    assert volume["server"] == api.only("servers")["id"]
+
+
+def test_entering_public_mode_moves_the_lead_to_the_kept_address(api, lead):
+    keep, host = lead(public=False)
+
+    keep.variables["public"] = "true"
+    keep.apply()
+    host.variables |= {"public": "true", "ipv4_id": keep.output("ipv4_id")}
+    host.apply()
+
+    assert host.output("ssh_address") == keep.output("ipv4")
+    assert open_ports(api).keys() == {"22", "8443"}
+    assert api.only("volumes")["server"] == api.only("servers")["id"]
+
+
 def test_deleting_the_data_takes_two_steps(api, lead):
     """Provider 1.72.0 does not lift delete_protection by itself.
 
@@ -196,11 +230,12 @@ def test_deleting_the_data_takes_two_steps(api, lead):
     host.destroy()
 
     assert "prevent_destroy" in keep.destroy(ok=(1,))
-    assert "protected" in keep.destroy(ok=(1,), delete_protection="false")
+    unprotected = {"protect_volume": "false", "protect_ipv4": "false"}
+    assert "protected" in keep.destroy(ok=(1,), **unprotected)
     assert api.only("volumes") and api.only("primary_ips")
 
-    keep.apply(delete_protection="false")
-    keep.destroy(delete_protection="false")
+    keep.apply(**unprotected)
+    keep.destroy(**unprotected)
     assert not any(api.resources.values())
 
 
@@ -250,10 +285,7 @@ def test_cloud_init_only_prepares_the_login(api, lead):
 
 
 def test_cloud_init_matches_the_schema(api, lead, tmp_path):
-    if not shutil.which("cloud-init"):
-        if os.environ.get("CI"):
-            pytest.fail("CI must install cloud-init")
-        pytest.skip("cloud-init is not installed")
+    require(shutil.which("cloud-init"), "cloud-init is not installed")
     lead(public=False)
     (request,) = server_requests(api)
 

@@ -31,8 +31,15 @@ variable "volume_gb" {
   }
 }
 
-variable "delete_protection" {
-  description = "False lets a plan delete the volume and the address. Apply it, then destroy. See main.tf."
+variable "protect_volume" {
+  description = "False lets a plan delete the data. See main.tf."
+  type        = bool
+  nullable    = false
+  default     = true
+}
+
+variable "protect_ipv4" {
+  description = "False lets a plan release the kept IPv4. It does not touch the data. See main.tf."
   type        = bool
   nullable    = false
   default     = true

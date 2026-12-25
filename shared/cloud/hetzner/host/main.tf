@@ -20,8 +20,14 @@ resource "hcloud_ssh_key" "operator" {
   labels     = local.labels
 }
 
-resource "terraform_data" "ssh_key" {
-  input = local.ssh_key
+# A change of either replaces the server. Without the address here, a lead that
+# leaves public mode would stay on the kept address, and lose its only one
+# when ../keep releases it.
+resource "terraform_data" "replaces_server" {
+  input = {
+    ssh_key = local.ssh_key
+    ipv4_id = var.ipv4_id
+  }
 }
 
 # Hetzner drops inbound traffic that no rule allows. This runs outside the
@@ -79,7 +85,7 @@ resource "hcloud_server" "lead" {
     # this module, or a key deleted in Hetzner's console, would replace a
     # running lead when the operator only wants to change a firewall rule.
     ignore_changes       = [image, user_data, ssh_keys]
-    replace_triggered_by = [terraform_data.ssh_key]
+    replace_triggered_by = [terraform_data.replaces_server]
   }
 }
 
