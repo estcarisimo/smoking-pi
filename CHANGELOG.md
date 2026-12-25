@@ -9,6 +9,25 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Changed
+
+- **Every pull request installs the package.** `check-package.sh`, which
+  installs the `.deb` with a host's own `apt` and checks the result, ran
+  only from `release.yml`. Two release candidates lost every install job to
+  a mistake that their pull requests could not show. In `v2.67.0-rc.1` the
+  installed doctor ended with a warning. In `v2.68.0-rc.1` the check wrote
+  `dummy` into the new `SMOKING_PI_LISTEN_ADDRESS`, which must be an
+  address. Each one cost a candidate and a second release run. CI now
+  builds the `.deb` from the pull request's tree and installs it in seven
+  containers: Debian 12 and 13 on both architectures, and Ubuntu 22.04,
+  24.04 and 26.04. `release.yml` calls the same
+  `.github/workflows/package-hosts.yml`, so its container jobs now include
+  Ubuntu. The parts that need published images (the first install, the
+  upgrade, the recovery) stay in the release. The placeholder fill that
+  broke `v2.68.0-rc.1` existed twice. Now it is
+  `check-package.sh --fill-env`, and it leaves every key with a type on its
+  `#:` line empty.
+
 ### Fixed
 
 - **A GitHub Actions cache export no longer fails an image build.**
