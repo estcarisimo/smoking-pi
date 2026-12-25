@@ -2067,6 +2067,25 @@ def test_a_spools_dead_letters_are_not_promised_another_repair(tmp_path):
     assert "the spool cannot be read" in unreadable.summary
 
 
+def test_a_probe_with_no_store_says_from_when_the_leads_copy_counts():
+    """What it sent to a lead that led before is not on this one: said in
+    the summary, never a warning (nothing on this host would end it)."""
+    rec = {"spool": True, "since": "2026-12-09T08:00:00Z", "unrepairable": 0, "missing": 0,
+           "verified_through": "2026-12-09T10:00:00Z", "starts_late": True}
+
+    def check(**kw):
+        return live_checks.check_fleet_probe_verified(
+            _agent_data({"reconcile": dict(rec, **kw)}))
+    res = check()
+    assert res.status == Status.OK
+    assert ("complete from 2026-12-09T08:00:00Z up to 2026-12-09T10:00:00Z; what this probe "
+            "measured before that is on the lead of that time") in res.summary
+    assert "lead of that time" not in check(starts_late=False).summary
+    first = check(verified_through=None)
+    assert first.status == Status.OK
+    assert "its first hour has not settled" in first.summary and "None" not in first.summary
+
+
 def test_the_lead_warns_about_probes_with_old_or_unrepairable_holes():
     at = live_checks._epoch("2026-12-08T12:00:00Z")
     lead = {"role": "active", "epoch": 3, "superseded": None, "nodes_ahead": 0,

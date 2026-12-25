@@ -114,7 +114,13 @@ def fleet_status_verified(data, size):
         return
     text = (f"the lead's copy is complete up to {rec.get('verified_through')} "
             f"(from {rec.get('since')}; as of {rec.get('as_of') or '?'})")
+    if rec.get("spool") and not rec.get("verified_through") and not rec.get("error"):
+        text = (f"nothing yet: the lead's copy counts from {rec.get('since')}, and its first "
+                f"hour has not settled (as of {rec.get('as_of') or '?'})")
     parts = []
+    if rec.get("starts_late"):
+        parts.append("what this probe measured before that went to the lead of that time, and "
+                     "this probe keeps no copy to send (docs/fleet.md, \"Probes with no store\")")
     if rec.get("waiting"):
         parts.append(f"{rec['waiting']} h counted, waiting for the lead's answer")
     if rec.get("missing"):
@@ -763,6 +769,18 @@ if lead is not None:
                       f"but nothing new from it here since {when}; this lead cannot tell why: "
                       "'fleet status' on it says whether it sends or measures (docs/fleet.md, "
                       "\"A probe sends nothing\")")
+            partial = [h for h in directory.get("history") or [] if isinstance(h, dict)]
+            if partial:
+                def when_(text):
+                    return str(text or "?")[:16].replace("T", " ")
+                def part(h):
+                    said = [f"starts {when_(h['starts'])}"] if h.get("starts") else []
+                    said += [f"lacks {when_(m.get('since'))} to {when_(m.get('until'))}"
+                             for m in h.get("missing") or []]
+                    return f"{h.get('node_name') or h.get('node_id')} ({', '.join(said)})"
+                print(f"  history:    not all here for {', '.join(map(part, partial))}: no store "
+                      "on the probe when the lead role moved. The rest is on the lead that led "
+                      "then: keep its data (docs/fleet.md, \"Probes with no store\")")
             if directory.get("state") == "failing":
                 ids = ", ".join(directory.get("error_ids") or []) or "see its log"
                 nodes = directory.get("nodes_failing") or 0
@@ -2317,7 +2335,7 @@ else:
 #      store at the old lead (fleet.dropstore: its data is this lead's own
 #      bucket now); the lead service (and the agent) started.
 fleet_lead_promote() {
-    local yes=0 gone=0 typed="" accept=0 self state role name out rc=0 was_on=0 urls epoch old_desc old_ref
+    local yes=0 gone=0 typed="" accept=0 self state role name out rc=0 was_on=0 urls epoch old_desc old_ref plan="" risks=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --yes) yes=1; shift ;;
@@ -2359,7 +2377,22 @@ fleet_lead_promote() {
             else
             echo "This makes this Pi${name:+ ($name)} the fleet's lead. The active lead is asked to hand over: it retires (it keeps its data, its keys and its Fleet views as they are), and every probe is handed a lead list naming this Pi, at its next report."
             echo "For a few seconds no lead serves: probes keep their data queued. If this stops half-way, run it again."
+            # The probes whose history does not follow the role, from the
+            # active lead itself (fleet/promote.py plan): asked before
+            # anything stops.
+            plan="$(fleet_admin promote-plan </dev/null 2>/dev/null)" || plan=""
+            case "$plan" in
+                *'"risks"'*) ;;
+                *) plan='{"notes": ["which probes keep no measurements of their own could not be asked. If one does (smoking-pi role probe --no-store on it), its history up to the move stays on the active lead: keep that lead'"'"'s InfluxDB and its disk."]}' ;;
+            esac
+            fleet_print_risks "$plan"
+            risks="$(fleet_json_get "$plan" risks)"
+            if [ -n "$risks" ] && [ "$accept" != 1 ] && [ ! -t 0 ]; then
+                echo "Not promoted, nothing changed: the RISK lines above must be accepted. Run it again with --yes --accept-risk." >&2
+                return 1
+            fi
             if [ "$yes" -ne 1 ]; then fleet_confirm_typed "promote" "the word" || return 1; fi
+            [ -z "$risks" ] || fleet_accept_risks "$accept" || return 1
             if [ -n "$(compose ps -q --status running fleet-lead 2>/dev/null)" ]; then
                 was_on=1
                 fleet_lead_stop || return 1
@@ -2411,13 +2444,40 @@ fleet_lead_promote() {
     [ "$role" = active ] && { echo "Done."; return 0; }
     if [ "$gone" = 1 ]; then
         echo "REVOKE AGAIN, here, any probe you revoked on the old lead after ${FLEET_AS_OF:-the copy}: it is active here ('$(cli_name) fleet revoke NAME'). If the old lead comes back, it reports the revocations made on it; this lead lists them with the lines to run, and never applies them by itself."
-        echo "This Pi is the fleet's lead (lead list epoch $epoch), without the old lead. Each probe that cannot reach the old lead tries this Pi (it is in its lead list), takes the new list, and copies its history here at most 64 KiB/s; a probe the old lead renewed after the copy is adopted ('$(cli_name) fleet nodes' says 'adopted'). A probe that joined after the copy is refused: on it, '$(cli_name) fleet leave', then join again with '$(cli_name) fleet token' here."
+        echo "This Pi is the fleet's lead (lead list epoch $epoch), without the old lead. Each probe that cannot reach the old lead tries this Pi (it is in its lead list), takes the new list, and copies its history here at most 64 KiB/s (one with no store has none to copy: here it starts now); a probe the old lead renewed after the copy is adopted ('$(cli_name) fleet nodes' says 'adopted'). A probe that joined after the copy is refused: on it, '$(cli_name) fleet leave', then join again with '$(cli_name) fleet token' here."
         echo "If the old lead${old_desc:+, $old_desc,} is ever started again, it asks this lead, steps down by itself and keeps what it received meanwhile; until then '$(cli_name) doctor' here warns about it. Then: '$(cli_name) fleet lead standby ${old_ref:-NAME}' here makes it a standby again, or '$(cli_name) fleet lead remove ${old_ref:-NAME}' takes it out of the fleet for good."
         return 0
     fi
     echo "This Pi is the fleet's lead (lead list epoch $epoch). Each probe takes the new list at its next report, renews its certificate from this lead, sends its new data here, and copies its history here at most 64 KiB/s ('$(cli_name) fleet nodes', 'seeding NN %')."
+    [ -z "$risks" ] || echo "Not the probes in the RISK lines above: their history before this stays on the old lead, and '$(cli_name) fleet nodes' here says from when this Pi has each one. Keep the old lead's InfluxDB and its disk."
     echo "The old lead${old_desc:+, $old_desc,} is retired: keep its Fleet service running until '$(cli_name) fleet lead list' here shows every probe on the new list (it tells late probes where to go). Its data and keys stay there."
     echo "The old lead's own measurements follow it here if its agent is in the fleet ('$(cli_name) fleet nodes' here lists it). A lead set up before this release whose agent never joined: here '$(cli_name) fleet token --name NAME', there '$(cli_name) fleet join'. To move back: '$(cli_name) fleet lead promote' on the old lead."
+}
+
+# fleet_print_risks JSON: a promotion's "notes" and "risks", a line each.
+fleet_print_risks() {
+    FLEET_DATA="$1" python3 -c '
+import json, os
+data = json.loads(os.environ["FLEET_DATA"])
+for n in data.get("notes") or []:
+    print("NOTE: " + n)
+for r in data.get("risks") or []:
+    print("RISK: " + r)
+' 2>/dev/null || true
+}
+
+# fleet_accept_risks ACCEPTED: the RISK lines printed above, accepted with
+# --accept-risk (ACCEPTED is 1) or typed on a terminal.
+fleet_accept_risks() {
+    local ack
+    [ "$1" != 1 ] || return 0
+    if [ ! -t 0 ]; then
+        echo "The RISK lines above must be accepted: run it again with --accept-risk as well. Nothing changed." >&2
+        return 1
+    fi
+    printf "Type 'accept the risk' to go ahead despite the RISK lines above: "
+    IFS= read -r ack || ack=""
+    [ "$ack" = "accept the risk" ] || { echo "Nothing changed." >&2; return 1; }
 }
 
 # fleet lead promote --old-lead-gone: the active lead is gone for good (dead
@@ -2427,7 +2487,7 @@ fleet_lead_promote() {
 # lead answers at any of its addresses. Deletes nothing. Sets FLEET_PROMOTED.
 fleet_lead_promote_gone() {
     local typed="$1" accept="$2" preview fleet_name as_of age_text nodes role old_desc epoch
-    local needs_ack cstate ctaken cfails cerr ack rc=0 extra=()
+    local needs_ack cstate ctaken cfails cerr rc=0 extra=()
     FLEET_PROMOTED=""
     echo "Checking that the active lead is gone (each of its addresses, 5 s each)..."
     preview="$(compose run --rm --no-deps -T fleet-lead python -m fleet.promote --old-lead-gone </dev/null)" || {
@@ -2458,14 +2518,7 @@ fleet_lead_promote_gone() {
         echo "A copy that worked minutes ago, and a lead that does not answer from here, can be a broken path between these two Pis rather than a dead lead. Check first: on a probe, '$(cli_name) fleet status' (its lead now, its last heartbeat): if probes still reach the old lead, it is alive; from another machine, whether the old lead's port answers."
         echo "LOST: what the old lead did after the copy: probes that joined after it must join again; probes revoked after it are active here again: REVOKE THEM AGAIN; labels changed after it are as they were. Probes it renewed after the copy are adopted."
     fi
-    FLEET_DATA="$preview" python3 -c '
-import json, os
-data = json.loads(os.environ["FLEET_DATA"])
-for n in data.get("notes") or []:
-    print("NOTE: " + n)
-for r in data.get("risks") or []:
-    print("RISK: " + r)
-' 2>/dev/null || true
+    fleet_print_risks "$preview"
     echo "Nothing is deleted, here or anywhere. Probes' data since then comes back from the probes."
     echo "Do this only if the old lead is gone for good, not restarting or cut off for a while: if it is ever started again it steps down by itself, reports the revocations made on it, and keeps what it received meanwhile."
     if [ -z "$typed" ]; then
@@ -2481,15 +2534,7 @@ for r in data.get("risks") or []:
         return 1
     fi
     if [ "$needs_ack" = True ]; then
-        if [ "$accept" != 1 ]; then
-            if [ ! -t 0 ]; then
-                echo "The RISK lines above must be accepted: run it again with --accept-risk as well." >&2
-                return 1
-            fi
-            printf "Type 'accept the risk' to go ahead despite the RISK lines above: "
-            IFS= read -r ack || ack=""
-            [ "$ack" = "accept the risk" ] || { echo "Nothing changed." >&2; return 1; }
-        fi
+        fleet_accept_risks "$accept" || return 1
         extra=(--accept-risk)
     fi
     if [ -n "$(compose ps -q --status running fleet-lead 2>/dev/null)" ]; then
@@ -3276,7 +3321,12 @@ print("\t".join(str(a[k]).replace("\t", " ") for k in ("node_id", "node_name", "
     if [ "$(fleet_json_get "$about" frozen)" = True ]; then
         echo "This lead is retired: that bucket is the copy it kept when the lead role moved. The node's data on the current lead is not touched."
     fi
-    echo "The node's own measurements, on the node, are not touched. It cannot be undone."
+    # A probe with no store has no copy of its own (a lead that cannot say: no line).
+    case "$(FLEET_ABOUT="$about" python3 -c 'import json, os; a = json.loads(os.environ["FLEET_ABOUT"]); print(a.get("keeps_history", "older"))' 2>/dev/null)" in
+        False) echo "THE ONLY COPY: this node keeps no measurements of its own, so what it sent to this lead may exist nowhere else. It cannot be undone." ;;
+        None) echo "This lead does not know whether the node keeps measurements of its own: if it does not (a probe with no store), this may be the only copy. It cannot be undone." ;;
+        *) echo "The node's own measurements, on the node, are not touched. It cannot be undone." ;;
+    esac
     if [ "$yes" -ne 1 ]; then
         if [ ! -t 0 ]; then
             echo "Not on a terminal: run it again with --yes to delete." >&2

@@ -367,6 +367,7 @@ one object per probe ([its fields](fleet-reference.md#fleet-nodes-json)).
 | `no store: the lead's InfluxDB is not available` | The lead's InfluxDB is away. |
 | `closed (kept)` | Revoked or left. The data is kept. |
 | `-` | No data on the lead. |
+| `…, history here starts DATE`, `…, lacks DATE to DATE` | The lead role moved, and what this probe measured before DATE, or in that period, is on the other lead ([Probes with no store](#probes-with-no-store)). |
 | `local bucket`, `local (unconfirmed)` | The lead itself, whose data is its own bucket. |
 | `replicating (not checked)` | The lead's service is not running. |
 
@@ -571,6 +572,19 @@ keeps the Fleet folder only, and opens on **Fleet – Nodes** at
 `http://192.168.1.10:3000/`. Probes join as for any lead. The doctor skips
 the checks of what the lead does not run, as "absent by design on a
 dedicated lead".
+
+**When the fleet already has a lead**, join the new machine as a
+[standby](#a-second-lead) first, and give it the role second. Do not run
+`fleet init` on it, which creates a second fleet:
+
+```bash
+sudo smoking-pi install --edition pro --yes
+sudo smoking-pi fleet lead join --url 192.168.1.20
+sudo smoking-pi role lead --stop-measuring
+```
+
+In the other order `fleet lead join` refuses, because `role lead` turns on
+`fleet-lead` and the join takes it for a lead that is already there.
 
 ### Turning a measuring lead into a dedicated one
 
@@ -912,7 +926,9 @@ Before you start, check that the standby's `fleet status` shows a `copy:`
 taken minutes ago, and that the standby has disk for its probes' history.
 A `FLEET_STORE_RETENTION_DAYS` set on the standby drops older copied
 points there. Take a fresh backup of the standby
-(`sudo smoking-pi backup`).
+(`sudo smoking-pi backup`). What a
+[probe with no store](#probes-with-no-store) measured so far stays on the
+old lead.
 
 ### The move
 
@@ -930,6 +946,40 @@ month of history. The old lead's views stay as they were.
 
 Keep the old lead's Fleet service running until `fleet lead list` on the
 new lead shows every probe on the new list.
+
+### Probes with no store
+
+A [probe with no store](probe-no-store.md) sends each point once, to the
+lead of that moment, and keeps none. **What it measured before the move
+stays on the old lead, and nowhere else.** New measurements, and what still
+waited in its spool, go to the new lead.
+
+`fleet lead promote` names these probes before it changes anything:
+
+```text
+RISK: 1 probe(s) keep no measurements of their own: Cabin (6f1c2a3b). What they sent to Home at https://192.168.1.10:8443 is only there, and stays there: this Pi gets what they measure from the move on. Nothing is deleted: keep that lead's InfluxDB and its disk.
+Type the word (promote) to go ahead: promote
+Type 'accept the risk' to go ahead despite the RISK lines above: accept the risk
+```
+
+In a script, `--yes` alone is refused and changes nothing. Add
+`--accept-risk`. A `NOTE:` line means that the old lead could not tell, or
+that it already handed over. It asks for nothing more.
+
+After the move, `fleet nodes`, **Fleet – Nodes** and `fleet status` on the
+new lead say from when it has that probe. The copy is verified from that
+time, never from before. The time is the probe's first report to the new
+lead, so slightly older points from its spool can be there too.
+
+- **To see the older history**, open the old lead's Grafana.
+- **Keep the old lead's InfluxDB and its disk**, and back it up. Do not run
+  `fleet delete-data` there for such a probe. The command says when it
+  would delete the only copy.
+- **Moving back** shows the older history again. What the probe measured in
+  between is on the other lead, and the row says `lacks DATE to DATE`.
+- **A probe that has its store again**
+  ([Coming back](probe-no-store.md#coming-back)) is not named. The weeks it
+  kept nothing stay on the lead that led then, and no line says so.
 
 ### If it stops half-way
 
@@ -960,7 +1010,8 @@ keeps the power to lead. Before you give the old Pi away, run
 
 Its keys, its records and its probes' data up to the move all stay.
 Commands that change the fleet are refused there and name the active lead.
-`fleet delete-data NAME` there deletes its copy of one probe.
+`fleet delete-data NAME` there deletes its copy of one probe. For a
+[probe with no store](#probes-with-no-store), that is the only copy.
 `smoking-pi disable fleet-lead` stops its service and keeps its state.
 Stop that service before you take a retired lead back to v2.59.0 or older,
 which do not know a lead can retire.
@@ -1028,6 +1079,7 @@ copies worked. What the old lead did after that copy:
 | Names, sites and labels | As they were in the copy. |
 | A standby waiting for approval | Lost. Join it again. |
 | The old lead's own measurements | Gone with its disk. |
+| What a [probe with no store](#probes-with-no-store) sent to the old lead | Only on its disk, or in its last backup. A `NOTE:` line names these probes. |
 
 If the old lead comes back, it reports the revocations made on it, and the
 new lead does not apply them by itself. `fleet nodes`, `fleet status` and
@@ -1424,6 +1476,8 @@ Not tried yet:
 
 ## Planned, not built
 
+- **A copy from lead to lead**, for the history of a
+  [probe with no store](#probes-with-no-store).
 - **A consensus signal**: a detector that says every probe sees one
   destination fail.
 - **An elected lead.** Today a person moves the role by command.

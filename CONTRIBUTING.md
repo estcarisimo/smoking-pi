@@ -75,12 +75,14 @@ python -m doctor --repo-root . --live         # ...and against the running stack
 CI runs, on every PR: ruff (critical rules), shell syntax for every `.sh`,
 `docker compose config` for all three editions with the packaging guards,
 the doctor's static checks, every module's test suite on Python 3.14, the
-strict docs build, CodeQL, and every image built for arm64 and amd64
-(nothing pushed). All of it has to be green. The release adds on top of
-that, never instead: `release.yml` publishes the nine images to
-`ghcr.io/estcarisimo/smoking-pi/<service>` from the `vX.Y.Z` tag, builds the
-`.deb` and installs it on the supported systems. A check that can run on a
-PR belongs on the PR, so problems are fixed in the change that caused
+strict docs build, CodeQL, every image built for arm64 and amd64
+(nothing pushed), and the `.deb` built and installed in containers of each
+supported Debian (arm64 and amd64) and Ubuntu (amd64 only). All of it has to
+be green. The release adds on top of that, never instead: `release.yml`
+publishes the nine images to
+`ghcr.io/estcarisimo/smoking-pi/<service>` from the `vX.Y.Z` tag, installs
+the `.deb` and starts it with those images on Ubuntu VMs. A check that can
+run on a PR belongs on the PR, so problems are fixed in the change that caused
 them, not collected into a release.
 
 ### Tests do not touch the network, the database, or Docker
@@ -213,10 +215,10 @@ The tag is what publishes, and `packaging/release-version.sh` says which
 tags are accepted. `release.yml` builds the nine images for arm64 and amd64
 (refusing a tag that disagrees with `CITATION.cff`) and publishes them
 under the version, then builds the `.deb` and installs it with each
-supported host's own `apt` — Ubuntu 22.04/24.04 VMs on both architectures,
-where the Basic edition is also started with the release's images and
-upgraded from the previous release, and Debian 12/13 containers (what
-Raspberry Pi OS is built on) without a daemon
+supported host's own `apt` — Ubuntu 22.04/24.04/26.04 VMs on both
+architectures, where the Basic edition is also started with the release's
+images and upgraded from the previous release, and Debian and Ubuntu containers without
+a daemon (Debian is what Raspberry Pi OS is built on)
 ([docs/packaging.md](docs/packaging.md), *Supported hosts*). Only when every
 host passed: a release moves `latest` to its images, and a release or
 candidate gets the `.deb` and an evidence file (commit, run, every image
