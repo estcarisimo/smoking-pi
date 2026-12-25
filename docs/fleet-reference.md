@@ -649,14 +649,18 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
   therefore stays. So does each outage of the probe of more than an hour,
   because the leads cannot tell it from a loss. No command takes such a
   period off the record.
-- **What it does not notice**: a loss of less than an hour between two
-  points, and points that this lead loses after it counted them.
+- **What it does not notice**: a loss of less than an hour, between two
+  points or right after the probe joined, and points that this lead loses
+  after it counted them.
 - **The time before the probe joined** is on record as well, because a probe
   can send its lead what it measured before. It goes when the lead that the
   probe joined says `joined_at`: that lead was never sent anything older.
 - **A move on a release that kept no `terms`** is known only when it was the
   last one of that lead. The minutes around an earlier one can stay on
   record.
+- **A lead that the probe never reported to**, because it handed the role on
+  within minutes, has no bucket of it. It looks like a bucket that was
+  deleted, so those minutes stay on record.
 - **A record has at most 200 periods.** Past that, the two nearest ones are
   joined, with the time between them.
 - **A probe with no heartbeat** to this lead yet keeps `gap_since`, so its

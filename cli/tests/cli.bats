@@ -6504,9 +6504,9 @@ PLAN_RISK='{"risks": ["1 probe(s) keep no measurements of their own: Attic (9714
 
 @test "fleet status on a lead: the probes whose history is not all here, and where the rest is" {
     printf 'COMPOSE_PROFILES=influxdb,fleet-lead\n' > "$SMOKING_PI_ENV_FILE"
-    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {"active": 2}, "store": {"state": "ready", "retention_days": 0, "directory": {"state": "ok", "no_new_data": [], "history": [{"node_id": "971408b3", "node_name": "Attic", "starts": "2026-12-02T21:15:00Z", "missing": []}, {"node_id": "1a2b3c4d", "node_name": "Shed", "starts": null, "missing": [{"since": "2026-12-01T08:00:00Z", "until": "2026-12-02T21:15:00Z"}]}]}}}}'
+    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {"active": 2}, "store": {"state": "ready", "retention_days": 0, "directory": {"state": "ok", "no_new_data": [], "history": [{"node_id": "971408b3", "node_name": "Attic", "starts": "2026-12-02T21:15:00Z", "missing": []}, {"node_id": "1a2b3c4d", "node_name": "Shed", "starts": null, "missing": [{"since": "2026-12-01T08:00:00Z", "until": "2026-12-02T21:15:00Z"}, {"since": "2026-12-04T08:00:00Z", "until": "2026-12-04T11:00:00Z"}]}]}}}}'
     run "$CLI" fleet status
-    [[ "$output" == *"history:    not all here for Attic (starts 2026-12-02 21:15), Shed (lacks 2026-12-01 08:00 to 2026-12-02 21:15)"*"fleet lead copy-history"* ]]
+    [[ "$output" == *"history:    not all here for Attic (starts 2026-12-02 21:15), Shed (lacks 2026-12-01 08:00 to 2026-12-02 21:15 and 1 more)"*"fleet lead copy-history"*"why the rest stays"* ]]
 }
 
 @test "fleet lead promote: a failed drop of the agent's old store is said, with the command to finish" {

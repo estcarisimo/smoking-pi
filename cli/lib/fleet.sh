@@ -775,13 +775,15 @@ if lead is not None:
                     return str(text or "?")[:16].replace("T", " ")
                 def part(h):
                     said = [f"starts {when_(h['starts'])}"] if h.get("starts") else []
+                    lacks = h.get("missing") or []
                     said += [f"lacks {when_(m.get('since'))} to {when_(m.get('until'))}"
-                             for m in h.get("missing") or []]
+                             + (f" and {len(lacks) - 1} more" if len(lacks) > 1 else "")
+                             for m in lacks[:1]]
                     return f"{h.get('node_name') or h.get('node_id')} ({', '.join(said)})"
                 print(f"  history:    not all here for {', '.join(map(part, partial))}: no store "
-                      "on the probe when the lead role moved. The rest is on the lead that led "
-                      f"then: '{cli} fleet lead copy-history' brings it over (docs/fleet.md, "
-                      "\"Bringing the history over\")")
+                      f"on the probe when the lead role moved. '{cli} fleet lead copy-history' "
+                      "brings over what the lead that led then holds, and says why the rest stays "
+                      "on this record (docs/fleet.md, \"Bringing the history over\")")
             if directory.get("state") == "failing":
                 ids = ", ".join(directory.get("error_ids") or []) or "see its log"
                 nodes = directory.get("nodes_failing") or 0

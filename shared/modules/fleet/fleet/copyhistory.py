@@ -368,8 +368,9 @@ def moves(leads: list[Source]) -> Iterator[tuple[float, float]]:
     to a later one, when the role went straight from each lead in between to
     the next. No other lead led then: what the probe measured waited in its
     spool for that report."""
-    def lacking(lead: Source, at: float) -> tuple[float, float] | None:
-        return next((p for p in lead.lacks if p[0] <= at <= p[1]), None)
+    def lacking(lead: Source, at: float) -> list[tuple[float, float]]:
+        # Two of them when the probe reported to it in that second alone.
+        return [p for p in lead.lacks if p[0] <= at <= p[1]]
 
     def after(lead: Source, term: Term) -> tuple[Source, Term] | None:
         # The two clocks may differ. A lead that stepped down did so in the
@@ -382,15 +383,17 @@ def moves(leads: list[Source]) -> Iterator[tuple[float, float]]:
     for lead in leads:
         for term in lead.terms:
             left, at = lacking(lead, term.until), (lead, term)
-            if left is None or left[0] < term.since:
+            if not left or left[-1][0] < term.since:
                 continue  # it did not report to this lead in this term
+            since = left[-1][0]
             while (at := after(*at)) is not None:
                 back = lacking(at[0], at[1].since)
-                if back is None:
+                if not back:
                     break
-                if back[1] <= at[1].until:
-                    if left[0] < back[1]:
-                        yield left[0], back[1]
+                until = back[0][1]
+                if until <= at[1].until:
+                    if since < until:
+                        yield since, until
                     break
 
 

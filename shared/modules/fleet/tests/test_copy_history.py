@@ -458,6 +458,12 @@ LAST = 9 * D, STILL, "there", None
            (2990, STILL, "there", None)),
       lead("there", (590, 1200, "here", "here"), (1990, 3000, "here", "here"),
            lacks=[(-7 * D, 700), (1100, 2100), (2900, STILL)])], []),
+    # The probe reported to that lead once, in the second in which it gave the
+    # role back.
+    ([[2 * D, 2 * D + 1800]],
+     [lead("here", (SINCE_SETUP, D, None, "there"), (2 * D, STILL, "there", None)),
+      lead("there", (D, 2 * D, "here", "here"), lacks=[(D, 2 * D), (2 * D, STILL)],
+           held=[(2 * D, 2 * D)])], []),
     # That lead was lost at 10:00 of day 9 and came back a day later: it had
     # led until then for all it knew.
     ([[0, 9 * D + 300]],
@@ -681,10 +687,11 @@ def test_hours_a_standby_copied_and_the_lead_then_lost_stay_on_record(tmp_path):
     home.move(STANDBY_URL)
     home.measure(hours=3)
     home.report(STANDBY_URL)
-    copy, said = home.copier()
-    assert copy.run() is True and any("DELETED on" in text for text in said)
-    assert gaps(home, STANDBY_URL) == [[home.joined_at, start + 3 * HOUR],
-                                       [start + 9 * HOUR, start + 11 * HOUR]]
+    for _run in range(2):
+        copy, said = home.copier()
+        assert copy.run() is True and any("DELETED on" in text for text in said)
+        assert gaps(home, STANDBY_URL) == [[home.joined_at, start + 3 * HOUR],
+                                           [start + 9 * HOUR, start + 11 * HOUR]]
 
 
 @pytest.mark.parametrize("led", [3, 40])
@@ -732,6 +739,20 @@ def test_what_was_copied_to_a_bucket_that_is_gone_is_no_evidence(home):
     bucket_id = home.leads[STANDBY_URL].registry.node_store(NODE)["bucket_id"]
     assert copy.ledger.sources(name, bucket_id)[0].held
     assert copy.ledger.sources(name, "another") == []
+
+
+def test_only_hours_counted_after_the_source_led_last_are_evidence(tmp_path):
+    ledger = copyhistory.Ledger(tmp_path / "ledger.db", "there")
+
+    def held(term, span):
+        ledger.listed(term, [], {"node-a": ("here", span, [], None)})
+        return [s.held for s in ledger.sources("node-a", "here")]
+
+    assert held(None, (0, 0)) == []
+    held("first", (0, 0))
+    ledger.record("node-a", 0, Row("done", 5, "first", 10, 20))
+    assert held("first", None) == [[(10, 20)]]
+    assert held("second", None) == [[]]
 
 
 def test_a_standby_copies_from_a_lead_that_retired_before(tmp_path):
