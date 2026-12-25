@@ -70,6 +70,19 @@ version gets a matching GitHub release and git tag.
   fails if Grafana or InfluxDB answers on a public one. A lead join string crosses on SSH's standard
   input only. The host's key is shown once and pinned
   (docs/install-lead-over-ssh.md).
+- **A dedicated lead that survives its server.** The lead's fleet, history and
+  passwords were on the server's own disk, so deleting the server deleted
+  them, and every probe had to join a new fleet. `smoking-pi fleet lead
+  install --data-device DEVICE` puts Docker's volumes and `/etc/smoking-pi`
+  on a second disk. Run again on a new server with that disk, the command
+  finds the lead there and starts it, and creates no fleet. It formats a disk
+  only when every byte of it is zero, and refuses any other. It refuses a
+  release older than the one that wrote the data. Docker does not start while
+  the disk is missing or `/etc/fstab` has lost its lines, because it would
+  create an empty database. The OpenTofu module `shared/cloud/hetzner/keep`
+  no longer formats the volume, so that this command does. Tested in CI with
+  a loop device, not yet with a provider's volume. A data device is not a
+  backup (docs/install-lead-over-ssh.md, "A data device is not a backup").
 
 ### Changed
 
@@ -115,6 +128,10 @@ version gets a matching GitHub release and git tag.
 
 ### Fixed
 
+- **Other users of the host could read a backup while it was written.**
+  `smoking-pi backup` made its directory private only at the end, so the
+  database dump and the volumes were readable for minutes, or for good when
+  the backup failed. The directory is now private before anything is in it.
 - **`fleet lead join` works after `role lead`.** `role lead` turns the lead
   service on, and `fleet lead join` refused any host where that service was
   on. A new host therefore had to join first and take the role second, and
