@@ -7,3 +7,5 @@
 **/.mypy_cache
 **/tests
 **/.venv
+# OpenTofu modules: read by the operator's machine, by no image.
+cloud

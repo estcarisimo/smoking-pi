@@ -1,0 +1,57 @@
+name: Cloud modules
+
+# The OpenTofu modules in shared/cloud, on every PR. Nothing here has a
+# credential or reaches a cloud provider: `tofu test` mocks the provider, and
+# pytest runs the real one against a fake API on loopback.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  hetzner:
+    name: OpenTofu modules (hetzner)
+    # The release that the module's server runs, so cloud-init checks the
+    # file with the schema of the version that reads it.
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: shared/cloud/hetzner
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+      - name: Install OpenTofu, pinned and verified
+        env:
+          TOFU_VERSION: 1.13.13
+          TOFU_SHA256: a3abfbe70027d0fe860b3c47d8fb4cdc7c306a74cc7ffaf1761cd7a99234088f
+        run: |
+          archive="$RUNNER_TEMP/tofu.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/opentofu/opentofu/releases/download/v${TOFU_VERSION}/tofu_${TOFU_VERSION}_linux_amd64.tar.gz"
+          echo "$TOFU_SHA256  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/plugins"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/bin" tofu
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          echo "TF_PLUGIN_CACHE_DIR=$RUNNER_TEMP/plugins" >> "$GITHUB_ENV"
+      - name: Install cloud-init, for its schema check
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cloud-init
+      - name: tofu fmt and ruff
+        run: |
+          tofu fmt -check -diff -recursive .
+          uvx ruff check --select E9,F63,F7,F82 tests
+      - name: tofu validate and tofu test
+        run: |
+          for module in keep host; do
+            tofu -chdir="$module" init -backend=false -lockfile=readonly -input=false
+            tofu -chdir="$module" validate
+            tofu -chdir="$module" test
+          done
+      - name: The modules against a fake Hetzner API
+        run: uvx --with-requirements tests/requirements.txt pytest tests -ra -q

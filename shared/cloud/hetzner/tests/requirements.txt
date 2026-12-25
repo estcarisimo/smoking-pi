@@ -1,0 +1,3 @@
+# Needed to run the module tests in CI, besides the pinned OpenTofu.
+pytest
+pyyaml

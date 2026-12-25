@@ -120,6 +120,7 @@ cli/                             The smoking-pi command: entry, lib/<area>.sh, t
 editions/{basic,standard,pro}/   Compose files, setup.sh (run by `install`), per-edition config
 shared/modules/<module>/         one container image each; see the table above
 shared/modules/common/           the only code shared between images (copied in at build)
+shared/cloud/                    OpenTofu modules for a lead on a rented server, and their tests
 shared/scripts/                  setup helpers, container management, tunnels, skill install
 docs/                            alerting, MCP, OpenClaw, doctor, ClickHouse, IPv6, upgrades
 examples/openclaw/               the agent skill

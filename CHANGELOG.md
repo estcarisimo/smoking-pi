@@ -9,6 +9,20 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Added
+
+- **OpenTofu modules for a dedicated lead on Hetzner Cloud.** No command
+  uses them yet. They are the base of a later `smoking-pi cloud`. A lead on
+  a rented server had to be created by hand, and one mistake there loses the
+  history or opens SSH to the internet. `shared/cloud/hetzner/keep` holds
+  the data volume and, in public mode, the IPv4. `shared/cloud/hetzner/host`
+  holds the server, its firewall and the SSH key. The two have separate
+  states, so destroying the host cannot delete the data. The firewall opens
+  port 22 to the operator's networks only, and public mode adds 8443. No
+  token or password is written to the state or to cloud-init. CI runs the
+  modules against a fake Hetzner API. They have not run against the real
+  one.
+
 ### Fixed
 
 - **A GitHub Actions cache export no longer fails an image build.**
