@@ -617,6 +617,13 @@ class Registry:
                 " WHERE node_id = ?", (node_id,)).fetchone()
         return dict(row) if row else None
 
+    def first_joined(self, node_id: str) -> int:
+        """When the probe first joined the fleet: ``enrolled_at`` is the last
+        time, and no certificate is ever deleted."""
+        with self._db() as conn:
+            return int(conn.execute("SELECT MIN(issued_at) AS at FROM certs WHERE node_id = ?",
+                                    (node_id,)).fetchone()["at"] or 0)
+
     def nodes(self) -> list[dict]:
         with self._db() as conn:
             rows = conn.execute(

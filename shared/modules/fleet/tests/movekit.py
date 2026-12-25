@@ -23,6 +23,7 @@ from test_standby import STANDBY_URL, Wsgi, run_join, standby_cfg, token
 from fleet import admin, copyhistory, join, lead, promote, protocol, standby
 from fleet.agent import Agent
 from fleet.layout import node_paths
+from fleet.transport import TransportError
 
 HOUR = 3600
 NODE3 = "8b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e"
@@ -51,7 +52,9 @@ class _Upstream:
         self.leads, self.paths = leads, paths
 
     def connect(self, base_url, tls):
-        base = next(b for b in self.leads if base_url.startswith(b))
+        base = next((b for b in self.leads if base_url.startswith(b)), None)
+        if base is None:
+            raise TransportError("refused")
         return _WsgiConn(self.leads[base], self.paths.chain.read_text()), base_url[len(base):]
 
 
@@ -104,6 +107,9 @@ class Home:
             protocol.LeadJoinString.parse(text), name=name, urls=(url,), at=to,
             root_key=self.paths[LEAD_URL].root_key.read_bytes())
         self.fakes[url] = PointInflux(self.clock)
+        self.start_standby(url)
+
+    def start_standby(self, url: str = STANDBY_URL) -> None:
         self.start_lead(url)
         assert copy_registry(self.leads[url], (url,)) == "ok"
 

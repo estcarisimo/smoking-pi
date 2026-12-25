@@ -1539,6 +1539,9 @@ class HistoryBucket:
                      pattern=_HISTORY_BUCKET)
     lacks: tuple = spec("list", "What the answering lead does not hold either.",
                         of=Spec("object", "", of=HistoryPeriod), required=False, max=256)
+    joined_at: str | None = spec("time", "The probe joined the fleet then, at the answering lead, "
+                                 "which was never sent anything it measured before. Absent: it is "
+                                 "not so, or it is not known.", required=False)
     first_hour: str | None = spec("time", "Asked about this bucket: the hour of its first "
                                   "point. Absent: it holds none.", required=False)
     last_hour: str | None = spec("time", "The hour of its last point.", required=False)
@@ -1552,6 +1555,8 @@ class LeadTerm:
     until: str | None = spec("time", "Its end. Absent: it leads now.", required=False)
     took_from: str | None = spec("uuid", "The lead it took the role from. Absent: none, or it "
                                  "is not known.", required=False)
+    handed_to: str | None = spec("uuid", "The lead it handed the role to, or stepped down for. "
+                                 "Absent: none, or it is not known.", required=False)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1564,8 +1569,8 @@ class LeadHistoryResponse:
                      values=("active", "retired"))
     buckets: tuple = spec("list", "", of=Spec("object", "", of=HistoryBucket), max=1024)
     terms: tuple = spec("list", "The terms the answering lead has on record, oldest first. The "
-                        "caller tells by them whether a third lead led while a probe was "
-                        "silent.", of=Spec("object", "", of=LeadTerm), required=False, max=64)
+                        "caller knows by them that no third lead led in between.",
+                        of=Spec("object", "", of=LeadTerm), required=False, max=64)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1714,6 +1719,7 @@ REFERENCE: tuple[type, ...] = (
     LeadJoinString, LeadEnrollRequest, LeadEnrollResponse, RosterEntry,
     LeadHandoverRequest, LeadStateRequest, RevokedNode, RegistryEntry, LeadStateResponse,
     NoStoreProbe, LeadHistoryRequest, LeadHistoryResponse, HistoryBucket, HistoryPeriod,
+    LeadTerm,
     LeadHistoryHourRequest, LeadHistoryCount, ErrorResponse,
 )
 

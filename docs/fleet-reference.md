@@ -616,34 +616,49 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
 
     | Table | One row per | Columns |
     | --- | --- | --- |
-    | `buckets` | source lead and bucket | `bucket_id` (this lead's), `first` and `last` hour on the source |
-    | `hours` | source lead, bucket and hour | `state` (`done`, `failed` or `gone`), `total` (the values the source counted), `term`, `why` |
-    | `copied` | source lead whose whole history is here | `terms` (when it led, and which lead it took the role from), `lost` (the periods of each bucket that it deleted first) |
+    | `sources` | source lead | `term` (when it stopped leading), `terms` (each time it led, the lead it took the role from and the one it handed it to) |
+    | `buckets` | source lead and bucket | `bucket_id` (this lead's), `first` and `last` hour on the source, `lacks` (the periods the source does not hold), `joined` (its `joined_at`) |
+    | `hours` | source lead, bucket and hour | `state` (`done`, `failed` or `gone`), `total` (the most values the source counted), `term`, `since` and `until` (its first and last point), `why` |
 
     An hour with no row is pending. When this lead's bucket was deleted and
-    made again, its hours are pending again. An hour that the source held at
-    an earlier run, holds no more, and that is not here, is `gone`. That is
-    its last state, and no run waits for it.
+    made again, its hours are pending again. An hour is `gone` when the
+    source deleted points of it before this lead had them for certain: the
+    source counts fewer values than before, or holds the hour no more and
+    never counted it after it stopped leading. No run waits for such an hour.
 
 - **While the other lead still leads**, an hour that was copied can grow,
   because a probe's queue brings old points. Such an hour has no `term`.
   Once that lead handed over, the next run counts the hour there again. An
   equal count sets `term` (when that lead stopped leading), and another count
   copies the hour again.
-- **When the record closes**: a probe's `gaps` are cleared by the active
-  lead, once every hour of its bucket is done and has this `term`, and only
-  as far as the hours that came over reach. What the source lacks too stays,
-  and so does everything after the last hour that came over, whatever the
-  source says.
-- **A move alone leaves no record.** A probe that is silent around a move
-  sends what it measured to the next lead. Such a period is closed when only
-  leads whose history is here led in it. `terms` in each lead's `fleet.json`
-  and in its answer say so. A move from before a lead kept `terms` counts for
-  one hour.
-- **What the source deleted first stays on record**: the `gone` hours, and
-  the time from the probe's join to the first hour that the source still had.
-  A probe that joined and was off for its first hours is recorded in the same
-  way, because the source cannot tell the two apart.
+- **When the record closes**: the active lead clears a time from a probe's
+  `gaps` only when all of this holds (`still_missing` in
+  `fleet/copyhistory.py`):
+    - A lead that was copied from after it stopped leading says that it held
+      that time, which is every time outside its `lacks`. Or only the role
+      moved then: the time runs from the probe's last report to one lead
+      until its first report to the next, and the `terms` of the two name
+      each other. A probe that is silent around a move sends what it measured
+      to the next lead.
+    - Every hour of it that this lead held is `done` and has its `term`.
+    - No stretch of more than an hour is without a point here. A probe
+      measures at least once an hour.
+- **What stays on record**: the rest, and the command prints each reason. A
+  count of zero proves nothing. What a source lost before it was copied from,
+  by its retention, `fleet delete-data` or an older backup of its InfluxDB,
+  therefore stays. So does each outage of the probe of more than an hour,
+  because the leads cannot tell it from a loss. No command takes such a
+  period off the record.
+- **What it does not notice**: a loss of less than an hour between two
+  points, and points that this lead loses after it counted them.
+- **The time before the probe joined** is on record as well, because a probe
+  can send its lead what it measured before. It goes when the lead that the
+  probe joined says `joined_at`: that lead was never sent anything older.
+- **A move on a release that kept no `terms`** is known only when it was the
+  last one of that lead. The minutes around an earlier one can stay on
+  record.
+- **A record has at most 200 periods.** Past that, the two nearest ones are
+  joined, with the time between them.
 - **A probe with no heartbeat** to this lead yet keeps `gap_since`, so its
   period is not closed. The next `reconcile` directive goes without
   `earlier_elsewhere`, so the probe's own `fleet status` changes too.
@@ -2072,7 +2087,7 @@ The buckets, the caller's to read one hour at a time.
 | `protocol` | integer | yes | Version of this answer. (1..65535) |
 | `role` | token | yes | `active`, or `retired` for a lead that handed the role over (also once it is a standby again): the probes write to these buckets no more. (known: `active`, `retired`) |
 | `buckets` | list of `HistoryBucket` | yes | 0..1024 items |
-| `terms` | list of `LeadTerm` | no | The terms the answering lead has on record, oldest first. The caller tells by them whether a third lead led while a probe was silent. (0..64 items) |
+| `terms` | list of `LeadTerm` | no | The terms the answering lead has on record, oldest first. The caller knows by them that no third lead led in between. (0..64 items) |
 
 #### HistoryBucket
 
@@ -2082,6 +2097,7 @@ One bucket of the answering lead's history.
 | --- | --- | --- | --- |
 | `name` | string | yes | `node-<node id>`, whatever became of the probe, or `fleet`. |
 | `lacks` | list of `HistoryPeriod` | no | What the answering lead does not hold either. (0..256 items) |
+| `joined_at` | time | no | The probe joined the fleet then, at the answering lead, which was never sent anything it measured before. Absent: it is not so, or it is not known. |
 | `first_hour` | time | no | Asked about this bucket: the hour of its first point. Absent: it holds none. |
 | `last_hour` | time | no | The hour of its last point. |
 
@@ -2093,6 +2109,17 @@ A period of a probe's history the answering lead does not hold, because another 
 | --- | --- | --- | --- |
 | `since` | time | yes | Its start: the probe's last report to the answering lead before it, or a time before the probe joined. |
 | `until` | time | no | Its end. Absent: the probe has not reported to the answering lead since: it does not lead, or did not hear from it yet. |
+
+#### LeadTerm
+
+A time in which the answering lead led the fleet.
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `since` | time | no | Its start. Absent: the fleet's setup. |
+| `until` | time | no | Its end. Absent: it leads now. |
+| `took_from` | UUID | no | The lead it took the role from. Absent: none, or it is not known. |
+| `handed_to` | UUID | no | The lead it handed the role to, or stepped down for. Absent: none, or it is not known. |
 
 #### LeadHistoryHourRequest
 

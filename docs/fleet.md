@@ -1064,22 +1064,33 @@ and it goes on from the hours it has.
   the earlier hours on the old lead once more.
 - **More than one old lead.** When the role went from Home to a second lead
   and then to this Pi, each of the two holds its own part. Run the command
-  once with `--from` for each. `fleet nodes` keeps naming the period that is
-  still on another lead, and the command says that it `is not on Home
-  either`.
+  once with `--from` for each. Until then, `fleet nodes` keeps naming the
+  period of the one that is left, and the command says that it
+  `stays on record as missing`.
 - **On a standby, from a lead that no longer leads.** That part comes over
   now. When this Pi has the lead role, run the command once more, so that it
   records whose history is here.
 - **When it says `Done`** after the move, `fleet nodes` and `fleet status`
-  no longer say that a probe's history is on the other lead. A probe that
-  has not reported since the move is named. Run the command again after its
-  next report.
+  no longer name the periods that are here. A probe that has not reported
+  since the move is listed. Run the command again after its next report.
+- **What stays on record**: a period goes only when its points are here and
+  the lead that sent them counted them again after the move. The command
+  prints each period that stays, with the reason:
+    - `no lead that was copied from says that it held this time`: copy from
+      the other lead that led then. If the probe's data was deleted there,
+      nothing brings it back.
+    - `hours of it were not copied, or were deleted`: see the next two
+      points.
+    - `no lead that was copied from has a point of it`: no point for more
+      than an hour. The probe was off, or its points were lost. The leads
+      cannot tell which, so an outage of the probe stays on record too.
 - **An hour that did not arrive whole** is listed as `NOT COPIED`, and
   another run tries it again. Until then, keep the old lead's data.
-- **`NOT HERE, and not on Home any more`** counts the hours that the old lead
-  deleted before they could be copied, by its `FLEET_STORE_RETENTION_DAYS` or
-  by `fleet delete-data`. `--status` lists them as gone. They hold nothing
-  up, and `fleet nodes` goes on naming that period.
+- **`DELETED on Home`** counts the hours that the old lead deleted before
+  they were copied and counted again there. Its
+  `FLEET_STORE_RETENTION_DAYS` or `fleet delete-data` did that. `--status`
+  lists them as gone. They hold nothing up, and `fleet nodes` goes on naming
+  that period.
 - **It refuses before it writes** when `FLEET_STORE_RETENTION_DAYS` here
   would delete part of the copy, or when the copy could leave less than
   1 GiB free on this disk.
@@ -1087,11 +1098,10 @@ and it goes on from the hours it has.
   and run it again, that data comes back.
 - **Do it before `fleet lead remove`** of the old lead. The command asks
   only a lead that is still in the fleet's list of leads.
-- **The old lead asks the active one** whether this Pi is one of the fleet's
-  leads. When the lead that took the role from it is gone for good, it has
-  nobody to ask, and the command waits and says so. On the active lead, run
-  `sudo smoking-pi fleet lead standby Home`. The old lead answers within 10
-  minutes.
+- **The old lead asks the fleet's other leads** whether this Pi is one of
+  them. When one of them does not answer, the command waits and says so.
+  Start that lead. If it is gone for good, run
+  `sudo smoking-pi fleet lead remove LEAD` on the active lead.
 - **`--from LEAD`** names the lead to copy from. Without it, that is the
   active lead, or the lead this one took the role from.
 

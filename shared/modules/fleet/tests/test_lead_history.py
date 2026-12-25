@@ -9,7 +9,7 @@ from dataclasses import replace
 import pytest
 from fakeinflux import ORG_ID
 from leadkit import LEAD_URL, NODE, NODE2, attach_store, enroll, make_lead, rebuild
-from movekit import THIRD_URL, Home, copy_registry
+from movekit import THIRD_URL, Home, copy_registry, iso
 from pointinflux import NS, PointInflux
 from test_move_history import moved  # noqa: F401 (a fixture)
 from test_standby import STANDBY_URL, Wsgi, run_join, standby_cfg, standby_service, token
@@ -377,18 +377,53 @@ def test_a_lead_that_was_replaced_answers_once_it_stepped_down(three):
 def test_a_lead_says_when_it_led_and_who_led_before(three):
     fleet = json.loads(three.paths[LEAD_URL].fleet.read_text())
     [first] = ask_old(three, THIRD_URL).terms
-    assert (first.since, first.until, first.took_from) == (None, fleet["retired_at"], None)
-    # A release before kept no list of them: the last one is known all the same.
-    assert roster.terms_of({k: v for k, v in fleet.items() if k != "terms"}) == fleet["terms"]
+    second = three.lead_id(STANDBY_URL)
+    assert (first.since, first.until, first.took_from, first.handed_to) == (
+        None, fleet["retired_at"], None, second)
+    # A release before kept no list of them: the last one is known all the
+    # same, without the lead that has the role since.
+    [last] = fleet["terms"]
+    assert roster.terms_of({k: v for k, v in fleet.items() if k != "terms"}) == [
+        dict(last, handed_to=None)]
     three.clock.advance(7200)
     three.move(LEAD_URL)
     three.leads[LEAD_URL].shares_history = True
     again = ask_old(three, THIRD_URL).terms
     assert again[0] == first and again[1].until is None
-    assert again[1].took_from == three.lead_id(STANDBY_URL)
+    assert (again[1].took_from, again[1].handed_to) == (second, None)
     [other] = roster.terms_of(json.loads(three.paths[STANDBY_URL].fleet.read_text()))
     assert (other["took_from"], other["until"]) == (three.lead_id(LEAD_URL), again[1].since)
     assert first.until <= other["since"] < other["until"]
+
+
+@pytest.mark.parametrize("table, change", [
+    ("node_stores", "seed_sent_at = 5"), ("nodes", "seed_report = '{}'"),  # sent older points
+    ("nodes", "enrolled_at = enrolled_at + 60"),  # joined again
+    ("node_stores", "created_at = created_at + 3600"),  # its data was deleted
+    ("node_stores", "gaps = '[[5, 9]]'"),  # joined at another lead
+])
+def test_a_lead_says_when_a_probe_joined_it_and_was_sent_nothing_older(three, table, change):
+    old = three.leads[LEAD_URL]
+
+    def joined():
+        return old.history.buckets()[f"node-{NODE}"].joined_at
+
+    assert joined() == iso(three.joined_at)
+    with old.registry._db(write=True, retired_ok=True) as db:
+        db.execute(f"UPDATE {table} SET {change}")
+    assert joined() is None
+
+
+def test_the_silences_of_a_bucket(leads):
+    leads.fake.put("fleet", "".join(
+        f"m,s={s} v=1 {T0 + at}{'000000000' if s else '500000000'}\n" for s, at in enumerate(
+            (600, 600, 4200, 4300, 9000, 9000, 20000, 90000))))
+    silences = leads.lead.history.silences
+    assert silences("fleet", T0 + 60, T0 + 30000, 3600) == [
+        (T0 + 4300, T0 + 9000), (T0 + 9000, T0 + 20000), (T0 + 20000, T0 + 30000)]
+    assert silences("fleet", T0 + 600, T0 + 4300, 3600) == []
+    assert silences("fleet", T0 + 30000, T0 + 80000, 3600) == [(T0 + 30000, T0 + 80000)]
+    assert silences("node-none", T0, T0 + 3601, 3600) == [(T0, T0 + 3601)]
 
 
 def test_a_lead_that_stepped_down_keeps_its_terms(three):
@@ -400,7 +435,8 @@ def test_a_lead_that_stepped_down_keeps_its_terms(three):
     assert stepdown.check_once(old.paths, old.lead, old.ca, old.registry, old.transport)
     fleet = json.loads(three.paths[LEAD_URL].fleet.read_text())
     assert fleet["stepped_down"] and [t["since"] for t in roster.terms_of(fleet)] == [None, began]
-    assert roster.terms_of(fleet)[1]["until"] == fleet["retired_at"]
+    last = roster.terms_of(fleet)[1]
+    assert (last["until"], last["handed_to"]) == (fleet["retired_at"], three.lead_id(STANDBY_URL))
 
 
 def test_the_log_says_which_lead_reads_which_bucket(leads, caplog):

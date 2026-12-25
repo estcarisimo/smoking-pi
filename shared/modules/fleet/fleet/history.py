@@ -71,7 +71,7 @@ class History:
     def buckets(self) -> dict[str, protocol.HistoryBucket]:
         """Every bucket another lead may read, by name."""
         registry = self.store.registry
-        names = {FLEET_BUCKET: ()}
+        out = {FLEET_BUCKET: protocol.HistoryBucket(name=FLEET_BUCKET)}
         for node_id, row in registry.node_stores().items():
             since = row["gap_since"]
             if since is None and row["closed_at"] is not None:
@@ -79,27 +79,60 @@ class History:
                 # it when this lead has the role again.
                 since = min(row["closed_at"],
                             registry.node(node_id)["last_seen"] or row["closed_at"])
-            names[bucket_name(node_id)] = tuple(
+            lacks = tuple(
                 protocol.HistoryPeriod(since=reconcile._iso(a), until=reconcile._iso(b))
                 for a, b in gaps_of(row)) + (() if since is None else (
                     protocol.HistoryPeriod(since=reconcile._iso(since)),))
-        return {name: protocol.HistoryBucket(name=name, lacks=lacks)
-                for name, lacks in names.items()}
+            joined, name = self._joined(node_id, row), bucket_name(node_id)
+            out[name] = protocol.HistoryBucket(
+                name=name, lacks=lacks,
+                joined_at=None if joined is None else reconcile._iso(joined))
+        return out
+
+    def _joined(self, node_id: str, row: dict) -> int | None:
+        """When the probe joined the fleet, if that was here and this lead was
+        never sent what the probe measured before."""
+        node, first = self.store.registry.node(node_id), self.store.registry.first_joined(node_id)
+        # Its data was not deleted here since: the row tells of the whole time.
+        whole = row["created_at"] - first < reconcile.WINDOW_SECONDS
+        here = node["enrolled_at"] <= first and all(since > first for since, _ in gaps_of(row))
+        older = row["seed_sent_at"] is not None or node["seed_report"] is not None
+        return first if whole and here and not older else None
 
     def hours(self, bucket: str) -> tuple[int, int] | None:
         """The hours of the bucket's first and last point; None without any."""
         def read() -> tuple[int, int] | None:
-            edges = [self._edge(bucket, "first", "min"), self._edge(bucket, "last", "max")]
-            return None if None in edges else (edges[0], edges[1])
+            edges = [self._edge(bucket, "first"), self._edge(bucket, "last")]
+            return None if None in edges else (reconcile.hour_floor(edges[0]),
+                                               reconcile.hour_floor(edges[1]))
         return self._read(read)
 
-    def _edge(self, bucket: str, selector: str, of_series: str) -> int | None:
+    def silences(self, bucket: str, since: int, until: int, over: int) -> list[tuple[int, int]]:
+        """The parts of the period longer than ``over`` seconds in which the
+        bucket has no point. Two queries for each ``over`` that has points,
+        one for each silence."""
+        out, at, unread = [], since, since
+        while until - at > over:
+            point = self._read(lambda: self._edge(bucket, "first", unread, until))
+            if (until if point is None else point) - at > over:
+                out.append((at, until if point is None else point))
+            if point is None:
+                break
+            at = self._read(lambda: self._edge(bucket, "last", point,
+                                               min(point + over + 1, until))) or point
+            unread = at + 1
+        return out
+
+    def _edge(self, bucket: str, selector: str, since: int = 0,
+              until: int | None = None) -> int | None:
+        """The second of the bucket's ``first`` or ``last`` point."""
+        stop = "" if until is None else f", stop: {reconcile._iso(until)}"
         rows = self.influx.query_rows(
-            f"from(bucket: {json.dumps(bucket)}) |> range(start: 1970-01-01T00:00:00Z)"
+            f"from(bucket: {json.dumps(bucket)}) |> range(start: {reconcile._iso(since)}{stop})"
             f' |> {selector}() |> keep(columns: ["_time"]) |> group()'
-            f' |> {of_series}(column: "_time")', reconcile.COUNT_MAX_BYTES)
-        return (reconcile.hour_floor(seed.rfc3339_ns(rows[0]["_time"]) // 10**9)
-                if rows else None)
+            f' |> {"min" if selector == "first" else "max"}(column: "_time")',
+            reconcile.COUNT_MAX_BYTES)
+        return seed.rfc3339_ns(rows[0]["_time"]) // 10**9 if rows else None
 
     def count(self, bucket: str, hour: int, folded: bool = True) -> dict[str, int]:
         """Field values per measurement in the hour, as a probe counts its own
