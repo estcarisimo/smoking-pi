@@ -37,9 +37,10 @@ version gets a matching GitHub release and git tag.
   replacing its disk or its Pi loses it. A lead with
   `FLEET_LEAD_SHARE_HISTORY=true` now answers a lead of the same fleet with
   one hour of one bucket at a time: each probe's bucket, those of probes
-  that left or were revoked, and the `fleet` bucket. The setting is off by
-  default, and nothing is written or deleted on the lead that answers. See
-  [The history another lead
+  that left or were revoked, and the `fleet` bucket. A lead that handed the
+  role over asks the active lead who the fleet's leads are, so one removed
+  since reads nothing. The setting is off by default, and nothing is written
+  or deleted on the lead that answers. See [The history another lead
   reads](fleet-reference.md#the-history-another-lead-reads).
 - **`smoking-pi fleet lead copy-history` brings the history to the new
   lead.** After the lead role moved, the months a probe with no store had
@@ -55,9 +56,50 @@ version gets a matching GitHub release and git tag.
   `FLEET_STORE_RETENTION_DAYS` would delete the copy, and deletes nothing on
   either lead. See [Bringing the history
   over](fleet.md#bringing-the-history-over).
+- **Only the lead's port on a public address.** One setting,
+  `SMOKING_PI_LISTEN_ADDRESS`, placed every published port. A lead that
+  probes reach over the Internet had to put Grafana and InfluxDB on the
+  public address too, and only the provider's firewall kept them closed.
+  `smoking-pi fleet lead listen public`, or `install --role lead --listen
+  public`, publishes port 8443 on the host's public address and every other
+  published port on `127.0.0.1`. On a lead that measures, SmokePing's page on
+  port 80 stays on every address, as before, and the command says so. It
+  writes a second setting,
+  `FLEET_LEAD_LISTEN_ADDRESS`. When that is empty, the lead's port listens
+  where the others do, and the stack renders byte for byte as before.
+  `smoking-pi url` then prints the SSH tunnel that opens Grafana and the web
+  admin, `smoking-pi links` refuses an address that opens neither, and the
+  doctor's `public-address` and `listen-address` checks know the new state.
+- **A dedicated lead installed over SSH.** `smoking-pi fleet lead install
+  USER@HOST --listen tailscale --init`, run on your own machine, turns a
+  Linux host into a dedicated lead. By hand it took an apt repository, a
+  package, an install and a `fleet init` typed on the server. A wrong order
+  or a missing `--listen` there opens Grafana and InfluxDB to the Internet.
+  The command checks the host first, and `--plan` does only that. It
+  installs its own release with the role and the address set before the first
+  start. It creates a fleet, or joins yours as a standby with `--join`. Then
+  it tries the ports from your machine, at the `--url` addresses too, and
+  fails if Grafana or InfluxDB answers on a public one. A lead join string crosses on SSH's standard
+  input only. The host's key is shown once and pinned
+  (docs/install-lead-over-ssh.md).
 
 ### Changed
 
+- **`install --role lead` and `fleet init` can be run again.** An install cut
+  after it wrote the env file refused to run a second time, and `fleet init`
+  refused a fleet it had just created. A person had to know which later step
+  was missing. On a dedicated lead, `install --role lead` now keeps the
+  settings and finishes the rest. When the first run stopped before it
+  started any container, it sets that env file aside and begins again.
+  `fleet init` with the same `--url` finishes the lead it finds, its own
+  agent's join included, and with another one it names `fleet lead
+  addresses`. Two at once on a host create one fleet, because the second
+  waits. An install that ran, on any other host, is refused as before.
+- **`fleet lead join` waits for a join already waiting there.** When SSH
+  dropped during the wait for the approval, the join went on in its
+  container. A second one then spent its string on a refusal, or left two
+  requests with one name on the active lead. It now shows the first
+  request again and waits for its answer.
 - **The `.local` name follows the listen address.** The mDNS responder is on
   the host network, so it kept UDP 5353 open on every address of a host
   whose ports were bound to one. With `SMOKING_PI_LISTEN_ADDRESS` set, it
@@ -103,10 +145,12 @@ version gets a matching GitHub release and git tag.
   values than the probe has, so it sent that hour three times and reported
   it `unrepairable`. It also doubled a backslash in a tag, a field key or a
   measurement name, which made another series on the lead. A series made
-  that way stays there. The copy now reads the values as InfluxDB stores
-  them, and a copy written to a real InfluxDB 2.9.1 matched its source value
-  by value. An hour reported `unrepairable` is tried again once a day, so it
-  clears by itself.
+  that way stays there. A line break in a text became a carriage return and
+  a line break. The copy now reads the values as InfluxDB stores them. One
+  written to a real InfluxDB 2.9.1 matched its source value by value, except
+  a carriage return in a text, which InfluxDB leaves out of its answers. An
+  hour reported `unrepairable` is tried again once a day, so it clears by
+  itself.
 - **Moving the lead no longer hides that a probe's history stayed behind.**
   A probe with no store sends each point once and keeps none, so when the
   lead role moves its history stays on the old lead. Nothing said so: the

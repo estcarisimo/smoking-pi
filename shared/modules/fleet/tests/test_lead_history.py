@@ -4,15 +4,18 @@ comes out, and what it costs the lead that answers."""
 
 import gzip
 import json
+from dataclasses import replace
 
 import pytest
 from fakeinflux import ORG_ID
 from leadkit import LEAD_URL, NODE, NODE2, attach_store, enroll, make_lead, rebuild
+from movekit import THIRD_URL, Home
 from pointinflux import NS, PointInflux
 from test_move_history import moved  # noqa: F401 (a fixture)
 from test_standby import STANDBY_URL, Wsgi, run_join, standby_cfg, standby_service, token
 
-from fleet import admin, history, nodeinflux, protocol, reconcile, settings
+from fleet import (admin, history, nodeinflux, protocol, reconcile, service, settings, standby,
+                   stepdown)
 from fleet.transport import LeadError, Tls, call
 
 T0 = int(protocol.parse_time("2026-11-01T00:00:00Z").timestamp())
@@ -108,6 +111,14 @@ def test_the_points_that_come_out_are_the_points_that_went_in(leads, bucket):
     assert copy.points[bucket] == held
 
 
+def test_a_carriage_return_in_a_text_is_lost_in_influxdbs_answer(leads):
+    """What docs/fleet-reference.md says of the copy, and no more: InfluxDB
+    ends each line of a text with CR LF, and leaves out any other CR."""
+    leads.fake.points[BUCKET].clear()
+    leads.fake.put(BUCKET, f'note text="a\r\nb\rc\nd" {T0}000000000\n')
+    assert leads.points(BUCKET, T0) == f'note text="a\nbc\nd" {T0}000000000\n'
+
+
 def test_an_empty_hour_is_no_points_and_no_count(leads):
     assert leads.count(BUCKET, T0 + 3600) == {} and leads.points(BUCKET, T0 + 3600) == ""
 
@@ -135,6 +146,14 @@ def test_the_lead_says_what_it_does_not_hold_either(moved):  # noqa: F811
     service.registry.update_store(moved.node_id, gaps=None, gap_since=since)
     [period] = service.history.buckets()[f"node-{moved.node_id}"].lacks
     assert (period.since, period.until) == (reconcile._iso(since), None)
+
+
+def test_the_lead_that_handed_over_lacks_what_came_after(moved):  # noqa: F811
+    old = moved.leads[LEAD_URL]
+    [period] = old.history.buckets()[BUCKET].lacks
+    last = old.registry.node(moved.node_id)["last_seen"]
+    assert (period.since, period.until) == (reconcile._iso(last), None)
+    assert max(moved.stored(LEAD_URL)) <= last <= moved.moved_at
 
 
 # -- who may --------------------------------------------------------------------------
@@ -198,6 +217,128 @@ def test_the_retired_lead_answers(moved):  # noqa: F811
     assert call(Wsgi(**{LEAD_URL: old}), LEAD_URL, "POST", protocol.LEAD_HISTORY_PATH,
                 protocol.LeadHistoryRequest(protocol=1, protocol_min=1, lead_id=asker),
                 protocol.LeadHistoryResponse, Tls(new.root_cert, new.lead_client)) == out
+
+
+# -- who may, once the role moved: three real leads -------------------------------------
+
+
+@pytest.fixture
+def three(tmp_path):
+    """The first lead handed the role to the second, and shares its history.
+    A third host was a standby at the time."""
+    home = Home(tmp_path)
+    home.join_lead(THIRD_URL, "Third")
+    home.move(STANDBY_URL)
+    home.leads[LEAD_URL].shares_history = True
+    return home
+
+
+def ask_old(home, by, bucket=None):
+    """The lead at ``by`` asks the first one for its history."""
+    paths = home.paths[by]
+    return call(Wsgi(**home.leads), LEAD_URL, "POST", protocol.LEAD_HISTORY_PATH,
+                protocol.LeadHistoryRequest(protocol=1, protocol_min=1, lead_id=home.lead_id(by),
+                                            bucket=bucket),
+                protocol.LeadHistoryResponse, Tls(paths.root_cert, paths.lead_client))
+
+
+def on_active(home, url, command, name):
+    """`smoking-pi fleet lead ...` on the active lead, which then starts again."""
+    paths = home.paths[url]
+    command(paths, name, command(paths, name, None)["lead_id"])
+    return home.start_lead(url)
+
+
+def copy_registry(home, url):
+    """The lead at ``url`` takes its next registry copy (standby.copy_loop)."""
+    lead = home.leads[url]
+    copy = standby.CopyState()
+    standby.copy_once(home.paths[url], lead.lead, lead.fleet.fleet_id, lead.ca, lead.transport,
+                      copy, (url,))
+    return copy.state
+
+
+def test_a_lead_removed_after_the_move_reads_nothing_of_the_old_lead(three):
+    assert BUCKET in {b.name for b in ask_old(three, THIRD_URL).buckets}
+    on_active(three, STANDBY_URL, admin.lead_remove, "Third")
+    three.clock.advance(service.LEADS_FRESH_SECONDS)
+    asked = len(three.fakes[LEAD_URL].queries)
+    for bucket in (None, BUCKET):
+        assert refusal(lambda: ask_old(three, THIRD_URL, bucket)) == "unauthenticated"
+    assert len(three.fakes[LEAD_URL].queries) == asked
+    # The lead that has the role still reads it.
+    assert ask_old(three, STANDBY_URL).role == "retired"
+
+
+def test_a_host_that_joined_after_the_move_reads_the_old_lead(three):
+    fourth = "https://fourth.example:8443"
+    three.join_lead(fourth, "Fourth", to=STANDBY_URL)
+    assert BUCKET in {b.name for b in ask_old(three, fourth).buckets}
+
+
+def test_the_old_lead_follows_the_role_to_a_lead_it_never_knew(three):
+    fourth = "https://fourth.example:8443"
+    three.join_lead(fourth, "Fourth", to=STANDBY_URL)
+    three.start_lead(fourth)
+    three.move(fourth)
+    assert BUCKET in {b.name for b in ask_old(three, fourth).buckets}
+    on_active(three, fourth, admin.lead_remove, "Third")
+    three.clock.advance(service.LEADS_FRESH_SECONDS)
+    assert refusal(lambda: ask_old(three, THIRD_URL)) == "unauthenticated"
+
+
+def test_no_active_lead_to_ask_is_no_history_until_the_new_one_names_a_standby(three):
+    """The lead that has the role is lost, and the third one takes it without it."""
+    three.start_lead(THIRD_URL)
+    assert copy_registry(three, THIRD_URL) == "ok"
+    lost = three.leads.pop(STANDBY_URL)
+    assert refusal(lambda: ask_old(three, THIRD_URL)) == "leads_unconfirmed"
+    # What was learned holds for a while: the active lead is not asked every time.
+    three.leads[STANDBY_URL] = lost
+    assert refusal(lambda: ask_old(three, THIRD_URL)) == "leads_unconfirmed"
+    del three.leads[STANDBY_URL]
+    three.take(THIRD_URL)
+    three.clock.advance(service.LEADS_FRESH_SECONDS)
+    assert refusal(lambda: ask_old(three, THIRD_URL)) == "leads_unconfirmed"
+    on_active(three, THIRD_URL, admin.lead_standby, three.lead_id(LEAD_URL))
+    assert copy_registry(three, LEAD_URL) == "ok"
+    three.clock.advance(service.LEADS_FRESH_SECONDS)
+    assert BUCKET in {b.name for b in ask_old(three, THIRD_URL).buckets}
+
+
+def test_a_lead_that_was_replaced_answers_once_it_stepped_down(three):
+    """The role was taken without it. Until it steps down, its list is its own."""
+    old = three.leads[LEAD_URL]
+    old.lead.role, old.lead.endpoints = "active", replace(old.endpoints,
+                                                          lead_id=old.lead.lead_id)
+    old.lead.superseded = {"at": "", "epoch": 9, "lead_id": three.lead_id(STANDBY_URL)}
+    assert refusal(lambda: ask_old(three, THIRD_URL)) == "leads_unconfirmed"
+    assert stepdown.check_once(old.paths, old.lead, old.ca, old.registry, old.transport)
+    three.clock.advance(service.LEADS_FRESH_SECONDS)
+    assert ask_old(three, THIRD_URL).role == "retired"
+
+
+def test_the_log_says_which_lead_reads_which_bucket(leads, caplog):
+    caplog.set_level("INFO", logger="fleet")
+    clock = [100.0]
+    leads.lead.monotonic = lambda: clock[0]
+
+    def said():
+        lines = [r.getMessage() for r in caplog.records if "reads the history" in r.getMessage()]
+        caplog.clear()
+        return lines
+
+    # An hour read without asking for the list first is told too.
+    for hour in range(3):
+        leads.count(BUCKET, T0 + hour * 3600)
+        leads.points(BUCKET, T0 + hour * 3600)
+    [line] = said()
+    assert leads.lead_id in line and BUCKET in line
+    leads.points("fleet", T0)
+    assert len(said()) == 1
+    clock[0] += service.HISTORY_LOG_EVERY
+    leads.count(BUCKET, T0)
+    assert len(said()) == 1
 
 
 def test_a_standby_that_never_led_does_not(leads):

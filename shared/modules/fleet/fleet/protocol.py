@@ -1524,9 +1524,11 @@ class HistoryPeriod:
     """A period of a probe's history the answering lead does not hold,
     because another lead led then."""
 
-    since: str = spec("time", "Its start.")
+    since: str = spec("time", "Its start: the probe's last report to the answering lead before "
+                      "it, or a time before the probe joined.")
     until: str | None = spec("time", "Its end. Absent: the probe has not reported to the "
-                             "answering lead since.", required=False)
+                             "answering lead since: it does not lead, or did not hear from it "
+                             "yet.", required=False)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1591,6 +1593,7 @@ ERROR_STATUS: dict[str, int] = {
     "lead_exists": 409,
     "lead_removed": 403,
     "history_not_shared": 403,
+    "leads_unconfirmed": 503,
     "not_current_lead": 421,
     "too_large": 413,
     "rate_limited": 429,
@@ -1610,6 +1613,7 @@ ERROR_MESSAGE: dict[str, str] = {
     "lead_exists": "That lead id or address is already one of this fleet's leads.",
     "lead_removed": "This lead was removed from the fleet's leads.",
     "history_not_shared": "This lead does not share its history with other leads.",
+    "leads_unconfirmed": "This lead could not ask the active lead which leads the fleet has.",
     "not_current_lead": "This lead is not the current one.",
     "too_large": "The request body is too large.",
     "rate_limited": "Too many requests.",
@@ -1633,6 +1637,7 @@ ERROR_ACTION: dict[str, str] = {
     "lead_exists": "stop",
     "lead_removed": "stop",
     "history_not_shared": "stop",
+    "leads_unconfirmed": "backoff",
     "not_current_lead": "next_lead",
     "too_large": "fix_request",
     "rate_limited": "backoff",
@@ -1657,7 +1662,8 @@ class ErrorResponse:
                                      required=False, min=1, max=65535)
     supported_max: int | None = spec("int", "protocol_unsupported: highest the lead speaks.",
                                      required=False, min=1, max=65535)
-    retry_after: int | None = spec("int", "rate_limited, unavailable: seconds to wait.",
+    retry_after: int | None = spec("int", "rate_limited, leads_unconfirmed, unavailable: seconds "
+                                   "to wait.",
                                    required=False, min=1, max=86400)
     lead_endpoints: LeadEndpoints | None = spec(
         "object", "not_current_lead: where the lead is.", of=LeadEndpoints, required=False)

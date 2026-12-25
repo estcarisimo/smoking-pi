@@ -22,8 +22,8 @@ capability, a read-only root filesystem and one volume each,
 `python -m fleet.agent` and `python -m fleet.lead`. The `smoking-pi fleet`
 commands run `fleet.admin`, `fleet.join` and `fleet.leave` inside that
 image, so the host needs no Python package. The lead publishes
-`FLEET_LEAD_PORT` (8443) on every IPv4 address, or on
-`SMOKING_PI_LISTEN_ADDRESS` ([Where the lead listens](#where-the-lead-listens)).
+`FLEET_LEAD_PORT` (8443) on every IPv4 address, or on its listen address
+([Where the lead listens](#where-the-lead-listens)).
 
 ## Three topologies
 
@@ -550,18 +550,34 @@ read what it holds of every probe (`fleet/history.py`). It is off by
 default, because it opens the measurements of every probe, while the
 registry copy that a standby always takes holds none.
 
-- **Who may read**: a lead on this lead's list, whatever its role, with its
-  lead client certificate. A probe's certificate gets `unauthenticated`. A
-  lead that never led has nothing to share and answers `not_current_lead`.
-  One that led and is a standby again answers.
+- **Who may read**: a lead on the fleet's current list, whatever its role,
+  with its lead client certificate. A probe's certificate gets
+  `unauthenticated`.
+- **Who has that list**: the active lead. A lead that handed the role over
+  asks it (`POST /fleet/lead/state`), at most every 30 s. A lead removed
+  after the move therefore reads nothing, and one that joined after it
+  reads. When the active lead does not answer, the old one answers
+  `leads_unconfirmed` and nothing else.
+- **When the lead that took the role is lost** and a third one took it with
+  `--old-lead-gone`, the old lead does not know whom to ask. On the active
+  lead, run `smoking-pi fleet lead standby LEAD` with the old lead's name.
+  The old lead has the new list within 10 minutes, with its next registry
+  copy.
+- **Which leads answer**: one that leads or led, also once it is a standby
+  again. One that never led has nothing to share and answers
+  `not_current_lead`.
 - **What it reads**: each probe's bucket, whether or not the probe left or
   was revoked, and the `fleet` bucket. The lead's own bucket is not among
   them. A lead that measures sends its own data to the next lead as any
   probe does.
 - **How**: `/fleet/lead/history` lists the buckets, with the periods this
-  lead does not hold itself (`lacks`). Asked about one bucket, it adds the
-  hours of the first and the last point. `/count` and `/points` answer for
-  one hour of one bucket.
+  lead does not hold itself (`lacks`). The time after it handed the role
+  over is one of them. Asked about one bucket, it adds the hours of the
+  first and the last point. `/count` and `/points` answer for one hour of
+  one bucket.
+- **What a copy keeps**: every value as it is stored, except a carriage
+  return in a text, which InfluxDB leaves out of its answers. Line breaks
+  are kept.
 - **What it costs**: one read at a time, for at most half of the wall time,
   and none while the host has less than 256 MiB of memory available. A
   caller that comes too early waits up to 10 s, or gets `unavailable` with
@@ -569,7 +585,7 @@ registry copy that a standby always takes holds none.
   values took 38 ms to count and 174 ms to read and encode (medians of 10),
   and is 55 kB on the wire. It was not measured on a Pi.
 - **Nothing is written or deleted** on the lead that answers. Its log says
-  which lead read which bucket.
+  which lead reads which bucket, once an hour for each.
 
 ### Copying another lead's history
 
@@ -1122,21 +1138,27 @@ lead's `FLEET_LEAD_PORT`, and ClickHouse 8123 and 9000. The config API
 (5000) and PostgreSQL (5432) stay on `127.0.0.1`. The guide is
 [A lead outside your home](fleet.md#a-lead-outside-your-home).
 
-`smoking-pi fleet lead listen tailscale | ADDRESS | all` sets it, and
-`config set` refuses the key:
+`FLEET_LEAD_LISTEN_ADDRESS` gives `FLEET_LEAD_PORT` an address of its own.
+Empty, the lead's port follows the other ports.
+
+`smoking-pi fleet lead listen tailscale | public | ADDRESS | all` sets
+both, and `config set` refuses them:
 
 - `tailscale` takes the first line of `tailscale ip -4`. It is refused
   when no interface holds that address, as with
   `tailscaled --tun=userspace-networking`.
+- `public` sets `FLEET_LEAD_LISTEN_ADDRESS` to the uplink's address, and
+  `SMOKING_PI_LISTEN_ADDRESS` to `127.0.0.1`. It is refused when the
+  uplink holds no public address.
 - `ADDRESS` must be an IPv4 address the host holds now. IPv6 is not taken,
   and `0.0.0.0` is refused in favor of `all`.
-- `all` clears the setting.
+- `all` clears both settings. `tailscale` and `ADDRESS` clear the lead's.
 - On a lead, an address none of the lead URLs resolves to is refused,
   unless `--force` is given for a port forward.
 
 The command recreates the services that publish ports. `--no-apply` only
-writes the setting, for a stack not started yet. `smoking-pi install
---listen` takes the same three values and writes the setting before the
+writes the settings, for a stack not started yet. `smoking-pi install
+--listen` takes the same values and writes the settings before the
 first start.
 
 SmokePing's web page (port 80) is not a published port. SmokePing runs on
@@ -1144,9 +1166,9 @@ the host network, so on a host that measures the page stays on every
 address. A dedicated lead does not run it. The mDNS responder is on the host
 network too, and follows the address ([mDNS settings](mdns.md#settings)).
 
-With the setting on, `smoking-pi` adds `docker-compose.listen.yml`, which
-also publishes the ports on `127.0.0.1` for what uses `localhost`. If you
-run `docker compose` by hand, add `-f docker-compose.listen.yml`. Unset,
+With `SMOKING_PI_LISTEN_ADDRESS` set, `smoking-pi` adds
+`docker-compose.listen.yml`, which also publishes the ports on `127.0.0.1`
+for what uses `localhost`. If you run `docker compose` by hand, add `-f docker-compose.listen.yml`. Unset,
 the rendered stack is byte for byte what it is without the setting, and CI
 checks that.
 
@@ -2038,8 +2060,8 @@ A period of a probe's history the answering lead does not hold, because another 
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
-| `since` | time | yes | Its start. |
-| `until` | time | no | Its end. Absent: the probe has not reported to the answering lead since. |
+| `since` | time | yes | Its start: the probe's last report to the answering lead before it, or a time before the probe joined. |
+| `until` | time | no | Its end. Absent: the probe has not reported to the answering lead since: it does not lead, or did not hear from it yet. |
 
 #### LeadHistoryHourRequest
 
@@ -2069,13 +2091,13 @@ Every non-2xx body. ``message`` is a fixed sentence chosen by ``code``, never de
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
 | `protocol` | integer | yes | Version of this answer. (1..65535) |
-| `code` | token | yes | What went wrong (open; unknown = internal). (known: `bad_request`, `protocol_unsupported`, `unauthenticated`, `token_invalid`, `revoked`, `node_exists`, `duplicate_node`, `lead_exists`, `lead_removed`, `history_not_shared`, `not_current_lead`, `too_large`, `rate_limited`, `internal`, `unavailable`) |
+| `code` | token | yes | What went wrong (open; unknown = internal). (known: `bad_request`, `protocol_unsupported`, `unauthenticated`, `token_invalid`, `revoked`, `node_exists`, `duplicate_node`, `lead_exists`, `lead_removed`, `history_not_shared`, `leads_unconfirmed`, `not_current_lead`, `too_large`, `rate_limited`, `internal`, `unavailable`) |
 | `message` | string | yes | A fixed, human sentence. (≤ 300 chars) |
 | `error_id` | string | yes | Find the detail in the sender's log. |
 | `reasons` | list of string | no | bad_request: which fields failed (schema paths). (0..32 items) |
 | `supported_min` | integer | no | protocol_unsupported: lowest the lead speaks. (1..65535) |
 | `supported_max` | integer | no | protocol_unsupported: highest the lead speaks. (1..65535) |
-| `retry_after` | integer | no | rate_limited, unavailable: seconds to wait. (1..86400) |
+| `retry_after` | integer | no | rate_limited, leads_unconfirmed, unavailable: seconds to wait. (1..86400) |
 | `lead_endpoints` | `LeadEndpoints` | no | not_current_lead: where the lead is. |
 
 #### Error codes
@@ -2092,6 +2114,7 @@ Every non-2xx body. ``message`` is a fixed sentence chosen by ``code``, never de
 | `lead_exists` | 409 | stop | That lead id or address is already one of this fleet's leads. |
 | `lead_removed` | 403 | stop | This lead was removed from the fleet's leads. |
 | `history_not_shared` | 403 | stop | This lead does not share its history with other leads. |
+| `leads_unconfirmed` | 503 | backoff | This lead could not ask the active lead which leads the fleet has. |
 | `not_current_lead` | 421 | next_lead | This lead is not the current one. |
 | `too_large` | 413 | fix_request | The request body is too large. |
 | `rate_limited` | 429 | backoff | Too many requests. |

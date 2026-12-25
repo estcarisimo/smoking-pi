@@ -2197,6 +2197,44 @@ def test_ports_bound_to_a_public_address_on_purpose_still_warn(tmp_path):
     assert ip.calls == []
 
 
+def test_the_lead_alone_on_the_public_address_is_said_not_warned(tmp_path):
+    """`fleet lead listen public`: 8443 on the public address, the rest on
+    loopback."""
+    res = live_checks.check_public_address(
+        _route(tmp_path, [("enp1s0", "00000000", 100)]), run=_Ip(["203.0.113.7"]),
+        listen="127.0.0.1", lead_listen="203.0.113.7", role="lead")
+    assert res.status is Status.OK
+    assert "fleet lead's port is open to the Internet on 203.0.113.7" in res.summary
+    assert "every other published port listens on 127.0.0.1 only" in res.summary
+    assert "port 80" not in res.summary
+    # Chosen before this host leads a fleet: nothing is published there yet.
+    res = live_checks.check_public_address(
+        _route(tmp_path, [("enp1s0", "00000000", 100)]), run=_Ip(["203.0.113.7"]),
+        listen="127.0.0.1", lead_listen="203.0.113.7", lead_on=False)
+    assert res.status is Status.OK and "no lead runs here yet" in res.summary
+    # The lead's own address closes nothing else: the rest on every address.
+    res = live_checks.check_public_address(
+        _route(tmp_path, [("enp1s0", "00000000", 100)]), run=_Ip(["203.0.113.7"]),
+        lead_listen="203.0.113.7")
+    assert res.status is Status.WARN and "8086" in res.findings[0].message
+
+
+@pytest.mark.parametrize("lead_listen", ["203.0.113.7", ""])
+def test_smokepings_own_page_is_named_where_it_runs(tmp_path, lead_listen):
+    """SmokePing is on the host network: no listen address closes port 80."""
+    listen = "127.0.0.1" if lead_listen else "100.64.0.7"
+    texts = {}
+    for role in ("all", "probe", "lead"):
+        res = live_checks.check_public_address(
+            _route(tmp_path, [("enp1s0", "00000000", 100)]), run=_Ip(["203.0.113.7"]),
+            listen=listen, lead_listen=lead_listen, role=role)
+        assert res.status is Status.OK
+        texts[role] = res.summary
+    for role in ("all", "probe"):
+        assert "SmokePing's own page (port 80) stays on every address" in texts[role]
+    assert "port 80" not in texts["lead"]
+
+
 def test_a_private_uplink_says_where_the_ports_listen(tmp_path):
     res = live_checks.check_public_address(
         _route(tmp_path, [("eth0", "00000000", 100)]), run=_Ip(["192.168.1.10"]),
@@ -2209,10 +2247,15 @@ def test_listen_address_is_read_from_the_env_file(tmp_path):
     env = tmp_path / "env"
     env.write_text("COMPOSE_PROFILES=influxdb\nSMOKING_PI_LISTEN_ADDRESS='100.64.0.7'\n")
     assert live_checks.listen_address(environ={"SMOKING_PI_ENV_FILE": str(env)}) == "100.64.0.7"
-    env.write_text("SMOKING_PI_LISTEN_ADDRESS=\n")
+    env.write_text("SMOKING_PI_LISTEN_ADDRESS=\nFLEET_LEAD_LISTEN_ADDRESS=203.0.113.7\n")
     assert live_checks.listen_address(environ={"SMOKING_PI_ENV_FILE": str(env)}) == ""
     assert live_checks.listen_address(
+        environ={"SMOKING_PI_ENV_FILE": str(env)}, key="FLEET_LEAD_LISTEN_ADDRESS") == "203.0.113.7"
+    assert live_checks.listen_address(
         environ={"SMOKING_PI_ENV_FILE": str(tmp_path / "missing")}) == ""
+    assert not live_checks.lead_enabled(environ={"SMOKING_PI_ENV_FILE": str(env)})
+    env.write_text("COMPOSE_PROFILES=influxdb,fleet-lead\n")
+    assert live_checks.lead_enabled(environ={"SMOKING_PI_ENV_FILE": str(env)})
 
 
 class _AllIp:
@@ -2340,6 +2383,39 @@ def test_listen_address_fails_for_containers_running_without_ports(tmp_path):
         proc_route=_route(tmp_path, [("enp1s0", "00000000", 100)]))
     assert res.status is Status.FAIL
     assert [f.message.split(" runs")[0] for f in res.findings] == ["grafana"]
+
+
+LEAD_PUBLIC = {
+    "fleet-lead": "8443/tcp -> 203.0.113.7:8443\n8443/tcp -> 127.0.0.1:8443\n",
+    "grafana": "3000/tcp -> 127.0.0.1:3000\n",
+    "influxdb": "8086/tcp -> 127.0.0.1:8086\n",
+}
+
+
+def test_listen_address_with_the_lead_on_its_own_address(tmp_path):
+    route = _route(tmp_path, [("enp1s0", "00000000", 100)])
+    run = _AllIp(["127.0.0.1", "203.0.113.7"], uplink=["203.0.113.7"])
+
+    def check(ports, run=run, connect=lambda h, p: h == "203.0.113.7"):
+        return live_checks.check_listen_address(
+            "127.0.0.1", docker=_PortDocker(ports), run=run, connect=connect,
+            proc_route=route, lead_listen="203.0.113.7")
+    res = check(LEAD_PUBLIC)
+    assert res.status is Status.OK, res.findings
+    assert res.summary == ("grafana, influxdb listen on 127.0.0.1 only; "
+                           "the fleet lead answers on 203.0.113.7:8443")
+    # InfluxDB still on the public address, from before: said, and nothing else is.
+    res = check(dict(LEAD_PUBLIC, influxdb="8086/tcp -> 203.0.113.7:8086\n"))
+    assert res.status is Status.FAIL
+    assert [f.message.split(",")[0] for f in res.findings] == ["influxdb publishes 8086 on 203.0.113.7"]
+    # The lead left on loopback: no probe reaches it.
+    res = check(dict(LEAD_PUBLIC, **{"fleet-lead": "8443/tcp -> 127.0.0.1:8443\n"}))
+    assert res.status is Status.FAIL
+    assert "the fleet lead is not published on 203.0.113.7" in res.findings[0].message
+    # The public address gone from the host: named by its own setting.
+    res = check(LEAD_PUBLIC, run=_AllIp(["127.0.0.1", "203.0.113.9"]))
+    assert res.status is Status.FAIL
+    assert "FLEET_LEAD_LISTEN_ADDRESS=203.0.113.7 is not an address of this host" in res.findings[0].message
 
 
 def test_listen_address_does_not_fail_when_docker_port_itself_fails(tmp_path):

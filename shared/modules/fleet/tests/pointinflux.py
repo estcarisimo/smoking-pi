@@ -81,7 +81,11 @@ def stamp(ns: int) -> str:
 
 
 def cell(text: str) -> str:
-    return '"' + text.replace('"', '""') + '"' if re.search(r'[",\r\n]', text) else text
+    """A CSV field as InfluxDB 2.9.1 writes it: a line break in it as CR LF,
+    and no other CR."""
+    if not re.search(r'[",\r\n]', text):
+        return text
+    return '"' + text.replace('"', '""').replace("\r", "").replace("\n", "\r\n") + '"'
 
 
 class PointInflux(FakeInflux):
