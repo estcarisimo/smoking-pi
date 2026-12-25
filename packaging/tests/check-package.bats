@@ -38,6 +38,7 @@ T
     done
     grep -qx 'POSTGRES_PASSWORD=dummy' "$BATS_TEST_TMPDIR/pro"
     grep -qx 'SMOKING_PI_LISTEN_ADDRESS=' "$BATS_TEST_TMPDIR/pro"
+    grep -qx 'FLEET_LEAD_LISTEN_ADDRESS=' "$BATS_TEST_TMPDIR/pro"
 }
 
 @test "a last line with no newline is still filled" {

@@ -248,9 +248,33 @@ public_uplink_v4() {
 
 listen_address() {
     # The address every published port listens on, or nothing (every
-    # address). Pro only: the other editions do not read it.
+    # address). Pro only: the other editions do not read it. The fleet
+    # lead's port can have its own: lead_listen_address.
     [ "$SMOKING_PI_EDITION" = pro ] || return 0
     env_value SMOKING_PI_LISTEN_ADDRESS
+}
+
+lead_listen_address() {
+    # The address the fleet lead's port listens on, or nothing (every
+    # address): its own (FLEET_LEAD_LISTEN_ADDRESS, `fleet lead listen
+    # public`), else the general one, as docker-compose.yml resolves it.
+    [ "$SMOKING_PI_EDITION" = pro ] || return 0
+    env_value FLEET_LEAD_LISTEN_ADDRESS | grep . || listen_address
+}
+
+listen_addresses() {
+    # Every address ports are published on, but for loopback, which is
+    # always there.
+    { listen_address; lead_listen_address; } | sort -u | grep -Ev '^$|^127\.' | paste -sd' ' - || true
+}
+
+listen_missing() {
+    # Those this host does not hold now.
+    local a out=""
+    for a in $(listen_addresses); do
+        host_has_v4 "$a" || out="${out:+$out }$a"
+    done
+    echo "$out"
 }
 
 host_has_v4() {
@@ -276,8 +300,8 @@ listen_on_lan() {
 }
 
 listen_ready() {
-    # Before `compose up`: the listen address is on this host, or this
-    # command waited for it. Off a terminal (the unit at boot, a script)
+    # Before `compose up`: the listen addresses are on this host, or this
+    # command waited for them. Off a terminal (the unit at boot, a script)
     # it waits up to SMOKING_PI_LISTEN_WAIT seconds (300 by default; a
     # tailnet address comes a few seconds after tailscaled starts); on a
     # terminal it does not wait, since a person is told at once. Either
@@ -285,28 +309,27 @@ listen_ready() {
     # mDNS) still starts, and Compose says which containers could not.
     # Never fails `up` by itself.
     local addr waited=0 wait
-    addr="$(listen_address)"
+    addr="$(listen_missing)"
     [ -n "$addr" ] || return 0
-    host_has_v4 "$addr" && return 0
     # No `ip` to ask: waiting would only delay; Compose says what it can bind.
     if ! command -v ip >/dev/null 2>&1; then
-        echo "Warning: no ip command here to tell whether this host holds $addr (SMOKING_PI_LISTEN_ADDRESS); starting without waiting." >&2
+        echo "Warning: no ip command here to tell whether this host holds $addr ($(cli_name) fleet lead listen); starting without waiting." >&2
         return 0
     fi
     wait="${SMOKING_PI_LISTEN_WAIT:-300}"
     [[ "$wait" =~ ^[0-9]+$ ]] || wait=300
     [ -t 0 ] && wait=0
     if [ "$wait" -gt 0 ]; then
-        echo "Waiting up to ${wait}s for $addr, the address the published ports listen on (SMOKING_PI_LISTEN_ADDRESS), to appear on this host." >&2
+        echo "Waiting up to ${wait}s for $addr, where published ports listen ($(cli_name) fleet lead listen), to appear on this host." >&2
         while [ "$waited" -lt "$wait" ]; do
             sleep 2; waited=$((waited + 2))
-            if host_has_v4 "$addr"; then
+            if [ -z "$(listen_missing)" ]; then
                 echo "$addr is up (after ${waited}s); starting." >&2
                 return 0
             fi
         done
     fi
-    echo "Warning: $addr is not an address of this host$([ "$waited" -gt 0 ] && echo " after ${waited}s"): the services that publish ports on it (Grafana, InfluxDB, the web admin, the fleet lead) cannot start until it is. If it is the tailnet address, is Tailscale up ('tailscale ip -4')? To listen on another address: $(cli_name) fleet lead listen tailscale | ADDRESS | all" >&2
+    echo "Warning: $addr is not an address of this host$([ "$waited" -gt 0 ] && echo " after ${waited}s"): the services that publish ports on it (Grafana, InfluxDB, the web admin, the fleet lead) cannot start until it is. If it is the tailnet address, is Tailscale up ('tailscale ip -4')? To listen on another address: $(cli_name) fleet lead listen tailscale | public | ADDRESS | all" >&2
     return 0
 }
 
@@ -323,7 +346,7 @@ listen_unbound() {
     # configured and no network; and only a service this stack runs now (a
     # leftover container of a profile turned off is left alone). Unset
     # address: nothing (it cannot happen, and no call is made).
-    [ -n "$(listen_address)" ] || return 0
+    [ -n "$(lead_listen_address)" ] || return 0
     local proj ids
     proj="$(project)" || proj=""
     [ -n "$proj" ] || return 0
@@ -387,10 +410,10 @@ compose_up() {
         done
     fi
     if [ -n "$unbound" ]; then
-        local addr; addr="$(listen_address)"
+        local addr; addr="$(listen_missing)"
         # (No `ip` to ask: try; Compose says if it cannot bind.)
-        if ! command -v ip >/dev/null 2>&1 || host_has_v4 "$addr"; then
-            echo "Recreating $unbound: Docker started them before $addr was on this host, and only a new container publishes its ports there." >&2
+        if ! command -v ip >/dev/null 2>&1 || [ -z "$addr" ]; then
+            echo "Recreating $unbound: Docker started them before $(listen_addresses) was on this host, and only a new container publishes its ports there." >&2
             # shellcheck disable=SC2086
             compose_exec up -d --no-deps --force-recreate $unbound \
                 || echo "Warning: recreating $unbound failed; Compose said why above. $(cli_name) doctor --live says what still listens nowhere." >&2
@@ -677,7 +700,8 @@ host_address() {
     # `ip route get` is a lookup in the routing table; it sends nothing.
     local a="" client
     # The published ports listen on one address only (`fleet lead
-    # listen`): it is the only one a URL can name.
+    # listen`): it is the only one a URL can name. The lead's own port may
+    # have another: lead_host_address.
     a="$(listen_address)"
     if [ -n "$a" ]; then echo "$a"; return 0; fi
     if [ -n "${SSH_CONNECTION:-}" ]; then
@@ -701,6 +725,11 @@ host_address() {
         ""|*:*) a="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1 | grep . || echo "$a")" ;;
     esac
     case "$a" in "") echo localhost ;; *:*) echo "[$a]" ;; *) echo "$a" ;; esac
+}
+
+lead_host_address() {
+    # The address to print in a lead URL: where the lead's port listens.
+    lead_listen_address | grep . || host_address
 }
 
 http_answers() {

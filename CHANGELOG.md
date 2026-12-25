@@ -31,6 +31,20 @@ version gets a matching GitHub release and git tag.
   or `all`, and works without `--role`. On a host with a public address,
   `--role lead` without `--listen` is refused. An install without the two
   flags runs the same commands as before.
+- **Only the lead's port on a public address.** One setting,
+  `SMOKING_PI_LISTEN_ADDRESS`, placed every published port. A lead that
+  probes reach over the Internet had to put Grafana and InfluxDB on the
+  public address too, and only the provider's firewall kept them closed.
+  `smoking-pi fleet lead listen public`, or `install --role lead --listen
+  public`, publishes port 8443 on the host's public address and every other
+  published port on `127.0.0.1`. On a lead that measures, SmokePing's page on
+  port 80 stays on every address, as before, and the command says so. It
+  writes a second setting,
+  `FLEET_LEAD_LISTEN_ADDRESS`. When that is empty, the lead's port listens
+  where the others do, and the stack renders byte for byte as before.
+  `smoking-pi url` then prints the SSH tunnel that opens Grafana and the web
+  admin, `smoking-pi links` refuses an address that opens neither, and the
+  doctor's `public-address` and `listen-address` checks know the new state.
 
 ### Changed
 

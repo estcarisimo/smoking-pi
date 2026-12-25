@@ -236,8 +236,10 @@ sudo smoking-pi fleet lead listen tailscale
 ```
 
 The check then passes ([A lead outside your home](fleet.md#a-lead-outside-your-home)).
-Ports bound to a public address on purpose with `fleet lead listen` still
-warn.
+It also passes after `fleet lead listen public`, which leaves only the fleet
+lead's published port on the public address, and it says so. On a host that
+measures, it adds that SmokePing's page on port 80 stays on every address.
+Every port bound to a public address on purpose still warns.
 
 Otherwise, allow only your own addresses. A ufw or firewalld rule alone does
 not do it: Docker puts its rules for published ports ahead of them. Use the
@@ -266,15 +268,16 @@ home router's firewall is normal.
 
 On Pro with `SMOKING_PI_LISTEN_ADDRESS` set (`smoking-pi fleet lead
 listen`), checks that the published ports listen on that address and only
-there. It fails when:
+there, and the fleet lead's port on `FLEET_LEAD_LISTEN_ADDRESS` when that is
+set. It fails when:
 
-- the host does not hold the address now. Usually Tailscale is logged out or
-  stopped (`tailscale ip -4`). Once the address is back, run
+- the host does not hold one of those addresses now. Usually Tailscale is logged out or
+  stopped (`tailscale ip -4`). Once it is back, run
   `sudo smoking-pi up`.
 - a container that publishes ports is bound to another address, or to none.
   It was created before the setting, or Docker restored it at boot before
   the address existed. `sudo smoking-pi up` recreates it.
-- the fleet lead is not published on the address, or nothing answers there.
+- the fleet lead is not published on its address, or nothing answers there.
 - the fleet lead's port also answers on the uplink's own address, through a
   forwarding rule or a proxy of your own.
 
