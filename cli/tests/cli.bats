@@ -9203,7 +9203,7 @@ lead_install() { run "$CLI" fleet lead install admin@192.0.2.10 "$@" < /dev/null
     lead_install --listen public --init --name "Home (2)" --plan
     [ "$status" -eq 0 ] || { echo "$output"; false; }
     [[ "$output" == *"First connection to admin@192.0.2.10"*"SHA256:"*"(ED25519)"* ]]
-    [[ "$output" == *"$(ssh-keygen -l -f "$SIM/hostkey.pub" | cut -d' ' -f2)"* ]]
+    grep -qxF "  $(ssh-keygen -l -f "$SIM/hostkey.pub" | cut -d' ' -f2) (ED25519)" <<< "$output"
     [[ "$output" == *"ok  system      Debian GNU/Linux 13 (trixie)"* ]]
     [[ "$output" == *"ok  listen      8443 on the public address 203.0.113.7, the others on the host's loopback"* ]]
     [[ "$output" == *"ok  version     smoking-pi 9.9.9 is in the apt repository"* ]]

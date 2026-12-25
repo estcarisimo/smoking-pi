@@ -116,7 +116,8 @@ lead_host_key_shown() {
     new="$(tail -n "+$(($1 + 1))" "$LEAD_HOST_KNOWN" 2>/dev/null)" || return 0
     [ -n "$new" ] || return 0
     echo "First connection to $LEAD_HOST_SSH. Its host key:"
-    ssh-keygen -l -f - <<< "$new" | sed 's/^/  /'
+    # (Without the host's name, which the file may hold hashed.)
+    ssh-keygen -l -f - <<< "$new" | awk '{ print "  " $2, $NF }'
     echo "Compare it with the one the provider's console shows. It is now pinned in"
     echo "$LEAD_HOST_KNOWN, and this command accepts no other for this host."
 }
@@ -389,7 +390,7 @@ lead_host_next() {
         *) at="ssh -L 3000:localhost:3000 $LEAD_HOST_SSH, then http://localhost:3000/" ;;
     esac
     if [ "$mode" = --init ]; then
-        echo "$LEAD_HOST_SSH leads a new fleet at $urls, and measures nothing. Next:"
+        echo "$LEAD_HOST_SSH leads a fleet at $urls, and measures nothing. Next:"
         echo "  $run fleet token --name NAME     a join string for each probe"
     else
         echo "$LEAD_HOST_SSH is a standby lead at $urls, and measures nothing. This command promotes no lead:"
