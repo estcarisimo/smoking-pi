@@ -1045,7 +1045,7 @@ On the new lead:
 
 ```bash
 sudo smoking-pi fleet lead copy-history
-sudo smoking-pi fleet lead copy-history --status    # hours done, pending, failed
+sudo smoking-pi fleet lead copy-history --status    # hours done, pending, failed, gone
 ```
 
 ```text
@@ -1062,12 +1062,24 @@ and it goes on from the hours it has.
 - **Before or after the move.** On a standby it copies up to the last full
   hour. Run it again after the move. It copies what came since, and counts
   the earlier hours on the old lead once more.
+- **More than one old lead.** When the role went from Home to a second lead
+  and then to this Pi, each of the two holds its own part. Run the command
+  once with `--from` for each. `fleet nodes` keeps naming the period that is
+  still on another lead, and the command says that it `is not on Home
+  either`.
+- **On a standby, from a lead that no longer leads.** That part comes over
+  now. When this Pi has the lead role, run the command once more, so that it
+  records whose history is here.
 - **When it says `Done`** after the move, `fleet nodes` and `fleet status`
   no longer say that a probe's history is on the other lead. A probe that
   has not reported since the move is named. Run the command again after its
   next report.
 - **An hour that did not arrive whole** is listed as `NOT COPIED`, and
   another run tries it again. Until then, keep the old lead's data.
+- **`NOT HERE, and not on Home any more`** counts the hours that the old lead
+  deleted before they could be copied, by its `FLEET_STORE_RETENTION_DAYS` or
+  by `fleet delete-data`. `--status` lists them as gone. They hold nothing
+  up, and `fleet nodes` goes on naming that period.
 - **It refuses before it writes** when `FLEET_STORE_RETENTION_DAYS` here
   would delete part of the copy, or when the copy could leave less than
   1 GiB free on this disk.
@@ -1075,6 +1087,11 @@ and it goes on from the hours it has.
   and run it again, that data comes back.
 - **Do it before `fleet lead remove`** of the old lead. The command asks
   only a lead that is still in the fleet's list of leads.
+- **The old lead asks the active one** whether this Pi is one of the fleet's
+  leads. When the lead that took the role from it is gone for good, it has
+  nobody to ask, and the command waits and says so. On the active lead, run
+  `sudo smoking-pi fleet lead standby Home`. The old lead answers within 10
+  minutes.
 - **`--from LEAD`** names the lead to copy from. Without it, that is the
   active lead, or the lead this one took the role from.
 

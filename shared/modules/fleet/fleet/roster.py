@@ -445,6 +445,28 @@ def add_standby(paths, state: LeadState, registry, entry: dict, urls: tuple[str,
         return endpoints
 
 
+def _closed_terms(fleet: dict, at: str) -> list[dict]:
+    """fleet.json's ``terms`` once the current one ends: when each term of
+    this lead began (None: at the fleet's setup) and ended, and the lead it
+    took the role from. The history copy tells by them which silence of a
+    probe was only a move of the role (fleet/copyhistory.py)."""
+    return [*(fleet.get("terms") or []),
+            {"since": fleet.get("promoted_at"), "until": at,
+             "took_from": fleet.get("handover_from")}]
+
+
+def terms_of(fleet: dict) -> list[dict]:
+    """The terms of this lead that fleet.json knows, oldest first; the one
+    that still runs has no ``until``."""
+    me = next((e for e in roster_of(fleet) or [] if e["lead_id"] == fleet.get("lead_id")), None)
+    if me is not None and me["role"] == "active":
+        return _closed_terms(fleet, None)
+    if "terms" in fleet or fleet.get("stepped_down") or not fleet.get("retired_at"):
+        return fleet.get("terms") or []
+    # It handed over on a release that kept no ``terms``: the last one.
+    return _closed_terms(fleet, fleet["retired_at"])
+
+
 def handover(paths, state: LeadState, registry, new_lead_id: str,
              own_intermediate_pem: str, at: str) -> protocol.LeadEndpoints | None:
     """The active lead hands the role to ``new_lead_id`` (a standby, or a
@@ -487,7 +509,7 @@ def handover(paths, state: LeadState, registry, new_lead_id: str,
             return None
         try:
             _write(paths, dict(read, leads=new_roster, lead_list=protocol.encode(endpoints),
-                               retired_at=at))
+                               retired_at=at, terms=_closed_terms(read, at)))
         except OSError as err:
             log.error("could not write fleet.json to hand the lead role over (%s); this "
                       "lead goes on serving", type(err).__name__)
@@ -583,7 +605,8 @@ def step_down(paths, state: LeadState, leads: list, lead_list: dict, by_lead: st
         if isinstance(read, dict):
             try:
                 out = dict(read, leads=fresh, lead_list=protocol.encode(new_list),
-                           stepped_down=record, retired_at=at)
+                           stepped_down=record, retired_at=at,
+                           terms=_closed_terms(read, at))
                 for gone in ("unplanned", "promoted_at", "handover_from", "superseded",
                              "active_since"):
                     out.pop(gone, None)

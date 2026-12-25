@@ -604,29 +604,46 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
     | Table | One row per | Columns |
     | --- | --- | --- |
     | `buckets` | source lead and bucket | `bucket_id` (this lead's), `first` and `last` hour on the source |
-    | `hours` | source lead, bucket and hour | `state` (`done` or `failed`), `total` (the values the source counted), `term`, `why` |
+    | `hours` | source lead, bucket and hour | `state` (`done`, `failed` or `gone`), `total` (the values the source counted), `term`, `why` |
+    | `copied` | source lead whose whole history is here | `terms` (when it led, and which lead it took the role from), `lost` (the periods of each bucket that it deleted first) |
 
     An hour with no row is pending. When this lead's bucket was deleted and
-    made again, its hours are pending again.
+    made again, its hours are pending again. An hour that the source held at
+    an earlier run, holds no more, and that is not here, is `gone`. That is
+    its last state, and no run waits for it.
 
 - **While the other lead still leads**, an hour that was copied can grow,
   because a probe's queue brings old points. Such an hour has no `term`.
   Once that lead handed over, the next run counts the hour there again. An
-  equal count sets `term` (when this lead took the role), and another count
+  equal count sets `term` (when that lead stopped leading), and another count
   copies the hour again.
-- **When the record closes**: a probe's `gaps` are cleared once every hour
-  of its bucket is done and has this `term`. A period that the other lead
-  lacks as well stays, because a third lead led then. A probe with no
-  heartbeat to this lead yet keeps `gap_since`, so its period is not closed.
-  The next `reconcile` directive goes without `earlier_elsewhere`, so the
-  probe's own `fleet status` changes too.
+- **When the record closes**: a probe's `gaps` are cleared by the active
+  lead, once every hour of its bucket is done and has this `term`, and only
+  as far as the hours that came over reach. What the source lacks too stays,
+  and so does everything after the last hour that came over, whatever the
+  source says.
+- **A move alone leaves no record.** A probe that is silent around a move
+  sends what it measured to the next lead. Such a period is closed when only
+  leads whose history is here led in it. `terms` in each lead's `fleet.json`
+  and in its answer say so. A move from before a lead kept `terms` counts for
+  one hour.
+- **What the source deleted first stays on record**: the `gone` hours, and
+  the time from the probe's join to the first hour that the source still had.
+  A probe that joined and was off for its first hours is recorded in the same
+  way, because the source cannot tell the two apart.
+- **A probe with no heartbeat** to this lead yet keeps `gap_since`, so its
+  period is not closed. The next `reconcile` directive goes without
+  `earlier_elsewhere`, so the probe's own `fleet status` changes too.
 - **A probe that left or was revoked** before this lead led gets a closed
   row here, so `fleet nodes` lists its data and `fleet delete-data` finds
   it.
 - **A standby that leaves** (`fleet lead leave`) keeps the buckets it
   copied, and no `smoking-pi` command deletes them there.
 - **Waiting**: the command waits up to 15 minutes for a lead that restarts,
-  asks to wait or is short of memory, then stops with what it has.
+  asks to wait, is short of memory or cannot reach the active lead, then
+  stops with what it has.
+- **A probe's data deleted on the source during a run** stops the run. The
+  next one goes on with the other buckets.
 - **Disk**: it counts 208 KiB for each hour of a probe, which is 1.7 GiB a
   year, and keeps 1 GiB free. It looks again before every hour.
 - **What it costs**: on a desktop, with both leads on one InfluxDB 2.9.1,
@@ -2042,6 +2059,7 @@ The buckets, the caller's to read one hour at a time.
 | `protocol` | integer | yes | Version of this answer. (1..65535) |
 | `role` | token | yes | `active`, or `retired` for a lead that handed the role over (also once it is a standby again): the probes write to these buckets no more. (known: `active`, `retired`) |
 | `buckets` | list of `HistoryBucket` | yes | 0..1024 items |
+| `terms` | list of `LeadTerm` | no | The terms the answering lead has on record, oldest first. The caller tells by them whether a third lead led while a probe was silent. (0..64 items) |
 
 #### HistoryBucket
 

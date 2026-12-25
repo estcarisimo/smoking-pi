@@ -198,7 +198,7 @@ def promote(cfg: settings.Settings, paths: LeadPaths, transport: Transport,
     old_id = str(data["handover"].get("from_lead_id") or "")
     old = next((e for e in new_roster if e["lead_id"] == old_id), {})
     out = dict(fleet, leads=new_roster, lead_list=protocol.encode(new_list),
-               promoted_at=protocol.now_rfc3339(), handover_from=old_id or None)
+               promoted_at=roster._rfc(now()), handover_from=old_id or None)
     out.setdefault("led_at", out["promoted_at"])
     out["active_since"] = roster.term_start(new_list.epoch, out["promoted_at"])
     # ``stepped_down`` too: a lead that stepped down, then took the role back

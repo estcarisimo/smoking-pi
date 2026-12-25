@@ -19,7 +19,8 @@ is done when this lead holds at least as many values of every measurement.
   grew.
 * **The record closes last.** A period this lead lacks (``gaps``,
   fleet/store.py) goes only when every hour of that probe's bucket is done
-  and confirmed, and only as far as the other lead holds it.
+  and confirmed, and only as far as the hours that came over reach
+  (:func:`still_elsewhere`).
 * **Nothing is deleted**, and nothing is changed on the other lead.
 """
 
@@ -35,11 +36,11 @@ import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, NamedTuple
 
 from . import pki, protocol, reconcile, roster, settings, statefile
 from .admin import Refusal, _loaded, _roster_match
-from .history import AWAY_SECONDS, History, Later
+from .history import AWAY_SECONDS, UNKNOWN_BUCKET, History, Later
 from .influx import Influx, InfluxError, InfluxUnreachable, http_sender
 from .layout import LeadPaths, lead_paths
 from .lead import make_store
@@ -73,8 +74,9 @@ def _size(size: float) -> str:
 
 class Ledger:
     """The hours copied from the lead ``source``. An hour of a bucket is
-    ``done``, ``failed``, or neither yet (pending). ``term`` is this lead's
-    term in which the other one, retired, confirmed the count."""
+    ``done``, ``failed``, ``gone`` (it was not copied, and the other lead has
+    it no more), or none of them yet (pending). ``term``: when the other lead
+    stopped leading, once its count of the hour is one from after that."""
 
     def __init__(self, path: Path, source: str):
         self.source = source
@@ -86,21 +88,54 @@ class Ledger:
                 " PRIMARY KEY (source, name))")
             self.db.execute(
                 "CREATE TABLE IF NOT EXISTS hours (source TEXT NOT NULL, name TEXT NOT NULL,"
-                " hour INTEGER NOT NULL, state TEXT NOT NULL CHECK (state IN ('done', 'failed')),"
+                " hour INTEGER NOT NULL, state TEXT NOT NULL CHECK (state IN"
+                " ('done', 'failed', 'gone')),"
                 " total INTEGER NOT NULL, term TEXT, why TEXT,"
                 " PRIMARY KEY (source, name, hour)) WITHOUT ROWID")
+            self.db.execute("CREATE TABLE IF NOT EXISTS copied (source TEXT PRIMARY KEY, terms"
+                            " TEXT NOT NULL, lost TEXT NOT NULL)")
 
     def set_bucket(self, name: str, bucket_id: str, span: tuple[int, int] | None) -> None:
         """The hours the other lead holds (None: none). Hours copied to a
         bucket that is gone from here since are to be copied again."""
-        first, last = span or (None, None)
         with self.db:
             self.db.execute(
                 "DELETE FROM hours WHERE source = ? AND name = ? AND EXISTS (SELECT 1 FROM"
                 " buckets WHERE source = hours.source AND name = hours.name AND bucket_id != ?)",
                 (self.source, name, bucket_id))
-            self.db.execute("INSERT OR REPLACE INTO buckets VALUES (?, ?, ?, ?, ?)",
-                            (self.source, name, bucket_id, first, last))
+            self.db.execute("INSERT INTO buckets VALUES (?, ?, ?, NULL, NULL) ON CONFLICT DO"
+                            " UPDATE SET bucket_id = excluded.bucket_id",
+                            (self.source, name, bucket_id))
+        self.set_span(name, span)
+
+    def set_span(self, name: str, span: tuple[int, int] | None) -> None:
+        """An hour the other lead held at an earlier run, holds no more, and
+        that is not here, is ``gone``."""
+        first, last = span or (None, None)
+        (from_hour, to_hour), known = self.buckets()[name], self.hours(name)
+        gone = [] if from_hour is None else [
+            hour for hour in range(from_hour, to_hour + HOUR, HOUR)
+            if (span is None or not first <= hour <= last)
+            and known.get(hour, ("pending",))[0] != "done"]
+        with self.db:
+            self.db.executemany(
+                "INSERT INTO hours VALUES (?, ?, ?, 'gone', 0, NULL, NULL)"
+                " ON CONFLICT DO UPDATE SET state = 'gone'",
+                [(self.source, name, hour) for hour in gone])
+            self.db.execute("UPDATE buckets SET first = ?, last = ? WHERE source = ? AND"
+                            " name = ?", (first, last, self.source, name))
+
+    def finished(self, terms: list[dict], lost: dict[str, list]) -> None:
+        """Everything the other lead holds from its ``terms`` is here.
+        ``lost``: the periods of each bucket that were deleted there first."""
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO copied VALUES (?, ?, ?)",
+                            (self.source, json.dumps(terms), json.dumps(lost)))
+
+    def copied(self) -> dict[str, tuple[list[dict], dict[str, list]]]:
+        """source -> (terms, lost), of every lead whose whole history is here."""
+        return {source: (json.loads(terms), json.loads(lost)) for source, terms, lost in
+                self.db.execute("SELECT source, terms, lost FROM copied")}
 
     def buckets(self) -> dict[str, tuple[int | None, int | None]]:
         return {name: (first, last) for name, first, last in self.db.execute(
@@ -136,11 +171,12 @@ class Ledger:
     def summary(self, name: str) -> dict:
         first, last = self.buckets()[name]
         hours = 0 if first is None else (last - first) // HOUR + 1
-        rows = [r for h, r in self.hours(name).items() if first is not None and first <= h <= last]
-        done = sum(1 for r in rows if r[0] == "done")
-        failed = len(rows) - done
+        known = self.hours(name)
+        rows = [r for h, r in known.items() if first is not None and first <= h <= last]
+        done, failed = (sum(1 for r in rows if r[0] == state) for state in ("done", "failed"))
         return {"first": first, "last": last, "hours": hours, "done": done, "failed": failed,
-                "pending": hours - len(rows),
+                "pending": hours - done - failed,
+                "gone": sum(1 for r in known.values() if r[0] == "gone"),
                 "unconfirmed": sum(1 for r in rows if r[0] == "done" and r[2] is None)}
 
 
@@ -179,6 +215,15 @@ class Remote:
             raise Later(f"{self.name} answers with an error", AWAY_SECONDS) from None
         if error.code == "too_large":
             return b""
+        if error.code == "leads_unconfirmed":
+            raise Later(
+                f"{self.name} cannot tell whether this Pi is one of the fleet's leads, because "
+                "the active lead does not answer it (if the lead that took the role from "
+                f"{self.name} is gone, run on the active lead: sudo smoking-pi fleet lead standby "
+                f"{self.entry['lead_id'][:8]})", error.retry_after or AWAY_SECONDS)
+        if UNKNOWN_BUCKET in (error.reasons or ()):
+            raise Refusal(f"Stopped: a probe's data was deleted on {self.name} during this run. "
+                          "What was copied stays. Run this again: it goes on with the rest.")
         said = {
             "history_not_shared":
                 f"{self.name} does not share its history. On it, run: sudo smoking-pi config set "
@@ -189,7 +234,8 @@ class Remote:
             "not_current_lead":
                 f"{self.name} never led this fleet: it holds no history to copy.",
             "unauthenticated":
-                f"{self.name} does not have this lead on its list of leads.",
+                f"This Pi is not on the fleet's list of leads, as {self.name} has it from the "
+                "active lead. On the active lead: smoking-pi fleet lead list.",
             "lead_removed":
                 f"{self.name} says this lead was removed from the fleet's leads.",
         }.get(error.code)
@@ -220,27 +266,60 @@ class Remote:
                          bucket=name, hour=reconcile._iso(hour))
 
 
-def still_elsewhere(gaps: list[list[int]], lacks: list[tuple[int, int | None]],
-                    direct: bool) -> list[list[int]]:
-    """What is left of the periods this lead lacks (``gaps``) once everything
-    the other lead holds is here: where that lead lacks it too, because a
-    third one led.
+class Term(NamedTuple):
+    """A time in which ``lead`` led the fleet (roster.terms_of)."""
 
-    The two lists meet at a move, and overlap there: one ends at the probe's
-    first report to this lead, the other starts at its last report to that
-    one. Nothing is missing in between: what the probe measured then came
-    here. ``direct``: this lead took the role from that one, so no lead led
-    in between, however long the probe was away. Otherwise an overlap of up
-    to an hour is taken for one."""
-    left = []
-    for since, until in gaps:
-        for lack_since, lack_until in lacks:
-            a = max(since, lack_since)
-            b = until if lack_until is None else min(until, lack_until)
-            at_the_move = lack_since > since and (lack_until is None or lack_until >= until)
-            if b - a > HOUR and not (direct and at_the_move):
-                left.append([a, b])
-    return sorted(left)
+    lead: str
+    since: float
+    until: float
+    took_from: str | None
+
+
+def _terms(lead: str, terms: list[dict]) -> list[Term]:
+    return [Term(lead, _ts(t["since"]) if t.get("since") else -math.inf,
+                 _ts(t["until"]) if t.get("until") else math.inf, t.get("took_from"))
+            for t in terms]
+
+
+def only_the_move(since: float, until: float, terms: list[Term]) -> bool:
+    """Whether only leads in ``terms`` led from ``since`` to ``until``, each
+    taking the role from the one before. Then a probe silent from its report
+    to one of them until its report to the next left nothing on a third lead:
+    what it measured waited in its spool for that next report."""
+    def latest(found: Iterator[Term]) -> Term | None:
+        return max(found, key=lambda t: t.since, default=None)
+
+    leads = {t.lead for t in terms}
+    at = latest(t for t in terms if t.since <= until <= t.until)
+    while at is not None and at.since > since:
+        start, before = at.since, at.took_from
+        at = latest(t for t in terms if t.lead == before and t.since < start <= t.until + HOUR)
+        if at is None and before in leads:
+            # A term from before a lead kept a record of them: an hour of it.
+            at = Term(before, start - HOUR, start, None)
+    return at is not None
+
+
+def _both(one: list, other: list) -> list[tuple[int, int]]:
+    """Where a period of ``one`` and a period of ``other`` overlap."""
+    return [(max(a, c), min(b, d)) for a, b in one for c, d in other if max(a, c) < min(b, d)]
+
+
+def still_elsewhere(gaps: list[list[int]], lacks: list[tuple[float, float]],
+                    lost: list[tuple[float, float]], terms: list[Term]) -> list[list[int]]:
+    """What is left of the periods this lead lacks (``gaps``) once everything
+    the other lead holds is here: where that lead lacks it too (``lacks``),
+    unless only the role moved then (:func:`only_the_move`). What was deleted
+    on a lead before it could be copied (``lost``) is left in any case."""
+    lacking = _both(gaps, lacks)
+    left: list[list[int]] = []
+    for a, b in sorted([p for p in lacking if not only_the_move(*p, terms)]
+                       + _both(lacking, lost)):
+        if left and a <= left[-1][1]:
+            left[-1][1] = max(left[-1][1], b)
+        else:
+            left.append([a, b])
+    return left
 
 
 def _ts(text: str) -> int:
@@ -263,11 +342,11 @@ class Copy:
         self.here = History(self.store, sleep=sleep)
         self.writer = (Influx(http_sender(self.store.cfg.url, self.store.cfg.token, WRITE_TIMEOUT))
                        if self.store.configured else None)
-        #: When this lead took the role, once the other one is known to be
-        #: retired: its history does not change any more.
+        #: When the other lead stopped leading: its history does not change any
+        #: more. None while it leads.
         self.term: str | None = None
         self.ledger = Ledger(paths.history_copy, self.entry["lead_id"])
-        self.names = _names(paths, self.registry)
+        self.nodes = _nodes(paths, self.registry)
 
     def _source(self, ref: str | None) -> dict:
         others = [e for e in self.leads if e["lead_id"] != self.me]
@@ -293,8 +372,9 @@ class Copy:
             raise Refusal(f"This Pi's InfluxDB cannot be used now: {self.store.detail}.")
         pki.ensure_lead_client(self.paths, self.ca, self.me)
         listing = self._patient(self.remote.buckets)
-        if self.role == "active" and listing.role == "retired":
-            self.term = self.fleet.get("promoted_at")
+        terms = [protocol.encode(t) for t in listing.terms]
+        if listing.role == "retired":
+            self.term = (terms[-1] if terms else {}).get("until", "retired")
         own = bucket_name(self.store.own_node_id) if self.store.own_node_id else None
         plan = {b.name: b for b in listing.buckets if b.name != own}
         for name in plan:
@@ -304,7 +384,7 @@ class Copy:
             self.say("Not copied: this Pi's own measurements, which are in its own InfluxDB.")
         for name in plan:
             self._bucket(name)
-        return self._finish(plan)
+        return self._finish(plan, terms)
 
     def _fits(self, plan: dict[str, protocol.HistoryBucket]) -> None:
         """Refuse before anything is written what would be deleted again or
@@ -337,6 +417,8 @@ class Copy:
         self.say(f"Copying from {self.remote.name}: up to {_size(need)}, with {_size(free)} free "
                  "here. A run that is stopped goes on from where it was.")
         org = self.store.org_id()
+        for name in self.ledger.buckets().keys() - spans.keys():
+            self.ledger.set_span(name, None)  # its data was deleted there
         for name, span in spans.items():
             bucket, _created = self.store.influx.ensure_bucket(org, name, kept)
             if bucket.retention_seconds != kept:
@@ -400,6 +482,8 @@ class Copy:
             try:
                 return ask()
             except Later as later:
+                if not waited and later.retry_after >= AWAY_SECONDS:
+                    self.say(f"Waiting: {later.why}.")
                 if waited >= PATIENCE_SECONDS:
                     raise Refusal(f"Stopped: {later.why}, for {waited // 60} minutes. What was "
                                   "copied stays, and another run goes on from here.") from None
@@ -408,16 +492,21 @@ class Copy:
 
     # -- the end --------------------------------------------------------------------
 
-    def _finish(self, plan: dict[str, protocol.HistoryBucket]) -> bool:
+    def _finish(self, plan: dict[str, protocol.HistoryBucket], terms: list[dict]) -> bool:
         there = self.remote.name
-        failed = [(name, hour, row[3]) for name in plan
-                  for hour, row in sorted(self.ledger.hours(name).items()) if row[0] == "failed"]
+        failed, gone = ([(name, hour, row[3]) for name in self.ledger.buckets()
+                         for hour, row in sorted(self.ledger.hours(name).items())
+                         if row[0] == state] for state in ("failed", "gone"))
+        lost = {name: self._lost(name, about) for name, about in plan.items()
+                if name.startswith("node-")}
+        if self.term is not None and not failed:
+            self.ledger.finished(terms, lost)
         waiting, lacking = [], []
-        if self.term is not None:
+        if self.term is not None and self.role == "active":
             broken = {name for name, _hour, _why in failed}
             for name, about in plan.items():
-                if name.startswith("node-") and name not in broken and about.first_hour:
-                    self._settle(name, about, waiting, lacking)
+                if name in lost and name not in broken:
+                    self._settle(name, about, terms, lost[name], waiting, lacking)
         if failed:
             name, hour, why = failed[0]
             self.say(f"NOT COPIED: {len(failed)} hours, the first {self._named(name)} "
@@ -430,6 +519,16 @@ class Copy:
                      "counts these hours there once more.")
             return True
         self.say(f"Done: every hour {there} holds is here, counted hour by hour.")
+        if gone:
+            name, hour, _why = gone[0]
+            self.say(f"NOT HERE, and not on {there} any more: {len(gone)} hours, the first "
+                     f"{self._named(name)} {_minute(hour)}. They were deleted there before they "
+                     "could be copied (its FLEET_STORE_RETENTION_DAYS, or fleet delete-data).")
+        if self.role != "active":
+            self.say(f"{there} does not lead any more: what came since is on the lead that does. "
+                     "When this Pi has the lead role, run this once more. It then records whose "
+                     "history is here.")
+            return True
         for text in lacking:
             self.say(text)
         if waiting:
@@ -440,12 +539,31 @@ class Copy:
                  "config set FLEET_LEAD_SHARE_HISTORY false")
         return True
 
-    def _settle(self, name: str, about: protocol.HistoryBucket, waiting: list[str],
-                lacking: list[str]) -> None:
+    def _held(self, name: str) -> list[int]:
+        """The hours in which points of the bucket came over."""
+        return sorted(hour for hour, row in self.ledger.hours(name).items()
+                      if row[0] == "done" and row[1])
+
+    def _lost(self, name: str, about: protocol.HistoryBucket) -> list[tuple[int, int]]:
+        """What the other lead deleted before it could be copied: the hours
+        that were seen there once, and those from the probe's first report
+        there to the first hour it still had."""
+        lost = [(hour, hour + HOUR) for hour, row in self.ledger.hours(name).items()
+                if row[0] == "gone"]
+        node, held = self.nodes.get(name.removeprefix("node-")), self._held(name)
+        if node is not None and held:
+            joined = node["enrolled_at"]
+            reported = max([joined] + [_ts(p.until) for p in about.lacks
+                                       if p.until and _ts(p.since) <= joined])
+            lost.append((reported, held[0] - HOUR))
+        return lost
+
+    def _settle(self, name: str, about: protocol.HistoryBucket, terms: list[dict], lost: list,
+                waiting: list[str], lacking: list[str]) -> None:
         """Every hour of a probe's bucket is here: what this lead records of
         the probe says so."""
-        node = self.registry.node(name.removeprefix("node-"))
-        if node is None:
+        node, held = self.registry.node(name.removeprefix("node-")), self._held(name)
+        if node is None or not held:
             return
         node_id, row = node["node_id"], self.registry.node_store(node["node_id"])
         if node["state"] == "active":
@@ -460,24 +578,37 @@ class Copy:
             self.registry.close_store(node_id)
             row = self.registry.node_store(node_id)
         gaps = gaps_of(row)
-        left = still_elsewhere(
-            gaps, [(_ts(p.since), _ts(p.until) if p.until else None) for p in about.lacks],
-            direct=self.fleet.get("handover_from") == self.entry["lead_id"])
+        # What the other lead says it lacks and, whatever it says, what is
+        # after the last hour that came over.
+        lacks = [(_ts(p.since), _ts(p.until) if p.until else math.inf) for p in about.lacks]
+        lacks += [(held[-1] + HOUR, math.inf), *lost]
+        led, deleted = _terms(self.me, roster.terms_of(self.fleet)), []
+        copied = {**self.ledger.copied(), self.entry["lead_id"]: (terms, {name: lost})}
+        for lead, (its_terms, its_lost) in copied.items():
+            led += _terms(lead, its_terms)
+            deleted += its_lost.get(name, [])
+        left = still_elsewhere(gaps, lacks, deleted, led)
         if left != gaps:
             self.registry.update_store(node_id, gaps=json.dumps(left) if left else None)
         for since, until in left:
-            lacking.append(f"{node['node_name']}: {_minute(since)} to {_minute(until)} is not on "
-                           f"{self.remote.name} either. Another lead led then.")
+            lacking.append(
+                f"{node['node_name']}: {_minute(since)} to {_minute(until)} is not on "
+                f"{self.remote.name} either. If another lead led then, copy from it too: "
+                "smoking-pi fleet lead copy-history --from LEAD.")
 
     def _named(self, name: str) -> str:
-        return self.names.get(name.removeprefix("node-"), name)
+        return _name(self.nodes, name)
 
 
-def _names(paths: LeadPaths, registry) -> dict[str, str]:
-    """node id -> its name: this lead's registry, or a standby's copy of it."""
+def _name(nodes: dict[str, dict], bucket: str) -> str:
+    return nodes.get(bucket.removeprefix("node-"), {"node_name": bucket})["node_name"]
+
+
+def _nodes(paths: LeadPaths, registry) -> dict[str, dict]:
+    """Every probe by its id: this lead's registry, or a standby's copy of it."""
     copy = statefile.read_object(paths.snapshot)
     nodes = ((copy.get("registry") or {}).get("nodes") or []) if isinstance(copy, dict) else []
-    return {n["node_id"]: n["node_name"] for n in [*nodes, *registry.nodes()]}
+    return {n["node_id"]: n for n in [*nodes, *registry.nodes()]}
 
 
 @contextmanager
@@ -504,20 +635,20 @@ def status_text(paths: LeadPaths) -> str:
                 "what another lead holds.")
     with _alone(paths) as idle:
         out = ["No copy is running now." if idle else "A copy is running now."]
-    names = _names(paths, registry)
+    nodes = _nodes(paths, registry)
     labels = {e["lead_id"]: roster.lead_label(e) for e in roster.roster_of(fleet) or []}
     for source in sources:
         ledger = Ledger(paths.history_copy, source)
         label = labels.get(source, source[:8])
         rows = [("FROM " + label.upper(), "FIRST HOUR", "LAST HOUR", "HOURS", "DONE", "PENDING",
-                 "FAILED")]
+                 "FAILED", "GONE")]
         unconfirmed = 0
         for name in ledger.buckets():
             s = ledger.summary(name)
             unconfirmed += s["unconfirmed"]
-            rows.append((names.get(name.removeprefix("node-"), name),
+            rows.append((_name(nodes, name),
                          *("-" if s[k] is None else _minute(s[k]) for k in ("first", "last")),
-                         *(str(s[k]) for k in ("hours", "done", "pending", "failed"))))
+                         *(str(s[k]) for k in ("hours", "done", "pending", "failed", "gone"))))
         widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
         out += ["  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows]
         if unconfirmed:

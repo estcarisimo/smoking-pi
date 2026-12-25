@@ -50,9 +50,11 @@ version gets a matching GitHub release and git tag.
   lead holds: the buckets of all probes, also of those that left or were
   revoked, and the `fleet` bucket. Each hour is counted on both leads. A run
   that is stopped goes on from the hours it has, and `--status` lists the
-  hours done, pending and failed. `fleet nodes` and `fleet status` stop
-  saying that the history is elsewhere once every hour is here, and not
-  before. It checks the free disk first, refuses when
+  hours done, pending, failed and gone (deleted on the other lead before
+  they were copied). `fleet nodes` and `fleet status` stop saying that the
+  history is elsewhere once every hour is here, and not before. After two
+  moves, that takes one run for each earlier lead, and the period of the one
+  not copied yet stays named. It checks the free disk first, refuses when
   `FLEET_STORE_RETENTION_DAYS` would delete the copy, and deletes nothing on
   either lead. See [Bringing the history
   over](fleet.md#bringing-the-history-over).

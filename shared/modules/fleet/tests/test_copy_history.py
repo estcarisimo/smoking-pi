@@ -3,17 +3,19 @@ real leads, a probe with no store, one that keeps its own, and a revoked one
 (tests/movekit.py). Every hour is compared with the lead it came from."""
 
 import json
+import math
 import shutil
-import sqlite3
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 from leadkit import LEAD_URL, NODE, NODE2
-from movekit import HOUR, NODE3, FullHome
+from movekit import HOUR, NODE3, THIRD_URL, FullHome
 from test_standby import STANDBY_URL, Wsgi
 
 from fleet import admin, copyhistory, directory
 from fleet.admin import Refusal
+from fleet.copyhistory import Term
 from fleet.transport import TransportError
 
 BUCKETS = [f"node-{NODE}", f"node-{NODE2}", f"node-{NODE3}", "fleet"]
@@ -267,6 +269,71 @@ def test_a_lead_that_never_led_has_nothing_to_copy_from(tmp_path):
         home.copier(to=LEAD_URL)
 
 
+def test_a_failed_hour_that_the_other_lead_deleted_is_gone_and_blocks_nothing(home):
+    copy, _ = home.copier()
+    new, put = home.fakes[STANDBY_URL], home.fakes[STANDBY_URL].put
+    old = home.fakes[LEAD_URL].points[f"node-{NODE}"]
+    lost = sorted(home.counts(LEAD_URL, f"node-{NODE}"))[4]
+    new.put = lambda name, text, precision="ns": (
+        int(text.splitlines()[0].rsplit(" ", 1)[1]) // 10**9 // HOUR * HOUR == lost
+        or put(name, text, precision))
+    assert copy.run() is False
+    new.put = put
+    for key in [k for k in old if k[3] // 10**9 < lost + HOUR]:
+        del old[key]
+    for _run in range(2):
+        copy, said = home.copier()
+        assert copy.run() is True
+        assert any("NOT HERE" in text and "1 hours, the first Kitchen Pi" in text for text in said)
+    assert gaps(home, STANDBY_URL) == [[lost, lost + HOUR]]
+    line = next(line for line in copyhistory.status_text(home.paths[STANDBY_URL]).splitlines()
+                if line.startswith("Kitchen Pi"))
+    assert line.split()[-2:] == ["0", "1"]
+
+
+def test_hours_deleted_there_before_a_stopped_copy_came_to_them_are_gone(home):
+    copy, _ = home.copier()
+    hour, done = copy._hour, []
+
+    def stops(name, *args):
+        if name == f"node-{NODE}":
+            done.append(args)
+            if len(done) > 3:
+                raise Refusal("stopped")
+        hour(name, *args)
+
+    copy._hour = stops
+    with pytest.raises(Refusal, match="stopped"):
+        copy.run()
+    old = home.fakes[LEAD_URL].points[f"node-{NODE}"]
+    kept = sorted(home.counts(LEAD_URL, f"node-{NODE}"))[6]
+    for key in [k for k in old if k[3] // 10**9 < kept]:
+        del old[key]
+    copy, said = home.copier()
+    assert copy.run() is True and any("NOT HERE" in text and "3 hours" in text for text in said)
+    assert gaps(home, STANDBY_URL) == [[kept - 3 * HOUR, kept]]
+
+
+def test_data_deleted_there_during_the_copy_is_not_called_an_older_release(home):
+    copy, _ = home.copier()
+    count, old = copy.remote.count, home.leads[LEAD_URL].store
+
+    def deletes(name, hour):
+        if name == f"node-{NODE3}" and copy.ledger.hours(name):
+            old.delete_data(NODE3, frozen=True)
+        return count(name, hour)
+
+    copy.remote.count = deletes
+    with pytest.raises(Refusal, match="data was deleted on.*Run this again") as err:
+        copy.run()
+    assert "release" not in str(err.value)
+    copy, _ = home.copier()
+    assert copy.run() is True
+    line = next(line for line in copyhistory.status_text(home.paths[STANDBY_URL]).splitlines()
+                if line.startswith("Shed"))
+    assert line.split()[-1] == "19"
+
+
 # -- waiting --------------------------------------------------------------------------
 
 
@@ -301,37 +368,219 @@ def test_a_lead_that_restarts_is_waited_for_and_one_that_is_gone_is_not(home):
 # -- what is left ---------------------------------------------------------------------
 
 D = 86400
+SINCE_SETUP, STILL = -math.inf, math.inf
 
 
-@pytest.mark.parametrize("gaps, lacks, direct, left", [
+@pytest.mark.parametrize("gaps, lacks, lost, terms, left", [
     # Nothing is missing there.
-    ([[0, 9 * D]], [], True, []),
+    ([[0, 9 * D]], [], [], [], []),
     # That lead handed over at day 9; the probe's reports are minutes apart.
-    ([[0, 9 * D + 300]], [(9 * D, None)], True, []),
-    ([[0, 9 * D + 300]], [(9 * D, None)], False, []),
-    # The probe was away for two days around that move.
-    ([[0, 11 * D]], [(9 * D, None)], True, []),
-    # A third lead led from day 9 to 11, and this lead took the role from it.
-    ([[0, 11 * D]], [(9 * D, None)], False, [[9 * D, 11 * D]]),
-    # That lead took the role itself at day 4 from a third one.
-    ([[0, 9 * D]], [(0, 4 * D)], True, [[0, 4 * D]]),
-    ([[3 * D, 9 * D]], [(0, 4 * D), (9 * D, None)], True, [[3 * D, 4 * D]]),
+    ([[0, 9 * D + 300]], [(9 * D - 60, STILL)], [],
+     [Term("there", SINCE_SETUP, 9 * D, None), Term("here", 9 * D, STILL, "there")], []),
+    # The probe was away for three days around that move.
+    ([[0, 11 * D]], [(8 * D, STILL)], [],
+     [Term("there", SINCE_SETUP, 9 * D, None), Term("here", 9 * D, STILL, "there")], []),
+    # A third lead led for the 40 minutes in between...
+    ([[0, 9 * D + 2700]], [(9 * D - 60, STILL)], [],
+     [Term("there", SINCE_SETUP, 9 * D, None), Term("here", 9 * D + 2400, STILL, "third")],
+     [[9 * D - 60, 9 * D + 2700]]),
+    # ...and its history is here too.
+    ([[9 * D - 60, 9 * D + 2700]], [(9 * D - 60, STILL)], [],
+     [Term("there", SINCE_SETUP, 9 * D, None), Term("third", 9 * D, 9 * D + 2400, "there"),
+      Term("here", 9 * D + 2400, STILL, "third")], []),
+    # That lead took the role itself at day 4, from a third one.
+    ([[0, 9 * D + 300]], [(0, 4 * D + 300), (9 * D - 60, STILL)], [],
+     [Term("there", 4 * D, 9 * D, "third"), Term("here", 9 * D, STILL, "there")],
+     [[0, 4 * D + 300]]),
+    # It took the role from this lead and gave it back.
+    ([[2 * D - 7200, 5 * D + 300]], [(0, 2 * D + 7200), (5 * D - 60, STILL)], [],
+     [Term("here", SINCE_SETUP, 2 * D, None), Term("there", 2 * D, 5 * D, "here"),
+      Term("here", 5 * D, STILL, "there")], []),
+    # The same, from before this lead kept a record of its terms.
+    ([[2 * D - 7200, 5 * D + 300]], [(0, 2 * D + 7200), (5 * D - 60, STILL)], [],
+     [Term("there", 2 * D, 5 * D, "here"), Term("here", 5 * D, STILL, "there")],
+     [[2 * D - 7200, 2 * D + 7200]]),
+    ([[2 * D - 600, 5 * D + 300]], [(0, 2 * D + 600), (5 * D - 60, STILL)], [],
+     [Term("there", 2 * D, 5 * D, "here"), Term("here", 5 * D, STILL, "there")], []),
+    # What was deleted there before it was copied is missing, whoever led.
+    ([[0, 9 * D + 300]], [(9 * D - 60, STILL), (0, 3 * D), (3 * D, 3 * D + HOUR)],
+     [(0, 3 * D), (3 * D, 3 * D + HOUR)],
+     [Term("there", SINCE_SETUP, 9 * D, None), Term("here", 9 * D, STILL, "there")],
+     [[0, 3 * D + HOUR]]),
+    # The same, seen from the lead that took the role from it: it lacks that
+    # too...
+    ([[0, 3 * D]], [(0, 9 * D + 300)], [(0, 3 * D)],
+     [Term("third", SINCE_SETUP, 9 * D, None), Term("there", 9 * D, 12 * D, "third"),
+      Term("here", 12 * D, STILL, "there")], [[0, 3 * D]]),
+    # ...or it had copied it before.
+    ([[0, 3 * D]], [(12 * D - 60, STILL)], [(0, 3 * D)],
+     [Term("third", SINCE_SETUP, 9 * D, None), Term("there", 9 * D, 12 * D, "third"),
+      Term("here", 12 * D, STILL, "there")], []),
 ])
-def test_what_neither_lead_holds_stays_on_record(gaps, lacks, direct, left):
-    assert copyhistory.still_elsewhere(gaps, lacks, direct) == left
+def test_what_neither_lead_holds_stays_on_record(gaps, lacks, lost, terms, left):
+    assert copyhistory.still_elsewhere(gaps, lacks, lost, terms) == left
 
 
-def test_a_period_the_other_lead_lacks_too_is_not_closed(home):
-    row = home.leads[STANDBY_URL].registry.node_store(NODE)
-    (since, until), = json.loads(row["gaps"])
-    with sqlite3.connect(home.paths[LEAD_URL].registry) as db:  # it writes no more, retired
-        db.execute("UPDATE node_stores SET gaps = ? WHERE node_id = ?",
-                   (json.dumps([[since, since + 5 * D]]), NODE))
-    copy, said = home.copier()
+def gaps(home, url) -> list:
+    return json.loads(home.leads[url].registry.node_store(NODE)["gaps"] or "[]")
+
+
+@pytest.fixture
+def three(tmp_path):
+    """30 hours on the first lead, 10 on the second, 3 on the third."""
+    home = FullHome(tmp_path)
+    home.join_lead(THIRD_URL, "Third")
+    home.measure(hours=30)
+    home.moved_at = home.clock()
+    home.move(STANDBY_URL)
+    home.measure(hours=10)
+    home.report(STANDBY_URL)
+    home.move(THIRD_URL)
+    home.measure(hours=3)
+    home.report(THIRD_URL)
+    home.share()
+    home.share(STANDBY_URL)
+    return home
+
+
+@pytest.mark.parametrize("order", [(LEAD_URL, STANDBY_URL), (STANDBY_URL, LEAD_URL)])
+def test_the_record_closes_when_the_history_of_both_earlier_leads_is_here(three, order):
+    first, second = order
+    copy, said = three.copier(to=THIRD_URL, ref=three.lead_id(first))
     assert copy.run() is True
-    assert json.loads(home.leads[STANDBY_URL].registry.node_store(NODE)["gaps"]) == \
-        [[since, since + 5 * D]]
-    assert any("is not on" in text and "either" in text for text in said)
+    # What the other one measured is said to be missing, all of it.
+    left = gaps(three, THIRD_URL)
+    assert left and three.view(THIRD_URL)["history"] is not None
+    assert any("is not on" in text and "--from LEAD" in text for text in said)
+    here = three.fakes[THIRD_URL].points[f"node-{NODE}"].keys()
+    for *_, ns in three.fakes[second].points[f"node-{NODE}"].keys() - here:
+        assert any(since <= ns // 10**9 <= until for since, until in left)
+    copy, _ = three.copier(to=THIRD_URL, ref=three.lead_id(second))
+    assert copy.run() is True
+    assert gaps(three, THIRD_URL) == [] and three.view(THIRD_URL)["history"] is None
+    for url in order:
+        for name, points in three.fakes[url].points.items():
+            assert points.items() <= three.fakes[THIRD_URL].points[name].items()
+
+
+def test_a_source_that_does_not_say_what_it_lacks_closes_no_more_than_it_covers(three):
+    history = three.leads[LEAD_URL].history
+    listed = history.buckets
+    history.buckets = lambda: {name: replace(b, lacks=()) for name, b in listed().items()}
+    copy, _ = three.copier(to=THIRD_URL, ref=three.lead_id(LEAD_URL))
+    assert copy.run() is True
+    [(since, until)] = gaps(three, THIRD_URL)
+    assert since <= three.moved_at + HOUR and until >= three.moved_at + 10 * HOUR
+
+
+@pytest.mark.parametrize("silent", [0, 3])
+def test_moving_back_leaves_no_period_that_nobody_led(tmp_path, silent):
+    """The probe is silent around the first move; then the role moves back."""
+    home = FullHome(tmp_path)
+    home.measure(hours=30)
+    home.clock.advance(silent * HOUR)
+    home.move(STANDBY_URL)
+    home.clock.advance(silent * HOUR)
+    home.measure(hours=30)
+    home.move(LEAD_URL)
+    home.measure(hours=3)
+    home.report(LEAD_URL)
+    home.share(STANDBY_URL)
+    assert len(gaps(home, LEAD_URL)) == 1
+    copy, said = home.copier(to=LEAD_URL)
+    assert copy.run() is True
+    assert gaps(home, LEAD_URL) == [] and not any("either" in text for text in said)
+    assert home.fakes[STANDBY_URL].points[f"node-{NODE}"].items() <= \
+        home.fakes[LEAD_URL].points[f"node-{NODE}"].items()
+
+
+def test_what_the_other_lead_deleted_before_the_copy_stays_on_record(home):
+    """Its retention keeps 10 of the 30 hours."""
+    old = home.fakes[LEAD_URL].points[f"node-{NODE}"]
+    kept = int(home.moved_at - 10 * HOUR) // HOUR * HOUR
+    for key in [k for k in old if k[3] // 10**9 < kept]:
+        del old[key]
+    copy, _ = home.copier()
+    assert copy.run() is True
+    [(since, until)] = gaps(home, STANDBY_URL)
+    assert since == home.joined_at and until == kept - HOUR
+
+
+def test_a_standby_copies_from_a_lead_that_retired_before(tmp_path):
+    home = FullHome(tmp_path)
+    home.join_lead(THIRD_URL, "Third")
+    home.measure(hours=30)
+    home.move(STANDBY_URL)
+    home.measure(hours=3)
+    home.report(STANDBY_URL)
+    home.share()
+    copy, said = home.copier(to=THIRD_URL, ref=home.lead_id(LEAD_URL))
+    assert copy.run() is True
+    assert not any("still leads" in text for text in said)
+    assert "does not lead any more" in said[-1] and "run this once more" in said[-1]
+    assert "once more" not in copyhistory.status_text(home.paths[THIRD_URL])
+    home.move(THIRD_URL)
+    home.measure(hours=3)
+    home.fakes[LEAD_URL].read.clear()
+    home.leads[LEAD_URL].history.count = None  # nothing is counted there again
+    copy, _ = home.copier(to=THIRD_URL, ref=home.lead_id(LEAD_URL))
+    assert copy.run() is True and home.fakes[LEAD_URL].read == []
+    [(since, until)] = gaps(home, THIRD_URL)  # the second lead's three hours
+    assert 3 * HOUR <= until - since < 5 * HOUR
+    home.share(STANDBY_URL)
+    copy, _ = home.copier(to=THIRD_URL)
+    assert copy.run() is True and gaps(home, THIRD_URL) == []
+
+
+def test_only_the_active_lead_changes_what_it_has_on_record(tmp_path):
+    """The first lead led twice. It copies from the second one, which led in
+    between, while a third one leads, and again when it leads."""
+    home = FullHome(tmp_path)
+    home.join_lead(THIRD_URL, "Third")
+    for url in (STANDBY_URL, LEAD_URL, THIRD_URL):
+        home.measure(hours=5)
+        home.move(url)
+    home.measure(hours=5)
+    home.share(STANDBY_URL)
+    lacked = gaps(home, LEAD_URL)
+    copy, _ = home.copier(to=LEAD_URL, ref=home.lead_id(STANDBY_URL))
+    assert copy.run() is True and gaps(home, LEAD_URL) == lacked != []
+    home.move(LEAD_URL)
+    home.measure(hours=1)
+    copy, _ = home.copier(to=LEAD_URL, ref=home.lead_id(STANDBY_URL))
+    assert copy.run() is True
+    [(since, _until)] = gaps(home, LEAD_URL)  # the third lead's hours
+    assert since > lacked[0][1]
+
+
+def test_what_one_lead_deleted_stays_on_record_when_the_next_one_is_copied(three):
+    old = three.fakes[LEAD_URL].points[f"node-{NODE}"]
+    kept = int(three.moved_at - 10 * HOUR) // HOUR * HOUR
+    for key in [k for k in old if k[3] // 10**9 < kept]:
+        del old[key]
+    for url in (LEAD_URL, STANDBY_URL):
+        copy, _ = three.copier(to=THIRD_URL, ref=three.lead_id(url))
+        assert copy.run() is True
+    assert gaps(three, THIRD_URL) == [[three.joined_at, kept - HOUR]]
+
+
+def test_a_host_that_joined_after_the_move_copies_from_the_old_lead(tmp_path):
+    home = FullHome(tmp_path)
+    home.move(STANDBY_URL)
+    home.join_lead(THIRD_URL, "Third", to=STANDBY_URL)
+    home.share()
+    copy, _ = home.copier(to=THIRD_URL, ref=home.lead_id(LEAD_URL))
+    assert copy.run() is True
+    for name in (f"node-{NODE2}", f"node-{NODE3}", "fleet"):
+        assert home.fakes[THIRD_URL].points[name] == home.fakes[LEAD_URL].points[name]
+
+
+def test_an_old_lead_that_cannot_ask_the_active_one_says_what_to_run(home):
+    del home.leads[STANDBY_URL]
+    copy, said = home.copier()
+    with pytest.raises(Refusal, match="for 15 minutes"):
+        copy.run()
+    assert "fleet lead standby " + home.lead_id(LEAD_URL)[:8] in said[0]
 
 
 # -- the command's outputs ------------------------------------------------------------
@@ -356,10 +605,10 @@ def test_the_status_says_what_is_done_pending_and_failed(home):
     text = copyhistory.status_text(paths)
     lines = {line.split("  ")[0]: line.split() for line in text.splitlines()}
     assert text.startswith("No copy is running now.")
-    hours, finished, pending, failed = map(int, lines["fleet"][-4:])
-    assert hours == finished + pending + failed and failed == 1
+    hours, finished, pending, failed, gone = map(int, lines["fleet"][-5:])
+    assert hours == finished + pending + failed and (failed, gone) == (1, 0)
     total = [sum(int(line[i]) for name, line in lines.items()
-                 if name in ("Kitchen Pi", "Attic", "Shed", "fleet")) for i in (-4, -3, -2, -1)]
+                 if name in ("Kitchen Pi", "Attic", "Shed", "fleet")) for i in (-5, -4, -3, -2)]
     assert total[0] == total[1] + total[2] + total[3] and total[2] > 0
     with copyhistory._alone(paths) as alone:
         assert alone and copyhistory.status_text(paths).startswith("A copy is running now.")

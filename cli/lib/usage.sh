@@ -234,7 +234,7 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      it goes on from there. The other lead must share its
                      history first ('config set FLEET_LEAD_SHARE_HISTORY
                      true' on it). Deletes nothing on either. --status: hours
-                     done, pending and failed.
+                     done, pending, failed and gone.
   fleet lead catch-up [--yes]
                      Probes hold a newer lead list than this lead's (a lead
                      restored from an older backup), or another lead's at its

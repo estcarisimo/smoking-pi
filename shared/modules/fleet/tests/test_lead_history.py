@@ -14,8 +14,8 @@ from pointinflux import NS, PointInflux
 from test_move_history import moved  # noqa: F401 (a fixture)
 from test_standby import STANDBY_URL, Wsgi, run_join, standby_cfg, standby_service, token
 
-from fleet import (admin, history, nodeinflux, protocol, reconcile, service, settings, standby,
-                   stepdown)
+from fleet import (admin, history, nodeinflux, protocol, reconcile, roster, service, settings,
+                   standby, stepdown)
 from fleet.transport import LeadError, Tls, call
 
 T0 = int(protocol.parse_time("2026-11-01T00:00:00Z").timestamp())
@@ -316,6 +316,35 @@ def test_a_lead_that_was_replaced_answers_once_it_stepped_down(three):
     assert stepdown.check_once(old.paths, old.lead, old.ca, old.registry, old.transport)
     three.clock.advance(service.LEADS_FRESH_SECONDS)
     assert ask_old(three, THIRD_URL).role == "retired"
+
+
+def test_a_lead_says_when_it_led_and_who_led_before(three):
+    fleet = json.loads(three.paths[LEAD_URL].fleet.read_text())
+    [first] = ask_old(three, THIRD_URL).terms
+    assert (first.since, first.until, first.took_from) == (None, fleet["retired_at"], None)
+    # A release before kept no list of them: the last one is known all the same.
+    assert roster.terms_of({k: v for k, v in fleet.items() if k != "terms"}) == fleet["terms"]
+    three.clock.advance(7200)
+    three.move(LEAD_URL)
+    three.leads[LEAD_URL].shares_history = True
+    again = ask_old(three, THIRD_URL).terms
+    assert again[0] == first and again[1].until is None
+    assert again[1].took_from == three.lead_id(STANDBY_URL)
+    [other] = roster.terms_of(json.loads(three.paths[STANDBY_URL].fleet.read_text()))
+    assert (other["took_from"], other["until"]) == (three.lead_id(LEAD_URL), again[1].since)
+    assert first.until <= other["since"] < other["until"]
+
+
+def test_a_lead_that_stepped_down_keeps_its_terms(three):
+    three.move(LEAD_URL)
+    began = json.loads(three.paths[LEAD_URL].fleet.read_text())["promoted_at"]
+    old = three.leads.pop(LEAD_URL)
+    three.take(STANDBY_URL)
+    three.leads[LEAD_URL] = old
+    assert stepdown.check_once(old.paths, old.lead, old.ca, old.registry, old.transport)
+    fleet = json.loads(three.paths[LEAD_URL].fleet.read_text())
+    assert fleet["stepped_down"] and [t["since"] for t in roster.terms_of(fleet)] == [None, began]
+    assert roster.terms_of(fleet)[1]["until"] == fleet["retired_at"]
 
 
 def test_the_log_says_which_lead_reads_which_bucket(leads, caplog):
