@@ -8426,7 +8426,7 @@ STUB
     : > "$DOCKER_LOG"
     run "$CLI" fleet lead listen public
     [ "$status" -eq 0 ]
-    [[ "$output" == *"already listens on 203.0.113.7"*"nothing to change"* ]]
+    [[ "$output" == *"Set already: the fleet lead's port 8443 listens on 203.0.113.7"*"nothing to change"* ]]
     run "$CLI" fleet lead listen
     [ "$status" -eq 0 ]
     [[ "$output" == *"port 8443 listens on 203.0.113.7, a public address: open to the Internet, by your choice."* ]]
@@ -8449,6 +8449,98 @@ STUB
         grep -qx "SMOKING_PI_LISTEN_ADDRESS=${want#* }" "$SMOKING_PI_ENV_FILE"
         grep -qx 'FLEET_LEAD_LISTEN_ADDRESS=' "$SMOKING_PI_ENV_FILE"
     done
+}
+
+# A lead that measures too, after `fleet lead listen public`.
+public_lead_that_measures() {
+    listen_setup
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=all\nSMOKING_PI_LISTEN_ADDRESS=127.0.0.1\nFLEET_LEAD_LISTEN_ADDRESS=203.0.113.7\nFLEET_LEAD_URLS=https://203.0.113.7:8443\n' > "$SMOKING_PI_ENV_FILE"
+}
+
+@test "url on a host whose pages are on loopback: one tunnel opens the web admin and Grafana" {
+    public_lead_that_measures
+    run "$CLI" url
+    [[ "$output" == *"answers on this host only"*"ssh -L 8080:localhost:8080 -L 3000:localhost:3000 "*"@203.0.113.7 "* ]] || { echo "$output"; false; }
+    [[ "$output" == *"http://localhost:8080/"*"Grafana at http://localhost:3000/"* ]]
+    # A light probe has no Grafana to tunnel to.
+    sed -i 's/^SMOKING_PI_ROLE=.*/SMOKING_PI_ROLE=probe/' "$SMOKING_PI_ENV_FILE"
+    run "$CLI" url
+    [[ "$output" == *"ssh -L 8080:localhost:8080 "* ]] && [[ "$output" != *"-L 3000:"* ]]
+}
+
+@test "fleet lead listen says SmokePing's page stays on the public address, but on a dedicated lead" {
+    listen_setup
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://203.0.113.7:8443\n' > "$SMOKING_PI_ENV_FILE"
+    port80="*SmokePing's own page (port 80) does not follow that address*203.0.113.7*"
+    run "$CLI" fleet lead listen public
+    [ "$status" -eq 0 ]
+    [[ "$output" == $port80 ]] || { echo "$output"; false; }
+    run "$CLI" fleet lead listen
+    [[ "$output" == $port80 ]] || { echo "$output"; false; }
+    run "$CLI" fleet lead listen tailscale --force
+    [[ "$output" == $port80 ]] || { echo "$output"; false; }
+    # Every address: the published ports are said open, nothing to follow.
+    run "$CLI" fleet lead listen all
+    [[ "$output" != $port80 ]]
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\nFLEET_LEAD_URLS=https://203.0.113.7:8443\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet lead listen public
+    [[ "$output" != *"port 80)"* ]]
+}
+
+@test "links on a host whose pages are on loopback: no address of the network is written, a stored one is said dead" {
+    public_lead_that_measures
+    cp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.first"
+    for want in auto mdns; do
+        run "$CLI" links --lan "$want"
+        [ "$status" -eq 1 ] || { echo "$want: $output"; false; }
+        [[ "$output" == *"listen on this host's loopback only"*"links --tunnel https://"* ]]
+        cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.first"
+    done
+    dead="*Warning: *PUBLIC_BASE_HOST=192.168.1.10*nothing listens there*links --off*"
+    run "$CLI" links --lan 192.168.1.10
+    [ "$status" -eq 0 ]
+    [[ "$output" == $dead ]] || { echo "$output"; false; }
+    # A proxy in front of the ports is an address of its own.
+    run "$CLI" links --lan https://pi.example
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"nothing listens there"* ]]
+    # The switch to `public` says it for the address that was there before.
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_URLS=https://203.0.113.7:8443\nPUBLIC_BASE_HOST=192.168.1.10\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet lead listen public
+    [ "$status" -eq 0 ]
+    [[ "$output" == $dead ]] || { echo "$output"; false; }
+}
+
+@test "the hints about Grafana name a tunnel when it is on loopback" {
+    listen_setup
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_LISTEN_ADDRESS=127.0.0.1\nFLEET_LEAD_LISTEN_ADDRESS=203.0.113.7\nFLEET_NODE_ID=6f1c2a3b-4d5e-4f60-8a7b-9c0d1e2f3a4b\n' > "$SMOKING_PI_ENV_FILE"
+    tunnel="*http://localhost:3000/ through SSH: ssh -L 3000:localhost:3000 *@203.0.113.7*"
+    export STUB_FLEET_ADMIN_OUT='{"fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "name": "fleet", "urls": ["https://203.0.113.7:8443"], "root_sha256": "ab"}\n'
+    run "$CLI" fleet init --yes --url https://203.0.113.7:8443
+    [[ "$output" == $tunnel ]] || { echo "$output"; false; }
+    [[ "$output" != *"http://127.0.0.1:3000/"* ]]
+    unset STUB_FLEET_ADMIN_OUT
+    run "$CLI" role lead --stop-measuring
+    [[ "$output" == $tunnel ]] || { echo "$output"; false; }
+    [[ "$output" != *"http://127.0.0.1:3000/"* ]]
+    for show in "role" ""; do
+        run "$CLI" $show
+        [[ "$output" == $tunnel ]] || { echo "'$show': $output"; false; }
+    done
+}
+
+@test "a listen address of its own for a lead that does not run yet: said for when it does" {
+    listen_setup
+    printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet lead listen public
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"8443 will listen on 203.0.113.7, a public address, once this host leads a fleet"* ]] || { echo "$output"; false; }
+    [[ "$output" != *"is open to the Internet, as you chose"* ]] && [[ "$output" != *"8443 listens on"* ]]
+    run "$CLI" fleet lead listen public
+    [[ "$output" != *"already listens on"* ]] && [[ "$output" == *"nothing to change"* ]]
+    run "$CLI" fleet lead listen
+    [[ "$output" == *"8443 will listen on 203.0.113.7"* ]]
+    [[ "$output" != *"by your choice"* ]] && [[ "$output" != *"8443 listens on"* ]]
 }
 
 @test "fleet lead listen public: refused behind NAT and when no lead URL leads to the public address" {
@@ -8921,6 +9013,13 @@ STUB
     if grep ' up ' "$DOCKER_LOG.at" | grep -v 'docker-compose.listen.yml'; then false; fi
     # SmokePing's page is on the host network, and said to stay open.
     [[ "$output" == *"SmokePing's own page (port 80) does not follow that address"*"203.0.113.7"* ]]
+    # No lead runs here yet: its port is not said to be published.
+    rm -f "$SMOKING_PI_ENV_FILE"
+    run "$CLI" install --yes --listen public
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    [[ "$output" == *"Nothing is published on 203.0.113.7, a public address. The fleet lead's port 8443 will listen there once this host leads a fleet"* ]] || { echo "$output"; false; }
+    [[ "$output" == *"SmokePing's own page (port 80) does not follow that address"* ]]
+    [[ "$output" != *"is open to the Internet, as you chose"* ]]
     # ClickHouse and packaged: the order cli/lib/core.sh uses.
     rm -f "$SMOKING_PI_ENV_FILE"; : > "$DOCKER_LOG"
     export SMOKING_PI_DEFAULTS="$BATS_TEST_TMPDIR/defaults"
@@ -9916,6 +10015,7 @@ probe_set() {
     if grep -q FLEET_LEAD_GRAFANA_URL "$SMOKING_PI_ENV_FILE"; then false; fi
     [[ "$output" == *"alerts carry no Grafana link"* ]]
     [[ "$output" == *"smoking-pi links --lead-grafana http://192.0.2.50:3000"* ]]
+    [[ "$output" == *"Not when that lead listens with 'fleet lead listen public'"* ]]
     run compose_calls
     [[ "$output" == *"-f docker-compose.yml -f docker-compose.role-probe.yml up -d --remove-orphans"* ]]
     # Nothing is deleted: no volume removed.

@@ -677,11 +677,20 @@ cannot be found from the Internet. Each probe needs Tailscale on its host,
 signed in to the same tailnet. Smoking Pi never installs Tailscale.
 
 **On a public port.** Use `fleet lead listen public`. The lead's port is
-then the only port of the stack on the public address, and Grafana, InfluxDB
-and the web admin listen on `127.0.0.1` only. The lead's port accepts nothing
-without a join string or a fleet certificate, but anyone can read its
-certificate, which names the fleet. To open Grafana, use an SSH tunnel.
-`sudo smoking-pi url` prints the command.
+then the only published port on the public address, and Grafana, InfluxDB
+and the web admin listen on `127.0.0.1` only. On a
+[dedicated lead](#a-dedicated-lead), it is the only port of the stack there.
+On a lead that measures, SmokePing's page on port 80 is there too. The lead's
+port accepts nothing without a join string or a fleet certificate, but anyone
+can read its certificate, which names the fleet. To open Grafana and the web
+admin, use an SSH tunnel. `sudo smoking-pi url` prints the command.
+
+Links in alerts cannot open pages that listen on `127.0.0.1`. That is true of
+this host's own alerts, and of the alerts of a
+[light probe](#links-in-alerts) that would link to this lead's Grafana. For
+links, put [a tunnel](cloudflare-tunnel-setup.md) in front of the pages, and
+give its address with `smoking-pi links --tunnel` here, or
+`smoking-pi links --lead-grafana` on the probe.
 
 `public` is refused when the host's own interface holds no public address,
 as behind a router or a provider that translates addresses. There, give the
@@ -795,7 +804,10 @@ sudo smoking-pi links --lead-grafana http://192.0.2.20:3000
 
 `sudo smoking-pi role probe --lead-grafana URL` does both in one step.
 Without it, alerts carry no Grafana link.
-`smoking-pi links --lead-grafana off` removes it.
+`smoking-pi links --lead-grafana off` removes it. A lead that listens with
+`fleet lead listen public` keeps its Grafana on `127.0.0.1`, so port 3000 on
+its address opens nothing. Leave the link unset there, unless a tunnel or a
+proxy gives that Grafana an address.
 
 ### What it needs
 

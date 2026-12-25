@@ -226,7 +226,7 @@ role_show() {
                 echo "        $cli role probe  (a light probe, no Grafana here: docs/fleet.md, \"A light probe\")"
             fi ;;
         lead)
-            echo "Grafana: http://$(host_address):3000/   (it opens on Fleet – Nodes)"
+            echo "Grafana: $(grafana_at)   (it opens on Fleet – Nodes)"
             echo "Change: $cli role all   (this host measures again; what it measured before is still there)" ;;
         probe)
             echo "Dashboards: $(role_probe_dashboards_line)"
@@ -318,7 +318,7 @@ role_to_lead() {
     if [ "$rc" = 0 ]; then
         echo "What it measured before is kept (InfluxDB, and the SmokePing and PostgreSQL volumes); '$cli role all' measures again."
     fi
-    echo "Grafana: http://$(host_address):3000/   (it opens on Fleet – Nodes; it removes the local dashboards' folders"
+    echo "Grafana: $(grafana_at)   (it opens on Fleet – Nodes; it removes the local dashboards' folders"
     echo "         itself once they are empty, and names any that holds a dashboard of yours: $(cli_name) logs grafana)"
     if [ -z "$(env_get FLEET_LEAD_URLS)" ]; then
         echo "Next, create the fleet: $cli fleet init --url https://$(lead_host_address):$(fleet_lead_port)"
@@ -775,6 +775,7 @@ role_to_probe() {
         echo "Until the lead's Grafana address is set, alerts carry no Grafana link (a guess would be a dead one)."
         if [ -n "$host" ]; then
             echo "If it is at http://$host:3000: $cli links --lead-grafana http://$host:3000"
+            echo "(Not when that lead listens with 'fleet lead listen public': its Grafana is on its own loopback, where no link opens it.)"
         else
             echo "Give its address (port 3000 on the lead): $cli links --lead-grafana http://LEAD:3000"
         fi

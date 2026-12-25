@@ -37,10 +37,13 @@ version gets a matching GitHub release and git tag.
   public address too, and only the provider's firewall kept them closed.
   `smoking-pi fleet lead listen public`, or `install --role lead --listen
   public`, publishes port 8443 on the host's public address and every other
-  port on `127.0.0.1`. It writes a second setting,
+  published port on `127.0.0.1`. On a lead that measures, SmokePing's page on
+  port 80 stays on every address, as before, and the command says so. It
+  writes a second setting,
   `FLEET_LEAD_LISTEN_ADDRESS`. When that is empty, the lead's port listens
   where the others do, and the stack renders byte for byte as before.
-  `smoking-pi url` then prints the SSH tunnel that opens Grafana, and the
+  `smoking-pi url` then prints the SSH tunnel that opens Grafana and the web
+  admin, `smoking-pi links` refuses an address that opens neither, and the
   doctor's `public-address` and `listen-address` checks know the new state.
 - **A dedicated lead installed over SSH.** `smoking-pi fleet lead install
   USER@HOST --listen tailscale --init`, run on your own machine, turns a
