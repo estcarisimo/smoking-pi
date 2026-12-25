@@ -35,7 +35,9 @@ It costs:
   `smoking-pi links --lead-grafana URL`.
 - **No alerts of its own.** Its lead alerts for it, if that lead alerts for
   its probes ([Who alerts](#who-alerts)).
-- **The lead holds the only copy.** Back up the lead.
+- **The lead holds the only copy.** Back up the lead. If the lead role
+  moves, the history stays on the old lead
+  ([When the lead role moves](#when-the-lead-role-moves)).
 
 ## Switching to it
 
@@ -149,6 +151,22 @@ only once the lead has stored it. The spool is capped at 1 GiB, about 80
 days of an unreachable lead, and never takes the disk below 512 MiB. Past
 either limit, new points are refused, and the doctor's `spool-health` check
 says so.
+
+## When the lead role moves
+
+A probe with no store has no history to copy when
+[the lead role moves](fleet.md#moving-the-lead). What it measured before
+the move stays on the old lead, and only there. What it measures from then
+on, and what still waited in the spool, goes to the new lead.
+
+`smoking-pi fleet lead promote` names these probes and asks you to accept
+it before it changes anything. Keep the old lead's InfluxDB and its disk.
+[Probes with no store](fleet.md#probes-with-no-store) says what the new
+lead shows, and what moving back does.
+
+After you come back to a store, the weeks without one are still only on the
+lead that led then. If the role moves later, nothing names those weeks.
+Note them before the move.
 
 ## Dead letters
 

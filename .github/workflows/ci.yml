@@ -1,11 +1,11 @@
 name: CI
 
-# The cheap checks, on every PR and push to main: minutes, no Docker builds.
-# Image builds (all fourteen, arm64+amd64), the docs deploy and, later, the
-# package are release work and run from release.yml / docs.yml on a
-# `vX.Y.Z` tag. Every change is built and deployed on the reference Pi
-# before merge (AGENTS.md, Process), which is where a broken Dockerfile
-# surfaces between releases.
+# Every check that can run on a PR, on every PR and push to main: lint,
+# tests, compose config, the doctor, every image built (not pushed), and the
+# .deb built and installed in containers of the supported hosts. release.yml
+# adds what needs the published images: a real first install, the upgrade
+# and the recovery of a running stack. Every change is also deployed on the
+# reference Pi before merge (AGENTS.md, Process).
 on:
   push:
     branches: [main]
@@ -124,11 +124,9 @@ jobs:
       - name: Validate docker-compose.yml
         working-directory: editions/${{ matrix.edition }}
         run: |
-          # Fill empty template values with dummies so ${VAR:?} checks pass.
-          # Not the listen address: empty is its default (every address), and
-          # "dummy" is no IP address to publish a port on.
-          cp .env.template .env
-          sed -i '/^SMOKING_PI_LISTEN_ADDRESS=$/!s/^\([A-Z_]*\)=$/\1=dummy/' .env
+          # Fill empty free-text values so ${VAR:?} checks pass, with the
+          # package check's own fill: the two cannot disagree on a key.
+          ../../packaging/tests/check-package.sh --fill-env .env.template > .env
           docker compose config -q
       - name: Relocatable state resolves (standard, pro)
         if: matrix.edition != 'basic'
@@ -259,7 +257,7 @@ jobs:
           gone=$(comm -23 <(echo "$light") <(echo "$none") | paste -sd' ' -)
           [ "$gone" = "alerter influxdb" ] || { echo "no store removes: $gone"; exit 1; }
           [ -z "$(comm -13 <(echo "$light") <(echo "$none"))" ] || { echo "no store adds a service"; exit 1; }
-          # The value the role writes (this job's .env sets every empty key to dummy).
+          # The value the role writes (the template ships it empty).
           json=$(MEASUREMENT_SINK=spool COMPOSE_PROFILES=$all $probe -f docker-compose.role-probe-no-store.yml config --format json)
           for svc in smokeping netmeter pathmeter fleet-agent; do
             echo "$json" | jq -e --arg s "$svc" '.services[$s].environment.MEASUREMENT_SINK == "spool"
@@ -404,6 +402,9 @@ jobs:
       # tag publishes images at once, so the shapes are proven here.
       - name: Run the release-version suite
         run: bats packaging/tests/release-version.bats
+      # Which empty template keys the package check and compose-config fill.
+      - name: Run the package check's placeholder suite
+        run: bats packaging/tests/check-package.bats
       # dig-usec rewrites dig's microsecond line into the millisecond one
       # SmokePing's DNS probe parses; against a fake dig, no network.
       - name: Run the dig-usec suite
@@ -453,6 +454,59 @@ jobs:
           # fleet doc-images runs only from a clone: its internals are not packaged.
           [ ! -e /usr/lib/smoking-pi/lib/fleet_doc_images.py ] || { echo "fleet_doc_images.py is in the package"; exit 1; }
           sudo apt-get remove -y -qq smoking-pi >/dev/null
+
+  # The package this tree would ship, as the first candidate of the version
+  # in CITATION.cff. `v<version>-rc.1` is only a string here: no tag.
+  package:
+    name: Build the .deb from this tree
+    runs-on: ubuntu-24.04
+    outputs:
+      deb_version: ${{ steps.resolve.outputs.deb_version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: The version a candidate of this tree would carry
+        id: resolve
+        run: |
+          set -e
+          cff=$(sed -nE 's/^version: *"?([0-9.]+)"?.*/\1/p' CITATION.cff)
+          out="$(packaging/release-version.sh "v$cff-rc.1")"
+          echo "$out"
+          echo "$out" >> "$GITHUB_OUTPUT"
+      - name: Build the package
+        env:
+          DEB_VERSION: ${{ steps.resolve.outputs.deb_version }}
+        run: packaging/deb/build.sh "$DEB_VERSION"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: smoking-pi-deb
+          path: dist/*.deb
+          if-no-files-found: error
+          retention-days: 1
+
+  package-hosts:
+    name: Package install
+    needs: package
+    uses: ./.github/workflows/package-hosts.yml
+    with:
+      deb_version: ${{ needs.package.outputs.deb_version }}
+
+  # One name for the branch ruleset, like `images` below: it passes only
+  # when the package built and installed on every host.
+  package-all:
+    name: Package install (all)
+    needs: [package, package-hosts]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: The package built and installed on every host
+        env:
+          BUILD: ${{ needs.package.result }}
+          HOSTS: ${{ needs.package-hosts.result }}
+        run: |
+          echo "package: $BUILD, package-hosts: $HOSTS"
+          [ "$BUILD" = success ] && [ "$HOSTS" = success ]
 
   module-tests:
     name: Module unit tests
