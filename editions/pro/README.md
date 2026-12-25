@@ -4,8 +4,8 @@ Everything: SmokePing with ICMP, DNS, HTTP/1.1, /2, /3 and TCP probes and
 IPv6 gating; the web admin and PostgreSQL as the configuration's source of
 truth; Grafana over InfluxDB (the default) or ClickHouse; Wi-Fi and uplink
 statistics; the instrumentation doctor. Optional services, off until you
-turn them on: the MCP server for assistants (`mcp`), alerting and a daily
-digest (`alerts`), the experimental congestion inference
+turn them on: the MCP server for assistants (`mcp`), alerting and a weekly
+summary (`alerts`), the experimental congestion inference
 (`inference`) and the DNS observer (`dns`). [Getting started](../../docs/getting-started.md),
 step 3, compares the editions.
 

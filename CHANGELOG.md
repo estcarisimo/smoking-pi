@@ -9,6 +9,228 @@ version gets a matching GitHub release and git tag.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Moving the lead no longer hides that a probe's history stayed behind.**
+  A probe with no store sends each point once and keeps none, so when the
+  lead role moves its history stays on the old lead. Nothing said so: the
+  new lead asked the probe for a copy, the probe could not give one, and
+  the new lead then showed `replicating` while the probe called the copy
+  complete from 30 days before it joined. The cost: an owner who trusted
+  that and wiped the old lead would have deleted the only copy. Now
+  `smoking-pi fleet lead promote` names those probes before it changes
+  anything and asks you to accept it. **A script that moves the lead with
+  `--yes` needs `--accept-risk` too when there is such a probe.** Afterwards
+  `fleet nodes`, `fleet status`, Fleet – Nodes and the doctor say from when
+  the new lead has each one, and nothing before that is called verified. A
+  move made with v2.68.0 to v2.71.1 is shown correctly at the probe's next report after
+  the upgrade. `fleet delete-data` says when it is about to delete the only
+  copy. No data moves or is deleted by this change. See [Probes with no
+  store](fleet.md#probes-with-no-store).
+- **A GitHub Actions cache export no longer fails an image build.**
+  On `main`, after the merge that taught a probe with no store to trace
+  during a loss episode, `Image build (alerter, arm64)` built the image
+  and then failed while exporting it to the Actions cache: `error writing
+  layer blob: not_found`. The other twenty-seven image jobs passed, and
+  the pull request's run had finished green about fifteen minutes earlier.
+  A red `Images build (all)` blocks `main` for a cache write. The cache
+  index was already one scope per image and architecture, so the jobs were
+  not overwriting each other's indexes. Layer blobs are not scoped:
+  BuildKit stores each under its digest, and every image exports those
+  blobs at once (`mode=max`, which is what makes an unchanged image
+  rebuild in seconds). GitHub's cache service returns `not_found` when the
+  commit of a blob it just accepted is not yet visible, or when another
+  job is writing that same digest. The export now sets `ignore-error=true`,
+  so that answer is a warning and the build stays green. The scope and
+  `mode=max` are unchanged, and the next run writes the index again. The
+  release workflow does not use this cache.
+
+## [2.71.1] — 2026-12-22
+
+One fix in Pro, and shorter documentation. A congestion period on a CDN
+destination that the experimental triage measured as a queue no longer
+carries the "edge change likely" mark, and the mark no longer says "not a
+queue". The README and the site are less than half as long. `AGENTS.md`
+also gains a rule about naming networks in public text.
+
+### Fixed
+
+- **A queue measured toward a CDN is no longer marked as an edge change
+  (Pro, experimental).** The dashboards marked every congestion period on a
+  CDN destination "edge change likely", and Connectivity & Quality added
+  "not a queue". Both came from the destination's kind. Since 2.71.0 the
+  triage measures the shape of the floor in each period, so a period that
+  it classed as a queue carried a tooltip that said the opposite. A period
+  with `tri_shape` `queue` now reads as plain congestion on both
+  dashboards, orange and without the mark. Every other period on a CDN
+  destination keeps the mark, and the mark no longer says "not a queue".
+
+### Changed
+
+- **`AGENTS.md` says when public text may name a network.** It may say how
+  the network works. It may not blame the network for a fault that one house
+  measured, because a reader would take a lead for a verdict. The rule also
+  lists the addresses and names that stay out of public text, and several
+  examples in the docs and tests now follow it.
+- **The documentation is less than half as long.** The README and the site
+  had grown to about 190,000 words. A page told the history of each feature
+  before it said what to type, and the Fleet guide alone was 32,000 words.
+  A newcomer could not find the install steps, and an operator could not
+  find a recovery procedure in a hurry. Every page now opens with what the
+  thing is for and the command, and keeps the commands, the settings, the
+  limits and the warnings. The history stays in this changelog. The README
+  is a short introduction that sends readers to the site. Several pages
+  also said things the code no longer does, and they are corrected: the
+  permanent Cloudflare tunnel steps, switching from ClickHouse back to
+  InfluxDB, HTTP probes sending 3 pings, the links in an alert, and Fleet
+  features the reference still called planned. The ClickHouse page now
+  says that its table deletes rows after one year.
+
+## [2.71.0] — 2026-12-21
+
+Two changes in Pro. A congestion period now says how its floor moved, and
+the word anycast comes from a measurement. The experimental inference
+triage classes each period as a queue, as hopping between levels, or as one
+sustained level, or says it cannot tell. Of the 14 periods stored on the
+reference Pi, 2 read as a queue, 11 as hopping and 1 as sustained, which is
+the hand reading. Every target is also looked up in the LACeS anycast
+census, and the dashboards say anycast only where the census lists the
+target.
+
+### Added
+
+- **A congestion period now says how its floor moved: as a queue, as
+  hopping between levels, or as one sustained level (Pro, experimental).**
+  The triage said which other layers moved with a period and nothing about
+  the destination's own floor, so every congestion period read alike. On
+  2026-12-21 the 14 periods stored on the reference Pi were checked by
+  hand, and not one is a queue on the path: 11 are a CDN or anycast
+  destination answering from a farther edge (5 of the 6 on
+  `www.amazon.com`, behind CloudFront, and all 6 on `uba.ar`, behind
+  Imperva), 2 are one queue the whole house shared (Amazon and Facebook,
+  01:45 and 02:00 UTC on 2026-12-12), and 1 is a route change to UBA.
+  Telling them apart meant opening the latency panels period by period and
+  counting RTT levels by eye. The "edge change likely" mark that CDN
+  destinations already carry says an edge change is likely on that
+  destination, never what one period did. The triage now reads the
+  destination's own probe cycles, which the pass already had in memory, and
+  writes `tri_shape` (`queue`, `hop`, `sustained`, `undecided` or
+  `nodata`), `tri_spread` and the four numbers behind them. A queue is the
+  spread inside the cycles rising. Hopping is the floor switching between
+  two levels at least a quarter as often as independent draws at the same
+  shares would, in half of the period's hours or more. One sustained level
+  is neither, and it covers a route change as much as a queue with no
+  jitter, so `tri_path` and the target's kind still do the rest. Replayed
+  over those 14 periods the rule reproduces the hand reading, 14 of 14, and
+  costs 2.9 ms a period plus 0.5 ms a destination for the new spread layer.
+  `tri_version` is 2. The sentence, the Target Detail annotation and a new
+  *Floor* column in *Detected episodes* show it. Nothing about the
+  detection, the confidence or the alerts changes.
+
+### Changed
+
+- **The word anycast now comes from the LACeS anycast census (Pro).**
+  The congestion mark read "edge change likely (anycast/CDN destination)"
+  on every target whose delivery kind was `cdn`. That kind comes from a
+  curated table of CDN networks, so nothing had measured whether the
+  address was anycast. The mark called Amazon's CloudFront edges anycast,
+  though DNS picks among 22 of them. It said nothing about the public DNS
+  resolvers, which are anycast. A reader could take the label as a
+  measurement and read a hop between floor levels into every anycast
+  target. On the reference Pi, 5 of the 6 targets that the census lists
+  at high confidence never hop. The exporter now downloads the University
+  of Twente's LACeS census once a week and looks up every address that
+  each target resolves to. It writes the result on `target_labels` as new
+  fields: `anycast` (`high`, `comprehensive`, `mixed`, `absent`, `unknown`
+  or `off`), the census date, and what the census measured. The mark now
+  reads "edge change likely (CDN destination)". A congestion period on
+  any target the census lists gives the census class after its numbers,
+  and Target
+  Detail's **Delivered by** tile names it. Which periods are detected,
+  stored, and marked does not change. The census is CC BY-NC-SA 4.0, so
+  each Pi downloads it and nothing from it is committed or shipped.
+  `ANYCAST_CENSUS=false` turns the download off, `ANYCAST_CENSUS_URL`
+  points it at a mirror, and the doctor's `targets-labeled` check warns
+  when the census is missing or more than 14 days old. `docs/anycast.md`.
+
+## [2.70.0] — 2026-12-20
+
+Jitterbug 2.10.0. A congestion period longer than 48 hours now needs its RTT
+minimum to rise by more than 2 ms, not 0.5 ms, so a small level shift no
+longer reads as days of congestion. On the reference Pi's data the same
+periods come out, and one 52-hour period drops from confidence 0.9 to 0.8.
+
+### Changed
+
+- **A level shift under 2 ms no longer reads as days of congestion:
+  Jitterbug 2.10.0 (Pro, experimental).** Until now, a period counted as
+  congested when its RTT minimum rose by more than 0.5 ms, however long the
+  period was. Jitterbug's evaluation found a 0.77 ms rise reported as 172
+  hours of congestion. Jitterbug 2.9.0 asks a period longer than 48 hours
+  for a rise of more than 2 ms, and a long congested period with a rise
+  between 2 and 4 ms now has confidence 0.8 instead of 0.9. 2.10.0 adds
+  optional profiles that the image does not use. Run back to back with
+  both versions, the reference Pi's 11 targets give the same 13 periods. The
+  one period longer than 48 hours, 52 hours on `uba_ar` with a rise of
+  2.67 ms, stays congested at confidence 0.8. The staging Pi's 7 targets
+  give the same 10 periods. The image now requires `jitterbug-inference`
+  2.10 or later.
+
+## [2.69.1] — 2026-12-18
+
+Jitterbug 2.8.0, the same results with a fraction of the CPU. v2.69.0's
+Jitterbug 2.7.0 slowed the hourly inference pass on the reference Pi from
+68 s to 120 s; 2.8.0 computes the same change point probabilities without
+the two tables that grew with the square of the series, and loss
+degradation moves to the same function. Nothing a pass finds changes. The
+release workflow also stops going red when the registry is a moment late
+to serve a new tag.
+
+### Changed
+
+- **The inference pass is faster again: Jitterbug 2.8.0 (Pro,
+  experimental).** 2.7.0 made the persistent congestion pass on the
+  reference Pi go from 68 s to 120 s, because its Bayesian detector built
+  two tables whose size grows with the square of the series. 2.8.0 reads
+  the same change point probabilities from one backward and one forward
+  pass (`bayesian-changepoint` 1.3.0, `offline_changepoint_marginals`),
+  with the same results. Loss degradation, which makes the same call on
+  its own, moves to the same function. On a synthetic 14-day series on a
+  laptop, congestion goes from 8.0 s to 0.9 s of CPU with the same 14
+  periods, and loss degradation from 6.2 s to 0.4 s with probabilities
+  within 4e-12 and the same change points. The image now requires
+  `jitterbug-inference` 2.8 or later. Nothing a pass finds changes.
+
+### Fixed
+
+- **A release no longer goes red because the registry has not served a
+  new tag yet.** On `v2.69.0-rc.1`, four `Publish <service> (multi-arch)`
+  jobs (inference, netmeter, dns-observer, mcp-server) failed with
+  `not found` about half a second after pushing their manifest. The images
+  were complete, and `gh run rerun --failed` passed. A red publish job
+  skips the Ubuntu install tests, `promote` and `attach`, so every release
+  risked a manual re-run. The step that checks both platforms now retries
+  `docker buildx imagetools inspect` with a backoff of 1, 2, 4, 8, 16 and
+  32 seconds, and fails if the tag is still not served after 63 seconds. A
+  manifest that is served without `linux/amd64` or `linux/arm64` still
+  fails at once.
+
+## [2.69.0] — 2026-12-18
+
+Persistent congestion on Jitterbug 2.7.0. Its Bayesian detector now
+standardizes the minimum RTT first, so what it finds no longer depends on
+how far away a destination is: on the reference Pi, 7 of 11 targets had
+too few change points to be judged at all with 2.6.0. Expect more and
+shorter congestion periods on Target Detail from the first pass after the
+upgrade; the periods already stored stay as 2.6.0 found them. The row
+stays experimental and off by default (profile `inference`), and never
+feeds an alert.
+
+For external agents: an optional incident feed (`MCP_INCIDENT_FEED`) with
+a cursor, event IDs and episode IDs. For a fleet: a probe with no store
+traces during a loss episode again, told by its lead; both need this
+release.
+
 ### Added
 
 - **An optional incident feed for external agents (Pro).** A scheduled
@@ -33,24 +255,25 @@ version gets a matching GitHub release and git tag.
   probe says whether its lead tells it. See [Traces during a loss
   episode](probe-no-store.md#traces-during-a-loss-episode).
 
-### Fixed
+### Changed
 
-- **Moving the lead no longer hides that a probe's history stayed behind.**
-  A probe with no store sends each point once and keeps none, so when the
-  lead role moves its history stays on the old lead. Nothing said so: the
-  new lead asked the probe for a copy, the probe could not give one, and
-  the new lead then showed `replicating` while the probe called the copy
-  complete from 30 days before it joined. The cost: an owner who trusted
-  that and wiped the old lead would have deleted the only copy. Now
-  `smoking-pi fleet lead promote` names those probes before it changes
-  anything and asks you to accept it. **A script that moves the lead with
-  `--yes` needs `--accept-risk` too when there is such a probe.** Afterwards
-  `fleet nodes`, `fleet status`, Fleet – Nodes and the doctor say from when
-  the new lead has each one, and nothing before that is called verified. A
-  move made with v2.68.0 is shown correctly at the probe's next report after
-  the upgrade. `fleet delete-data` says when it is about to delete the only
-  copy. No data moves or is deleted by this change. See [Probes with no
-  store](fleet.md#probes-with-no-store).
+- **Persistent congestion runs on Jitterbug 2.7.0 (Pro, experimental).**
+  Jitterbug's Bayesian detector used to read the raw minimum RTT against a
+  prior centered on 0 ms with a noise near 1 ms², so what it found depended
+  on how far away a destination was. On the reference Pi, over the last
+  14 days, 7 of 11 targets had fewer than 2 change points (too few for
+  Jitterbug to judge anything), the other 4 had 2, and none had a
+  congestion period. The cost was a congestion row that stayed empty
+  whatever a destination's evenings looked like. 2.7.0 standardizes the
+  series before the detector: on a synthetic series with four evening
+  steps of 3 ms, 2.6.0 found at most one change point and no congestion
+  at +10, +100 or +1000 ms; 2.7.0 finds the four periods at every offset. The image now requires
+  `jitterbug-inference` 2.7 or later. Expect more and shorter periods from
+  the next pass on; the periods already stored were found by 2.6.0 and stay
+  as they are. Detection takes about 2.4 times the CPU (Jitterbug's own
+  measurement). Loss degradation is unchanged: it runs the same detector on
+  raw loss, without the new standardization. See [Where the stream
+  sits](inference.md#where-the-stream-sits-experimental).
 
 ## [2.68.0] — 2026-12-12
 

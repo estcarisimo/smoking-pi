@@ -488,7 +488,7 @@ class SpoolVerifier:
     for good (``unrepairable``), counted in hours as the lead reads them.
 
     ``unmet``: up to when a store asked for history this probe did not have
-    (nodestate.unmet_until). A lead older than v2.69.0 puts the scope's start
+    (nodestate.unmet_until). A lead of v2.71.1 or older puts the scope's start
     before that all the same; it gets its scope back as it sent it, and
     `fleet status` here claims nothing from before."""
 

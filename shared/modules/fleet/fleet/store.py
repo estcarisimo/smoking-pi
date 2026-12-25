@@ -582,9 +582,9 @@ class Store:
                 return row
             since, until = row["gap_since"], now
             if row["seed_result"] == "ignored":
-                # v2.68.0 asked such a probe for its history and left it at
-                # the answer. It was elsewhere only if it joined before this
-                # lead took the role.
+                # v2.68.0 to v2.71.1 asked such a probe for its history and
+                # left it at the answer. It was elsewhere only if it joined
+                # before this lead took the role.
                 until = int(row["seed_until"])
                 node = self.registry.node(node_id)
                 if self.active_since and node["enrolled_at"] < self.active_since:

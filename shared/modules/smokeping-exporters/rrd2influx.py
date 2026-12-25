@@ -59,6 +59,17 @@ cached next to the state file and bounded per round. A host with no IPv4
 answer is ``unknown``, an address on the LAN ``local``; neither is an
 error, and a later answer is a change like any other.
 
+And the anycast label (added 2026-12, docs/anycast.md): whether the LACeS
+anycast census lists the addresses the target's host resolves to, from
+``common/anycast.py`` over the census file in
+``<SMOKEPING_CONFIG_DIR>/routing/anycast`` (downloaded weekly, looked up
+locally). String fields ``anycast`` (``high``, ``comprehensive``,
+``mixed``, ``absent``, ``unknown`` or ``off``) and ``anycast_census`` (the
+census date), integer fields ``anycast_addresses``, ``anycast_listed``,
+``anycast_ab``, ``anycast_gcd``, ``anycast_chaos``, ``anycast_sites``, and
+boolean ``anycast_partial``. It is context beside the delivery kind, never
+part of it.
+
 WRITES (batched 2026-11): a cycle's points go to InfluxDB in as few
 requests as BATCH_LINES allows -- one per cycle with new rows -- instead of one
 request per RRD. The points themselves (measurement, tags, fields, second
@@ -90,6 +101,7 @@ import urllib.request
 from influxdb_client import InfluxDBClient, Point, WritePrecision
 
 # Baked into the image at /opt/smoking-pi (shared/modules/smokeping/Dockerfile).
+from common import anycast
 from common import asn as routing
 from common import spool
 from common.operators import Operators
@@ -438,14 +450,15 @@ def fetch_labels(base_url: str, token: str = "",
 
 
 UNKNOWN_DELIVERY = ("unknown", "unknown", 0)
+UNKNOWN_ANYCAST = anycast.Label(anycast.UNKNOWN, "", 0, 0, 0, 0, 0, 0, False)
 
 
-def label_points(body: dict, known: dict, now: int, delivery=None):
+def label_points(body: dict, known: dict, now: int, delivery=None, mark_of=None):
     """target_labels points for the active targets new to ``known`` or
     relabeled since, and ``known`` updated to match. ``delivery(name)`` is
-    the target's (operator, kind, asn); without it every target is
-    unknown. Targets that disappeared (or were deactivated) are
-    forgotten, so one that comes back is written again."""
+    the target's (operator, kind, asn), ``mark_of(name)`` its
+    ``common.anycast.Label``; without them every target is unknown.
+    Targets that disappeared (or were deactivated) are forgotten, so one that comes back is written again."""
     try:
         version = int(body.get("version") or 0)
     except (TypeError, ValueError):
@@ -460,22 +473,25 @@ def label_points(body: dict, known: dict, now: int, delivery=None):
         seen.add(name)
         categories = ",".join(sorted(str(c) for c in entry.get("categories") or []))
         operator, kind, asn = delivery(name) if delivery else UNKNOWN_DELIVERY
+        mark = mark_of(name) if mark_of else UNKNOWN_ANYCAST
         current = (str(entry.get("service") or ""), categories,
                    str(entry.get("label_source") or ""), version,
-                   str(operator), str(kind), int(asn or 0))
+                   str(operator), str(kind), int(asn or 0), tuple(mark))
         if known.get(name) == current:
             continue
         known[name] = current
-        points.append(Point("target_labels")
-                      .tag("target", name)
-                      .field("service", current[0])
-                      .field("categories", current[1])
-                      .field("label_source", current[2])
-                      .field("taxonomy_version", version)
-                      .field("operator", current[4])
-                      .field("kind", current[5])
-                      .field("asn", current[6])
-                      .time(now, WritePrecision.S))
+        point = (Point("target_labels")
+                 .tag("target", name)
+                 .field("service", current[0])
+                 .field("categories", current[1])
+                 .field("label_source", current[2])
+                 .field("taxonomy_version", version)
+                 .field("operator", current[4])
+                 .field("kind", current[5])
+                 .field("asn", current[6]))
+        for field, value in zip(anycast.Label._fields, mark):
+            point = point.field("anycast" if field == "anycast" else f"anycast_{field}", value)
+        points.append(point.time(now, WritePrecision.S))
     # An empty list is a config-manager without targets for a moment (a
     # restore, a migration), not every target gone: forgetting them all
     # would rewrite every label on the next round.
@@ -493,12 +509,14 @@ def active_hosts(body: dict) -> dict:
 
 
 def record_labels(write_api, bucket: str, known: dict, now: int,
-                  fetch=None, operators=None) -> int:
+                  fetch=None, operators=None, census=None) -> int:
     """Write target_labels points for what changed; returns how many. When
     config-manager cannot be asked, nothing changes; on a failed write
     ``known`` is put back, so the next round tries again. ``operators``
     (a ``common.operators.Operators``) looks up who delivers each target;
-    its lookups failing leaves those targets ``unknown``, never the round."""
+    its lookups failing leaves those targets ``unknown``, never the round.
+    ``census`` (a ``common.anycast.Census``) labels the addresses it
+    resolved; None writes ``off``."""
     if fetch is None:
         def fetch():
             return fetch_labels(os.getenv("CONFIG_API_URL") or DEFAULT_CONFIG_API_URL,
@@ -506,7 +524,7 @@ def record_labels(write_api, bucket: str, known: dict, now: int,
     body = fetch()
     if body is None:
         return 0
-    delivery = None
+    delivery = mark = None
     if operators is not None:
         hosts = active_hosts(body)
         try:
@@ -516,8 +534,11 @@ def record_labels(write_api, bucket: str, known: dict, now: int,
 
         def delivery(name):
             return operators.owner(name, hosts)
+
+        def mark(name):
+            return anycast.label(operators.addresses_of(name, hosts), census)
     before = dict(known)
-    points = label_points(body, known, now, delivery)
+    points = label_points(body, known, now, delivery, mark)
     if points and not write_with_retry(write_api, bucket, points):
         known.clear()
         known.update(before)
@@ -670,8 +691,12 @@ def main() -> int:
     hosts = {}
     labels = {}
     labels_due = 0.0
-    operators = Operators(pathlib.Path(state_file).with_name("rrd2influx_operators.json"))
+    operators = Operators(pathlib.Path(state_file).with_name("rrd2influx_operators.json"),
+                          addresses_fn=routing.addresses)
     table = routing.use_table(pathlib.Path(SMOKEPING_CONFIG_DIR) / "routing" / "rrd2influx")
+    census = anycast.Census(pathlib.Path(SMOKEPING_CONFIG_DIR) / "routing" / "anycast",
+                            url=os.getenv("ANYCAST_CENSUS_URL") or None,
+                            on=anycast.enabled())
 
     logging.info("RRD exporter started → %s (bucket: %s, pings/cycle: per-RRD "
                  "(fallback %d), state: %s)",
@@ -687,8 +712,10 @@ def main() -> int:
                 if time.time() >= labels_due:
                     labels_due = time.time() + LABELS_INTERVAL
                     table.refresh()  # never raises; owners unknown until it loads
+                    census.refresh()  # never raises; the label is unknown until it loads
                     changed = record_labels(write_api, influx_bucket, labels,
-                                            int(time.time()), operators=operators)
+                                            int(time.time()), operators=operators,
+                                            census=census)
                     if changed:
                         logging.info("target_labels: %d target(s) new or relabeled",
                                      changed)

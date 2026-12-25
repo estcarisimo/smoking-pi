@@ -23,8 +23,8 @@ point. Evidence beside the period; it never changes what was detected.
 a host that moved or changed provider: history from another connection is
 not this one's baseline.
 
-Bayesian change-point detection costs grow with the square of the number of
-bins, so the windows are bounded; the process runs at a lower CPU priority
+Bayesian change-point detection time grows with the square of the number
+of bins, so the windows are bounded; the process runs at a lower CPU priority
 so it never competes with the measurements. Reads InfluxDB only: with
 ``TSDB_TYPE=clickhouse`` it idles and says so in its status.
 """
