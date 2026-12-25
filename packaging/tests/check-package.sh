@@ -231,7 +231,7 @@ grep -q ' ok, 0 warn, 0 fail' /tmp/check-package.doctor.out || fail "doctor did 
 # the state mounts must have left /opt.
 mkdir -p /etc/smoking-pi
 for ed in basic standard pro; do
-    fill_env "/opt/smoking-pi/editions/$ed/.env.template" > /tmp/check-package.env
+    sed 's/^\([A-Z_]*\)=$/\1=dummy/' "/opt/smoking-pi/editions/$ed/.env.template" > /tmp/check-package.env
     files=(-f docker-compose.yml)
     [ -f "/opt/smoking-pi/editions/$ed/docker-compose.packaged.yml" ] && files+=(-f docker-compose.packaged.yml)
     # shellcheck disable=SC1091
