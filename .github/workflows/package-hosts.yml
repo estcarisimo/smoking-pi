@@ -311,6 +311,39 @@ jobs:
           sudo udevadm settle
           sudo systemctl start docker
           same_lead | diff "$RUNNER_TEMP/lead" -
+      - name: Without its lines in /etc/fstab Docker does not start either, and the same command puts them back
+        timeout-minutes: 15
+        run: |
+          . "$RUNNER_TEMP/device.sh"
+          cp /etc/fstab "$RUNNER_TEMP/fstab"
+          started=""
+          no_docker() {  # no_docker STATE: Docker would create a new database in it
+            sudo systemctl daemon-reload
+            sudo systemctl reset-failed docker  # so that no refusal is systemd's limit of starts
+            if sudo systemctl start docker; then started="$started $1;"; fi
+            echo "$1: Docker's volumes are on $(sudo findmnt -no SOURCE -T /var/lib/docker/volumes)"
+          }
+          put_back() {
+            lead --data-device "$DISK"
+            same_lead | diff "$RUNNER_TEMP/lead" -
+            sort /etc/fstab | diff <(sort "$RUNNER_TEMP/fstab") -
+          }
+          sudo systemctl stop smoking-pi docker.socket docker
+          drop_mounts
+          sudo sed -i '/smoking-pi/d' /etc/fstab
+          no_docker "with none of the lines"
+          put_back
+          # systemd makes the directories that the other two lines mount, on the
+          # host's own disk.
+          sudo systemctl stop smoking-pi docker.socket docker
+          drop_mounts
+          sudo sed -i '/ \/var\/lib\/smoking-pi-data ext4 /d' /etc/fstab
+          no_docker "without the disk's line"
+          sudo systemctl stop docker.socket docker
+          sudo mount "$DISK" /var/lib/smoking-pi-data
+          no_docker "with the disk mounted by hand after that"
+          put_back
+          [ -z "$started" ] || { echo "Docker started$started"; exit 1; }
       - name: What went wrong
         if: failure()
         run: |
