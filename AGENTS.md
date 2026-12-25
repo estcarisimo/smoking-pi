@@ -28,6 +28,12 @@ pip install -e shared/modules/doctor                            # once; the doct
 python -m doctor --repo-root .                                  # static checks (CI runs this)
 python -m doctor --repo-root . --live                           # ...against the running stack
 
+# The OpenTofu modules, from shared/cloud/hetzner; init downloads the provider
+export TF_PLUGIN_CACHE_DIR=~/.cache/tofu-plugins; mkdir -p "$TF_PLUGIN_CACHE_DIR"
+tofu fmt -check -recursive .
+for m in keep host; do tofu -chdir=$m init -backend=false -lockfile=readonly && tofu -chdir=$m test; done
+uvx --with-requirements tests/requirements.txt pytest tests     # offline; skips without the provider
+
 # Deploy one service, from editions/pro
 docker compose build <service> && docker compose up -d <service>
 ```
@@ -39,7 +45,8 @@ syntax, compose config ×3 with the packaging guards, doctor, every module's
 tests, the strict docs build, CodeQL, **every image built for arm64 and
 amd64** (not pushed; `Images build (all)` is the required check), and the
 `.deb` built and installed in Debian and Ubuntu containers
-(`package-hosts.yml`, which `release.yml` calls too). All must be
+(`package-hosts.yml`, which `release.yml` calls too), and the OpenTofu
+modules against a fake Hetzner API (`cloud-modules.yml`). All must be
 green; CodeQL on a PR is diff-only, so "0 results" on a PR means *no new
 alerts*, not "fixed". The release adds what only a release can prove:
 `release.yml` publishes the fourteen images to GHCR from the tag, starts the
@@ -67,6 +74,7 @@ merge: CI proves it builds, the Pi proves it runs.
 | `shared/modules/fleet/` | Pro, in progress (profiles `fleet` and `fleet-lead`, off by default): one image, `python -m fleet.agent` and `python -m fleet.lead`; `fleet/protocol.py` is the versioned agent↔lead contract (stdlib only), and docs/fleet-reference.md's protocol section is generated from it (`write_reference.py`). Node id in the env file (`FLEET_NODE_ID`), secrets only where `fleet/layout.py` says |
 | `shared/modules/common/` | The only code shared between images: Flux, charts, links, mutes, OpenClaw client, AS lookup (`asn.py`) |
 | `shared/modules/grafana/provisioning/` | Dashboards as JSON; separate trees for InfluxDB and ClickHouse |
+| `shared/cloud/hetzner/` | OpenTofu modules for a dedicated lead's machine on Hetzner Cloud: `keep/` (volume, and the IPv4 in public mode) and `host/` (server, firewall, SSH key), each with its own state so that destroying the host cannot reach the data. No secret goes in a variable or in `cloud-init.yaml`. `tests/` runs them against a fake API; no command uses them yet |
 | `docs/` | getting-started, fleet (the guide) and fleet-reference, alerting, mcp-server, openclaw-integration, remote-openclaw, wifi, http-probes, dns-probes, doctor, clickhouse, ipv6-gating, dns-observer, upgrades, packaging, release-acceptance |
 | `cli/` | The `smoking-pi` command: `smoking-pi` (bootstrap + dispatch), `lib/<area>.sh` (one file per command area), `tests/cli.bats`. Anything a user runs goes here, not into a new script |
 | `packaging/` | The shipped install path since v2.12.0: the systemd unit, the `.deb` builder, the apt repository builder, the Homebrew formula and their tests — see `docs/packaging.md` |
