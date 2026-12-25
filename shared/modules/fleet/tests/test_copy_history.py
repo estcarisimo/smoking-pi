@@ -149,10 +149,12 @@ def test_a_copy_before_the_move_leaves_only_what_changed_since(tmp_path):
     assert home.view(STANDBY_URL)["history"] is None
 
 
-def test_an_hour_that_does_not_arrive_keeps_the_record_open(home):
+@pytest.mark.parametrize("nth", [4, -1])
+def test_an_hour_that_does_not_arrive_keeps_the_record_open(home, nth):
+    """The last hour is the one of the move: this lead has points of its own in it."""
     copy, said = home.copier()
     new, put = home.fakes[STANDBY_URL], home.fakes[STANDBY_URL].put
-    lost = sorted(home.counts(LEAD_URL, f"node-{NODE}"))[4]
+    lost = sorted(home.counts(LEAD_URL, f"node-{NODE}"))[nth]
 
     def put_but_one(name, text, precision="ns"):
         at = int(text.splitlines()[0].rsplit(" ", 1)[1]) // 10**9
@@ -161,7 +163,9 @@ def test_an_hour_that_does_not_arrive_keeps_the_record_open(home):
     new.put = put_but_one
     assert copy.run() is False
     assert "NOT COPIED: 1 hours, the first Kitchen Pi" in said[-1]
-    assert gaps(home, STANDBY_URL) == around(home, lost)
+    assert_missing_on_record(home, STANDBY_URL, times(home, LEAD_URL))
+    [(since, until)] = gaps(home, STANDBY_URL)
+    assert until - since <= 2 * HOUR
     new.put = put
     copy, _ = home.copier()
     home.fakes[LEAD_URL].read.clear()
@@ -458,6 +462,11 @@ LAST = 9 * D, STILL, "there", None
            (2990, STILL, "there", None)),
       lead("there", (590, 1200, "here", "here"), (1990, 3000, "here", "here"),
            lacks=[(-7 * D, 700), (1100, 2100), (2900, STILL)])], []),
+    # The role went there, back and there again before the probe reported.
+    ([[0, 9 * D + 1800]],
+     [lead("here", (9 * D, 9 * D, "there", "there"), (9 * D, STILL, "there", None)),
+      lead("there", FIRST, (9 * D, 9 * D, "here", "here"), lacks=[(9 * D, STILL)],
+           held=[(60, 9 * D)])], []),
     # The probe reported to that lead once, in the second in which it gave the
     # role back.
     ([[2 * D, 2 * D + 1800]],
@@ -663,9 +672,10 @@ def test_a_lead_that_lost_all_of_a_probe_closes_nothing(three, deleted, order):
         three.fakes[LEAD_URL].points.pop(f"node-{NODE}")
     for _run in range(2):
         for url in order:
-            copy, _ = three.copier(to=THIRD_URL, ref=three.lead_id(url))
+            copy, said = three.copier(to=THIRD_URL, ref=three.lead_id(url))
             assert copy.run() is True
             assert_missing_on_record(three, THIRD_URL, measured)
+            assert any("Kitchen Pi" in text and "stays on record" in text for text in said)
     # What the second lead held is off the record all the same.
     [(_since, until)] = gaps(three, THIRD_URL)
     assert until <= three.moved_at + HOUR

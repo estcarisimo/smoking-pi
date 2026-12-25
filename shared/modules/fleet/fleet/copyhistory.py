@@ -372,22 +372,27 @@ def moves(leads: list[Source]) -> Iterator[tuple[float, float]]:
         # Two of them when the probe reported to it in that second alone.
         return [p for p in lead.lacks if p[0] <= at <= p[1]]
 
-    def after(lead: Source, term: Term) -> tuple[Source, Term] | None:
+    def after(lead: Source, term: Term, passed: dict[str, int]) -> tuple[Source, int] | None:
         # The two clocks may differ. A lead that stepped down did so in the
-        # other one's term, not at its start.
-        return min(((other, t) for other in leads for t in other.terms
-                    if t.took_from == lead.lead and term.handed_to in (None, other.lead)
+        # other one's term, not at its start. One that led before (``passed``)
+        # led again in a later term.
+        return min(((other, n) for other in leads for n, t in enumerate(other.terms)
+                    if n > passed.get(other.lead, -1) and t.took_from == lead.lead
+                    and term.handed_to in (None, other.lead)
                     and t.since - HOUR <= term.until <= t.until + HOUR),
-                   key=lambda found: abs(found[1].since - term.until), default=None)
+                   key=lambda found: abs(found[0].terms[found[1]].since - term.until),
+                   default=None)
 
     for lead in leads:
-        for term in lead.terms:
-            left, at = lacking(lead, term.until), (lead, term)
+        for n, term in enumerate(lead.terms):
+            left = lacking(lead, term.until)
             if not left or left[-1][0] < term.since:
                 continue  # it did not report to this lead in this term
-            since = left[-1][0]
-            while (at := after(*at)) is not None:
-                back = lacking(at[0], at[1].since)
+            since, at, passed = left[-1][0], (lead, term), {lead.lead: n}
+            while (found := after(*at, passed)) is not None:
+                other, i = found
+                at, passed[other.lead] = (other, other.terms[i]), i
+                back = lacking(other, at[1].since)
                 if not back:
                     break
                 until = back[0][1]
