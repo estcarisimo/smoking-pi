@@ -11,6 +11,17 @@ version gets a matching GitHub release and git tag.
 
 ### Fixed
 
+- **`fleet lead join` works after `role lead`.** `role lead` turns the lead
+  service on, and `fleet lead join` refused any host where that service was
+  on. A new host therefore had to join first and take the role second, and
+  a host that did it the other way was told that it already led a fleet,
+  with `fleet lead leave` as the way out, which a dedicated lead refuses.
+  The join now looks at what the host's lead volume holds. A service that
+  holds no fleet yet does not stop it. Either order ends on the same
+  settings. Both commands can be run again: on a standby of the same fleet,
+  `fleet lead join` joins nothing, exits 0, and finishes a join that
+  stopped before its settings were written. A join string for another fleet
+  is refused by name.
 - **A GitHub Actions cache export no longer fails an image build.**
   On `main`, after the merge that taught a probe with no store to trace
   during a loss episode, `Image build (alerter, arm64)` built the image

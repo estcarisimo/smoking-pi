@@ -321,8 +321,9 @@ role_to_lead() {
     echo "         itself once they are empty, and names any that holds a dashboard of yours: $(cli_name) logs grafana)"
     if [ -z "$(env_get FLEET_LEAD_URLS)" ]; then
         echo "Next, create the fleet: $cli fleet init --url https://$(host_address):$(fleet_lead_port)"
+        echo "Or make this host a standby lead of a fleet that has a lead: $cli fleet lead join --url https://$(host_address):$(fleet_lead_port)"
     else
-        echo "'$cli fleet status' shows the fleet it leads."
+        echo "'$cli fleet status' shows its fleet and its place in it."
     fi
 }
 

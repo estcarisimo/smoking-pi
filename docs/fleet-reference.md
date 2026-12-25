@@ -322,8 +322,12 @@ guide's [A second lead](fleet.md#a-second-lead) has the commands.
 ### Joining as a standby
 
 1. `smoking-pi fleet lead join` runs `fleet/standby.py` with a lead join
-   string (`spfleetlead1_…`) on stdin. It refuses a host that has lead
-   state, runs ClickHouse, or is a probe of another fleet.
+   string (`spfleetlead1_…`) on stdin. It refuses a host that leads or has
+   led a fleet, runs ClickHouse, or is a probe of another fleet. A lead
+   service that holds no fleet yet (`role lead`, `enable fleet-lead`) is
+   not lead state. On a standby of the same fleet the command joins
+   nothing: it sets `FLEET_LEAD_URLS` and starts the lead service when
+   either is missing.
 2. It checks the root against the string's SHA-256, makes its own
    intermediate key, and sends `POST /fleet/lead/enroll`. The active lead
    records the request as `pending`, and the new lead asks again every
@@ -334,8 +338,9 @@ guide's [A second lead](fleet.md#a-second-lead) has the commands.
 4. At the next ask the active lead adds the standby to the roster and
    publishes the list with both intermediates pinned.
 
-If the join stops after the approval, run `fleet lead remove` on the
-active lead and join again.
+If the join stops after the approval, run it again. When the new lead
+kept nothing (`fleet lead list` there says it leads no fleet), run
+`fleet lead remove` on the active lead first and use a new join string.
 
 ### The routes between leads
 
