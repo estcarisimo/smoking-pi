@@ -69,7 +69,8 @@ lead_host_published() {
 # it before it runs any, and nothing in it can swallow the rest. Argument: the
 # data device, or nothing.
 #
-# `data` is one of: missing, another (is in use already), mounted (elsewhere),
+# `data` is one of: busy (another run is at work on it), missing, another (is
+# in use already), twin (another carries the label), mounted (elsewhere),
 # divided, foreign, content, blank, ours, unused (ours, and nobody named it),
 # or absent (this host's own, not attached), with a detail.
 lead_host_facts_script() {
@@ -93,16 +94,19 @@ say addresses "$(ip -4 -o addr show 2>/dev/null | awk '{ sub("/.*", "", $4); pri
 say public_v6 "$(ip -6 -o addr show scope global 2>/dev/null | awk '$4 ~ /^[23]/ { sub("/.*", "", $4); print $4 }' | head -n 1)"
 say tailnet "$(tailscale ip -4 2>/dev/null | head -n 1)"
 say package "$(dpkg-query -W -f '${db:Status-Status} ${Version}' smoking-pi 2>/dev/null | sed -n 's/^installed //p')"
+# (Whether this command can go on with that package.)
+case "$(smoking-pi fleet --help 2>/dev/null)" in *"--data-device"*) say settles yes ;; esac
 at=/var/lib/smoking-pi-data rule=/etc/systemd/system/docker.service.d/smoking-pi-data.conf
 on="$(findmnt -nro SOURCE -M "$at")"
-# (A run whose connection dropped may be formatting the device now.)
-[ ! -e /run/smoking-pi-data.lock ] || $as flock -s -w 10 /run/smoking-pi-data.lock true
+labeled() { $as blkid -c /dev/null -o device -t LABEL=smoking-pi-data | xargs -r readlink -f; }
 data_kind() {
     [ -b "$dev" ] || { echo missing; return; }
     mounts="$(findmnt -nro TARGET -S "$dev")"
     other="$(printf '%s\n' "$mounts" | grep -vxF -e "$at" -e /var/lib/docker/volumes -e /etc/smoking-pi | head -n 1)"
     known="$($as blkid -p -o value -s TYPE -s PTTYPE "$dev" 2>/dev/null | tr '\n' ' ')"
+    twin="$(labeled 2>/dev/null | grep -vxF "$dev" | head -n 1)"
     if [ -n "$on" ] && [ "$on" != "$dev" ]; then echo "another $on"
+    elif [ -z "$on" ] && [ -n "$twin" ]; then echo "twin $twin"
     elif [ -n "$other" ]; then echo "mounted $other"
     elif [ "$(lsblk -nro NAME "$dev" | wc -l)" -gt 1 ]; then echo divided
     elif [ "$($as blkid -p -o value -s LABEL "$dev" 2>/dev/null)" = smoking-pi-data ]; then echo ours
@@ -112,8 +116,11 @@ data_kind() {
     else echo content
     fi
 }
-data="" dev=""
-if [ -n "${1:-}" ]; then
+data="" dev="" lock=/run/smoking-pi-data.lock
+# A run whose connection dropped goes on alone. It may be formatting the
+# device now, and half a filesystem reads as somebody's data.
+if [ -e "$lock" ] && ! $as flock -s -w 60 "$lock" true; then data=busy
+elif [ -n "${1:-}" ]; then
     dev="$(readlink -f "$1")"
     data="$(data_kind)"
 elif [ -n "$on" ]; then data=ours
@@ -123,12 +130,14 @@ fi
 say data "$data"
 [ ! -b "$dev" ] || say data_size "$(lsblk -dnro SIZE "$dev")"
 ask() { $as docker "$@"; }
+waits=""
 if [ -e "$rule" ]; then
-    if $as mountpoint -q /var/lib/docker/volumes && $as mountpoint -q /etc/smoking-pi; then
+    if [ -n "$on" ] && $as test -e /var/lib/docker/volumes/.smoking-pi-data && $as test -e /etc/smoking-pi/.smoking-pi-data; then
         say data_ready yes
     else
         # docker.socket listens all the same, and a question there waits for a
         # Docker that cannot start.
+        waits=yes
         ask() { false; }
     fi
 elif [ -z "$on" ]; then
@@ -160,8 +169,7 @@ if [ -n "$env" ]; then
     say role "${role:-all}"
     say urls "$(setting FLEET_LEAD_URLS)"
     say data_release "$(kept release 2>/dev/null)"
-    if [ "$role" = lead ]; then
-        case "$(smoking-pi install --help 2>/dev/null)" in *"a dedicated lead already is finished"*) say settles yes ;; esac
+    if [ "$role" = lead ] && [ -z "$waits" ]; then
         say fleet "$($as smoking-pi fleet status --json 2>/dev/null | tr -d '\n')"
     fi
 fi
@@ -225,8 +233,11 @@ lead_host_needs_package() {
     [ "${LEAD_HOST[role]:-}" != lead ] || { [ -z "${LEAD_HOST[package]:-}" ] && [ "${LEAD_HOST[data]:-}" = ours ]; }
 }
 
-# Whether this run installs the package there: $1 is the version.
-lead_host_installs_package() { lead_host_needs_package && [ "${LEAD_HOST[package]:-}" != "$1" ]; }
+# Whether this run installs the package there: $1 is the version. One that is
+# there and too old is asked for again, and refused again.
+lead_host_installs_package() {
+    lead_host_needs_package && [ "${LEAD_HOST[package]:-}:${LEAD_HOST[settles]:-}" != "$1:yes" ]
+}
 
 # Whether the data device holds a lead that has a fleet (its addresses are
 # written after the fleet), and nothing serves it: a new server with an old
@@ -250,6 +261,10 @@ lead_host_kept_urls() {
 lead_host_check_data() {
     local data="${LEAD_HOST[data]:-}" at="${LEAD_HOST[data_size]:-}" detail
     detail="${data#* }"
+    if [ "$data" = busy ]; then
+        lead_host_row no data "another run of this command is at work on the host's data device. Give it some minutes, then run this again"
+        return 0
+    fi
     if [ -z "$LEAD_HOST_DEVICE" ]; then
         case "${data%% *}:${LEAD_HOST[role]:-}" in
             *:lead) ;;
@@ -274,6 +289,7 @@ lead_host_check_data() {
             fi ;;
         missing) lead_host_row no data "$LEAD_HOST_DEVICE is not a disk of this host. 'lsblk' there lists them" ;;
         another) lead_host_row no data "$at: this host keeps its lead's data on $detail already" ;;
+        twin) lead_host_row no data "$at: $detail of this host has the label smoking-pi-data already, so it may hold a lead's data. Give that one, or detach it" ;;
         mounted) lead_host_row no data "$at: in use, mounted on $detail" ;;
         divided) lead_host_row no data "$at: it has partitions, or something else is built on it: give a whole disk that is blank" ;;
         foreign) lead_host_row no data "$at: it holds something else ($detail), and only a blank disk is formatted. $(lead_host_blank_hint)" ;;
@@ -509,6 +525,10 @@ cat > /etc/systemd/system/docker.service.d/smoking-pi-data.conf <<'UNIT'
 # Docker does not start without it.
 [Unit]
 RequiresMountsFor=/var/lib/docker/volumes /etc/smoking-pi
+# For a path with no line in /etc/fstab, RequiresMountsFor= requires nothing.
+# These two files are on the device only.
+AssertPathExists=/var/lib/docker/volumes/.smoking-pi-data
+AssertPathExists=/etc/smoking-pi/.smoking-pi-data
 UNIT
 # By UUID: a device's name can change at any boot. nofail: without the device
 # the host still boots, and answers SSH.
@@ -530,7 +550,7 @@ systemctl daemon-reload
 # Nothing is printed from here to the end: a dropped connection would stop the
 # script at its next line, with Docker down.
 docker_here() { [ "$(systemctl show -p LoadState --value docker.service)" = loaded ]; }
-if ! mountpoint -q /var/lib/docker/volumes && docker_here; then
+if [ ! -e /var/lib/docker/volumes/.smoking-pi-data ] && docker_here; then
     systemctl stop docker.socket docker.service >/dev/null 2>&1 || true
     ! systemctl is-active -q docker.service || no "Docker is running and does not stop."
 fi
@@ -539,9 +559,14 @@ mountpoint -q "$at" || mount "$at"
 chmod 0700 "$at"
 install -d -m 0701 "$at/docker-volumes"
 install -d -m 0750 "$at/etc"
+touch "$at/docker-volumes/.smoking-pi-data" "$at/etc/.smoking-pi-data"
 [ -d /var/lib/docker ] || install -d -m 0710 /var/lib/docker
 for where in /var/lib/docker/volumes /etc/smoking-pi; do
-    mountpoint -q "$where" || { mkdir -p "$where"; mount "$where"; }
+    [ ! -e "$where/.smoking-pi-data" ] || continue
+    # (Without the disk's own line, systemd mounts a directory of the host's disk.)
+    ! mountpoint -q "$where" || umount "$where"
+    mkdir -p "$where"
+    mount "$where"
 done
 ! docker_here || systemctl start docker.service
 echo "$device is mounted for /var/lib/docker/volumes and /etc/smoking-pi, and Docker waits for it at every boot."
@@ -551,12 +576,12 @@ SH
 
 # The package, on the host: this project's apt repository, and first Docker's
 # on Debian 12, which has no Compose v2 of its own (docs/packaging.md).
-# Arguments: the version, the repository's URL, and `data-device` with one.
+# Arguments: the version, and the repository's URL.
 lead_host_package_script() {
     cat <<'SH'
 {
 set -euo pipefail
-version="$1" repo="$2" data="${3:-}"
+version="$1" repo="$2"
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C
 get() { apt-get -q -o DPkg::Lock::Timeout=300 "$@"; }
 # A new machine updates itself at its first boot, and a run whose connection
@@ -587,13 +612,11 @@ echo "deb [signed-by=/etc/apt/keyrings/smoking-pi.gpg] $repo ./" > /etc/apt/sour
 unlocked get update
 # Nothing is installed here yet, so an older version than one apt left loses nothing.
 get install -y --allow-downgrades "smoking-pi=$version"
-case "$(smoking-pi install --help)" in
-    *"--role all|lead"*) ;;
-    *) echo "smoking-pi $version cannot install a dedicated lead: give a newer one with --version." >&2; exit 1 ;;
-esac
-[ -z "$data" ] || case "$(smoking-pi fleet --help)" in
+# A package that has the option also installs a dedicated lead, and records
+# itself on a data device.
+case "$(smoking-pi fleet --help)" in
     *"--data-device"*) ;;
-    *) echo "smoking-pi $version does not record itself on a data device: give a newer one with --version." >&2; exit 1 ;;
+    *) echo "smoking-pi $version is too old for this command: give a newer one with --version." >&2; exit 1 ;;
 esac
 } </dev/null
 SH
@@ -862,7 +885,7 @@ fleet_lead_install() {
 
     if lead_host_installs_package "$version"; then
         echo; echo "== Installing smoking-pi $version on $LEAD_HOST_SSH"
-        lead_host_package_script | lead_ssh "${LEAD_HOST_SUDO}bash -s -- '$version' '$LEAD_HOST_APT'${LEAD_HOST_DEVICE:+ data-device}" || rc=$?
+        lead_host_package_script | lead_ssh "${LEAD_HOST_SUDO}bash -s -- '$version' '$LEAD_HOST_APT'" || rc=$?
         [ "$rc" = 0 ] || { lead_ssh_failed "$rc" "installing the package"; return 1; }
     fi
     if [ "$returns" = 1 ] && [ -n "$given" ]; then

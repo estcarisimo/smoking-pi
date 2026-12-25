@@ -157,7 +157,13 @@ host itself mounts the disk by its UUID.
 The command formats a disk only when every byte of it is zero. It reads the
 whole disk to know that. It refuses a disk that has a filesystem, partitions
 or any other data, one that is mounted, and one that it does not find. If
-nothing on a refused disk matters, the refusal says how to erase it.
+nothing on a refused disk matters, the refusal says how to erase it. A volume
+from an earlier version of `shared/cloud/hetzner/keep` has an empty ext4
+filesystem, so the command refuses that volume too, until you erase it.
+
+The command also refuses a disk while another one on the host has the label
+`smoking-pi-data`. That other disk may hold your lead's data. Detach it before
+you start a new lead on a blank one.
 
 Three things are on the data device:
 
@@ -169,6 +175,10 @@ Docker does not start while the data device is missing. Without that rule, it
 would start the lead on an empty database. The server still boots and answers
 SSH, but a `docker` command there waits and prints nothing. Attach the disk
 again, and run `sudo systemctl start docker` on the host.
+
+Docker does not start either when `/etc/fstab` has lost the lines that mount
+the data device. In that case, run the install command again with
+`--data-device`. It puts the lines back and starts the lead.
 
 The command moves no data. It refuses `--data-device` on a host that already
 has a lead, or any Docker volume, on its own disk.
@@ -259,6 +269,10 @@ waits for the package install, the containers and `fleet init` of the first
 one. If the first one waits for its approval as a standby, the new run shows
 that request again and waits with it. Approve that one. The new run uses its
 own join string only if the first request ends without a join.
+
+While the first run still prepares the data device, the new one waits one
+minute, says so and stops. The first run may be reading the whole disk, so
+give it some minutes before you run the command again.
 
 A run that was cut while it prepared a data device either left the disk blank
 or finished the filesystem. A server that lost power in the middle can leave a

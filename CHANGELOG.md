@@ -78,11 +78,11 @@ version gets a matching GitHub release and git tag.
   finds the lead there and starts it, and creates no fleet. It formats a disk
   only when every byte of it is zero, and refuses any other. It refuses a
   release older than the one that wrote the data. Docker does not start while
-  the disk is missing, because it would create an empty database. The
-  OpenTofu module `shared/cloud/hetzner/keep` no longer formats the volume,
-  so that this command does. Tested in CI with a loop device, not yet with a
-  provider's volume. A data device is not a backup
-  (docs/install-lead-over-ssh.md, "A data device is not a backup").
+  the disk is missing or `/etc/fstab` has lost its lines, because it would
+  create an empty database. The OpenTofu module `shared/cloud/hetzner/keep`
+  no longer formats the volume, so that this command does. Tested in CI with
+  a loop device, not yet with a provider's volume. A data device is not a
+  backup (docs/install-lead-over-ssh.md, "A data device is not a backup").
 
 ### Changed
 

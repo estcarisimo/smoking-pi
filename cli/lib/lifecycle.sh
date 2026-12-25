@@ -665,11 +665,13 @@ cmd_purge() {
     # go on calling an MCP server that is gone.
     [ "$SMOKING_PI_EDITION" != pro ] || openclaw_automations_cleanup purge || true
     compose down
+    local left=0
     if [ -n "$vols" ]; then
         # Report and carry on to the --config cleanup: a volume still held
         # by a stray container is a message, not a reason to leave the env
         # file behind.
-        echo "$vols" | xargs docker volume rm >/dev/null || echo "warning: some volumes could not be removed (docker volume ls)" >&2
+        echo "$vols" | xargs docker volume rm >/dev/null \
+            || { left=1; echo "warning: some volumes could not be removed (docker volume ls)" >&2; }
     fi
     if [ "$config" = 1 ]; then
         rm -f "$ENV_FILE"
@@ -678,7 +680,7 @@ cmd_purge() {
         # ever being removed by apt purge.
         [ -z "$EDITION_FILE" ] || rm -f "$EDITION_FILE"
         # With the data gone, no release is too old for the device.
-        rm -f "$HOST_DATA/release"
+        [ "$left" = 1 ] || rm -f "$HOST_DATA/release"
         rm -rf "$(config_dir)" "$(output_dir)"
         # From a clone the directories are tracked as .gitkeep placeholders.
         # Packaged, they are not put back: an empty /etc/smoking-pi/config

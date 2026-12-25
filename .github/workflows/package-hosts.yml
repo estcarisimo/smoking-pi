@@ -252,6 +252,13 @@ jobs:
           lead --data-device "$DISK" --plan | grep -F 'it looks blank'
           refused 'some of its bytes are not zero. Nothing was written to it.'
           erase
+          # Blank, beside a disk with the label.
+          truncate -s 64M "$RUNNER_TEMP/other.img"
+          other=$(sudo losetup -f --show "$RUNNER_TEMP/other.img")
+          sudo mkfs.ext4 -q -L smoking-pi-data "$other"
+          refused "$other of this host has the label smoking-pi-data already"
+          sudo wipefs -q --all "$other"
+          sudo losetup -d "$other"
       - name: A lead on a blank data device, with a connection that drops once it is mounted
         run: |
           . "$RUNNER_TEMP/device.sh"

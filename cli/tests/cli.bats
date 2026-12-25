@@ -9291,10 +9291,10 @@ case "$cmd" in
         [ ! -f "$SIM/disk" ] || printf 'data %s\ndata_size 10G\n' "$(cat "$SIM/disk")"
         [ ! -f "$SIM/mounted" ] || echo "data_ready yes"
         [ ! -f "$SIM/package" ] || echo "package $(cat "$SIM/package")"
+        [ ! -f "$SIM/package" ] || [ -f "$SIM/older" ] || echo "settles yes"
         [ ! -f "$SIM/volumes" ] || echo "traces $(cat "$SIM/volumes")"
         if [ -f "$SIM/role" ]; then
             echo "env yes"; echo "edition pro"; echo "role $(cat "$SIM/role")"
-            [ -f "$SIM/older" ] || echo "settles yes"
             [ ! -f "$SIM/urls" ] || echo "urls $(cat "$SIM/urls")"
             [ ! -f "$SIM/release" ] || echo "data_release $(cat "$SIM/release")"
             [ ! -f "$SIM/fleet" ] || [ ! -f "$SIM/up" ] || echo "fleet {\"lead\": {\"role\": \"$(cat "$SIM/fleet")\", \"state\": \"serving\", \"fleet_id\": \"0b1e2f3a-0000-4000-8000-000000000001\"}}"
@@ -9307,7 +9307,8 @@ case "$cmd" in
         cut_here mount && exit 255 ;;
     *"bash -s -- '"*)
         cut_here package && exit 255
-        echo "$cmd" | sed "s/.*bash -s -- '\([^']*\)'.*/\1/" > "$SIM/package" ;;
+        echo "$cmd" | sed "s/.*bash -s -- '\([^']*\)'.*/\1/" > "$SIM/package"
+        [ ! -f "$SIM/older" ] || { echo "smoking-pi $(cat "$SIM/package") is too old" >&2; exit 1; } ;;
     *"smoking-pi install --role lead "*)
         if [ ! -f "$SIM/role" ] || [ "$(cat "$SIM/role")" != lead ]; then echo "$n" >> "$SIM/generated"; fi
         if cut_here install; then echo all > "$SIM/role"; exit 255; fi
@@ -9346,7 +9347,7 @@ STUB
 # The simulated host as it was before anything was installed on it.
 sim_new_host() {
     local f
-    for f in package role volumes fleet urls release up disk mounted formatted was_cut generated created; do rm -f "${SIM:?}/$f"; done
+    for f in package older role volumes fleet urls release up disk mounted formatted was_cut generated created; do rm -f "${SIM:?}/$f"; done
     : > "$SSH_LOG"
 }
 
@@ -9572,7 +9573,9 @@ sudo -n smoking-pi fleet init --yes --url 'https://203.0.113.7:8443' --name 'Hom
 }
 
 # The facts the real script reads on a host whose /etc/smoking-pi is $1, with
-# `docker` answering only for the Compose project $SIM_PROJECT.
+# `docker` answering only for the Compose project $SIM_PROJECT. $2 is a data
+# device: a file, on a host where $1.lock is the lock and $SIM_LABELED lists
+# the disks that carry the label.
 real_facts() {
     cat > "$BATS_TEST_TMPDIR/bin8/docker" <<'STUB'
 #!/bin/sh
@@ -9584,8 +9587,38 @@ exit 0
 STUB
     printf '#!/bin/sh\n[ "$1" != -n ] || shift\nexec "$@"\n' > "$BATS_TEST_TMPDIR/bin8/sudo"
     printf '#!/bin/sh\nexit 1\n' > "$BATS_TEST_TMPDIR/bin8/tailscale"
+    printf '#!/bin/sh\nexit 1\n' > "$BATS_TEST_TMPDIR/bin8/findmnt"
+    cat > "$BATS_TEST_TMPDIR/bin8/blkid" <<'STUB'
+#!/bin/sh
+for dev; do :; done
+case "$*" in
+    *"-t LABEL=smoking-pi-data") printf '%s\n' $SIM_LABELED ;;
+    *"-s LABEL "*) case " $SIM_LABELED " in *" $dev "*) echo smoking-pi-data ;; esac ;;
+esac
+STUB
+    printf '#!/bin/sh\necho sdx\n' > "$BATS_TEST_TMPDIR/bin8/lsblk"
+    printf '#!/bin/sh\n' > "$BATS_TEST_TMPDIR/bin8/wipefs"
     chmod +x "$BATS_TEST_TMPDIR/bin8/"*
-    bash -c '. "$1"; lead_host_facts_script' _ "$REPO/cli/lib/leadhost.sh" | sed "s#/etc/smoking-pi#$1#g" | sh -s
+    bash -c '. "$1"; lead_host_facts_script' _ "$REPO/cli/lib/leadhost.sh" \
+        | sed "s#/etc/smoking-pi#$1#g; s#/run/smoking-pi-data.lock#$1.lock#g; s#flock -s -w [0-9]*#flock -s -w 1#; s#\[ -b \"\$dev\" \]#[ -s \"\$dev\" ]#" \
+        | sh -s -- ${2:+"$2"}
+}
+
+@test "fleet lead install --data-device: what the host says of a disk while another carries the label, or another run is at work" {
+    lead_host_setup
+    etc="$BATS_TEST_TMPDIR/hostetc"; mkdir -p "$etc"
+    disk="$BATS_TEST_TMPDIR/new-disk"; truncate -s 1M "$disk"
+    says() { found="$(real_facts "$etc" "$disk" | sed -n 's/^data //p')"; [ "$found" = "$1" ] || { echo "$found, not $1"; false; }; }
+    SIM_LABELED="" says blank
+    SIM_LABELED="$disk" says ours
+    SIM_LABELED="$BATS_TEST_TMPDIR/hostkey" says "twin $BATS_TEST_TMPDIR/hostkey"
+    SIM_LABELED="$BATS_TEST_TMPDIR/hostkey $disk" says "twin $BATS_TEST_TMPDIR/hostkey"
+    # A run that ended left its lock file.
+    touch "$etc.lock"
+    SIM_LABELED="$disk" says ours
+    exec 8>"$etc.lock"; flock 8
+    SIM_LABELED="" says busy
+    exec 8>&-
 }
 
 @test "fleet lead install: a Basic or Standard host that measures is refused, never taken for one that never started" {
@@ -9623,11 +9656,35 @@ STUB
     [ "$status" -eq 0 ]
 }
 
-@test "fleet lead install knows a lead that settles by its own help text" {
-    said="$(sed -n 's/.*\*"\(.*\)"\*) say settles yes.*/\1/p' "$REPO/cli/lib/leadhost.sh")"
-    [ -n "$said" ]
-    run "$CLI" install --help
-    [[ "$output" == *"$said"* ]]
+@test "fleet lead install knows a package that it can go on with by its own help text" {
+    # Asked by the facts, and after the install of the package.
+    said="$(grep -A 2 'case "$(smoking-pi fleet --help' "$REPO/cli/lib/leadhost.sh" | sed -n 's/.*\*"\(.*\)"\*).*/\1/p')"
+    [ "$said" = "--data-device
+--data-device" ] || { echo "$said"; false; }
+    run "$CLI" fleet --help
+    [[ "$output" == *--data-device* ]]
+}
+
+@test "fleet lead install: a package too old for this command stops every run, not only the one that installed it" {
+    lead_host_setup
+    for disk in "" "blank" "ours"; do
+        sim_new_host; touch "$SIM/older"
+        more=(); [ -z "$disk" ] || { echo "$disk" > "$SIM/disk"; more=(--data-device "$DISK"); }
+        # (A lead that comes with its disk.)
+        [ "$disk" != ours ] || { echo lead > "$SIM/role"; echo active > "$SIM/fleet"; echo https://203.0.113.7:8443 > "$SIM/urls"; }
+        for again in 1 2 3; do
+            lead_install --listen public --init --version 9.9.8 "${more[@]}"
+            [ "$status" -eq 1 ] || { echo "$disk, run $again: $output"; false; }
+            [[ "$output" == *"smoking-pi 9.9.8 is too old"* ]] || { echo "$disk, run $again: $output"; false; }
+        done
+        if lead_host_ran | grep 'smoking-pi install'; then false; fi
+    done
+    # A newer one, as the message asks.
+    sim_new_host; touch "$SIM/older"
+    lead_install --listen public --init --version 9.9.8
+    rm "$SIM/older"
+    lead_install --listen public --init --version 9.9.9
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
 }
 
 @test "fleet lead install cut at any step: the same command again finishes, and does nothing twice" {
@@ -9675,8 +9732,17 @@ DISK=/dev/disk/by-id/scsi-0HC_Volume_12345
     says_no "sudo wipefs --all $DISK && sudo blkdiscard --zeroout $DISK" "data foreign ext4"
     says_no "it is not blank, and what it holds is not known" "data content"
     says_no "this host keeps its lead's data on /dev/sdc already" "data another /dev/sdc"
+    says_no "/dev/sdc of this host has the label smoking-pi-data already" "data twin /dev/sdc" "data_size 10G"
+    says_no "another run of this command is at work on the host's data device" "data busy"
     says_no "the host's own disk has data already (/etc/smoking-pi/env)" "data blank" "own /etc/smoking-pi/env"
     says_no "Docker keeps its data in /srv/docker there" "data blank" "docker_root /srv/docker"
+    # Nothing to erase a disk that another run is formatting, nor a lead's.
+    for data in "data busy" "data twin /dev/sdc"; do
+        cp "$SIM/base" "$SIM/base.good"; echo "$data" >> "$SIM/base"
+        lead_install --init --listen public --data-device "$DISK"
+        [[ "$output" != *wipefs* ]]
+        cp "$SIM/base.good" "$SIM/base"
+    done
     # An answer with no word of the disk.
     says_no "it is not blank" "data_size 10G"
     # A name that could be anything else on the host's command line.
@@ -9699,7 +9765,7 @@ DISK=/dev/disk/by-id/scsi-0HC_Volume_12345
     lead_install --init --listen public --data-device "$DISK"
     [ "$status" -eq 0 ] || { echo "$output"; false; }
     [ "$(lead_host_ran)" = "sudo -n bash -s -- '$DISK'
-sudo -n bash -s -- '9.9.9' 'https://estcarisimo.github.io/smoking-pi/apt' data-device
+sudo -n bash -s -- '9.9.9' 'https://estcarisimo.github.io/smoking-pi/apt'
 sudo -n smoking-pi install --role lead --listen public --yes
 sudo -n smoking-pi fleet init --yes --url 'https://203.0.113.7:8443'" ]
 }
@@ -9829,11 +9895,24 @@ sudo -n smoking-pi install --role lead --listen public --yes" ]
     [ ! -e "$SMOKING_PI_HOST_DATA/release" ]
 }
 
-@test "fleet lead install knows a package that records itself by its own help text" {
-    said="$(sed -n '/fleet --help/,/esac/s/.*\*"\(.*\)"\*) ;;.*/\1/p' "$REPO/cli/lib/leadhost.sh")"
-    [ "$said" = --data-device ]
-    run "$CLI" fleet --help
-    [[ "$output" == *"$said"* ]]
+@test "a data device records the images that wrote on it, not the package that started them" {
+    export SMOKING_PI_HOST_DATA="$BATS_TEST_TMPDIR/hostdata"
+    printf 'version: 2.72.0\n' > "$STUB_HOME/CITATION.cff"
+    for pair in 2.73.0=2.73.0 2.73.0-rc.1=2.73.0~rc.1 2.71.0=2.71.0 dev=2.72.0 latest=2.72.0; do
+        rm -rf "$SMOKING_PI_HOST_DATA"; mkdir -p "$SMOKING_PI_HOST_DATA/etc"
+        SMOKING_PI_VERSION="${pair%%=*}" "$CLI" up
+        [ "$(cat "$SMOKING_PI_HOST_DATA/release")" = "${pair#*=}" ] || { echo "$pair: $(cat "$SMOKING_PI_HOST_DATA/release")"; false; }
+    done
+}
+
+@test "purge --config keeps the data device's release while a volume is still there" {
+    export SMOKING_PI_HOST_DATA="$BATS_TEST_TMPDIR/hostdata"
+    mkdir -p "$SMOKING_PI_HOST_DATA/etc"; echo 2.100.1 > "$SMOKING_PI_HOST_DATA/release"
+    fail_docker_on 'volume rm'
+    run "$CLI" purge --yes --config
+    [ "$status" -eq 0 ] || { echo "$output"; false; }
+    [[ "$output" == *"some volumes could not be removed"* ]]
+    [ "$(cat "$SMOKING_PI_HOST_DATA/release")" = 2.100.1 ]
 }
 
 @test "fleet lead install: a port nobody asked for on a public address fails the run" {

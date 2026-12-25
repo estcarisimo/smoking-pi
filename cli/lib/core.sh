@@ -91,11 +91,14 @@ HOST_DATA="${SMOKING_PI_HOST_DATA:-/var/lib/smoking-pi-data}"
 data_release_record() {
     # The newest release whose services ran on the data device, written on the
     # device before they run, spelled as its package (X.Y.Z~rc.N): the install
-    # on a new server refuses an older one.
+    # on a new server refuses an older one. SMOKING_PI_VERSION, the images'
+    # tag, can be a pin that differs from the package.
     [ -d "$HOST_DATA/etc" ] || return 0
     local file="$HOST_DATA/release" kept="" mine
     [ ! -f "$file" ] || kept="$(head -n 1 "$file")"
-    mine="$(installed_version)"; mine="${mine/-rc./\~rc.}"
+    mine="${SMOKING_PI_VERSION:-}"
+    [[ "$mine" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || mine="$(installed_version)"
+    mine="${mine/-rc./\~rc.}"
     [ "$mine" != "$kept" ] || return 0
     [ "$(printf '%s\n' "$kept" "$mine" | sort -V | tail -n 1)" = "$mine" ] || return 0
     printf '%s\n' "$mine" > "$file.new" && mv "$file.new" "$file"
