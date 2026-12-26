@@ -911,6 +911,7 @@ POST volumes/N/actions/change_protection" ] || { happened; false; }
     exits 4
     says "The server runs, and it is not a lead yet: it is not in your tailnet."
     says "Create an auth key"
+    says_not "not a Tailscale auth key"
     says "ssh -t smokingpi@203.0.113.102 sudo tailscale up --accept-dns=false"
     says "smoking-pi cloud apply office"
     if happened | grep 'smoking-pi install'; then false; fi
