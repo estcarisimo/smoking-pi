@@ -104,6 +104,12 @@ class LeadPaths:
         return self.root / "lead" / "differences.json"
 
     @property
+    def history_copy(self) -> Path:
+        """The hours copied from another lead (fleet/copyhistory.py), SQLite.
+        No secret."""
+        return self.root / "lead" / "history-copy.db"
+
+    @property
     def root_cert(self) -> Path:
         return self.root / "lead" / "ca" / "root.pem"
 

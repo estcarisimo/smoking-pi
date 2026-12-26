@@ -9,19 +9,24 @@ from __future__ import annotations
 import gzip
 import json
 import time
+from types import SimpleNamespace
 
 from common.spool import Spool, SpoolWriteApi
-from leadkit import LEAD_URL, NODE, Clock, attach_store, make_lead
+from fakeinflux import ORG_ID
+from leadkit import (LEAD_URL, NODE, NODE2, Clock, attach_store, call, enroll, heartbeat_body,
+                     make_lead)
 from pointinflux import PointInflux
 from test_agent_lead import join_string, node_cfg
 from test_data_joint import _WsgiConn
 from test_standby import STANDBY_URL, Wsgi, run_join, standby_cfg, token
 
-from fleet import admin, join, lead, pki, promote, protocol, settings, standby
+from fleet import admin, copyhistory, join, lead, pki, promote, protocol, settings, standby
 from fleet.agent import Agent
 from fleet.layout import node_paths
+from fleet.transport import TransportError
 
 HOUR = 3600
+NODE3 = "8b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e"
 THIRD_URL = "https://third.example:8443"
 
 
@@ -47,7 +52,9 @@ class _Upstream:
         self.leads, self.paths = leads, paths
 
     def connect(self, base_url, tls):
-        base = next(b for b in self.leads if base_url.startswith(b))
+        base = next((b for b in self.leads if base_url.startswith(b)), None)
+        if base is None:
+            raise TransportError("refused")
         return _WsgiConn(self.leads[base], self.paths.chain.read_text()), base_url[len(base):]
 
 
@@ -96,6 +103,9 @@ class Home:
             protocol.LeadJoinString.parse(text), name=name, urls=(url,), at=to,
             root_key=self.paths[LEAD_URL].root_key.read_bytes())
         self.fakes[url] = PointInflux(self.clock)
+        self.start_standby(url)
+
+    def start_standby(self, url: str = STANDBY_URL) -> None:
         self.start_lead(url)
         self.copy_registry(url)
 
@@ -155,11 +165,20 @@ class Home:
         assert out["promoted"] and not out["already"]
         return self.start_lead(to) if start else out
 
-    def view(self, url: str) -> dict:
+    def take(self, url: str):
+        """`fleet lead promote --old-lead-gone` on ``url``, then its service
+        started."""
+        out = promote.promote_unplanned(
+            standby_cfg((url,)), self.paths[url], Wsgi(**self.leads), lambda _text: None,
+            "Home fleet", now=self.clock, accept_risk=True)
+        assert out["promoted"]
+        return self.start_lead(url)
+
+    def view(self, url: str, node_id: str = NODE) -> dict:
         service = self.leads[url]
         views = admin.node_views(service.registry, standby_cfg((url,)), service.store,
                                  serving=True)
-        return next(v for v in views if v["node_id"] == NODE)
+        return next(v for v in views if v["node_id"] == node_id)
 
     def stored(self, url: str) -> list[int]:
         """The times of the points the lead at ``url`` holds of the probe."""
@@ -168,3 +187,56 @@ class Home:
         return sorted({int(line.rsplit(b" ", 1)[1])
                        for w in fake.writes if w["query"].get("bucket") == bucket
                        for line in gzip.decompress(w["body"]).splitlines()})
+
+
+class FullHome(Home):
+    """Home, and what else the first lead holds: 40 hours of a probe that
+    keeps its own measurements (Attic), 20 of one that was then revoked
+    (Shed), and the ``fleet`` bucket."""
+
+    def __init__(self, tmp_path, **kw):
+        super().__init__(tmp_path, **kw)
+        old, fake = self.leads[LEAD_URL], self.fakes[LEAD_URL]
+        start = int(self.clock()) // HOUR * HOUR - 40 * HOUR
+        self.attic = enroll(old, self.paths[LEAD_URL], node_id=NODE2, name="Attic")[1]
+        enroll(old, self.paths[LEAD_URL], node_id=NODE3, name="Shed")
+        admin.revoke(self.paths[LEAD_URL], NODE3, standby_cfg((LEAD_URL,)))
+        fake.send("POST", "/api/v2/buckets", {"orgID": ORG_ID, "name": "fleet"})
+        for name, hours in ((f"node-{NODE2}", 40), (f"node-{NODE3}", 20), ("fleet", 40)):
+            fake.put(name, "".join(
+                f'latency,target=a median=0.0{m},loss=0 {start + (h * 60 + m) * 60}\n'
+                f'fleet_node,node_id={NODE2} bucket="",name="A \\"b\\"" '
+                f'{start + (h * 60 + m) * 60}\n'
+                for h in range(hours) for m in range(0, 60, 20)), "s")
+
+    def report(self, url: str) -> None:
+        """Attic's heartbeat to the lead at ``url``, as one that applied its store."""
+        service = self.leads[url]
+        body = heartbeat_body(node_id=NODE2, epoch=service.endpoints.epoch, node_name="Attic",
+                              capabilities=["influxdb", "replication", "seed", "reconcile"])
+        for store_id in (None, service.store.store_id()):
+            status, out = call(service, "POST", "/fleet/heartbeat", dict(body, store_id=store_id),
+                               cert_pem=self.attic.cert_chain[0])
+            assert status == 200, out
+
+    def copier(self, to: str = STANDBY_URL, ref=None, transport=None, env=None,
+               own_node_id=None, sleep=lambda _s: None):
+        """`fleet lead copy-history` on the lead at ``to``: the copy, and what it says."""
+        said: list[str] = []
+        copy = copyhistory.Copy(
+            self.paths[to], standby_cfg((to,)), ref,
+            transport or Wsgi(**{u: s for u, s in self.leads.items() if u != to}),
+            clock=self.clock, sleep=sleep, say=said.append)
+        beside = SimpleNamespace(registry=copy.registry, ca=copy.ca, clock=self.clock,
+                                 endpoints=SimpleNamespace(current=to))
+        attach_store(beside, self.fakes[to], env=env or self.store_env, own_node_id=own_node_id)
+        copy.store, copy.here, copy.writer = beside.store, beside.history, beside.store.influx
+        return copy, said
+
+    def counts(self, url: str, name: str) -> dict[int, int]:
+        """hour -> the values the lead at ``url`` holds of the bucket."""
+        out: dict[int, int] = {}
+        for *_, ns in self.fakes[url].points.get(name, {}):
+            hour = ns // 10**9 // HOUR * HOUR
+            out[hour] = out.get(hour, 0) + 1
+        return out

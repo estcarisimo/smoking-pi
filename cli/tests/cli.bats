@@ -174,6 +174,9 @@ case "$*" in
             *"credential remove"*) printf '{"removed": 1}\n'; exit "${STUB_CRED_REMOVE_RC:-0}" ;;
         esac ;;
     *"ps -q --status running influxdb"*) printf '%b' "${STUB_INFLUX_ID:-}" ;;
+    *"fleet-lead python -m fleet.copyhistory"*)
+        printf '%s\n' "${STUB_COPY_HISTORY:-}"
+        exit "${STUB_COPY_HISTORY_RC:-0}" ;;
     *"fleet-lead python -m fleet.promote"*)
         printf '%s\n' "${STUB_PROMOTE:-}"
         exit "${STUB_PROMOTE_RC:-0}" ;;
@@ -6503,7 +6506,7 @@ PLAN_RISK='{"risks": ["1 probe(s) keep no measurements of their own: Attic (9714
     run bash -c "'$CLI' fleet lead promote --yes --accept-risk < /dev/null"
     [ "$status" -eq 0 ]
     [[ "$output" == *"This Pi is the fleet's lead (lead list epoch 7)"* ]]
-    [[ "$output" == *"their history before this stays on the old lead"* ]]
+    [[ "$output" == *"their history before this is on the old lead"*"fleet lead copy-history"* ]]
     compose_calls | grep -q 'fleet.promote'
 }
 
@@ -6522,7 +6525,7 @@ PLAN_RISK='{"risks": ["1 probe(s) keep no measurements of their own: Attic (9714
     export STUB_FLEET_LEAD_SELF="$PROMOTE_STANDBY" STUB_PROMOTE="$PROMOTE_DONE"
     STUB_PROMOTE_PLAN='{"risks": [], "notes": []}' run "$CLI" fleet lead promote --yes
     [ "$status" -eq 0 ]
-    [[ "$output" != *"RISK:"* && "$output" != *"NOTE:"* && "$output" != *"stays on the old lead"* ]]
+    [[ "$output" != *"RISK:"* && "$output" != *"NOTE:"* && "$output" != *"copy-history"* ]]
     STUB_PROMOTE_PLAN='{"risks": [], "notes": ["First runs a release that does not say which"]}' run "$CLI" fleet lead promote --yes
     [ "$status" -eq 0 ]
     [[ "$output" == *"NOTE: First runs a release that does not say which"* ]]
@@ -6535,9 +6538,9 @@ PLAN_RISK='{"risks": ["1 probe(s) keep no measurements of their own: Attic (9714
 
 @test "fleet status on a lead: the probes whose history is not all here, and where the rest is" {
     printf 'COMPOSE_PROFILES=influxdb,fleet-lead\n' > "$SMOKING_PI_ENV_FILE"
-    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {"active": 2}, "store": {"state": "ready", "retention_days": 0, "directory": {"state": "ok", "no_new_data": [], "history": [{"node_id": "971408b3", "node_name": "Attic", "starts": "2026-12-02T21:15:00Z", "missing": []}, {"node_id": "1a2b3c4d", "node_name": "Shed", "starts": null, "missing": [{"since": "2026-12-01T08:00:00Z", "until": "2026-12-02T21:15:00Z"}]}]}}}}'
+    export STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {"active": 2}, "store": {"state": "ready", "retention_days": 0, "directory": {"state": "ok", "no_new_data": [], "history": [{"node_id": "971408b3", "node_name": "Attic", "starts": "2026-12-02T21:15:00Z", "missing": []}, {"node_id": "1a2b3c4d", "node_name": "Shed", "starts": null, "missing": [{"since": "2026-12-01T08:00:00Z", "until": "2026-12-02T21:15:00Z"}, {"since": "2026-12-04T08:00:00Z", "until": "2026-12-04T11:00:00Z"}]}]}}}}'
     run "$CLI" fleet status
-    [[ "$output" == *"history:    not all here for Attic (starts 2026-12-02 21:15), Shed (lacks 2026-12-01 08:00 to 2026-12-02 21:15)"*"keep its data"* ]]
+    [[ "$output" == *"history:    not all here for Attic (starts 2026-12-02 21:15), Shed (lacks 2026-12-01 08:00 to 2026-12-02 21:15 and 1 more)"*"fleet lead copy-history"*"why the rest stays"* ]]
 }
 
 @test "fleet lead promote: a failed drop of the agent's old store is said, with the command to finish" {
@@ -7026,6 +7029,44 @@ share_out() {
     [ "$status" -eq 1 ]
     [[ "$output" == *"did not stop"* ]]
     if compose_calls | grep -q -- '--confirm'; then false; fi
+}
+
+@test "fleet lead copy-history runs the copy in a one-off lead container, and its status stops nothing" {
+    lead_env ''
+    export STUB_INFLUX_ID=influx1 STUB_COPY_HISTORY="Done: every hour First holds is here"
+    run "$CLI" fleet lead copy-history
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Done: every hour First holds is here"* ]]
+    compose_calls | grep -q 'run --rm --no-deps -T fleet-lead python -m fleet.copyhistory$'
+    run "$CLI" fleet lead copy-history --from First
+    compose_calls | grep -q 'fleet.copyhistory --from=First$'
+    # InfluxDB down: the status is still read, a copy is not started.
+    : > "$DOCKER_LOG"
+    STUB_INFLUX_ID="" run "$CLI" fleet lead copy-history --status
+    [ "$status" -eq 0 ]
+    compose_calls | grep -q 'fleet.copyhistory --status$'
+    if grep -q ' stop \| up -d\| restart ' "$DOCKER_LOG"; then false; fi
+    : > "$DOCKER_LOG"
+    STUB_INFLUX_ID="" run "$CLI" fleet lead copy-history
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"InfluxDB is not running here"* ]]
+    if grep -q 'fleet.copyhistory' "$DOCKER_LOG"; then false; fi
+}
+
+@test "fleet lead copy-history: a copy that fails says so, and a Pi that is no lead is refused" {
+    export STUB_INFLUX_ID=influx1
+    run "$CLI" fleet lead copy-history
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"runs no lead service"* ]]
+    if grep -q 'fleet.copyhistory' "$DOCKER_LOG"; then false; fi
+    lead_env ''
+    STUB_COPY_HISTORY="NOT COPIED: 2 hours" STUB_COPY_HISTORY_RC=1 run "$CLI" fleet lead copy-history
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"NOT COPIED: 2 hours"* ]]
+    run "$CLI" fleet lead copy-history --from
+    [ "$status" -eq 2 ]
+    run "$CLI" fleet lead copy-history --all
+    [ "$status" -eq 2 ]
 }
 
 @test "fleet lead catch-up shows the probes, asks, and restarts the lead around the change" {

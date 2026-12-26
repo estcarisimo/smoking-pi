@@ -198,7 +198,7 @@ def promote(cfg: settings.Settings, paths: LeadPaths, transport: Transport,
     old_id = str(data["handover"].get("from_lead_id") or "")
     old = next((e for e in new_roster if e["lead_id"] == old_id), {})
     out = dict(fleet, leads=new_roster, lead_list=protocol.encode(new_list),
-               promoted_at=protocol.now_rfc3339(), handover_from=old_id or None)
+               promoted_at=roster._rfc(now()), handover_from=old_id or None)
     out.setdefault("led_at", out["promoted_at"])
     out["active_since"] = roster.term_start(new_list.epoch, out["promoted_at"])
     # ``stepped_down`` too: a lead that stepped down, then took the role back
@@ -236,12 +236,14 @@ def history_left(nodes: list[dict], where: str, more: int = 0) -> tuple[list[str
     known, unknown = [], []
     if gone:
         known.append(f"{len(gone) + more} probe(s) keep no measurements of their own: "
-                     f"{_named(gone, more)}. What they sent to {where} is only there, and stays "
-                     "there: this Pi gets what they measure from the move on. Nothing is "
-                     "deleted: keep that lead's InfluxDB and its disk.")
+                     f"{_named(gone, more)}. What they sent to {where} is only there, unless this "
+                     "Pi copied it: this Pi gets what they measure from the move on. While that "
+                     "lead answers, 'smoking-pi fleet lead copy-history' here brings the rest, "
+                     "before or after the move. Nothing is deleted: keep that lead's InfluxDB "
+                     "and its disk until that copy is done.")
     if unsure:
         unknown.append(f"{where} has had no report yet from {_named(unsure, more_unsure)}: if one keeps no "
-                       "measurements of its own (a probe with no store), its history stays there "
+                       "measurements of its own (a probe with no store), its history is there "
                        "too.")
     return known, unknown
 
@@ -279,8 +281,9 @@ def plan(paths: LeadPaths, transport: Transport) -> dict:
         out["notes"] = [(f"{about} did not answer which" if answer is None else
                          f"{about} runs a release that does not say which")
                         + " probes keep no measurements of their own. If one does (smoking-pi "
-                          "role probe --no-store on it), its history up to the move stays on "
-                          "that lead: keep that lead's InfluxDB and its disk."]
+                          "role probe --no-store on it), its history up to the move is only on "
+                          "that lead: keep that lead's InfluxDB and its disk until 'smoking-pi "
+                          "fleet lead copy-history' brought it here."]
         return out
     known, unknown = history_left([protocol.encode(p) for p in answer.no_store_probes],
                                   about, answer.no_store_probes_not_listed or 0)

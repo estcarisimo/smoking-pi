@@ -37,7 +37,7 @@ from urllib.parse import parse_qs
 
 from cryptography import x509
 
-from . import differences, pki, protocol, reconcile, roster, settings
+from . import differences, pki, protocol, reconcile, roster, settings, statefile
 from . import registry as registry_mod
 from .history import UNKNOWN_BUCKET, History, Later, TooLarge
 from .registry import Registry
@@ -968,7 +968,9 @@ class LeadService:
                 "last_hour": reconcile._iso(hours[1])})]
         return 200, protocol.LeadHistoryResponse(
             protocol=version, role="active" if self.lead.serving else "retired",
-            buckets=tuple(listed))
+            buckets=tuple(listed), terms=tuple(
+                protocol.LeadTerm(**t) for t in roster.terms_of(
+                    statefile.read_object(self.paths.fleet))[-64:]))
 
     def lead_history_count(self, environ: dict):
         req, version, _ = self._history_request(environ, protocol.LeadHistoryHourRequest)
