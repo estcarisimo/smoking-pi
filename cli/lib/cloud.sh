@@ -147,7 +147,8 @@ cloud_key_valid() {
 
 cloud_name_valid() {
     [[ "$1" =~ ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$ ]] && return 0
-    echo "'$1' is not a lead's name: 1 to 40 lowercase letters, digits and hyphens, and no hyphen at either end." >&2
+    # (Not shown: it may be a secret that is in the wrong place.)
+    echo "That is not a lead's name: 1 to 40 lowercase letters, digits and hyphens, and no hyphen at either end." >&2
     return 2
 }
 
@@ -182,7 +183,7 @@ cloud_read() {
     case "$sub" in apply|destroy) takes+="--confirm --server-gone --yes -y " ;; esac
     while [ $# -gt 0 ]; do
         case "$1" in
-            -*) [[ "$takes" == *" $1 "* ]] || { echo "unknown option $1" >&2; return 2; } ;;
+            -*) [[ "$takes" == *" $1 "* ]] || { echo "unknown option ${1%%=*}" >&2; return 2; } ;;
             *) [ -z "${CLOUD[name]:-}" ] || { echo "one NAME only" >&2; return 2; }
                cloud_name_valid "$1" || return
                CLOUD[name]="$1"; shift; continue ;;
@@ -290,12 +291,19 @@ cloud_read_lead() {
         fi
         CLOUD_ARGS+=(--ssh-from "$own/32")
     fi
+    CLOUD_ARGS+=(--installs "${CLOUD[version]}" --apply "$(cloud_this_apply)")
+}
+
+# `cloud apply` with what a person typed, for a message that repeats it.
+cloud_this_apply() {
+    printf 'smoking-pi cloud apply %s' "${CLOUD[name]}"
+    [ "${#CLOUD_GIVEN[@]}" = 0 ] || printf ' %q' "${CLOUD_GIVEN[@]}"
+    [ -z "${CLOUD[gone]:-}" ] || printf ' --server-gone'
 }
 
 cloud_plan() {
     cloud_read_lead plan "$@" || return
-    cloud_py plan --name "${CLOUD[name]}" "${CLOUD_ARGS[@]}" \
-        --apply "smoking-pi cloud apply ${CLOUD[name]}$([ "${#CLOUD_GIVEN[@]}" = 0 ] || printf ' %q' "${CLOUD_GIVEN[@]}")"
+    cloud_py plan --name "${CLOUD[name]}" "${CLOUD_ARGS[@]}"
 }
 
 # The lead's server as this machine's state has it, into LEAD_HOST_SSH and
@@ -312,6 +320,12 @@ cloud_server() {
     # host key, and in public mode at the same address.
     ssh-keygen -R "${LEAD_HOST_SSH#*@}" -f "$LEAD_HOST_KNOWN" >/dev/null 2>&1 || true
     ( umask 077 && echo "$id" > "$pinned" )
+}
+
+# cloud_check_release WROTE: remember which release wrote the data on the volume,
+# and refuse to put the one of this run on a new server when it is older.
+cloud_check_release() {
+    cloud_py data-release --name "${CLOUD[name]}" --wrote "$1" --installs "${CLOUD[version]}" --apply "$(cloud_this_apply)"
 }
 
 # cloud_confirm name|shown: the lead's name, typed or in --confirm. For what
@@ -341,16 +355,16 @@ cloud_propose() {
 # confirms it, the lead is stopped and its volume unmounted when the server goes
 # or stops, and only then Hetzner is asked to change anything.
 cloud_carry_out() {
-    local proposed="${CLOUD[proposed]}" stops confirm cost answers="" server rc=0
+    local proposed="${CLOUD[proposed]}" becomes confirm cost answers="" wrote="" server rc=0
     # Its first line is for this shell (propose, in cloud_hetzner.py). What is
     # not one of these is no permission to go on.
-    read -r stops confirm cost <<< "$proposed"
-    case "$stops $confirm" in
-        "yes name"|"no name"|"no shown"|"no no") ;;
+    read -r becomes confirm cost <<< "$proposed"
+    case "$becomes $confirm" in
+        "goes name"|"stops name"|"stays name"|"stays shown"|"stays no") ;;
         *) echo "What this would do could not be read. Nothing was changed." >&2; return 1 ;;
     esac
     cloud_server || return
-    if [ "$stops" = yes ]; then
+    if [ "$becomes" != stays ]; then
         server="${LEAD_HOST_SSH:-The server}"
         # Before the question: whoever answers it knows what comes first.
         if [ -z "$LEAD_HOST_SSH" ]; then
@@ -367,6 +381,17 @@ cloud_carry_out() {
                 echo "If the server is broken or gone, add --server-gone: this goes on without it, and what it has not written to the volume is lost."
             } >&2
             return 1
+        fi
+    fi
+    if [ "$becomes" = goes ]; then
+        # The newest release that ran on the data (data_release_record,
+        # cli/lib/core.sh), while there is a server to ask.
+        if [ -n "$answers" ]; then
+            # (tail: some login shells print a line first.)
+            wrote="$(lead_ssh "sudo -n cat /var/lib/smoking-pi-data/release" </dev/null 2>/dev/null | tail -n 1)" || wrote=""
+        fi
+        if [ "$1" = destroy ]; then cloud_py data-release --name "${CLOUD[name]}" --wrote "$wrote" || return
+        else cloud_check_release "$wrote" || { echo "Nothing was changed." >&2; return 1; }
         fi
     fi
     [ "$confirm" != name ] || [ -z "$cost" ] \
@@ -423,6 +448,10 @@ cloud_apply() {
     cloud_carry_out apply || return
     cloud_server || return
     cloud_wait || return
+    # Without an old server to ask, the volume says it only now.
+    if lead_host_needs_package && [ -n "${LEAD_HOST[data_release]:-}" ]; then
+        cloud_check_release "${LEAD_HOST[data_release]}" || return
+    fi
 
     # The lead that is on the volume says what it is, whatever it was created as.
     case "$(fleet_json_get "${LEAD_HOST[fleet]:-}" lead role)" in
@@ -453,6 +482,8 @@ cloud_apply() {
     # A volume that grew: its filesystem does not, by itself.
     lead_ssh "sudo -n resize2fs '$LEAD_HOST_DEVICE'" </dev/null >/dev/null 2>&1 \
         || echo "The volume's filesystem could not be checked for its size: ssh $LEAD_HOST_SSH sudo resize2fs $LEAD_HOST_DEVICE" >&2
+    ! lead_host_needs_package || LEAD_HOST[data_release]="${CLOUD[version]}"
+    cloud_py data-release --name "${CLOUD[name]}" --wrote "${LEAD_HOST[data_release]:-}"
     cloud_py finished --name "${CLOUD[name]}"
     echo
     cloud_show "${CLOUD[name]}" || [ "$rc" != 0 ] || rc=1
@@ -529,7 +560,10 @@ cmd_cloud() {
         *) command_help cloud >&2; return 2 ;;
     esac
     for arg in "$@"; do
-        case "$arg" in -h|--help) command_help cloud; return 0 ;; esac
+        case "$arg" in
+            -h|--help) command_help cloud; return 0 ;;
+            spfleet*|-*=spfleet*) lead_string_refused; return ;;
+        esac
     done
     if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ]; then
         echo "Run it without sudo: it uses your own SSH key and keeps its states in your home." >&2

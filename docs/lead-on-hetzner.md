@@ -158,7 +158,9 @@ shows first what it would do.
 - **Your address.** After your own address changes, SSH to the server stops.
   Run `smoking-pi cloud apply office --ssh-from ADDRESS`.
 - **The volume.** `--volume-gb` makes it larger while the lead runs. Hetzner
-  does not make a volume smaller, or move it to another location.
+  does not make a volume smaller, or move it to another location. If you make it
+  larger in Hetzner's console, run `smoking-pi cloud apply office`. It keeps
+  that size and grows the filesystem.
 - **The type.** Hetzner stops the server to change its type, and keeps its
   disk, so you can go back to a smaller type later. It changes a server only to
   a type with the same architecture, the same kind of storage, and a disk at
@@ -192,6 +194,12 @@ The lead keeps its fleet, history, settings and passwords. It does not keep
 If the server does not answer over SSH, the command stops there and changes
 nothing. When the server is broken or gone, add `--server-gone`. What it had
 not yet written to the volume is lost.
+
+The new server gets the release of your `smoking-pi` command, or the one in
+`--version`. A release that is older than the newest one that ran on the volume
+may not read the data. The command asks the old server for that release, and
+refuses an older one before it stops the lead. It names the `--version` to give.
+With `--server-gone` it may not be able to check, and says so.
 
 After a cut, the same command goes on with the new server and does not replace
 it a second time. If the new server is broken too, delete it with `smoking-pi

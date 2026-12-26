@@ -4,8 +4,8 @@ It keeps the resources in memory, on a loopback port, and answers the calls
 that provider 1.72.0 makes for these modules. It follows Hetzner's documented
 rules where a test depends on one: names and SSH keys are unique in a
 project, a server names keys that exist, a protected resource is not deleted,
-an address made with the server goes away with it, and a deleted server lets
-go of its volume. It proves nothing about the real API.
+an address made with the server goes away with it, a deleted server lets go of
+its volume, and a volume does not shrink. It proves nothing about the real API.
 
 test_modules.py uses it as an object. cli/tests/cloud.bats runs this file, and
 reads the address to call from its output and every request from --log.
@@ -486,6 +486,12 @@ class FakeHetzner:
                 resource["server"] = None
             case "set_rules":
                 resource["rules"] = body["rules"]
+            case "apply_to_resources":
+                for to in body["apply_to"]:
+                    server = self.find("servers", to["server"]["id"])
+                    server["public_net"]["firewalls"].append(
+                        {"id": resource["id"], "status": "applied"}
+                    )
             case "poweroff":
                 resource["status"] = "off"
             case "poweron":
@@ -493,6 +499,8 @@ class FakeHetzner:
             case "change_type":
                 self.change_type(resource, body)
             case "resize":
+                if body["size"] < resource["size"]:
+                    raise ApiError(422, "unprocessable_entity")
                 resource["size"] = body["size"]
             case _:
                 raise ApiError(404, "not_found")

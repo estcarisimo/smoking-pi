@@ -30,6 +30,7 @@ case "$cmd" in
             [ ! -f "$SIM/release" ] || echo "data_release $(cat "$SIM/release")"
             [ ! -f "$SIM/fleet" ] || [ ! -f "$SIM/up" ] || echo "fleet {\"lead\": {\"role\": \"$(cat "$SIM/fleet")\", \"state\": \"serving\", \"fleet_id\": \"0b1e2f3a-0000-4000-8000-000000000001\"}}"
         fi ;;
+    "sudo -n cat /var/lib/smoking-pi-data/release") [ -f "$SIM/mounted" ] && cat "$SIM/release"; exit ;;
     true|"sudo -n true"|"timeout 600 cloud-init status --wait"|"sudo -n resize2fs '/dev/"*) ;;
     "sudo -n bash -s")
         [ ! -f "$SIM/busy" ] || { echo "/var/lib/docker/volumes is in use there, and could not be unmounted." >&2; exit 1; }

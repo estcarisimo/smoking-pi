@@ -24,6 +24,7 @@ import fcntl
 import ipaddress
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -64,6 +65,8 @@ DEFAULTS = {
 }
 #: What a changed resource says when OpenTofu is done with it.
 DONE = {"create": "created", "update": "changed", "delete": "deleted"}
+#: A release of smoking-pi, spelled as its package.
+RELEASE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:~rc\.([0-9]+))?")
 #: Stands for an id that Hetzner has not given yet. Only a plan sees it.
 NO_ID_YET = 1
 
@@ -243,7 +246,8 @@ class Lead:
         self.state = State(self.home)
         #: What a person chose: `settings` for the modules, and `install` for the
         #: server. And two servers: `installed`, where the install finished, and
-        #: `replacing`, the one that an unfinished run replaces.
+        #: `replacing`, the one that an unfinished run replaces. And
+        #: `data_release`, the newest release known to have run on the volume.
         self.chosen = State.read(self.home / "lead.json")
         self.tofu = Tofu(args.tofu, args.modules, self.home)
         if self.state and not self.chosen:
@@ -619,17 +623,12 @@ def choose(args: argparse.Namespace, lead: Lead) -> dict:
     }
     before = lead.settings()
     settings = before | {k: v for k, v in given.items() if v is not None}
-    if volume := lead.state.get("hcloud_volume"):
-        if settings["location"] != volume["location"]:
-            raise Refused(
-                f"The lead's volume is in {volume['location']}, and Hetzner does not"
-                " move a volume to another location."
-            )
-        if settings["volume_gb"] < volume["size"]:
-            raise Refused(
-                f"The lead's volume has {volume['size']} GB, and Hetzner does not"
-                " shrink one."
-            )
+    volume = lead.state.get("hcloud_volume")
+    if volume and settings["location"] != volume["location"]:
+        raise Refused(
+            f"The lead's volume is in {volume['location']}, and Hetzner does not"
+            " move a volume to another location."
+        )
     if lead.state and settings["public"] != before["public"]:
         raise Refused(
             f"The lead was created with --listen {listen(before)}, and its probes look"
@@ -638,6 +637,32 @@ def choose(args: argparse.Namespace, lead: Lead) -> dict:
             f" (smoking-pi cloud destroy {lead.name} --with-data) and create it again."
         )
     return settings
+
+
+def as_large_as_it_is(lead: Lead, settings: dict, found: dict) -> dict:
+    """The settings with the size that the volume has, when that is more. Somebody
+    can make it larger in Hetzner's console, and Hetzner never makes it smaller."""
+    ours = lead.state.ids("volumes")
+    sizes = [v["size"] for v in found.get("volumes", ()) if str(v["id"]) in ours]
+    return settings | {"volume_gb": max([settings["volume_gb"], *sizes])}
+
+
+def too_old(args: argparse.Namespace, wrote: str) -> str:
+    """Why the release that a new server gets cannot run on the lead's data, or
+    nothing."""
+
+    def order(release: str) -> list[float]:
+        # A candidate comes before its release.
+        return [float(n or "inf") for n in RELEASE.fullmatch(release).groups()]
+
+    if order(args.installs) >= order(wrote):
+        return ""
+    again = re.sub(r" --version \S+", "", args.apply)
+    return (
+        f"smoking-pi {wrote} wrote the data on the volume, and {args.installs} is older"
+        f" and may not read it. Install that one, or a newer one: {again} --version"
+        f" {wrote}"
+    )
 
 
 def listen(settings: dict) -> str:
@@ -686,19 +711,20 @@ def lock(args: argparse.Namespace) -> int:
 def propose(
     args: argparse.Namespace,
     command: str,
-    stops: bool,
+    server: str,
     confirm: str,
     cost: str = "",
     **what: object,
 ) -> None:
     """Give cloud.sh what was just shown, on file descriptor 3.
 
-    The first line is for cloud.sh, which needs no other program to read it:
-    whether the lead is stopped, how a person confirms this (by `name`, by having
-    it `shown`, or `no`), and the cost. The second is for `command`.
+    The first line is for cloud.sh, which needs no other program to read it: what
+    becomes of the server (it `goes`, it `stops`, or it `stays` as it is), how a
+    person confirms this (by `name`, by having it `shown`, or `no`), and the cost.
+    The second is for `command`.
     """
     with os.fdopen(3, "w") as out:
-        print("yes" if stops else "no", confirm, cost, file=out)
+        print(server, confirm, cost, file=out)
         json.dump({"lead": args.name, "command": command} | what, out)
 
 
@@ -733,6 +759,13 @@ def plan(args: argparse.Namespace) -> int:
 
     found = find(api, lead.state, args.name)
     refuse_strangers(lead, found)
+    asked_gb = settings["volume_gb"]
+    settings = as_large_as_it_is(lead, settings, found)
+    gigabytes = settings["volume_gb"]
+    if args.volume_gb and gigabytes > asked_gb:
+        raise Refused(
+            f"The lead's volume has {gigabytes} GB, and Hetzner does not shrink one."
+        )
     key = settings["ssh_public_key"].split()
     for other in api.all("ssh_keys"):
         mine = str(other["id"]) in lead.state.ids("ssh_keys")
@@ -785,12 +818,16 @@ def plan(args: argparse.Namespace) -> int:
     takes_one = new_server or other_type
     if takes_one and not server.available:
         raise no_stock(*asked, types, prices)
+    known = lead.chosen.get("data_release")
+    if changes["keep"].get("volume") == "create" or not new_server:
+        known = None
+    if known and (why_not := too_old(args, known)):
+        raise Refused(f"{why_not}\nNothing was changed.")
 
     print(
         f'Lead "{args.name}" on Hetzner, {location}'
         " (prices read now from Hetzner, without VAT)"
     )
-    gigabytes = settings["volume_gb"]
     released = "kept by destroy" if public else "released by destroy"
     rows = [
         ("server", str(server), "available" if takes_one else "", server.price),
@@ -819,13 +856,17 @@ def plan(args: argparse.Namespace) -> int:
     else:
         print("OpenTofu would change nothing. What exists at Hetzner is as asked for.")
     attachment = changes["host"].get("volume attachment")
-    # Without a server at Hetzner there is nothing to stop.
-    stops = bool(current) and (
-        server_change in ("replace", "delete")
-        or (server_change == "update" and other_type)
+    # The provider powers a server off for another type, and for no other update
+    # that these modules and what somebody changes in the console can lead to.
+    becomes = "stays"
+    if current and server_change in ("replace", "delete"):
+        becomes = "goes"
+    elif current and (
+        (server_change == "update" and other_type)
         or attachment in ("replace", "delete")
-    )
-    if stops:
+    ):
+        becomes = "stops"
+    if becomes != "stays":
         refuse_untouchable(current, server_change)
         print("The lead is stopped and its volume unmounted first, over SSH.")
     if server_change == "replace":
@@ -839,6 +880,11 @@ def plan(args: argparse.Namespace) -> int:
                 "In your tailnet it is a new machine too, with another address:"
                 ' docs/lead-on-hetzner.md, "Replace the server".'
             )
+    if gigabytes > asked_gb:
+        print(
+            f"The volume has {gigabytes} GB, more than the {asked_gb} GB asked for. It"
+            " keeps them, and its filesystem grows to them."
+        )
     if changes["keep"].get("volume") == "create" and lead.state.get("hcloud_volume"):
         print(
             "The volume that this machine knows is not at Hetzner any more. The one"
@@ -848,11 +894,14 @@ def plan(args: argparse.Namespace) -> int:
     if args.propose:
         total = sum((row[3] for row in rows), Decimal(0))
         things = {*changes["keep"], *changes["host"]}
+        confirm = "shown" if things else "no"
+        if becomes != "stays" or things - FREE:
+            confirm = "name"
         propose(
             args,
             "apply",
-            stops,
-            "name" if stops or things - FREE else "shown" if things else "no",
+            becomes,
+            confirm,
             prices.show(total),
             settings=settings,
             install=install,
@@ -883,7 +932,10 @@ def apply(args: argparse.Namespace) -> int:
         lead.tofu.check("host", settings | ids, changes["host"], *options)
         return 0
     # Before the first request: a run that is cut goes on from this.
-    lead.choose(**{k: proposed[k] for k in ("settings", "install", "replacing")})
+    chosen = {k: proposed[k] for k in ("settings", "install", "replacing")}
+    if changes["keep"].get("volume") == "create":
+        chosen["data_release"] = None
+    lead.choose(**chosen)
     lead.tofu.apply("keep", settings, changes["keep"])
     settings |= State(lead.home).kept()
     lead.tofu.apply("host", settings, changes["host"], *options)
@@ -901,7 +953,7 @@ def plan_destroy(args: argparse.Namespace) -> int:
     refuse_strangers(lead, found)
     if not lead.state:
         raise Refused(no_lead(args.name))
-    settings = lead.settings()
+    settings = as_large_as_it_is(lead, lead.settings(), found)
     changes = {"keep": {}, "host": {}}
     if lead.state.modules["host"]:
         ids = lead.state.kept()
@@ -913,8 +965,8 @@ def plan_destroy(args: argparse.Namespace) -> int:
     print(f'Lead "{args.name}" on Hetzner (prices read now from Hetzner, without VAT)')
     print_costs(prices, costs(prices, found))
     goes = [*changes["host"], *changes["keep"]]
-    stops = "server" in changes["host"]
-    if stops:
+    server_goes = "server" in changes["host"]
+    if server_goes:
         for server in found["servers"]:
             refuse_untouchable(server, "delete")
         if not settings["public"]:
@@ -940,9 +992,10 @@ def plan_destroy(args: argparse.Namespace) -> int:
     propose(
         args,
         destroy_command(args),
-        stops,
+        "goes" if server_goes else "stays",
         "name" if goes else "no",
         changes=changes,
+        volume_gb=settings["volume_gb"],
     )
     return 0
 
@@ -952,8 +1005,11 @@ def destroy(args: argparse.Namespace) -> int:
     whether it is still that. Only --with-data on this command, and not the
     proposal, deletes what keep holds."""
     lead = Lead(args)
-    changes = read_proposal(args, destroy_command(args))["changes"]
-    keep, settings = changes["keep"], lead.settings() | lead.state.kept()
+    proposed = read_proposal(args, destroy_command(args))
+    changes = proposed["changes"]
+    keep = changes["keep"]
+    size = {"volume_gb": proposed["volume_gb"]}
+    settings = lead.settings() | size | lead.state.kept()
     if args.check:
         lead.tofu.check("host", settings, changes["host"], "-destroy")
         if args.with_data:
@@ -1015,6 +1071,23 @@ def stopped(args: argparse.Namespace) -> int:
             "The lead is stopped, and its volume is on no server. The data stays on it."
             f" To bring the lead back: smoking-pi cloud apply {args.name}"
         )
+    return 0
+
+
+def data_release(args: argparse.Namespace) -> int:
+    """Remember the release that wrote the data, as the server says it, for when no
+    server does. With --installs, refuse an older one for a new server."""
+    if not RELEASE.fullmatch(args.wrote):
+        if args.installs:
+            print(
+                "Which release wrote the data on the volume could not be checked. If it"
+                f" is newer than {args.installs}, the lead does not start on the new"
+                " server: stop here, and add --version with that release."
+            )
+        return 0
+    Lead(args).choose(data_release=args.wrote)
+    if args.installs and (why_not := too_old(args, args.wrote)):
+        raise Refused(why_not)
     return 0
 
 
@@ -1120,7 +1193,15 @@ def status(args: argparse.Namespace) -> int:
             f"This machine has no state for: {strangers}. If another machine created"
             f" the lead, copy its {lead.home} here."
         )
-    settings = lead.settings() | lead.state.kept()
+    asked = lead.settings()
+    settings = as_large_as_it_is(lead, asked, found)
+    if settings != asked:
+        problems.append(
+            f"The volume has {settings['volume_gb']} GB, and {asked['volume_gb']} GB was"
+            f" asked for. This takes the new size over, and grows the filesystem to it:"
+            f" smoking-pi cloud apply {args.name}"
+        )
+    settings |= lead.state.kept()
     for module in MODULES:
         # A destroyed host is not missing.
         if lead.state.modules[module]:
@@ -1203,6 +1284,7 @@ COMMANDS = {
     "destroy": destroy,
     "where": where,
     "stopped": stopped,
+    "data-release": data_release,
     "finished": finished,
     "chosen": chosen,
     "status": status,
@@ -1232,6 +1314,8 @@ def main() -> int:
     parser.add_argument("--replace", action="store_true")
     parser.add_argument("--version")
     parser.add_argument("--version-text")
+    parser.add_argument("--installs")
+    parser.add_argument("--wrote")
     parser.add_argument("--apply")
     parser.add_argument("--propose", action="store_true")
     parser.add_argument("--check", action="store_true")

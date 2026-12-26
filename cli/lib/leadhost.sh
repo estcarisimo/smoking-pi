@@ -57,6 +57,12 @@ lead_host_own_version() {
     if [ -e "$SMOKING_PI_HOME/.git" ]; then clone_release; else installed_version; fi
 }
 
+# A join string among the arguments.
+lead_string_refused() {
+    echo "Not as an argument: the lead join string holds a token, and arguments show in 'ps' and the shell's history. Give --join, and paste it when asked or pipe it in." >&2
+    return 2
+}
+
 # --name, as a fleet takes one.
 lead_host_name_valid() {
     fleet_valid name "$1" && return 0
@@ -803,9 +809,7 @@ fleet_lead_install() {
                 mode="$1"; shift ;;
             --plan) plan=1; shift ;;
             -h|--help) command_help fleet; return 0 ;;
-            spfleet*)
-                echo "Not as an argument: the lead join string holds a token, and arguments show in 'ps' and the shell's history. Give --join, and paste it when asked or pipe it in." >&2
-                return 2 ;;
+            spfleet*) lead_string_refused; return ;;
             -*) echo "unknown option $1" >&2; return 2 ;;
             *) [ -z "$LEAD_HOST_SSH" ] || { echo "one USER@HOST only" >&2; return 2; }
                LEAD_HOST_SSH="$1"; shift ;;

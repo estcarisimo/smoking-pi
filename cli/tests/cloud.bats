@@ -222,7 +222,7 @@ create_lead() {
 # happened: what Hetzner was asked to change and what ran on the server, in
 # order, without what only looks.
 happened() {
-    sed -E '/^GET /d; /^ssh (true|sudo -n true|sh -s.*|timeout 600 cloud-init.*)$/d; s#/v1/##; s#/[0-9]+(/|$)#/N\1#' "$LOG"
+    sed -E '/^GET /d; /^ssh (true|sudo -n (true|cat .*)|sh -s.*|timeout 600 cloud-init.*)$/d; s#/v1/##; s#/[0-9]+(/|$)#/N\1#' "$LOG"
 }
 
 # happened_in_order LINE...: each of them did, once, and in this order.
@@ -231,6 +231,12 @@ happened_in_order() {
     want="$(printf '%s\n' "$@")"
     got="$(happened | grep -xF -- "$want")" || true
     [ "$got" = "$want" ] || { printf 'wanted:\n%s\n--- happened:\n%s\n' "$want" "$(happened)"; false; }
+}
+
+# own_release VERSION: this machine has another release of smoking-pi.
+own_release() {
+    chmod u+w "$SMOKING_PI_HOME" "$SMOKING_PI_HOME/CITATION.cff"
+    echo "version: $1" > "$SMOKING_PI_HOME/CITATION.cff"
 }
 
 # What the simulated servers of the only lead have in a file ($SIM, cli.bats).
@@ -683,6 +689,13 @@ Set HCLOUD_TOKEN to look for leads in its Hetzner project too." ] || { echo "$ou
     run "$CLI" cloud plan ../office < /dev/null
     exits 2
     says "is not a lead's name"
+    # What may be a secret is not shown again.
+    local arg
+    for arg in "$TOKEN" "--token=$TOKEN"; do
+        run "$CLI" cloud plan "$arg" < /dev/null
+        exits 2
+        says_not "$TOKEN"
+    done
     run "$CLI" cloud plan office --volume-gb 5 < /dev/null
     exits 2
     says "a whole number from 10 to 10240"
@@ -901,6 +914,15 @@ POST volumes/N/actions/change_protection" ] || { happened; false; }
     run "$CLI" cloud apply office --join --listen public --confirm office <<< spfleet1_notalead
     exits 2
     says "That is not a lead join string"
+    # --join takes no value.
+    local wrong
+    for wrong in "--join spfleetlead1_secret office" "office --join=spfleetlead1_secret" "office --join --confirm spfleetlead1_secret"; do
+        # shellcheck disable=SC2086
+        cloud apply $wrong
+        exits 2
+        says "Not as an argument: the lead join string holds a token"
+        says_not secret
+    done
     not_asked
     string="spfleetlead1_$(printf '{"fleet_id": "%s"}' "$id" | base64 -w0 | tr '+/' '-_' | tr -d =)"
     run "$CLI" cloud apply office --join --listen public --confirm office <<< "$string"
@@ -1119,6 +1141,103 @@ PY
     if grep 'change_type\|DELETE /v1/volumes' "$LOG"; then false; fi
 }
 
+@test "cloud apply: a release that is older than the lead's data is refused while the old server is there" {
+    hetzner
+    own_release 9.9.8
+    create_lead office
+    export SIM_TAILNET=100.64.0.7
+    # The lead was upgraded on its server since.
+    echo 9.9.9 | tee "$SIMS/101/release" > "$SIMS/101/package"
+    SIM_DOWN=1 cloud apply office --replace --server-gone
+    exits 2
+    says "Which release wrote the data on the volume could not be checked."
+    cloud apply office --replace --version 9.9.8 --confirm office
+    exits 1
+    says "smoking-pi 9.9.9 wrote the data on the volume, and 9.9.8 is older"
+    says "smoking-pi cloud apply office --replace --version 9.9.9"
+    says "Nothing was changed."
+    # From now on this machine knows it, too.
+    cloud plan office --type cax11
+    exits 1
+    says "smoking-pi cloud apply office --type cax11 --version 9.9.9"
+    only_looked
+    # The same server keeps the release that it has.
+    cloud apply office --type cx33 --confirm office
+    exits 0
+    cloud apply office --replace --version 9.9.9 --confirm office
+    exits 0
+    says "is back, with its data."
+    [ "$(host_file package)" = 9.9.9 ]
+}
+
+@test "cloud destroy: remembers the release of the lead's data, and apply does not create a server with an older one" {
+    hetzner
+    own_release 9.9.8
+    create_lead office
+    export SIM_TAILNET=100.64.0.7
+    echo 9.9.9 | tee "$SIMS/101/release" > "$SIMS/101/package"
+    cp "$STATES/office/lead.json" before.json
+    cloud destroy office --confirm office
+    exits 0
+    : > "$LOG"
+    cloud apply office --confirm office
+    exits 1
+    says "smoking-pi cloud apply office --version 9.9.9"
+    only_read
+    # When nothing here knows it, the volume says it before the install.
+    cp before.json "$STATES/office/lead.json"
+    cloud apply office --confirm office
+    exits 1
+    says "smoking-pi 9.9.9 wrote the data on the volume, and 9.9.8 is older"
+    says "smoking-pi cloud apply office --version 9.9.9"
+    if happened | grep '^ssh'; then false; fi
+    cloud apply office --version 9.9.9
+    exits 0
+    says "is back, with its data."
+}
+
+@test "cloud: a volume that was made larger in the console stays so, and can be deleted" {
+    hetzner
+    create_lead office
+    export SIM_TAILNET=100.64.0.7
+    console POST volumes /actions/resize '{"size": 50}'
+    cloud status office
+    exits 1
+    says "The volume has 50 GB, and 10 GB was asked for."
+    cloud apply office --volume-gb 20 --confirm office
+    exits 1
+    says "The lead's volume has 50 GB, and Hetzner does not shrink one."
+    cloud apply office
+    exits 0
+    says "volume   50 GB"
+    says "It is as the modules of this release ask for."
+    happened_in_order "ssh sudo -n resize2fs '/dev/disk/by-id/scsi-0HC_Volume_101'"
+    console POST volumes /actions/resize '{"size": 60}'
+    cloud destroy office --with-data --confirm office
+    exits 0
+    says "bills nothing"
+    if grep resize "$LOG"; then false; fi
+}
+
+@test "cloud apply: only another type changes a server in a way that powers it off" {
+    hetzner
+    create_lead office
+    export SIM_TAILNET=100.64.0.7
+    # A server's attributes that the modules set and somebody can change in the
+    # console. OpenTofu does not read its addresses back.
+    console PUT servers "" '{"labels": {}, "public_net": {"firewalls": [], "floating_ips": [],
+        "ipv4": {"id": 102, "ip": "203.0.113.102", "blocked": false, "dns_ptr": ""},
+        "ipv6": {"id": 103, "ip": "2001:db8::/64", "blocked": false, "dns_ptr": []}}}'
+    cloud plan office
+    exits 0
+    says "host     update   server"
+    says_not "The lead is stopped"
+    cloud apply office --confirm office
+    exits 0
+    [ "$(happened | grep -v '^ssh')" = "PUT servers/N
+POST firewalls/N/actions/apply_to_resources" ] || { happened; false; }
+}
+
 @test "cloud apply --replace: a server that does not answer, or does not let go of the volume, stays" {
     hetzner
     create_lead office
@@ -1223,7 +1342,7 @@ PY
     PY_FAILS=confirm cloud destroy office
     exits 2
     local line
-    for line in " " "{" yes no "yes no" "yes shown" "maybe name" "no perhaps"; do
+    for line in " " "{" stops stays "stops no" "goes shown" "maybe name" "stays perhaps"; do
         GARBLED="$line" cloud destroy office --confirm office
         exits 1
         says "What this would do could not be read. Nothing was changed."
