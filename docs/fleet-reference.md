@@ -461,7 +461,8 @@ stopped.
 
 1. It imports the copy into its registry in one transaction. Every probe
    is repointed here, and each active probe gets a seed hint for its
-   history, `enrolled_at − FLEET_STORE_SEED_DAYS`.
+   history, `enrolled_at − FLEET_STORE_SEED_DAYS`. So does a probe that
+   left after it was at another lead, for when it joins again.
 2. It writes `fleet.json` in one atomic write. That write is the commit
    point. Before it the Pi is still a standby, and running the command
    again finishes the move.
@@ -524,7 +525,8 @@ has nothing to copy to a new lead. A person copies its history
   note.
 - **At the import, or when a retired lead takes the role back**, a probe's
   store row gets `gap_since`: when the old lead's seed hint starts, or when
-  this lead last heard from the probe if it led before.
+  this lead last heard from the probe if it led before. For a probe that
+  left another lead, this counts once it joins again.
 - **At the probe's first heartbeat that reports this store**, the mark is
   settled. With `seed`, the mark goes and the history copy is asked for as
   always. Without it, no `start_seed` is sent, the period goes into `gaps`,
@@ -676,11 +678,17 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
 - **A probe with no heartbeat** to this lead yet keeps `gap_since`, so its
   period is not closed. The next `reconcile` directive goes without
   `earlier_elsewhere`, so the probe's own `fleet status` changes too.
-- **A probe that left or was revoked** before this lead led gets a closed
-  row here, so `fleet nodes` lists its data and `fleet delete-data` finds
-  it. The row says nothing of how much of the probe's time is here. When the
-  probe joins again, it is asked for its own measurements as if it were new
-  to this lead (`FLEET_STORE_SEED_DAYS`).
+- **A probe that left or was revoked** before this lead led will not
+  report, so no period opens for it. A run after the move gives it a closed
+  row, so `fleet nodes` lists its data and `fleet delete-data` finds it. The
+  row's `gaps` are what the leads that were copied from lack, and the hours
+  of theirs that are not here whole. The next lead gets them as `lacks`.
+- **When such a probe joins again**, its row keeps those `gaps`, and the
+  probe is asked for its own measurements as if it were new to this lead. If
+  no run ended after the move, all that it sent to the other lead goes on
+  record at its first report, as for a probe that stayed. This lead can hold
+  part of an hour then, from a run that was stopped or that ran before the
+  move, and must not tell the next lead that it holds that hour.
 - **A standby that leaves** (`fleet lead leave`) keeps the buckets it
   copied, and no `smoking-pi` command deletes them there.
 - **Waiting**: the command waits up to 15 minutes for a lead that restarts,

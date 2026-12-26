@@ -275,7 +275,7 @@ def history(node: dict, row: dict | None) -> dict | None:
         return None
     starts = None
     # The bucket was made by a move of the role, and nothing from before is here.
-    if gaps[0][0] < row["created_at"] and gaps[0][0] <= node["enrolled_at"]:
+    if gaps[0][0] < row["created_at"] and gaps[0][0] <= node["first_joined"]:
         starts, gaps = gaps[0][1], gaps[1:]
     return {"starts": _rfc(starts),
             "missing": [{"since": _rfc(a), "until": _rfc(b)} for a, b in gaps]}

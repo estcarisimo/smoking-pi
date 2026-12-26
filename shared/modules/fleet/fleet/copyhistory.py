@@ -50,6 +50,7 @@ from .history import AWAY_SECONDS, UNKNOWN_BUCKET, History, Later, TooLarge
 from .influx import Influx, InfluxError, InfluxUnreachable, http_sender
 from .layout import LeadPaths, lead_paths
 from .lead import make_store
+from .registry import only_copied
 from .store import WRITE_TIMEOUT, bucket_name, gaps_of
 from .transport import HttpsTransport, Tls, Transport, TransportError
 
@@ -699,17 +700,21 @@ class Copy:
                 if listed:
                     waiting.append(node["node_name"])  # its first report opens the period
                 return
-        elif row is None and listed:
-            # A probe that left or was revoked before this lead led.
-            self.store.keep_copy(node_id)
-            return
+        gone = node["state"] != "active" and listed and (row is None or only_copied(row))
+        if gone:
+            # It left or was revoked before this lead led, so no report of it
+            # opens a period: all of its time is on record until it is seen here.
+            row = self.store.keep_copy(node_id, [[0, int(self.clock())]])
         gaps = gaps_of(row or {})
         if not gaps:
             return
+        sources = self.ledger.sources(name, row["bucket_id"])
+        if gone:  # no lead took anything of it after that
+            until = node["state_at"]
+            sources = [s._replace(lacks=_both(s.lacks, [(-math.inf, until)])) for s in sources]
         left = still_missing(
-            gaps, Source(self.me, _terms(roster.terms_of(self.fleet)), gaps),
-            self.ledger.sources(name, row["bucket_id"]),
-            lambda since, until: self._patient(
+            gaps, Source(self.me, _terms(roster.terms_of(self.fleet)), gaps), sources,
+            lambda since, until: [] if gone else self._patient(
                 lambda: self.here.silences(name, since, until, SILENCE_SECONDS)))
         periods = [[since, until] for since, until, _why in left]
         if periods != gaps:

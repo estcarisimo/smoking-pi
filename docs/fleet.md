@@ -1026,6 +1026,8 @@ lead, so slightly older points from its spool can be there too.
   ([Coming back](probe-no-store.md#coming-back)) is not named. The weeks it
   kept nothing are only on the lead that led then, and no line says so.
   Bringing the history over covers them too.
+- **A probe that left before the move** is named once it joins the fleet
+  again, unless its history was brought over before that.
 
 ### Bringing the history over
 

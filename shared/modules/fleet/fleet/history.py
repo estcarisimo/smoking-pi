@@ -27,6 +27,7 @@ from typing import Any, Callable
 from . import protocol, reconcile, seed
 from .directory import BUCKET as FLEET_BUCKET
 from .nodeinflux import Influx, InfluxError
+from .registry import only_copied
 from .store import bucket_name, gaps_of
 
 #: The share of the wall time reads may take.
@@ -95,7 +96,8 @@ class History:
         node, first = self.store.registry.node(node_id), self.store.registry.first_joined(node_id)
         # Its data was not deleted here since: the row tells of the whole time.
         whole = row["created_at"] - first < reconcile.WINDOW_SECONDS
-        here = node["enrolled_at"] <= first and all(since > first for since, _ in gaps_of(row))
+        here = (node["enrolled_at"] <= first and not only_copied(row)
+                and all(since > first for since, _ in gaps_of(row)))
         older = row["seed_sent_at"] is not None or node["seed_report"] is not None
         return first if whole and here and not older else None
 

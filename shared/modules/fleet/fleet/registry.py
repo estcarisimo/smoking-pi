@@ -635,6 +635,8 @@ class Registry:
         with self._db() as conn:
             rows = conn.execute(
                 "SELECT nodes.*, sites.name AS site_name,"
+                " (SELECT MIN(issued_at) FROM certs WHERE certs.node_id = nodes.node_id)"
+                "  AS first_joined,"
                 " (SELECT MAX(not_after) FROM certs WHERE certs.node_id = nodes.node_id"
                 "  AND revoked = 0) AS cert_not_after"
                 " FROM nodes JOIN sites USING (site_id) ORDER BY sites.name, node_name"
@@ -1153,10 +1155,12 @@ class Registry:
         upserted (a row this registry has is updated in place: a node's
         store row may point at it). The store's id is dropped, so every
         probe is told to repoint here; what each probe last reported here
-        is cleared. A seed hint is left for every node that never sent
-        anything here: copy from when it joined, minus ``seed_days`` (the
-        range the handing-over lead held). Idempotent. Returns the nodes
-        imported."""
+        is cleared. What a node sent to another lead is not here: its row
+        says since when (``gap_since``), and a node that never sent anything
+        here gets a seed hint, copy from when it joined, minus ``seed_days``
+        (the range the handing-over lead held). So does a node that left
+        after it was at another lead, for when it joins again. Idempotent.
+        Returns the nodes imported."""
         now = self.now() if now is None else now
         with self._db(write=True, retired_ok=True) as conn:
             # A retired lead taking the role back: it serves again.
@@ -1167,7 +1171,11 @@ class Registry:
                     " ON CONFLICT(site_id) DO UPDATE SET name = excluded.name",
                     (site["site_id"], site["name"], site["created_at"]))
             for n in reg.get("nodes") or []:
-                if n["state"] == "active":
+                known = conn.execute("SELECT MAX(enrolled_at, COALESCE(last_seen, 0)) AS at FROM"
+                                     " nodes WHERE node_id = ?", (n["node_id"],)).fetchone()
+                elsewhere = n["state"] == "active" or known is None or known["at"] < max(
+                    n["enrolled_at"], n.get("last_seen") or 0)
+                if elsewhere:
                     self._open_gap(conn, n["node_id"])
                 conn.execute(
                     "INSERT INTO nodes (node_id, node_name, name_by_operator, site_id,"
@@ -1191,7 +1199,7 @@ class Registry:
                                      " WHERE node_id = ?", (n["node_id"],)).fetchone()
                 # No hint for this lead's own installation (``skip``): its
                 # data is its own bucket, never a copy.
-                if (n["state"] == "active" and (store is None or only_copied(store))
+                if (elsewhere and (store is None or only_copied(store))
                         and n["node_id"] != skip):
                     conn.execute(
                         "INSERT INTO seed_hints (node_id, since) VALUES (?, ?)"

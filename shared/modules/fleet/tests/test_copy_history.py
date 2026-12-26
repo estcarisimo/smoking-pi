@@ -11,8 +11,9 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from leadkit import LEAD_URL, NODE, NODE2, call, enroll, heartbeat_body
+from leadkit import LEAD_URL, NODE, NODE2, call, enroll, enroll_body, heartbeat_body
 from movekit import HOUR, NODE3, THIRD_URL, FullHome, iso, reader_of
+from test_agent_lead import join_string
 from test_standby import STANDBY_URL, Wsgi, standby_cfg
 
 from fleet import admin, copyhistory, directory, pki, protocol, settings, stepdown
@@ -985,14 +986,12 @@ def test_a_copy_does_not_shorten_what_a_probe_sends_when_it_joins_again(tmp_path
     assert since(copied=True) == since(copied=False)
 
 
-@pytest.mark.parametrize("copied", [False, True])
-def test_a_probe_with_no_store_that_joins_again_is_verified_from_when_it_joined(tmp_path, copied):
+def test_a_copied_probe_with_no_store_that_joins_again_is_verified_from_then(tmp_path):
     """InfluxDB was down when it joined, so its first points waited in its queue."""
     home = FullHome(tmp_path)
     home.move(STANDBY_URL)
     home.share(STANDBY_URL)
-    if copied:
-        assert home.copier()[0].run() is True
+    assert home.copier()[0].run() is True
     new, fake = home.leads[STANDBY_URL], home.fakes[STANDBY_URL]
     fake.down = True
     _key, joined = enroll(new, home.paths[STANDBY_URL], node_id=NODE3, name="Shed")
@@ -1006,6 +1005,145 @@ def test_a_probe_with_no_store_that_joins_again_is_verified_from_when_it_joined(
     assert status == 200
     assert new.registry.node_store(NODE3)["seed_since"] == \
         new.registry.node(NODE3)["enrolled_at"]
+
+
+def leaves(home, url=LEAD_URL) -> None:
+    lead = home.leads[url]
+    assert lead.registry.set_state(NODE, "left", "drained")
+    lead.store.close(NODE)
+
+
+def comes_back(home, url) -> str:
+    """The certificate of the probe, which joined the lead at ``url`` again."""
+    lead = home.leads[url]
+    status, out = call(lead, "POST", "/fleet/enroll", enroll_body(join_string(lead))[1])
+    assert status == 200, out
+    return out["cert_chain"][0]
+
+
+def reports(home, url, certificate, hours=1) -> None:
+    """The probe, which has no store, reports to that lead and sends it its
+    points."""
+    service, name = home.leads[url], f"node-{NODE}"
+    for n in range(hours * 4 + 1):
+        for store_id in (None, service.store.store_id()):
+            status, out = call(service, "POST", "/fleet/heartbeat", dict(heartbeat_body(
+                epoch=service.endpoints.epoch, capabilities=["influxdb", "replication",
+                                                             "reconcile"]),
+                store_id=store_id), cert_pem=certificate)
+            assert status == 200, out
+        home.fakes[url].put(name, f"latency,target=a loss=0 {int(home.clock())}", "s")
+        home.clock.advance(900)
+
+
+def cut(copy, hour, name=f"node-{NODE}") -> None:
+    """InfluxDB here takes one point of that hour, and refuses the rest."""
+    write = copy.writer.write_packed
+
+    def one(org, bucket, body):
+        lines = gzip.decompress(body).splitlines(True)
+        if bucket != name or int(lines[0].rsplit(b" ", 1)[1]) // 10**9 // HOUR * HOUR != hour:
+            return write(org, bucket, body)
+        write(org, bucket, gzip.compress(lines[0]))
+        raise InfluxRefused(400)
+
+    copy.writer.write_packed = one
+
+
+@pytest.mark.parametrize("how", ["back at the new lead", "back at the next lead",
+                                 "the copy was stopped", "copied before the move only",
+                                 "the new lead had led before"])
+def test_a_lead_does_not_vouch_for_what_its_own_copy_did_not_complete(tmp_path, how):
+    """A probe with no store leaves the first lead and joins again later. The
+    second lead has part of an hour of it, and the third one copies from the
+    second alone."""
+    home = FullHome(tmp_path)
+    home.join_lead(THIRD_URL, "Third")
+    if how == "the new lead had led before":
+        for url in (STANDBY_URL, LEAD_URL):
+            home.move(url)
+            home.measure(hours=3)
+    home.measure(hours=10)
+    hour = int(home.clock()) // HOUR * HOUR - 4 * HOUR
+    leaves(home)
+    if how == "copied before the move only":
+        home.start_standby()
+        home.clock.advance(2 * HOUR)
+    else:
+        home.move(STANDBY_URL)
+    home.share(STANDBY_URL)
+    copy, _ = home.copier()
+    cut(copy, hour)
+    if how == "the copy was stopped":
+        copy._finish = None
+        with pytest.raises(TypeError):
+            copy.run()
+    else:
+        assert copy.run() is False
+    if how == "copied before the move only":
+        home.move(STANDBY_URL)
+    if how != "back at the next lead":
+        certificate = comes_back(home, STANDBY_URL)
+        reports(home, STANDBY_URL, certificate, hours=3)
+        history = home.view(STANDBY_URL)["history"]
+        assert history is not None
+        if how == "back at the new lead":  # and what is older than that hour is here
+            assert history["starts"] is None and len(history["missing"]) == 1
+    home.move(THIRD_URL)
+    if how == "back at the next lead":
+        certificate = comes_back(home, THIRD_URL)
+    reports(home, THIRD_URL, certificate, hours=3)
+
+    measured = {at for at in times(home, LEAD_URL) if at // HOUR * HOUR == hour}
+    for url, ref in ((STANDBY_URL, STANDBY_URL), (LEAD_URL, LEAD_URL)):
+        home.share(THIRD_URL, url)
+        copy, _ = home.copier(to=THIRD_URL, ref=home.lead_id(ref))
+        assert copy.run() is True
+        if url == STANDBY_URL:
+            assert_missing_on_record(home, THIRD_URL, measured)
+    assert not [p for p in gaps(home, THIRD_URL) if p[0] < hour + HOUR and hour < p[1]]
+
+
+def test_what_a_probe_sent_between_its_last_report_and_its_leaving_stays_on_record(tmp_path):
+    home = FullHome(tmp_path)
+    home.join_lead(THIRD_URL, "Third")
+    home.measure(hours=3)
+    leaves(home)
+    home.move(STANDBY_URL)
+    reports(home, STANDBY_URL, comes_back(home, STANDBY_URL))
+    home.fakes[STANDBY_URL].put(f"node-{NODE}", f"latency,target=a loss=0 {int(home.clock())}", "s")
+    home.clock.advance(60)
+    leaves(home, STANDBY_URL)
+    home.clock.advance(4 * HOUR)
+    home.move(THIRD_URL)
+    home.share(THIRD_URL, LEAD_URL)
+    assert home.copier(to=THIRD_URL, ref=home.lead_id(LEAD_URL))[0].run() is True
+    assert_missing_on_record(home, THIRD_URL, times(home, STANDBY_URL))
+    assert gaps(home, THIRD_URL)[-1][1] < home.clock() - 3 * HOUR
+
+
+@pytest.mark.parametrize("both", [False, True])
+def test_a_probe_that_joins_again_after_a_whole_copy_lacks_nothing(tmp_path, both):
+    """``both``: it joined the old lead again first, and left it once more."""
+    home = FullHome(tmp_path)
+    home.measure(hours=10)
+    leaves(home)
+    home.move(STANDBY_URL)
+    home.share(STANDBY_URL)
+    copy, _ = home.copier()
+    cut(copy, int(home.clock()) // HOUR * HOUR - 4 * HOUR)
+    assert copy.run() is False
+    assert home.view(STANDBY_URL)["history"]["missing"]
+    if both:
+        home.move(LEAD_URL)
+        reports(home, LEAD_URL, comes_back(home, LEAD_URL), hours=3)
+        leaves(home)
+        home.move(STANDBY_URL)
+        home.share(STANDBY_URL)
+    copy, _ = home.copier()
+    assert copy.run() is True
+    reports(home, STANDBY_URL, comes_back(home, STANDBY_URL), hours=3)
+    assert home.view(STANDBY_URL)["history"] is None
 
 
 # -- the command's outputs ------------------------------------------------------------

@@ -440,6 +440,7 @@ def test_a_lead_says_when_it_led_and_who_led_before(handed):
     ("nodes", "enrolled_at = enrolled_at + 60"),  # joined again
     ("node_stores", "created_at = created_at + 3600"),  # its data was deleted
     ("node_stores", "gaps = '[[5, 9]]'"),  # joined at another lead
+    ("node_stores", "token_issued_at = NULL"),  # only copied here
 ])
 def test_a_lead_says_when_a_probe_joined_it_and_was_sent_nothing_older(handed, table, change):
     old = handed.leads[LEAD_URL]
