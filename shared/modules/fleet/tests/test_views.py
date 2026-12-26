@@ -582,6 +582,27 @@ def test_a_lead_with_the_admin_password_starts_the_cleanup(tmp_path):
     assert "in the background" not in output
 
 
+@pytest.mark.parametrize("cli", ["grafana", "grafana-cli"])
+def test_an_admin_password_that_starts_with_a_dash_is_applied_and_not_an_argument(tmp_path, cli):
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    # As the real CLI: a leading dash is an option, and stdin is read when asked.
+    (stub / cli).write_text(
+        '#!/bin/sh\necho "$@" > "$CLI_ARGS"\n'
+        'case "$*" in *" --password-from-stdin") cat > "$CLI_STDIN" ;; *) exit 1 ;; esac\n')
+    (stub / cli).chmod(0o755)
+    args, stdin, data = tmp_path / "args", tmp_path / "stdin", tmp_path / "grafana"
+    data.mkdir()
+    (data / "grafana.db").touch()
+    output, _, _ = _run_entrypoint(tmp_path, {
+        "PATH": f"{stub}:/usr/bin:/bin", "CLI_ARGS": str(args), "CLI_STDIN": str(stdin),
+        "GF_PATHS_DATA": str(data), "GF_SECURITY_ADMIN_PASSWORD": "-dash $x"})
+    assert "syncing admin password" in output
+    assert "ERROR" not in output
+    assert stdin.read_text() == "-dash $x\n"
+    assert "dash" not in args.read_text()
+
+
 def test_the_lead_role_without_the_fleet_views_changes_nothing_but_says_so(tmp_path):
     output, started, data = _run_entrypoint(tmp_path, {"SMOKING_PI_ROLE": "lead"})
     assert "GF_PATHS_PROVISIONING" not in started

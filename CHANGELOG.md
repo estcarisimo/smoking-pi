@@ -257,13 +257,22 @@ version gets a matching GitHub release and git tag.
   "smokeping" for "setup"`. The container then restarted without end, and
   the install still finished. No measurement was stored, and a second run of
   the install kept the same password. A generated password or token no
-  longer starts with `-`. An install that already works is not affected. A
-  new one that shows that error in `smoking-pi logs influxdb` starts over
-  with `sudo smoking-pi purge --config`, which also deletes its targets, and
-  then `sudo smoking-pi install`. The CI job that installs a dedicated lead
-  over SSH failed now and then for this reason. It also failed when its test
-  cut the SSH connection at a moment between two connections, and it now cuts
-  the next one.
+  longer starts with `-`. An affected install that shows that error in
+  `smoking-pi logs influxdb` starts over with `sudo smoking-pi purge
+  --config`, which also deletes its targets, and then `sudo smoking-pi
+  install`. The CI job that installs a dedicated lead over SSH failed now and
+  then for this reason. It also failed when its test cut the SSH connection at
+  a moment between two connections, and it now cuts the next one.
+- **A Grafana or InfluxDB password that starts with `-` works on an install
+  that has one.** At every start after the first, the Grafana container
+  applies `GF_SECURITY_ADMIN_PASSWORD` to its database. It gave the password
+  to `grafana cli` as an argument, and one that starts with `-` was refused as
+  an option. On such a Pro install the login kept working, but each start
+  logged `admin password reset failed`, and a new password that starts with
+  `-` never took effect. The container now passes the password on standard
+  input, where `ps` does not show it either. The token check of `smoking-pi
+  restart` and of the install had the same fault when it sets up an InfluxDB
+  that has no token yet, and now takes such a password.
 
 ## [2.71.1] — 2026-12-22
 

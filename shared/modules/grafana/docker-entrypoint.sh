@@ -284,14 +284,16 @@ fi
 # to the old binary so this script also works on older base images. Losing
 # this step silently would pin the admin password to whatever the database
 # already held, so a failure here is an error, not a passing remark.
+# On stdin: as an argument, a password that starts with - reads as an option,
+# and ps shows it.
 reset_admin_password() {
     if command -v grafana >/dev/null 2>&1; then
-        grafana cli --homepath /usr/share/grafana \
-            admin reset-admin-password "$1" >/dev/null 2>&1 && return 0
+        printf '%s\n' "$1" | grafana cli --homepath /usr/share/grafana \
+            admin reset-admin-password --password-from-stdin >/dev/null 2>&1 && return 0
     fi
     if command -v grafana-cli >/dev/null 2>&1; then
-        grafana-cli --homepath /usr/share/grafana \
-            admin reset-admin-password "$1" >/dev/null 2>&1 && return 0
+        printf '%s\n' "$1" | grafana-cli --homepath /usr/share/grafana \
+            admin reset-admin-password --password-from-stdin >/dev/null 2>&1 && return 0
     fi
     return 1
 }
