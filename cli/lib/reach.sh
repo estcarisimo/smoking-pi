@@ -126,7 +126,9 @@ cmd_discover() {
 mdns_name() {
     local body
     body="$(compose exec -T mdns python status.py --json 2>/dev/null)" || return 0
-    printf '%s\n' "$body" | grep -q '"state": "announced"' || return 0
+    # Not `printf | grep -q`: Bash writes line by line, and under pipefail
+    # grep leaving at the match can fail printf, so that the name was dropped.
+    grep -q '"state": "announced"' <<< "$body" || return 0
     printf '%s\n' "$body" | sed -n 's/^ *"name": "\([a-z0-9.-]*\)",\{0,1\}$/\1/p' | head -n 1
 }
 

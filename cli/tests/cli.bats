@@ -1442,6 +1442,40 @@ install_on_a_tty() {
     [[ "$output" == *"Also, from most computers on this network: http://smoking-pi-2.local:8080/"* ]]
 }
 
+@test "an answer found before its writer is done is not lost" {
+    # $more is over what a pipe and one read of it hold, so a reader that
+    # leaves at the match always fails its writer. Under pipefail that was
+    # the answer.
+    early() {
+        run bash -c 'set -euo pipefail
+            for f in core reach openclaw cloud; do . "$1/cli/lib/$f.sh"; done
+            more="$(printf "%01000000d" 0)"
+            eval "$2"' _ "$REPO" "$1"
+        [ "$status" -eq 0 ]
+    }
+    early 'compose() { printf "{\n \"name\": \"smoking-pi.local\",\n \"state\": \"announced\",\n \"updated\": $more\n}\n"; }
+        mdns_name'
+    [ "$output" = smoking-pi.local ]
+    early 'listen_address() { echo 192.0.2.10; }
+        ip() { echo "2: eth0    inet 192.0.2.10/24 scope global eth0"; echo "3: $more"; }
+        listen_on_lan'
+    early 'ssh() { return 1; }
+        ssh-add() { echo "ssh-ed25519 KEY me"; echo "ssh-rsa $more me"; }
+        cloud_key_usable "ssh-ed25519 KEY me"'
+    early 'OC_JOBS="$(printf "heartbeat\tid-1\ton\n%s" "$more")"
+        id="$(openclaw_job_field heartbeat 2)"; echo "$id"'
+    [ "$output" = id-1 ]
+    early 'OPENCLAW_BIN=openclaw; env_get() { :; }; cli_name() { echo smoking-pi; }
+        openclaw_jobs() { printf "heartbeat\tid-1\ton\t0 * * * *\n%s" "$more"; }
+        openclaw_automations_report'
+    [[ "$output" == *"Smoking Pi heartbeat: on, '0 * * * *'"* ]]
+    early 'OPENCLAW_BIN=openclaw; env_get() { :; }; as_openclaw_user() { return 1; }
+        OC_JOBS="$(printf "heartbeat\tid-1\ton")"
+        openclaw_jobs() { printf "heartbeat\tid-1\ton\nweekly\t%s\ton\n" "$more"; }
+        ! openclaw_rm_job heartbeat "Smoking Pi heartbeat" "off"'
+    [[ "$output" == *"WARNING: 'Smoking Pi heartbeat' (id-1) could not be removed"* ]]
+}
+
 @test "url prints no .local name while mdns is still probing or not running" {
     STUB_MDNS='{\n "name": "smoking-pi.local",\n "state": "probing"\n}\n' run "$CLI" url
     [ "$status" -eq 0 ]

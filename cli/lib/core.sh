@@ -314,10 +314,11 @@ listen_on_lan() {
     # Whether the published ports answer on a LAN interface: no listen
     # address, or one that no VPN, bridge or loopback holds (the mdns
     # responder's VIRTUAL_PREFIXES, shared/modules/mdns/net.py).
-    local a dev
+    local a dev listed
     a="$(listen_address)"
     [ -n "$a" ] || return 0
-    dev="$(ip -4 -o addr show 2>/dev/null | awk -v a="$a" '{ split($4, p, "/") } p[1] == a { print $2; exit }')" || return 1
+    listed="$(ip -4 -o addr show 2>/dev/null)" || return 1
+    dev="$(awk -v a="$a" '{ split($4, p, "/") } p[1] == a { print $2; exit }' <<< "$listed")"
     case "$dev" in
         ""|lo|docker*|br-*|veth*|tailscale*|tun*|tap*|wg*|virbr*|zt*|cni*|flannel*|podman*) return 1 ;;
     esac
