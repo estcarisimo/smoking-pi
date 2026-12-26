@@ -640,9 +640,9 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
 
 - **While the other lead still leads**, an hour that was copied can grow,
   because a probe's queue brings old points. Such an hour has no `term`.
-  Once that lead handed over, the next run counts the hour there again. An
-  equal count sets `term` (when that lead stopped leading), and another count
-  copies the hour again.
+  Once that lead handed over, the next run counts the hour there again, and
+  here what was copied. Two equal counts set `term` (when that lead stopped
+  leading). Otherwise the hour is copied again.
 - **When the record closes**: the active lead clears a time from a probe's
   `gaps` only when all of this holds (`still_missing` in
   `fleet/copyhistory.py`):
@@ -654,8 +654,10 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
       to the next lead.
     - Every hour of it that this lead held is `done`, has its `term`, and is
       still here. What an earlier run copied is counted here again, hour by
-      hour. An hour with fewer values than were copied becomes `failed`, and
-      another run copies it.
+      hour, from the first copied point (`since`) to the last (`until`): after
+      a move, this lead gets points of its own later in that hour. An hour
+      with another count than was copied becomes `failed`, and another run
+      copies it.
     - No stretch of more than an hour is without a point here. A probe
       measures at least once an hour.
 - **What stays on record**: the rest, and the command prints each reason. A

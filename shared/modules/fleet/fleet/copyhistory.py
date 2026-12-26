@@ -643,14 +643,12 @@ class Copy:
             self.seen.add((name, hour))
 
     def _hour(self, name: str, hour: int, row: Row) -> None:
-        theirs = self._patient(lambda: self.remote.count(name, hour))
-        total = sum(theirs.values())
+        total = sum(self._patient(lambda: self.remote.count(name, hour)).values())
         # It held more at an earlier count: what is not there now may not be
         # here either.
         now = row._replace(state="gone" if total < row.total else "done", term=self.term,
                            total=max(total, row.total), why=None)
-        if total == 0 or (row.state == "done" and total == row.total and reconcile.complete(
-                theirs, self._patient(lambda: self.here.count(name, hour, folded=False)))):
+        if total == 0 or (row.state == "done" and total == row.total == self._held(name, row)):
             self.ledger.record(name, hour, now)
             return
         for _ in range(TRIES):
@@ -673,6 +671,13 @@ class Copy:
         self.ledger.record(name, hour, now._replace(
             state="failed", term=None,
             why=why or f"{total} values there, {len(here)} of them here"))
+
+    def _held(self, name: str, row: Row) -> int:
+        """The values here from the hour's first copied point to its last. In
+        the hour of a move this lead gets points of its own after that, and
+        they would hide a loss."""
+        return sum(self._patient(lambda: self.here.count(
+            name, row.since, row.until + 1, folded=False)).values())
 
     def _write(self, name: str, body: bytes) -> str | None:
         """None, or why InfluxDB here did not take every point."""
@@ -789,8 +794,8 @@ class Copy:
                                f"{_minute(its[0][1])}{more} stays on record as missing: {text}.")
 
     def _count(self, name: str, bucket_id: str, gaps: list) -> None:
-        """An hour of the periods to close that an earlier run copied, and of
-        which fewer values are here now, is failed: another run copies it."""
+        """An hour of the periods to close that an earlier run copied, and that
+        is not here as it was copied, is failed: another run copies it."""
         copied = [(ledger, hour, row) for ledger, hour, row in self.ledger.copied(
             name, bucket_id, gaps)
             if ledger.source != self.ledger.source or (name, hour) not in self.seen]
@@ -798,10 +803,11 @@ class Copy:
             self.say(f"{self._named(name)}: counting here the {len(copied)} hours that an earlier "
                      "run copied")
         for ledger, hour, row in copied:
-            here = self._patient(lambda: self.here.count(name, hour, folded=False))
-            if sum(here.values()) < row.total:
-                ledger.record(name, hour, row._replace(
-                    state="failed", term=None, why="it was copied, and is not here any more"))
+            here = self._held(name, row)
+            if here != row.total:
+                ledger.record(name, hour, row._replace(state="failed", term=None, why=(
+                    f"it is not here any more as it was copied: {row.total} values then, "
+                    f"{here} now")))
 
     def _named(self, name: str) -> str:
         return _name(self.nodes, name)

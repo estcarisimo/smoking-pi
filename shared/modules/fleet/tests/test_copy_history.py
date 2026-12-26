@@ -266,17 +266,23 @@ def test_a_probe_that_did_not_report_yet_is_said_and_closed_by_another_run(tmp_p
 
 
 @pytest.mark.parametrize("shares", [False, True])
-@pytest.mark.parametrize("lost", [("everything", 0, math.inf), ("one hour", 12, 13)])
-def test_a_copy_that_is_not_here_any_more_does_not_close_the_record(tmp_path, lost, shares):
+@pytest.mark.parametrize("since, until, minute", [
+    (0, math.inf, 18),  # everything. This lead then gets more of that hour than was copied
+    (0, math.inf, 48),
+    (12, 13, 18),
+])
+def test_a_copy_that_is_not_here_any_more_does_not_close_the_record(
+        tmp_path, since, until, minute, shares):
     """This Pi's InfluxDB deleted it after it was copied, and the bucket is
-    still the same."""
+    still the same. The role moves at that ``minute`` of an hour."""
     home = FullHome(tmp_path)
+    home.clock.advance((minute * 60 - home.clock()) % HOUR)
     home.measure(hours=30)
     home.move(STANDBY_URL)
     home.share(STANDBY_URL)
     assert home.copier()[0].run() is True
     measured, start = times(home, LEAD_URL), home.joined_at // HOUR * HOUR
-    drop(home, STANDBY_URL, start + lost[1] * HOUR, start + lost[2] * HOUR)
+    drop(home, STANDBY_URL, start + since * HOUR, start + until * HOUR)
     home.measure(hours=1)
     home.report(STANDBY_URL)
     share = home.leads[LEAD_URL].history_reader
@@ -290,6 +296,43 @@ def test_a_copy_that_is_not_here_any_more_does_not_close_the_record(tmp_path, lo
     assert home.copier()[0].run() is True
     assert measured <= times(home, STANDBY_URL)
     assert home.view(STANDBY_URL)["history"] is None
+
+
+def test_a_loss_among_more_points_of_this_lead_s_own_does_not_close_the_record(tmp_path):
+    """The role went there and back within an hour: this lead has points of
+    its own between the copied ones."""
+    home = FullHome(tmp_path)
+    home.measure(hours=5)
+    home.move(STANDBY_URL)
+    home.share(STANDBY_URL)
+    assert home.copier()[0].run() is True
+    lost = sorted(at for at in times(home, LEAD_URL) if 900 <= at % HOUR < 1800)[2]
+    drop(home, STANDBY_URL, lost, lost + 1)
+    home.fakes[STANDBY_URL].put(f"node-{NODE}", "".join(
+        f"latency,target=b loss=0 {lost + at}\n" for at in (-60, 60)), "s")
+    home.measure(hours=1)
+    assert home.copier()[0].run() is False
+    assert_missing_on_record(home, STANDBY_URL, {lost})
+    assert home.copier()[0].run() is True
+    assert lost in times(home, STANDBY_URL) and home.view(STANDBY_URL)["history"] is None
+
+
+def test_a_loss_is_noticed_when_the_other_lead_led_again_since(tmp_path):
+    """Its hours are then counted again on both leads."""
+    home = FullHome(tmp_path)
+    home.clock.advance((18 * 60 - home.clock()) % HOUR)
+    home.measure(hours=5)
+    home.move(STANDBY_URL)
+    home.share(STANDBY_URL)
+    assert home.copier()[0].run() is True
+    drop(home, STANDBY_URL, 0, math.inf)
+    home.measure(hours=1)
+    for url in (LEAD_URL, STANDBY_URL):
+        home.move(url)
+        home.measure(hours=1)
+    home.share(STANDBY_URL)
+    assert home.copier()[0].run() is True
+    assert times(home, LEAD_URL) <= times(home, STANDBY_URL)
 
 
 def test_what_is_lost_of_one_lead_s_copy_stays_on_record_after_the_copy_of_another(tmp_path):
