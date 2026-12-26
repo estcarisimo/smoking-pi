@@ -249,6 +249,9 @@ if "lead" in role:
         # (fleet/differences.py): shown, never applied.
         "differences": facts.get("differences")
         if isinstance(facts.get("differences"), list) else None,
+        # The one lead that may read the history here (fleet/settings.py HistoryReader).
+        "history_reader": facts.get("history_reader")
+        if isinstance(facts.get("history_reader"), dict) else None,
         # The store nodes replicate to (fleet/store.py facts; no secret).
         "store": facts.get("store") if isinstance(facts.get("store"), dict) else None,
         # When the lead service wrote these facts (every minute, fleet/lead.py
@@ -747,6 +750,9 @@ if lead is not None:
                       f"compare '{cli} fleet nodes' on both leads")
             print(f"    Each line goes by itself once this lead agrees; the rest: sudo {cli} "
                   f"fleet lead dismiss-differences {who}")
+    if lead["history_reader"]:
+        print(f"  shared:     its history: {lead['history_reader'].get('said')} "
+              f"({cli} fleet lead share-history)")
     store = lead["store"]
     if state == "serving" and store:
         kept = (f"{store.get('retention_days')} days" if store.get("retention_days")
@@ -2179,10 +2185,11 @@ fleet_lead() {
         addresses) fleet_lead_addresses "$@" ;;
         catch-up) fleet_lead_catch_up "$@" ;;
         dismiss-differences) fleet_lead_dismiss_differences "$@" ;;
+        share-history) fleet_lead_share_history "$@" ;;
         credential) fleet_lead_credential "$@" ;;
         listen) fleet_lead_listen "$@" ;;
         ""|-h|--help) command_help fleet ;;
-        *) echo "unknown fleet lead command: $action (one of: install, token, join, approve, remove, standby, name, addresses, list, leave, promote, catch-up, dismiss-differences, credential, listen)" >&2; return 2 ;;
+        *) echo "unknown fleet lead command: $action (one of: install, token, join, approve, remove, standby, name, addresses, list, leave, promote, catch-up, dismiss-differences, share-history, credential, listen)" >&2; return 2 ;;
     esac
 }
 
@@ -2706,6 +2713,77 @@ fleet_lead_standby() {
     fi
     [ "$rc" -eq 0 ] || return 1
     echo "Done. '$(cli_name) fleet lead list' on $ldesc shows it as a standby once it took its next copy."
+}
+
+# fleet lead share-history [--with LEAD_ID:KEY_SHA256 | --stop] [--yes]: who
+# may read the history this lead holds of every probe. One lead, named here
+# by a person with the id and the key that `fleet lead copy-history` prints on
+# it: this lead asks no other who it is, because one that was removed from the
+# fleet could answer (docs/fleet-reference.md, "The history another lead
+# reads"). fleet.admin makes the setting's value; the lead service reads it at
+# its start.
+fleet_lead_share_history() {
+    local ref="" stop=0 yes=0 about value lname until replaces
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --with) ref="${2:-}"; [ -n "$ref" ] || { echo "--with needs LEAD_ID:KEY_SHA256 (what '$(cli_name) fleet lead copy-history' prints on the lead that wants to read)" >&2; return 2; }; shift 2 ;;
+            --stop) stop=1; shift ;;
+            --yes) yes=1; shift ;;
+            -h|--help) command_help fleet; return 0 ;;
+            *) echo "Usage: $(cli_name) fleet lead share-history [--with LEAD_ID:KEY_SHA256 | --stop] [--yes]" >&2; return 2 ;;
+        esac
+    done
+    if [ "$stop" = 1 ]; then
+        [ -z "$ref" ] || { echo "--with or --stop, not both" >&2; return 2; }
+        # Applied when nothing is set too: an earlier --stop may have been
+        # written and not applied.
+        fleet_lead_share_history_set "" || return 1
+        echo "No lead may read this one's history."
+        return 0
+    fi
+    about="$(fleet_admin share-history ${ref:+--with "$ref"})" || return 1
+    if [ -z "$ref" ]; then
+        if [ -z "$(fleet_json_get "$about" reader lead_id)" ]; then
+            echo "No lead may read this one's history. '$(cli_name) fleet lead copy-history' on the lead that wants to prints the command to run here."
+        else
+            echo "This lead's history: $(fleet_json_get "$about" reader said)."
+            fleet_lead_id_and_key "$about" reader
+        fi
+        return 0
+    fi
+    value="$(fleet_json_get "$about" new value)"
+    lname="$(fleet_lead_ref "$about" new)"
+    until="$(fleet_json_get "$about" new until)"
+    replaces="$(fleet_json_get "$about" new replaces)"
+    if [ -z "$value" ] || ! validate_setting FLEET_LEAD_SHARE_HISTORY "$value"; then
+        echo "The lead did not say whom this names; nothing changed." >&2
+        return 1
+    fi
+    echo "This lets $(fleet_json_get "$about" new described) read the history this lead holds of every probe, until $until:"
+    fleet_lead_id_and_key "$about" new
+    echo "Compare the id and the key SHA-256 with what '$(cli_name) fleet lead copy-history' shows on that lead. Whoever has that key reads, and this lead checks nothing else."
+    if [ "$(fleet_json_get "$about" new removed)" = True ]; then
+        echo "WARNING: that lead was removed from the fleet on this one."
+    elif [ -z "$(fleet_json_get "$about" new role)" ]; then
+        echo "That lead is not on this one's list of leads, so this one cannot say its name. It is right for a lead that joined after this one handed the role over, or lost it."
+    fi
+    [ -z "$replaces" ] || echo "One lead reads at a time: this ends it for $replaces."
+    echo "This lead's Fleet service restarts (probes keep their data queued)."
+    if [ "$yes" -ne 1 ]; then fleet_confirm_typed "$lname" "the lead's name, or the start of its id" || return 1; fi
+    fleet_lead_share_history_set "$value" || return 1
+    echo "Done: it may read until $until. On that lead: sudo $(cli_name) fleet lead copy-history. To end it before: sudo $(cli_name) fleet lead share-history --stop"
+}
+
+# The id and the key of the lead that an admin output describes under $2.
+fleet_lead_id_and_key() {
+    echo "  its id:          $(fleet_json_get "$1" "$2" lead_id)"
+    echo "  its key SHA-256: $(fleet_json_get "$1" "$2" key_sha256)"
+}
+
+# Write who may read ("" for nobody), and recreate the lead service with it.
+fleet_lead_share_history_set() {
+    env_set FLEET_LEAD_SHARE_HISTORY "$1" || { echo "FLEET_LEAD_SHARE_HISTORY could not be written; nothing changed." >&2; return 1; }
+    config_apply FLEET_LEAD_SHARE_HISTORY || { echo "Written, but not applied (see above): until '$(cli_name) up' works, this lead goes by who could read before. '$(cli_name) fleet lead share-history' says who that is." >&2; return 1; }
 }
 
 # On the active lead: a lead join string for the host that becomes a standby.

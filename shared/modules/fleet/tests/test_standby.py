@@ -77,10 +77,11 @@ def standby_cfg(urls=(STANDBY_URL,)):
 
 
 def run_join(tmp_path, active_paths, service, js, *, approve=True, root_key=None,
-             name="Staging", wait=60, urls=(STANDBY_URL,)):
-    """Join; at the first wait, a person approves it on the active lead."""
+             name="Staging", wait=60, urls=(STANDBY_URL,), at=LEAD_URL):
+    """Join the lead ``at`` that address; at the first wait, a person approves
+    it on the active lead."""
     spaths = layout.lead_paths(tmp_path / "standby")
-    transport = Wsgi(**{LEAD_URL: service})
+    transport = Wsgi(**{at: service})
     approved = {}
 
     def sleep(_seconds):

@@ -4,11 +4,12 @@ it was out of a fleet) to its bucket on the store.
 InfluxDB replication only carries writes made after it exists (spike 3c),
 so a lead that wants the history sends ``start_seed`` with a time range.
 The seed reads the node's bucket one window at a time (WINDOW_SECONDS),
-pivoted to one row per point, streams the annotated CSV line by line into
-line protocol (integers keep their ``i``), and sends it in gzip batches of
-at most BATCH_RAW_BYTES through the forwarder (the same mTLS, the same
-store route, the same failover as the replication). Nothing ever holds a
-whole window: memory is one batch.
+as it is stored, turns the annotated CSV into line protocol (integers keep
+their ``i``), one line per point, and sends it in gzip batches of at most
+BATCH_RAW_BYTES through the forwarder (the same mTLS, the same store route,
+the same failover as the replication). Memory is one batch and HELD_VALUES.
+The query and the encoder are also what one lead reads another's history
+with (fleet/history.py).
 
 * **Paced.** Bytes on the wire are limited to the smaller of the
   directive's ``max_bytes_per_second`` and FLEET_SEED_KIBPS (default 64
@@ -22,9 +23,7 @@ whole window: memory is one batch.
 * **Rejected points.** A batch the lead's InfluxDB rejects as content (400;
   422 is a partial write whose valid points are stored) is skipped,
   counted (``rejected_batches``) and logged with an error id; the copy
-  goes on. What the annotated CSV cannot carry is not copied: an
-  empty-string field value is indistinguishable from "no value" after the
-  pivot, and InfluxDB stores no NaN or infinity to begin with.
+  goes on.
 * **States**: ``pending`` (accepted, waiting for a store), ``running``,
   ``paused`` (no store applied, the store unreachable, or the node's
   InfluxDB not answering: it resumes by itself), ``done``, ``failed`` (the
@@ -68,7 +67,11 @@ MAX_TRANSIENT = 30
 #: Retry-After: from RETRY_SECONDS, doubling, up to this.
 MAX_BACKOFF_SECONDS = 900
 STATES = ("pending", "running", "paused", "done", "failed")
-_SKIP = {"", "result", "table", "_start", "_stop", "_time", "_measurement"}
+#: Field values held while a point's values, which come in one table per
+#: field, are put on one line: about four times a Pi's hour. Past it, what is
+#: held goes out, and the rest of a point goes on a line of its own, which
+#: InfluxDB joins to it again.
+HELD_VALUES = 100_000
 _TIME = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z", re.ASCII)
 
 
@@ -77,12 +80,21 @@ _TIME = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z", re
 # ---------------------------------------------------------------------------
 
 
+class QueryFailed(Exception):
+    """InfluxDB failed the query after it began to answer: what came before
+    is not the whole window."""
+
+
+# A backslash stays as it is in both: InfluxDB takes one before any other
+# character as itself, so a doubled one would be another series.
+
+
 def _esc_key(v: str) -> str:
-    return v.replace("\\", "\\\\").replace(",", "\\,").replace("=", "\\=").replace(" ", "\\ ")
+    return v.replace(",", "\\,").replace("=", "\\=").replace(" ", "\\ ")
 
 
 def _esc_measurement(v: str) -> str:
-    return v.replace("\\", "\\\\").replace(",", "\\,").replace(" ", "\\ ")
+    return v.replace(",", "\\,").replace(" ", "\\ ")
 
 
 def _esc_str(v: str) -> str:
@@ -109,7 +121,9 @@ def _field(kind: str, value: str) -> str | None:
         return None if value.lower() in ("nan", "+inf", "-inf", "inf") else value
     if kind == "boolean":
         return value
-    return _esc_str(value)
+    # InfluxDB writes a line break in a CSV field as CR LF (any other CR it
+    # leaves out).
+    return _esc_str(value.replace("\r\n", "\n"))
 
 
 def lines_of(chunks: Iterator[bytes]) -> Iterator[str]:
@@ -129,56 +143,61 @@ def lines_of(chunks: Iterator[bytes]) -> Iterator[str]:
 
 
 def to_line_protocol(lines: Iterator[str]) -> Iterator[str]:
-    """Pivoted annotated CSV (several tables, each with its own annotations
-    and header) to one line-protocol line per row."""
+    """The annotated CSV of :func:`flux` (one table per series and field,
+    tables of one schema under one header) to one line-protocol line per
+    point. Raises :class:`QueryFailed` at InfluxDB's error table."""
+    points: dict[tuple[str, int], list[str]] = {}
+    times: dict[str, int] = {}
+    held = 0
     types: list[str] = []
     group: list[str] = []
     header: list[str] | None = None
     for row in csv.reader(lines):
-        if not row or not any(row):
+        if not any(row):
             header = None
-            continue
-        if row[0] == "#datatype":
+        elif row[0] == "#datatype":
             types, header = row, None
-            continue
-        if row[0] == "#group":
+        elif row[0] == "#group":
             group = row
-            continue
-        if row[0].startswith("#"):
-            continue
-        if header is None:
-            header = row
-            continue
-        if len(row) != len(header) or "_measurement" not in header or "_time" not in header:
-            continue
-        rec = dict(zip(header, row))
-        tags, fields = [], []
-        for i, name in enumerate(header):
-            if name in _SKIP or rec[name] == "":
+        elif header is None:
+            header, table = row, None
+            if "_value" not in header:
+                raise QueryFailed()
+            value_at, time_at = header.index("_value"), header.index("_time")
+            field_at, measurement_at = header.index("_field"), header.index("_measurement")
+            tags = sorted((_esc_key(name), i) for i, name in enumerate(header)
+                          if group[i] == "true" and not name.startswith("_"))
+            kind = types[value_at]
+        else:
+            if row[2] != table:
+                table = row[2]
+                series = _esc_measurement(row[measurement_at]) + "".join(
+                    f",{name}={_esc_key(row[i])}" for name, i in tags if row[i])
+                field = _esc_key(row[field_at])
+            value = _field(kind, row[value_at])
+            if value is None:
                 continue
-            is_tag = i < len(group) and group[i] == "true"
-            if is_tag:
-                if not name.startswith("_"):
-                    tags.append((name, rec[name]))
-                continue
-            value = _field(types[i] if i < len(types) else "string", rec[name])
-            if value is not None:
-                fields.append(f"{_esc_key(name)}={value}")
-        if not fields:
-            continue
-        try:
-            ts = rfc3339_ns(rec["_time"])
-        except ValueError:
-            continue
-        tag_text = "".join(f",{_esc_key(k)}={_esc_key(v)}" for k, v in sorted(tags))
-        yield f"{_esc_measurement(rec['_measurement'])}{tag_text} {','.join(fields)} {ts}\n"
+            at = times.get(row[time_at])
+            if at is None:
+                at = times[row[time_at]] = rfc3339_ns(row[time_at])
+            points.setdefault((series, at), []).append(f"{field}={value}")
+            held += 1
+            if held >= HELD_VALUES:
+                yield from _joined(points)
+                points, times, held = {}, {}, 0
+    yield from _joined(points)
+
+
+def _joined(points: dict[tuple[str, int], list[str]]) -> Iterator[str]:
+    for (series, at), values in points.items():
+        yield f"{series} {','.join(values)} {at}\n"
 
 
 def flux(bucket: str, start: str, stop: str) -> str:
-    return (f"from(bucket: {json.dumps(bucket)})"
-            f" |> range(start: {start}, stop: {stop})"
-            ' |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")'
-            ' |> drop(columns: ["_start", "_stop"])')
+    """Every value of the window, as it is stored. No ``pivot``: it answers
+    an empty text value as no value, and it holds the window in Flux's
+    memory, where the storage engine streams this one."""
+    return f"from(bucket: {json.dumps(bucket)}) |> range(start: {start}, stop: {stop})"
 
 
 # ---------------------------------------------------------------------------
@@ -446,6 +465,8 @@ class Seeder:
                     batch, size = [], 0
             if batch:
                 self._send(job, batch)
+        except QueryFailed:
+            raise _Later("the node's InfluxDB failed the query", paused=False) from None
         finally:
             resp.close()
 

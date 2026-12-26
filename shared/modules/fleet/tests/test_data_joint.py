@@ -225,10 +225,10 @@ def test_a_revoked_node_is_refused_and_keeps_its_queue(fleet):
 def test_the_seed_goes_through_the_same_route(fleet, tmp_path):
     _paths, _service, fake, store, fw, _refused = fleet
     lines = list(seed.to_line_protocol(seed.lines_of(iter([(
-        "#datatype,string,long,dateTime:RFC3339,string,string,double\r\n"
-        "#group,false,false,false,true,true,false\r\n"
-        ",result,table,_time,_measurement,target,median\r\n"
-        ",_result,0,2026-11-01T00:05:00Z,latency,Google,0.0123\r\n").encode()]))))
+        "#datatype,string,long,dateTime:RFC3339,double,string,string,string\r\n"
+        "#group,false,false,false,false,true,true,true\r\n"
+        ",result,table,_time,_value,_field,_measurement,target\r\n"
+        ",_result,0,2026-11-01T00:05:00Z,0.0123,median,latency,Google\r\n").encode()]))))
     body = gzip.compress("".join(lines).encode())
     h = Message()
     h["Content-Length"] = str(len(body))

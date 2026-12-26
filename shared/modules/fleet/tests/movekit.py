@@ -7,20 +7,22 @@ clock."""
 from __future__ import annotations
 
 import gzip
+import json
 import time
 
 from common.spool import Spool, SpoolWriteApi
-from fakeinflux import FakeInflux
 from leadkit import LEAD_URL, NODE, Clock, attach_store, make_lead
+from pointinflux import PointInflux
 from test_agent_lead import join_string, node_cfg
 from test_data_joint import _WsgiConn
 from test_standby import STANDBY_URL, Wsgi, run_join, standby_cfg, token
 
-from fleet import admin, join, lead, promote
+from fleet import admin, join, lead, pki, promote, protocol, settings, standby
 from fleet.agent import Agent
 from fleet.layout import node_paths
 
 HOUR = 3600
+THIRD_URL = "https://third.example:8443"
 
 
 def iso(ts: float) -> str:
@@ -49,6 +51,18 @@ class _Upstream:
         return _WsgiConn(self.leads[base], self.paths.chain.read_text()), base_url[len(base):]
 
 
+def reader_of(paths) -> str:
+    """LEAD_ID:KEY_SHA256 of the lead with these files, from its client certificate."""
+    _key, leaf, _inter = pki.read_server_pair(paths.lead_client)
+    return f"{pki.lead_id_of(leaf)}:{pki.public_key_sha256(leaf.public_key())}"
+
+
+def share(service, paths, reader, now: float) -> None:
+    """The lead with the files ``reader`` is named on ``service``, whose are ``paths``."""
+    value = admin.share_history(paths, reader_of(reader), now)["new"]["value"]
+    service.history_reader = settings.history_reader({"FLEET_LEAD_SHARE_HISTORY": value})
+
+
 class Home:
     """The fleet: ``old`` leads, ``new`` is its standby, one probe. With
     ``store_ready`` false, the lead's InfluxDB is away while the probe joins
@@ -57,10 +71,10 @@ class Home:
     node_id = NODE
 
     def __init__(self, tmp_path, store_ready=True, store_env=None):
-        self.store_env = store_env
+        self.root, self.store_env = tmp_path, store_env
         self.clock = Clock()
         apaths, l1 = make_lead(tmp_path / "active", clock=self.clock)
-        self.fakes = {LEAD_URL: FakeInflux(), STANDBY_URL: FakeInflux()}
+        self.fakes = {url: PointInflux(self.clock) for url in (LEAD_URL, STANDBY_URL)}
         self.leads = {LEAD_URL: l1}
         if store_ready:
             self.start_store()
@@ -73,6 +87,32 @@ class Home:
         self.env = {"SMOKING_PI_VERSION": "2.69.0", "SPOOL_PATH": str(tmp_path / "s.db"),
                     "COMPOSE_PROFILES": "fleet", "MEASUREMENT_SINK": "spool"}
         self.start_agent()
+
+    def join_lead(self, url: str, name: str, to: str = LEAD_URL) -> None:
+        """One more host joins the active lead at ``to`` as a standby."""
+        text, _about = admin.lead_token(self.paths[to], standby_cfg((to,)), HOUR, name)
+        self.paths[url], *_ = run_join(
+            self.root / name, self.paths[to], self.leads[to],
+            protocol.LeadJoinString.parse(text), name=name, urls=(url,), at=to,
+            root_key=self.paths[LEAD_URL].root_key.read_bytes())
+        self.fakes[url] = PointInflux(self.clock)
+        self.start_lead(url)
+        self.copy_registry(url)
+
+    def copy_registry(self, url: str) -> None:
+        """The lead at ``url``, which does not serve, takes its next registry copy."""
+        service, copy = self.leads[url], standby.CopyState()
+        standby.copy_once(service.paths, service.lead, service.fleet.fleet_id, service.ca,
+                          Wsgi(**self.leads), copy, (url,))
+        assert copy.state == "ok", copy.state
+
+    def lead_id(self, url: str) -> str:
+        return json.loads(self.paths[url].fleet.read_text())["lead_id"]
+
+    def share(self, by: str, url: str = LEAD_URL) -> None:
+        """`fleet lead share-history --with` the lead at ``by``, on the one at
+        ``url``, and its restart."""
+        share(self.leads[url], self.paths[url], self.paths[by], self.clock())
 
     def start_store(self) -> None:
         attach_store(self.leads[LEAD_URL], self.fakes[LEAD_URL], env=self.store_env,

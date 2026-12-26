@@ -1471,6 +1471,7 @@ Most are in the env file's `## Fleet` section, changed with
 | `FLEET_STORE_RETENTION_DAYS` | `0` (forever) | lead | **Setting it deletes older data on the lead.** |
 | `FLEET_STORE_QUEUE_MB` | `256` | lead | Each probe's queue for the lead, in MiB. |
 | `FLEET_STORE_SEED_DAYS` | `30` | lead | Days of history a probe copies when it joins. |
+| `FLEET_LEAD_SHARE_HISTORY` | empty | lead | The one lead that may [read the history](fleet-reference.md#the-history-another-lead-reads) this one holds of its probes. Written by `fleet lead share-history`. |
 | `FLEET_SEED_KIBPS` | `64` | probe | The history copy's top speed, in KiB/s. |
 
 Fleet's services are `fleet-agent` on a probe (profile `fleet`, turned on

@@ -15,7 +15,7 @@ from typing import Any
 from common.spool import DEFAULT_PATH as DEFAULT_SPOOL_PATH
 from common.spool import sink as measurement_sink
 
-from .protocol import Secret, valid_https_url, valid_name
+from .protocol import Secret, parse_time, valid_https_url, valid_name
 
 #: Lead modes v1 implements. The protocol carries the mode as an open token,
 #: so `elected` (a later PR) needs no protocol change, only this list.
@@ -128,6 +128,51 @@ def lead_alerts(env: dict[str, str] | None = None) -> bool:
     profiles = {p.strip() for p in (env.get("COMPOSE_PROFILES") or "").split(",")}
     backend = (env.get("TSDB_TYPE") or "").strip().lower() or "influxdb"
     return role != "lead" and "alerts" in profiles and backend == "influxdb"
+
+
+#: How long a lead may read another's history once it was named, in days.
+HISTORY_READER_DAYS = 7
+_HISTORY_READER = re.compile(rf"({_UUID.pattern}):([0-9a-f]{{64}}),(\S+)", re.ASCII)
+
+
+@dataclass(frozen=True)
+class HistoryReader:
+    """The one lead that may read the history this lead holds of every
+    probe, as this host's operator named it (`fleet lead share-history`): by
+    its id and by the SHA-256 of its own key. The key counts: a lead that was
+    removed from the fleet can still sign a certificate for any id, but it
+    cannot sign a handshake with a key it does not have."""
+
+    lead_id: str
+    key_sha256: str
+    since: int
+
+    @property
+    def until(self) -> int:
+        return self.since + HISTORY_READER_DAYS * 86400
+
+    def refusal(self, lead_id: str, key_sha256: str, now: float) -> str | None:
+        """Why the lead with this id and key may not read now; None: it may."""
+        if lead_id != self.lead_id:
+            return "another lead was named"
+        if key_sha256 != self.key_sha256:
+            return "its key is not the one that was named with it"
+        if not self.since <= now < self.until:
+            return f"now is outside the {HISTORY_READER_DAYS} days it was named for"
+        return None
+
+
+def history_reader(env: dict[str, str] | None = None) -> HistoryReader | None:
+    """FLEET_LEAD_SHARE_HISTORY, ``LEAD_ID:KEY_SHA256,SINCE``. Anything else
+    names nobody."""
+    env = os.environ if env is None else env
+    found = _HISTORY_READER.fullmatch((env.get("FLEET_LEAD_SHARE_HISTORY") or "").strip())
+    if found is None:
+        return None
+    try:
+        return HistoryReader(found[1], found[2], int(parse_time(found[3]).timestamp()))
+    except ValueError:
+        return None
 
 
 # ---------------------------------------------------------------------------

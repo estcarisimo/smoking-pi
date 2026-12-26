@@ -63,6 +63,19 @@ version gets a matching GitHub release and git tag.
   or `all`, and works without `--role`. On a host with a public address,
   `--role lead` without `--listen` is refused. An install without the two
   flags runs the same commands as before.
+- **A lead can let another one read its history.** When the lead role moves,
+  the new lead has no way to get what a probe with no store measured before
+  the move. The old lead holds the only copy, so replacing its disk or its Pi
+  loses it. `smoking-pi fleet lead share-history --with LEAD_ID:KEY_SHA256`
+  on the old lead now lets the lead with that id and that key read one hour
+  of one bucket at a time: each probe's bucket, those of probes that left or
+  were revoked, and the `fleet` bucket. A lead that was removed from the
+  fleet cannot pass for the one that was named, because it does not have its
+  key, and nothing that a lead says of itself or of another counts. It ends
+  after 7 days, or with `--stop`. Nobody may read until a lead is named, and
+  nothing is written or deleted on the lead that answers. The command that
+  copies with it comes next. See [The history another lead
+  reads](fleet-reference.md#the-history-another-lead-reads).
 - **Only the lead's port on a public address.** One setting,
   `SMOKING_PI_LISTEN_ADDRESS`, placed every published port. A lead that
   probes reach over the Internet had to put Grafana and InfluxDB on the
@@ -163,6 +176,18 @@ version gets a matching GitHub release and git tag.
   stopped before its settings, its lead service or its InfluxDB credential
   were in place. It takes the join string there too, pasted or piped. One
   for another fleet is refused by name, and one cut short is an error.
+- **A probe's history copy keeps empty texts, and tags with a
+  backslash.** The copy of a probe's older history left out a text value
+  that was empty, such as an incident with no detail. It then counted fewer
+  values than the probe has, so it sent that hour three times and reported
+  it `unrepairable`. It also doubled a backslash in a tag, a field key or a
+  measurement name, which made another series on the lead. A series made
+  that way stays there. A line break in a text became a carriage return and
+  a line break. The copy now reads the values as InfluxDB stores them. One
+  written to a real InfluxDB 2.9.1 matched its source value by value, except
+  a carriage return in a text, which InfluxDB leaves out of its answers. An
+  hour reported `unrepairable` is tried again once a day, so it clears by
+  itself.
 - **Moving the lead no longer hides that a probe's history stayed behind.**
   A probe with no store sends each point once and keeps none, so when the
   lead role moves its history stays on the old lead. Nothing said so: the
