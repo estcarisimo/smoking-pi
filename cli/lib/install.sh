@@ -288,23 +288,11 @@ install_check_lead() {
 # is not asked of Compose: a settings file cut half-way does not render.
 install_never_started() {
     local proj ids vols
-    proj="${COMPOSE_PROJECT_NAME:-$(env_value COMPOSE_PROJECT_NAME)}"
-    proj="${proj:-$SMOKING_PI_EDITION}"
+    proj="$(project_assumed)"
     ids="$(docker ps -aq --filter "label=com.docker.compose.project=$proj")" || return 1
     vols="$(docker volume ls -q --filter "label=com.docker.compose.project=$proj")" || return 1
     [ -z "$ids$vols" ]
 }
-
-# `install --role lead` over a data device from another server: the settings are
-# there, and the containers are not. Before every other check of the install,
-# because one that refuses (a new address, no tailnet yet) leaves a host where
-# `up` starts what the settings say. A subshell: cmd_install sets these later.
-install_lead_disk() (
-    SMOKING_PI_EDITION=pro; EDITION_DIR="$SMOKING_PI_HOME/editions/pro"
-    [ -n "${SMOKING_PI_ENV_FILE_SET:-}" ] || ENV_FILE="$EDITION_DIR/.env"
-    if [ ! -f "$ENV_FILE" ] || [ "$(tunnel_connector)" = yes ]; then return 0; fi
-    tunnel_unchecked "this server has no connector yet, and the one that had it may still run"
-)
 
 # `install --role lead` on a host that is a dedicated lead already: what a run
 # that was cut may have left, each step nothing to do when it is done. $1:
@@ -367,8 +355,7 @@ cmd_install() {
     install_check_edition "$edition" "$role" "$listen_given" || exit 2
     case "$role" in
         all) ;;
-        lead) install_lead_disk || exit
-              install_check_lead "$database" "$profiles" "$fleet_flags" || exit 2 ;;
+        lead) install_check_lead "$database" "$profiles" "$fleet_flags" || exit 2 ;;
         probe) echo "A light probe is a probe of a fleet first: install, then $(cli_name) fleet join, then $(cli_name) role probe." >&2; exit 2 ;;
         *) echo "--role takes all (it measures; the default) or lead (a dedicated lead, which measures nothing)." >&2; exit 2 ;;
     esac

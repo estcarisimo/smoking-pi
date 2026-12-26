@@ -231,19 +231,63 @@ tunnel_paths() {
     return "$rc"
 }
 
+# The connector's containers. Asked by label, not of Compose: after a `purge`
+# there is no env file to ask it with.
+tunnel_ids() {
+    docker ps -aq --filter "label=com.docker.compose.project=$(project_assumed)" \
+        --filter label=com.docker.compose.service=cloudflared
+}
+
 # Whether this host has the connector: yes, no, or unknown. Docker is asked,
 # because the profile says only what the next `up` does.
 tunnel_connector() {
-    local id
-    if [ ! -f "$ENV_FILE" ] || ! edition_has_profile tunnel; then echo no
-    elif ! id="$(compose ps -aq cloudflared 2>/dev/null)"; then echo unknown
-    elif [ -n "$id" ]; then echo yes
+    local ids
+    if ! edition_has_profile tunnel || ! command -v docker >/dev/null 2>&1; then echo no
+    elif ! ids="$(tunnel_ids 2>/dev/null)"; then echo unknown
+    elif [ -n "$ids" ]; then echo yes
     else echo no
     fi
 }
 
+tunnel_remove() {
+    local ids
+    # shellcheck disable=SC2086  # one word per container
+    if ! ids="$(tunnel_ids)" || { [ -n "$ids" ] && ! docker rm -f $ids >/dev/null; }; then
+        echo "Docker did NOT remove the connector, so Grafana may still be public. Try again: $(cli_name) tunnel disable. Or: docker ps, then docker stop NAME" >&2
+        return 1
+    fi
+}
+
+# Which machine this is, as a hash: the machine id, or the hardware's on macOS,
+# and a Raspberry Pi's serial number, because a copied card has the same machine
+# id. Status 1: it has neither id.
+tunnel_machine() {
+    local id serial=""
+    id="$(cat "$HOST_ETC/machine-id" 2>/dev/null)" || id=""
+    if ! [[ "$id" =~ ^[0-9a-f]{32}$ ]]; then
+        id="$(ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null | sed -n 's/.*"IOPlatformUUID" = "\([^"]*\)".*/\1/p')" || id=""
+    fi
+    [ -n "$id" ] || return 1
+    [ ! -r "$HOST_SERIAL" ] || serial="$(tr -d '\0' < "$HOST_SERIAL")"
+    printf 'smoking-pi tunnel %s %s' "$id" "$serial" \
+        | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:32])'
+}
+
+# Before the stack starts: the tunnel only if this machine is the one that
+# looked at the name. The settings may have come on another machine's disk.
+# Status 1: the profile is still on, so nothing may start.
+tunnel_checked_or_off() {
+    local here
+    if [ -n "${TUNNEL_STARTS:-}" ] || ! profile_on tunnel || ! edition_has_profile tunnel; then return 0; fi
+    if here="$(tunnel_machine)" && [ "$(env_get CLOUDFLARE_TUNNEL_CHECKED_ON)" = "$here" ]; then return 0; fi
+    tunnel_unchecked "this machine has not checked that the name asks for a login" || ! profile_on tunnel \
+        || { echo "Nothing was started." >&2; return 1; }
+}
+
+# The profile, and which machine had looked at the name.
 tunnel_profile_off() {
     local list
+    [ -z "$(env_get CLOUDFLARE_TUNNEL_CHECKED_ON)" ] || env_set CLOUDFLARE_TUNNEL_CHECKED_ON "" || return
     profile_on tunnel || return 0
     list="$(profiles_from "$(env_get COMPOSE_PROFILES)" remove tunnel)" && env_set COMPOSE_PROFILES "$list"
 }
@@ -251,19 +295,16 @@ tunnel_profile_off() {
 # The connector removed, and its profile off, so that no later `up` or boot
 # starts it. Status 1: it may still run or come back, and `disable` tries again.
 tunnel_off() {
-    local rc=0
-    tunnel_profile_off || rc=1
-    if ! compose rm -sf cloudflared >/dev/null; then
-        echo "Docker did NOT remove the connector, so Grafana may still be public. Try again: $(cli_name) tunnel disable. Or: docker ps, then docker stop NAME" >&2
-        return 1
-    fi
-    if [ "$rc" != 0 ]; then
-        echo "The connector was removed, but its profile is STILL ON, so the next start brings it back. Once $ENV_FILE can be written: $(cli_name) tunnel disable" >&2
-    elif profile_on tunnel; then
+    stack_lock
+    tunnel_profile_off || true
+    tunnel_remove || return
+    profile_on tunnel || return 0
+    if profiles_all; then
         echo "The connector was removed, but COMPOSE_PROFILES has *, every profile, so the next start brings it back. Name the profiles instead: $(cli_name) config set COMPOSE_PROFILES LIST" >&2
-        rc=1
+    else
+        echo "The connector was removed, but its profile is STILL ON, so the next start brings it back. Once $ENV_FILE can be written: $(cli_name) tunnel disable" >&2
     fi
-    return "$rc"
+    return 1
 }
 
 # Settings that came from somewhere else (a backup, another server's disk) may
@@ -282,7 +323,12 @@ tunnel_stop_open() {
     case "$(tunnel_connector)" in
         no) echo "This host has no connector of 'tunnel enable', so nothing was stopped. On the host that does: sudo smoking-pi tunnel disable" >&2
             return ;;
-        unknown) echo "Docker did not say whether this host has a connector, so it is turned off all the same." >&2 ;;
+        unknown)
+            if [ ! -f "$ENV_FILE" ]; then
+                echo "Docker did not say whether this host has a connector, so nothing was stopped. On the host that has it: sudo smoking-pi tunnel disable" >&2
+                return
+            fi
+            echo "Docker did not say whether this host has a connector. Turning it off." >&2 ;;
     esac
     tunnel_off || return
     echo "This host's connector was STOPPED and turned off: https://${TUNNEL[host]} answered without a login, and the tunnel can serve that name. Once Access protects every name of the tunnel: $(cli_name) tunnel enable" >&2
@@ -350,7 +396,7 @@ tunnel_interrupted() {
     trap - EXIT
     trap '' INT TERM HUP PIPE
     # (`|| true`: the terminal may be gone, and nothing below may stop here.)
-    echo "Stopped before the name was checked: turning the connector off." >&2 || true
+    echo "It did not finish: turning the connector off." >&2 || true
     tunnel_settings_back || true
     if tunnel_off; then tunnel_is_off || true; fi
     exit "$rc"
@@ -363,22 +409,34 @@ tunnel_is_off() {
     fi
 }
 
+tunnel_restarts() {
+    local ids
+    # shellcheck disable=SC2086  # one word per container
+    ids="$(tunnel_ids)" && [ -n "$ids" ] && docker update --restart "$1" $ids >/dev/null
+}
+
 # The connector, which Docker starts again by itself only once tunnel_keep has
 # said so: a power cut before that leaves it stopped, with its profile off.
+# Status 3: it was not started.
 tunnel_connect() {
-    local id
     # Recreated: Compose does not see that a secret changed.
-    TUNNEL_STARTS=1 compose up --no-start --force-recreate cloudflared || return
-    id="$(compose ps -aq cloudflared)" && docker update --restart no "$id" >/dev/null || return
+    if ! TUNNEL_STARTS=1 compose up --no-start --force-recreate cloudflared || ! tunnel_restarts no; then
+        echo "Docker could not prepare the connector (it says why above), so it was not started." >&2
+        return 3
+    fi
     TUNNEL_STARTS=1 compose up -d --wait --wait-timeout 60 cloudflared
 }
 
-# After the second look: Docker's restart policy as the compose file has it, and
-# the profile on.
+# After the second look: Docker's restart policy as the compose file has it,
+# this machine as the one that looked, and the profile on.
 tunnel_keep() {
-    local id
-    id="$(compose ps -aq cloudflared)" && docker update --restart unless-stopped "$id" >/dev/null || return
-    env_set COMPOSE_PROFILES "$(profiles_from "$(env_get COMPOSE_PROFILES)" add tunnel)"
+    local here
+    if ! tunnel_restarts unless-stopped; then
+        echo "Docker did not set the connector to start again after a reboot (it says why above)." >&2
+        return 1
+    fi
+    here="$(tunnel_machine)" && env_set CLOUDFLARE_TUNNEL_CHECKED_ON "$here" \
+        && env_set COMPOSE_PROFILES "$(profiles_from "$(env_get COMPOSE_PROFILES)" add tunnel)"
 }
 
 # After a connector that did not connect: the one that ran before, with the
@@ -401,6 +459,10 @@ tunnel_enable() {
     edition_has_profile tunnel || { echo "This publishes Grafana, which only the Pro edition has. For $SMOKING_PI_EDITION: docs/cloudflare-tunnel-setup.md" >&2; return 2; }
     [ -f "$ENV_FILE" ] || { echo "Not installed on this machine yet: $(cli_name) install" >&2; return 1; }
     if role_refuses_profile tunnel; then return 2; fi
+    if ! tunnel_machine >/dev/null; then
+        echo "This machine has no id ($HOST_ETC/machine-id), so its settings on another machine could not be told from here. The connector was not started." >&2
+        return 2
+    fi
     tunnel_access_read enable "$@" || return
 
     echo "Before the connector starts, the name has to ask for a login:"
@@ -413,6 +475,11 @@ tunnel_enable() {
     token="$(tunnel_token_read)" || return
 
     tunnel_remember
+    # What replacing it needs, tried on the one that runs, which has it already.
+    if [ "${TUNNEL_BEFORE[ran]}" = yes ] && ! tunnel_restarts unless-stopped; then
+        echo "Docker does not change the connector's restart policy (it says why above), which a new one needs. Nothing was changed, and the connector runs as before." >&2
+        return 2
+    fi
     trap tunnel_interrupted EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -421,10 +488,13 @@ tunnel_enable() {
     tunnel_profile_off || return
     tunnel_settings "$token" "${TUNNEL[host]}" "${TUNNEL[team]}" || return
     echo "Starting the connector (at most a minute)."
-    if ! tunnel_connect; then
-        echo "The connector did not connect to Cloudflare. Its last lines:" >&2
-        compose logs --no-log-prefix --tail 5 cloudflared >&2 || true
-        echo "An 'Unauthorized' above is a token that Cloudflare no longer takes; a timeout is a network that blocks outbound port 7844." >&2
+    tunnel_connect || rc=$?
+    if [ "$rc" != 0 ]; then
+        if [ "$rc" != 3 ]; then
+            echo "The connector did not connect to Cloudflare. Its last lines:" >&2
+            compose logs --no-log-prefix --tail 5 cloudflared >&2 || true
+            echo "An 'Unauthorized' above is a token that Cloudflare no longer takes; a timeout is a network that blocks outbound port 7844." >&2
+        fi
         tunnel_settings_back || return
         if [ "${TUNNEL_BEFORE[ran]}" = yes ] && tunnel_back; then
             echo "Nothing new was kept. The connector runs as before, at https://${TUNNEL[host]}." >&2
@@ -442,7 +512,12 @@ tunnel_enable() {
         trap - EXIT INT TERM HUP PIPE
         return "$rc"
     fi
-    tunnel_keep || return
+    if ! tunnel_keep; then
+        echo "The name asks for the login, but the connector cannot stay on, for the reason above." >&2
+        if tunnel_off; then tunnel_is_off; fi
+        trap - EXIT INT TERM HUP PIPE
+        return 5
+    fi
     trap - EXIT INT TERM HUP PIPE
     echo
     echo "Grafana is at https://${TUNNEL[host]}, for whoever your Access policy lets in. Look again after every change at Cloudflare: $(cli_name) tunnel check"
@@ -453,6 +528,7 @@ tunnel_disable() {
     [ $# = 0 ] || { echo "tunnel disable takes no arguments" >&2; return 2; }
     if ! profile_on tunnel && [ "$(tunnel_connector)" = no ]; then echo "The tunnel to Grafana is off already."; return 0; fi
     tunnel_off || return
+    if [ -z "$(env_get CLOUDFLARE_TUNNEL_TOKEN)" ]; then echo "The tunnel to Grafana is off."; return 0; fi
     echo "The tunnel to Grafana is off. Its token is still in $ENV_FILE; to remove it: $(cli_name) config unset CLOUDFLARE_TUNNEL_TOKEN"
 }
 

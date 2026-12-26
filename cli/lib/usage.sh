@@ -355,7 +355,8 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      HOSTNAME, TEAM and the token are remembered. If the
                      connector does not connect, the one that ran before runs
                      again with its settings. Interrupted, it leaves the
-                     tunnel off.
+                     tunnel off. On another machine, with this one's disk or
+                     card, the next 'up' turns the tunnel off.
   tunnel check [HOSTNAME --team TEAM]
         [--ip ADDRESS [--listen tailscale|public] [--lead-port PORT]]
                      The name as a stranger sees it: three requests without

@@ -66,9 +66,17 @@ one does not connect either, the tunnel is off, and the command says so.
 The token stays in the env file, beside the stack's other secrets. Whoever has
 it can run your tunnel. A `backup` holds it too, so turn the tunnel off on the
 old host before you restore a backup on a new one. `restore` always leaves the
-tunnel off, because the name may have lost its login since the backup. So does an
-install on a new server that has an old lead's data disk. Run
-`sudo smoking-pi tunnel enable` there, and press Enter to keep the token.
+tunnel off, because the name may have lost its login since the backup.
+
+The tunnel also belongs to the machine that checked the name. If its disk or card
+moves to another machine, the next `smoking-pi up` there, or the one at boot, turns
+the tunnel off. Docker can start the connector for a moment before that. A
+complete copy of a PC's or a server's disk keeps its machine id, so the command
+does not notice that one. A copied Raspberry Pi card is noticed by the board's
+serial number.
+
+In both cases, run `sudo smoking-pi tunnel enable`, and press Enter to keep the
+token.
 
 ### 3. Check it from outside
 
@@ -104,7 +112,7 @@ would end the TLS that the lead and its probes
 | 2 | The command was typed wrong, or cannot do that on this host |
 | 3 | A port is not as it should be |
 | 4 | An answer is not your team's login, and it does not say whether Grafana is open: a 403, a 5xx, another team's login, or no answer. Nothing was stopped |
-| 5 | `enable` only: the connector did not connect. It is off, or runs again with the settings it had |
+| 5 | `enable` only: the connector did not start, did not connect, or could not be kept on. It is off, or runs again with the settings it had |
 
 The check cannot see these:
 

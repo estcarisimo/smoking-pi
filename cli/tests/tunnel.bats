@@ -13,11 +13,16 @@ setup() {
     cd "$BATS_TEST_TMPDIR"
     export HOME="$PWD/home" SMOKING_PI_HOME="$REPO" SMOKING_PI_DEFAULTS=/dev/null
     export SMOKING_PI_ENV_FILE="$PWD/env" SMOKING_PI_HOST_DATA="$PWD/none"
+    export SMOKING_PI_HOST_ETC="$PWD/etc" SMOKING_PI_HOST_SERIAL="$PWD/serial"
     export CALLS="$PWD/calls" DOCKER_ENV="$PWD/docker-env" EDGE="$PWD/edge" CONNECTOR="$PWD/connector"
     export REQUESTS="$PWD/requests"
-    unset SMOKING_PI_PACKAGED SMOKING_PI_EDITION SMOKING_PI_CONFIG_DIR SMOKING_PI_OUTPUT_DIR
+    unset SMOKING_PI_PACKAGED SMOKING_PI_EDITION
+    # Not the repository's, which `purge --config` would empty.
+    export SMOKING_PI_CONFIG_DIR="$PWD/config" SMOKING_PI_OUTPUT_DIR="$PWD/output"
     export SMOKING_PI_VERSION=9.9.9
-    mkdir "$HOME" bin
+    mkdir "$HOME" bin etc
+    echo 0123456789abcdef0123456789abcdef > etc/machine-id
+    : > etc/localtime
     : > "$CALLS"; : > "$DOCKER_ENV"; : > "$REQUESTS"
     # An env file of before this command: without its three keys.
     printf 'COMPOSE_PROFILES=influxdb,mcp\nGF_SECURITY_ADMIN_PASSWORD=x\n' > "$SMOKING_PI_ENV_FILE"
@@ -68,6 +73,7 @@ env >> "$DOCKER_ENV"
 case "$*" in
     # The connector's restart policy is what its file holds.
     *" up --no-start "*" cloudflared") echo unless-stopped > "$CONNECTOR" ;;
+    "update --restart $UPDATE_FAILS 0123456789ab") echo "update refused" >&2; exit 1 ;;
     "update --restart "*" 0123456789ab") echo "$3" > "$CONNECTOR" ;;
     *" up "*" cloudflared")
         [ -e "$CONNECTOR" ] || echo unless-stopped > "$CONNECTOR"
@@ -77,12 +83,13 @@ case "$*" in
         # (`once`: only the first one.)
         if [ "$UP_FAILS" = once ] && [ ! -e "$BATS_TEST_TMPDIR/failed" ]; then touch "$BATS_TEST_TMPDIR/failed"; exit 1; fi
         [ -z "$UP_FAILS" ] || ! grep -q "=$UP_FAILS$" "$SMOKING_PI_ENV_FILE" || exit 1 ;;
-    *" rm -sf cloudflared") [ -z "$RM_FAILS" ] || exit 1; rm -f "$CONNECTOR" ;;
+    "rm -f 0123456789ab") [ -z "$RM_FAILS" ] || exit 1; rm -f "$CONNECTOR" ;;
     *" restart "*cloudflared) touch "$CONNECTOR" ;;
     # The whole stack: the connector too, with its profile.
     *" up "*) case ",$COMPOSE_PROFILES," in *,tunnel,*) touch "$CONNECTOR" ;; esac ;;
+    "volume ls "*) [ -z "$VOLUMES" ] || echo pro_influxdb-data ;;
     *" config "*) echo '{"name":"pro","volumes":{"influxdb-data":{"name":"pro_influxdb-data"}},"services":{"influxdb":{"volumes":[{"type":"volume","source":"influxdb-data"}]}}}' ;;
-    *" ps -aq cloudflared") [ -z "$PS_FAILS" ] || exit 1; [ ! -e "$CONNECTOR" ] || echo 0123456789ab ;;
+    "ps -aq "*project=pro*service=cloudflared) [ -z "$PS_FAILS" ] || exit 1; [ ! -e "$CONNECTOR" ] || echo 0123456789ab ;;
     *" logs "*" cloudflared") echo "ERR Unauthorized: Invalid tunnel secret" ;;
     *" ps --format "*" cloudflared") echo "Up 2 minutes (healthy)" ;;
 esac
@@ -278,8 +285,8 @@ other 4"
     touch "$CONNECTOR"
     PS_FAILS=1 run "$CLI" tunnel check
     [ "$status" -eq 1 ]
-    [[ "$output" == *"Docker did not say"* ]]
-    [ ! -e "$CONNECTOR" ]
+    [[ "$output" == *"Docker did not say"*"Docker did NOT remove the connector"* ]]
+    [[ "$output" != *"STOPPED"* ]]
 }
 
 @test "a connector that Docker does not remove is never called stopped, and disable tries again" {
@@ -316,7 +323,7 @@ other 4"
         # Taken with the tunnel on; off since, and the name has lost its login.
         rm -rf b; mkdir -p b/volumes
         printf 'edition=pro\nproject=pro\nonline=0\n' > b/manifest
-        printf "COMPOSE_PROFILES='%s'\nCLOUDFLARE_TUNNEL_TOKEN=%s\nCLOUDFLARE_TUNNEL_HOST=grafana.example.com\nCLOUDFLARE_ACCESS_TEAM=example\n" "$list" "$TOKEN" > b/env
+        printf "COMPOSE_PROFILES='%s'\nCLOUDFLARE_TUNNEL_TOKEN=%s\nCLOUDFLARE_TUNNEL_HOST=grafana.example.com\nCLOUDFLARE_ACCESS_TEAM=example\nCLOUDFLARE_TUNNEL_CHECKED_ON=x\n" "$list" "$TOKEN" > b/env
         : > b/volumes/influxdb-data.tgz
         run "$CLI" restore b --force --yes
         [ "$status" -eq 0 ]
@@ -324,6 +331,7 @@ other 4"
         [ ! -e "$CONNECTOR" ]
         [ "$(setting COMPOSE_PROFILES)" = influxdb ]
         [ "$(setting CLOUDFLARE_TUNNEL_TOKEN)" = "$TOKEN" ]
+        [ -z "$(setting CLOUDFLARE_TUNNEL_CHECKED_ON)" ]
         run "$CLI" up
         [ ! -e "$CONNECTOR" ]
     done
@@ -369,26 +377,175 @@ other 4"
     [[ "$output" == *"The restore stopped before the config and the volumes"* ]]
     [ "$(setting COMPOSE_PROFILES)" = influxdb ]
     [ -z "$(find . -maxdepth 1 -name '.env.*')" ]
+    # Again, over the env file that the first one put there.
+    RM_FAILS=1 run "$CLI" restore b --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"The restore stopped before the volumes"* ]]
+    run "$CLI" restore b --yes
+    [ "$status" -eq 0 ]
+    [ ! -e "$CONNECTOR" ]
 }
 
-@test "an install over an old lead's data disk leaves the tunnel off, and one on the same server does not" {
-    # A new server has a new address, so the install refuses the listen address:
-    # the tunnel is off all the same.
-    local args
-    for args in "--listen 192.0.2.10" "--listen tailscale" "--database clickhouse" ""; do
-        printf 'COMPOSE_PROFILES=influxdb,fleet-lead,tunnel\nSMOKING_PI_ROLE=lead\nCLOUDFLARE_TUNNEL_TOKEN=%s\nFLEET_LEAD_URLS=https://192.0.2.99:8443\n' "$TOKEN" > "$SMOKING_PI_ENV_FILE"
-        # shellcheck disable=SC2086
-        run "$CLI" install --role lead $args --yes
-        [ -z "$args" ] || [ "$status" -ne 0 ]
-        [[ "$output" == *"The tunnel to Grafana is turned off"* ]]
-        [ "$(setting COMPOSE_PROFILES)" = influxdb,fleet-lead ]
+@test "restore says that a backup has no env file" {
+    rm -rf b; mkdir -p b/volumes
+    printf 'edition=pro\nproject=pro\nonline=0\n' > b/manifest
+    : > b/volumes/influxdb-data.tgz
+    run "$CLI" restore b --force --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"nothing was changed: the backup has no env file"* ]]
+}
+
+# A machine with the settings of the one that checked the name.
+other_machine() { echo fedcba9876543210fedcba9876543210 > etc/machine-id; }
+
+@test "the tunnel starts only on the machine that checked the name" {
+    local args how
+    for how in "machine id" "serial number" "no id" "not recorded"; do
+        echo 0123456789abcdef0123456789abcdef > etc/machine-id
+        printf '100000000001\0' > serial
+        enable
+        # The same one, with the containers gone.
+        "$CLI" down
+        rm -f "$CONNECTOR"
         run "$CLI" up
+        [ "$status" -eq 0 ]
+        [ -e "$CONNECTOR" ]
+        profiles_have_tunnel
+        case "$how" in
+            "machine id") other_machine ;;
+            # A copied card.
+            "serial number") printf '100000000002\0' > serial ;;
+            "no id") rm etc/machine-id ;;
+            "not recorded") sed -i /CLOUDFLARE_TUNNEL_CHECKED_ON/d "$SMOKING_PI_ENV_FILE" ;;
+        esac
+        rm "$CONNECTOR"
+        run "$CLI" up
+        [ "$status" -eq 0 ]
+        [[ "$output" == *"this machine has not checked"*"tunnel enable"* ]]
+        [ ! -e "$CONNECTOR" ]
+        if profiles_have_tunnel; then false; fi
+        [ "$(setting CLOUDFLARE_TUNNEL_TOKEN)" = "$TOKEN" ]
+    done
+    # The others that start the stack.
+    for args in "upgrade --skip-doctor" "restart" "enable pathmeter"; do
+        echo 0123456789abcdef0123456789abcdef > etc/machine-id
+        enable
+        other_machine
+        # shellcheck disable=SC2086
+        run "$CLI" $args
+        [[ "$output" == *"this machine has not checked"* ]]
         [ ! -e "$CONNECTOR" ]
     done
+    # The recorded value is no machine id, and nobody sets it by hand.
     enable
+    if grep -q "$(cat etc/machine-id)" "$SMOKING_PI_ENV_FILE"; then false; fi
+    run "$CLI" config set CLOUDFLARE_TUNNEL_CHECKED_ON x
+    [ "$status" -eq 2 ]
+}
+
+@test "nothing starts while the profile stays on for a name that this machine has not checked" {
+    enable
+    other_machine
+    local real
+    real="$(PATH="${PATH#*:}" command -v awk)"
+    printf '#!/bin/sh\ncase "$*" in *k=COMPOSE_PROFILES*) exit 2 ;; esac\nexec "%s" "$@"\n' "$real" > bin/awk
+    : > "$CALLS"
+    run "$CLI" up
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Nothing was started."* ]]
+    if grep -q '^docker compose .* up ' "$CALLS"; then false; fi
+}
+
+@test "enable needs a machine id: the system's, or on macOS the hardware's" {
+    rm etc/machine-id
+    printf '#!/bin/sh\nexit 1\n' > bin/ioreg; chmod +x bin/ioreg
+    run enable
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"has no id"* ]]
+    [ ! -e "$CONNECTOR" ]
+    printf '#!/bin/sh\necho "    \\"IOPlatformUUID\\" = \\"11111111-2222-3333-4444-555555555555\\""\n' > bin/ioreg
+    run enable
+    [ "$status" -eq 0 ]
+    [ -n "$(setting CLOUDFLARE_TUNNEL_CHECKED_ON)" ]
+    run "$CLI" up
+    profiles_have_tunnel
+}
+
+@test "install --role lead changes a tunnel only where another machine checked the name" {
+    # After `down`, refused or not, on the machine that did.
+    local args
+    enable
+    "$CLI" down
+    rm -f "$CONNECTOR"
+    for args in "" "--database clickhouse" "--profiles mcp"; do
+        # shellcheck disable=SC2086
+        VOLUMES=1 run "$CLI" install --role lead $args --yes
+        [ "$status" -ne 0 ]
+        [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp,tunnel ]
+    done
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\nFLEET_LEAD_URLS=https://192.0.2.99:8443\n' > "$SMOKING_PI_ENV_FILE"
+    enable
+    "$CLI" down
+    rm -f "$CONNECTOR"
     run "$CLI" install --role lead --yes
     [ -e "$CONNECTOR" ]
     [ "$(setting COMPOSE_PROFILES)" = influxdb,fleet-lead,tunnel ]
+    # Its disk on a new server, which the install refuses, then `up`.
+    other_machine
+    rm "$CONNECTOR"
+    run "$CLI" install --role lead --listen 192.0.2.10 --yes
+    [ "$status" -ne 0 ]
+    run "$CLI" up
+    [ ! -e "$CONNECTOR" ]
+    [ "$(setting COMPOSE_PROFILES)" = influxdb,fleet-lead ]
+}
+
+@test "down and purge remove a connector whose profile is off, and disable finds one with no env file" {
+    touch "$CONNECTOR"
+    run "$CLI" down
+    [ "$status" -eq 0 ]
+    [ ! -e "$CONNECTOR" ]
+    touch "$CONNECTOR"
+    RM_FAILS=1 run "$CLI" purge --config --yes
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"Docker did NOT remove the connector"* ]]
+    [ -e "$SMOKING_PI_ENV_FILE" ]
+    run "$CLI" purge --config --yes
+    [ ! -e "$CONNECTOR" ]
+    [ ! -e "$SMOKING_PI_ENV_FILE" ]
+    touch "$CONNECTOR"
+    run "$CLI" tunnel disable
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"off already"* ]]
+    [ ! -e "$CONNECTOR" ]
+    [ ! -e "$SMOKING_PI_ENV_FILE" ]
+}
+
+@test "enable says which step failed, and keeps a connector that it cannot replace" {
+    # Before it starts.
+    UPDATE_FAILS=no run enable
+    [ "$status" -eq 5 ]
+    [[ "$output" == *"could not prepare the connector"* && "$output" != *"7844"* ]]
+    [ ! -e "$CONNECTOR" ]
+    # After the name has passed.
+    UPDATE_FAILS=unless-stopped run enable
+    [ "$status" -eq 5 ]
+    [[ "$output" == *"did not set the connector to start again"*"cannot stay on"* ]]
+    [[ "$output" != *"did not finish"* && "$output" != *"7844"* ]]
+    [ ! -e "$CONNECTOR" ]
+    if profiles_have_tunnel; then false; fi
+    # Over one that runs.
+    enable
+    local before
+    before="$(cat "$SMOKING_PI_ENV_FILE")"
+    UPDATE_FAILS=unless-stopped run enable
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"Nothing was changed"* ]]
+    [ -e "$CONNECTOR" ]
+    [ "$(cat "$SMOKING_PI_ENV_FILE")" = "$before" ]
+    UPDATE_FAILS=no run enable
+    [ "$status" -eq 5 ]
+    [[ "$output" == *"OFF now"* ]]
 }
 
 @test "commands that change other profiles, and a new install, do not turn the tunnel on" {
@@ -437,7 +594,7 @@ other 4"
     # A full disk: what replaces a line fails, and what copies the file does.
     for name in awk cat; do
         real="$(PATH="${PATH#*:}" command -v "$name")"
-        printf '#!/bin/sh\ncase "$*" in *k=COMPOSE_PROFILES*|"$SMOKING_PI_ENV_FILE") exit 2 ;; esac\nexec "%s" "$@"\n' "$real" > "bin/$name"
+        printf '#!/bin/sh\ncase "$*" in *k=COMPOSE_PROFILES*|*k=CLOUDFLARE_*|"$SMOKING_PI_ENV_FILE") exit 2 ;; esac\nexec "%s" "$@"\n' "$real" > "bin/$name"
     done
     run "$CLI" tunnel disable
     [ "$status" -eq 1 ]
@@ -532,7 +689,11 @@ HUP 129"
     OPEN_PORTS=3000 run "$CLI" tunnel check grafana.example.com --team example --ip 203.0.113.9
     [ "$status" -eq 1 ]
     [[ "$output" == *"This host has no connector of 'tunnel enable'"* ]]
-    if grep -q '^docker' "$CALLS"; then false; fi
+    PS_FAILS=1 run "$CLI" tunnel check grafana.example.com --team example
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"nothing was stopped"* ]]
+    # Docker is asked for the connector, and for nothing else.
+    if grep '^docker' "$CALLS" | grep -v '^docker ps '; then false; fi
     [ ! -e "$SMOKING_PI_ENV_FILE" ]
 }
 

@@ -518,9 +518,16 @@ cmd_restore() {
     done
     [ -n "$dir" ] && [ -f "$dir/manifest" ] || { echo "usage: smoking-pi restore DIR (a directory written by 'smoking-pi backup')" >&2; exit 2; }
     dir="$(cd "$dir" && pwd)"
-    # Compose reads * as every profile, the tunnel's too, which a restore
-    # leaves off. Before anything is written, so that every run stops here.
-    if { [ "$force" = 1 ] || [ ! -f "$ENV_FILE" ]; } && ( ENV_FILE="$dir/env"; profiles_all ); then
+    # What stops a run that would use the backup's env file, before anything is
+    # written, so that every run stops here. Compose reads * as every profile,
+    # the tunnel's too, which a restore leaves off.
+    local new_env=0
+    if [ "$force" = 1 ] || [ ! -f "$ENV_FILE" ]; then new_env=1; fi
+    if [ "$new_env" = 1 ] && [ ! -f "$dir/env" ]; then
+        echo "The restore stopped, and nothing was changed: the backup has no env file ($dir/env), which holds the passwords of its databases." >&2
+        exit 1
+    fi
+    if [ "$new_env" = 1 ] && ( ENV_FILE="$dir/env"; profiles_all ); then
         echo "The restore stopped, and nothing was changed: COMPOSE_PROFILES in $dir/env is *, every profile, which would start the tunnel to Grafana too. Name the profiles there, such as influxdb,mcp, and run this again." >&2
         exit 1
     fi
@@ -538,7 +545,7 @@ cmd_restore() {
     [ "$b_edition" = "$SMOKING_PI_EDITION" ] || { echo "backup is of the $b_edition edition, this is $SMOKING_PI_EDITION" >&2; exit 1; }
     # The env file first: without it Compose cannot even name the project.
     local token_changed=0
-    if [ -f "$ENV_FILE" ] && [ "$force" = 0 ]; then
+    if [ "$new_env" = 0 ]; then
         echo "keeping the existing $ENV_FILE (--force overwrites it with the backup's)"
     else
         # Whether the MCP token this host had is the one coming back (none
@@ -596,7 +603,10 @@ cmd_restore() {
     fi
     # As destructive as purge, so the same gate.
     [ "$yes" = 1 ] || confirm_typed "$proj"
-    compose down
+    if ! compose down; then
+        echo "The restore stopped before the volumes: put that right, then run it again." >&2
+        exit 1
+    fi
     local failed=""
     while read -r key name; do
         [ -n "$key" ] || continue

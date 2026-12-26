@@ -19,8 +19,12 @@ version gets a matching GitHub release and git tag.
   recreate. Nothing said whether Access was in front of the name. Without it,
   Grafana was open to the Internet. The command now starts the connector only if
   the name asks for the team's login, and stops it if the login is gone once
-  Grafana is behind it, or if the command is interrupted before it knows. `smoking-pi tunnel check` repeats that at any time, from
-  any computer. With `--ip` it also finds port 3000 or 8086 open on the public
+  Grafana is behind it, or if the command is interrupted before it knows. It
+  records which machine looked at the name. When a disk or a card moves to
+  another machine, the next `smoking-pi up` there turns the tunnel off, and
+  `restore` always does. `smoking-pi down` and `purge` remove a connector whose
+  profile is off, which Compose would leave running. `smoking-pi tunnel check`
+  repeats the look at the name at any time, from any computer. With `--ip` it also finds port 3000 or 8086 open on the public
   address. The tunnel's token comes from standard input or a prompt that does
   not show it. It is in no argument and not in `docker inspect`. This has not run
   against a real Cloudflare account (docs/cloudflare-tunnel-setup.md).

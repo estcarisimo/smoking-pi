@@ -76,6 +76,10 @@ stack_lock() {
 
 compose() {
     need_edition
+    case "${1:-}" in
+        up|down|create|start|stop|restart|rm|kill) stack_lock ;;
+    esac
+    case "${1:-}" in up|start|restart) tunnel_checked_or_off || return ;; esac
     # The connector publishes Grafana, so only the command that checks the
     # name for a login first starts it by name (cli/lib/tunnel.sh). Compose
     # starts a stopped container by name with its profile off.
@@ -91,11 +95,10 @@ compose() {
                 fi
             done ;;
     esac
-    case "${1:-}" in
-        up|down|create|start|stop|restart|rm|kill) stack_lock ;;
-    esac
     if [ "${1:-}" = up ]; then shift; compose_up "$@"; return; fi
-    compose_exec "$@"
+    compose_exec "$@" || return
+    # Compose leaves a container whose profile is off, and this one publishes.
+    if [ "${1:-}" = down ] && edition_has_profile tunnel && ! profile_on tunnel; then tunnel_remove; fi
 }
 
 # Where `fleet lead install --data-device` mounts a lead's data device
@@ -188,6 +191,8 @@ compose_exec() {
 
 # The host's /etc, overridable so the tests never touch the real one.
 HOST_ETC="${SMOKING_PI_HOST_ETC:-/etc}"
+# A Raspberry Pi's serial number; other machines have no such file.
+HOST_SERIAL="${SMOKING_PI_HOST_SERIAL:-/proc/device-tree/serial-number}"
 
 host_ready() {
     # What the stack bind-mounts from the host's /etc must be there as a
@@ -528,6 +533,12 @@ repair_temp_names() {
             echo "warning: $name ($state) and $final both exist, left by an interrupted Compose recreate. Keep one: docker rm -f <the other>, then smoking-pi up" >&2
         fi
     done <<<"$listed"
+}
+
+project_assumed() {
+    # Without asking Compose, which needs an env file that renders.
+    local proj="${COMPOSE_PROJECT_NAME:-$(env_value COMPOSE_PROJECT_NAME)}"
+    echo "${proj:-$SMOKING_PI_EDITION}"
 }
 
 project() {
