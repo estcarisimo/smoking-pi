@@ -63,6 +63,7 @@ def server(name, context, log):
 def main():
     cert, key, ports_file, requests_log = sys.argv[1:]
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(cert, key)
     log = open(requests_log, "a", encoding="utf-8")
     servers = {name: server(name, context, log) for name in ANSWERS}
