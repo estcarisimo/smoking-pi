@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 from fakeinflux import ADMIN_TOKEN, FakeInflux, flux_csv
 from fakenodeinflux import Resp
 
-from fleet.influx import Answer, FluxQuery
+from fleet.influx import Answer, FluxQuery, LineProtocol, PackedLines
 
 NS = 10**9
 UNIT = {"s": NS, "ms": 10**6, "us": 10**3, "ns": 1, "": 1}
@@ -120,6 +120,8 @@ class PointInflux(FakeInflux):
     def send(self, method, path, body):
         if isinstance(body, FluxQuery) and self.query_answer is None and not self.down:
             return Answer(*self.answer_query(body.flux, annotated=False))
+        if isinstance(body, PackedLines):
+            body = LineProtocol(gzip.decompress(body.body).decode())
         answer = super().send(method, path, body)
         if urlsplit(path).path == "/api/v2/write" and answer.status == 204:
             q = {k: v[0] for k, v in parse_qs(urlsplit(path).query).items()}

@@ -73,9 +73,26 @@ version gets a matching GitHub release and git tag.
   fleet cannot pass for the one that was named, because it does not have its
   key, and nothing that a lead says of itself or of another counts. It ends
   after 7 days, or with `--stop`. Nobody may read until a lead is named, and
-  nothing is written or deleted on the lead that answers. The command that
-  copies with it comes next. See [The history another lead
-  reads](fleet-reference.md#the-history-another-lead-reads).
+  nothing is written or deleted on the lead that answers. See [The history
+  another lead reads](fleet-reference.md#the-history-another-lead-reads).
+- **`smoking-pi fleet lead copy-history` brings the history to the new
+  lead.** After the lead role moved, the months a probe with no store had
+  sent were on the old lead only. The new lead's charts started at the move,
+  and the old lead's disk had to be kept for good. The command runs on a
+  standby or on the lead that took the role. The first run prints the
+  `share-history` command to run on the other lead, with this lead's id and
+  key. It then copies every hour the other lead holds: the buckets of all
+  probes, also of those that left or were revoked, and the `fleet` bucket.
+  Each hour is read back here, value by value. A run that is stopped goes on
+  from the hours it has, and `--status` lists the hours done, pending, failed
+  and gone (deleted on the other lead before they were copied). `fleet nodes`
+  and `fleet status` stop naming a period only when its points are here and
+  the lead that sent them counted them again after the move. The rest stays
+  named, and the command prints the reason. After two moves, run it once for
+  each earlier lead. It checks the free disk first, refuses when
+  `FLEET_STORE_RETENTION_DAYS` would delete the copy, and deletes nothing on
+  either lead. See [Bringing the history
+  over](fleet.md#bringing-the-history-over).
 - **Only the lead's port on a public address.** One setting,
   `SMOKING_PI_LISTEN_ADDRESS`, placed every published port. A lead that
   probes reach over the Internet had to put Grafana and InfluxDB on the

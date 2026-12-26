@@ -113,6 +113,10 @@ def http_sender(url: str, token: Secret, timeout: float = TIMEOUT,
             if isinstance(body, LineProtocol):
                 payload = body.text.encode()
                 headers["Content-Type"] = "text/plain; charset=utf-8"
+            elif isinstance(body, PackedLines):
+                payload = body.body
+                headers["Content-Type"] = "text/plain; charset=utf-8"
+                headers["Content-Encoding"] = "gzip"
             elif isinstance(body, FluxQuery):
                 payload = json.dumps(body.request()).encode()
                 headers["Content-Type"] = "application/json"
@@ -140,6 +144,12 @@ def http_sender(url: str, token: Secret, timeout: float = TIMEOUT,
 class LineProtocol:
     """A write's body: points in InfluxDB's line protocol, one per line."""
     text: str
+
+
+@dataclass(frozen=True)
+class PackedLines:
+    """A write's body that is gzip line protocol already."""
+    body: bytes
 
 
 @dataclass(frozen=True)
@@ -304,6 +314,12 @@ class Influx:
             return
         self._call("POST", f"/api/v2/write?orgID={org_id}&bucket={quote(bucket, safe='')}"
                    "&precision=s", LineProtocol("\n".join(lines) + "\n"), (204,))
+
+    def write_packed(self, org_id: str, bucket: str, body: bytes) -> None:
+        """Write points (gzip line protocol, nanoseconds) to a bucket of this
+        org. InfluxDB answers 204 when it kept every one."""
+        self._call("POST", f"/api/v2/write?orgID={org_id}&bucket={quote(bucket, safe='')}"
+                   "&precision=ns", PackedLines(body), (204,))
 
     def query(self, org_id: str, flux: str) -> list[dict[str, str]]:
         """Run a Flux query; its rows (every table's, in order). A query

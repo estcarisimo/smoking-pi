@@ -266,7 +266,7 @@ def data_state(node: dict, row: dict | None, store_id: str | None,
     return "pending"
 
 
-def history(row: dict | None) -> dict | None:
+def history(node: dict, row: dict | None) -> dict | None:
     """The periods of a probe's history that are not on this lead (they are
     on the lead that led then), and ``starts``: where the copy here starts,
     when nothing from before the first period is here. None: none known."""
@@ -274,7 +274,8 @@ def history(row: dict | None) -> dict | None:
     if not gaps:
         return None
     starts = None
-    if gaps[0][0] < row["created_at"]:  # the bucket was made by the move
+    # The bucket was made by a move of the role, and nothing from before is here.
+    if gaps[0][0] < row["created_at"] and gaps[0][0] <= node["first_joined"]:
         starts, gaps = gaps[0][1], gaps[1:]
     return {"starts": _rfc(starts),
             "missing": [{"since": _rfc(a), "until": _rfc(b)} for a, b in gaps]}
@@ -337,7 +338,7 @@ def node_view(node: dict, now: float, row: dict | None = None,
         "keeps_history": keeps_history(node),
         # What this lead's copy lacks because another lead led then and the
         # probe keeps no measurements to send again (Store._settle_gap).
-        "history": history(row),
+        "history": history(node, row),
         "seed_requested": ({"since": _rfc(row["seed_since"]), "until": _rfc(row["seed_until"]),
                             "sent_at": _rfc(row["seed_sent_at"]),
                             "result": row.get("seed_result")}
@@ -590,8 +591,9 @@ def nodes_text(views: list[dict], now: float) -> str:
     if elsewhere:
         whose = "its" if len(elsewhere) == 1 else "their"
         text += (f"\nHistory not here: {', '.join(elsewhere)} kept no measurements of {whose} "
-                 "own when the lead role moved. What is not here is on the lead that led "
-                 "then: keep that lead's data (docs/fleet.md, \"Probes with no store\").")
+                 "own when the lead role moved. 'smoking-pi fleet lead copy-history' brings over "
+                 "what the lead that led then holds, and says why the rest stays on this record "
+                 "(docs/fleet.md, \"Bringing the history over\").")
     if labeled:
         text += "\n* set on this lead (smoking-pi fleet label), whatever the node calls itself"
     return text

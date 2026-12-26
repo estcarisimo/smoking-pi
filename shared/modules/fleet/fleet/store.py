@@ -47,11 +47,10 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from . import protocol
-from .registry import RegistryRetired
 from .influx import (Influx, InfluxError, InfluxRefused, InfluxUnreachable, connector,
                      http_sender, split_url, valid_id)
 from .protocol import Secret
-from .registry import Registry
+from .registry import Registry, RegistryRetired, only_copied
 
 log = logging.getLogger("fleet.store")
 
@@ -229,6 +228,9 @@ class Store:
         self.directory_facts: dict | None = None
         #: node id -> when it was last sent the verification's scope.
         self._reconcile_asked: dict[str, int] = {}
+        #: node id -> whether it was last told that another lead has what came
+        #: before the scope.
+        self._told_elsewhere: dict[str, bool] = {}
         if cfg.backend != "influxdb":
             self.state, self.detail = "off", (
                 "this lead's time-series backend is ClickHouse; Fleet's data plane is "
@@ -344,6 +346,9 @@ class Store:
         bucket kept its data)."""
         org = self.org_id()
         row = self.registry.node_store(node_id)
+        copied = only_copied(row)
+        if copied:
+            row = None  # the node sent nothing here: taken in as for a new bucket
         now = int(self.clock())
         horizon = now - self.cfg.seed_days * 86400
         try:
@@ -367,10 +372,12 @@ class Store:
             if created or row is None:
                 fields.update(seed_wanted=int(self.cfg.seed_days > 0), seed_since=horizon,
                               seed_until=None, seed_directive=None, seed_sent_at=None,
-                              seed_result=None, gaps=None)
-                if hint is not None:
-                    # What came before is on the lead that handed over.
-                    fields.update(gap_since=hint)
+                              seed_result=None)
+                if created or not copied:
+                    fields.update(gaps=None)
+                    if hint is not None:
+                        # What came before is on the lead that handed over.
+                        fields.update(gap_since=hint)
             self.registry.update_store(node_id, **fields)
         elif row["closed_at"] is not None:
             # Joining again: the bucket kept what came before; seed the gap.
@@ -380,6 +387,20 @@ class Store:
                 seed_until=None, seed_directive=None, seed_sent_at=None, seed_result=None)
         if hint is not None:
             self.registry.drop_seed_hint(node_id)
+        return self.registry.node_store(node_id)
+
+    def keep_copy(self, node_id: str, gaps: list[list[int]]) -> dict:
+        """A closed row for a node that sent nothing here, whose bucket holds
+        what was copied from another lead (fleet/copyhistory.py) but for
+        ``gaps``: `fleet nodes`, `fleet delete-data` and the next lead find it
+        by its row."""
+        org = self.org_id()
+        bucket, _created = self.influx.ensure_bucket(org, bucket_name(node_id),
+                                                     self.cfg.retention_seconds)
+        now = int(self.clock())
+        self.registry.update_store(node_id, bucket_id=bucket.id, bucket_name=bucket.name,
+                                   org_id=org, created_at=now, closed_at=now,
+                                   gap_since=None, gaps=json.dumps(gaps))
         return self.registry.node_store(node_id)
 
     def issue(self, node_id: str, via: str,
@@ -527,6 +548,8 @@ class Store:
             return []
         store_id = self.store_id()
         row = self.registry.node_store(node_id)
+        if only_copied(row):
+            row = None
         if row is not None:
             self._results(node_id, row, req.directive_results)
             row = self.registry.node_store(node_id)
@@ -668,16 +691,21 @@ class Store:
                 (int(protocol.parse_time(d.start).timestamp()),
                  {c.m: c.n for c in d.counts}) for d in report.digests])
         verdicts = self.registry.reconcile_take(node_id, RECONCILE_VERDICTS)
+        elsewhere = bool(gaps_of(row))
         if not verdicts:
-            if scoped:
+            # A probe with no store gets no verdicts, so it is told again when
+            # a copy closed the period (fleet/copyhistory.py).
+            if scoped and ("seed" in req.inventory.capabilities
+                           or self._told_elsewhere.get(node_id) == elsewhere):
                 return []
             if now - self._reconcile_asked.get(node_id, 0) < RECONCILE_ASK_SECONDS:
                 return []
         self._reconcile_asked[node_id] = now
+        self._told_elsewhere[node_id] = elsewhere
         return [protocol.Reconcile(
             id=new_id(), store_id=store_id, since=since,
             max_bytes_per_second=SEED_BYTES_PER_SECOND,
-            earlier_elsewhere=bool(gaps_of(row)) or None,
+            earlier_elsewhere=elsewhere or None,
             verdicts=tuple(protocol.WindowVerdict(
                 start=_rfc(v["start"]), status=v["verdict"], probe_total=int(v["total"]),
                 lead_total=int(v["lead_total"]) if v["lead_total"] is not None else None)
