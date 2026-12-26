@@ -65,17 +65,24 @@ one does not connect either, the tunnel is off, and the command says so.
 
 The token stays in the env file, beside the stack's other secrets. Whoever has
 it can run your tunnel. A `backup` holds it too, so turn the tunnel off on the
-old host before you restore a backup on a new one. `restore` always leaves the
-tunnel off, because the name may have lost its login since the backup.
+old host before you restore a backup on a new one. When `restore` uses the
+backup's settings, it leaves the tunnel off, because the name may have lost its
+login since the backup. When it keeps the settings of the host, a tunnel that
+this host checked stays on.
 
 The tunnel also belongs to the machine that checked the name. If its disk or card
-moves to another machine, the next `smoking-pi up` there, or the one at boot, turns
-the tunnel off. Docker can start the connector for a moment before that. A
-complete copy of a PC's or a server's disk keeps its machine id, so the command
+moves to another machine, the next `smoking-pi up` there turns the tunnel off.
+Until then, Docker starts the connector by itself. The apt package runs `up` at
+every boot, so there the connector runs for a moment at most. On a clone or a
+Homebrew install nothing runs `up` at boot, and the connector keeps running. Run
+`smoking-pi up` as soon as the card or the disk is in the other machine.
+
+A complete copy of a PC's or a server's disk keeps its machine id, so the command
 does not notice that one. A copied Raspberry Pi card is noticed by the board's
 serial number.
 
-In both cases, run `sudo smoking-pi tunnel enable`, and press Enter to keep the
+To turn the tunnel on again after a restore or a move, run
+`sudo smoking-pi tunnel enable`, and press Enter to keep the
 token.
 
 ### 3. Check it from outside

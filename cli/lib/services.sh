@@ -24,16 +24,22 @@ dns        DNS observer on port 53 (docs/dns-observer.md; same as 'smoking-pi dn
 PROFILES
 }
 
+profiles_defined() {
+    # The profiles that compose files $@ name. Both spellings in use:
+    # `profiles: [mcp]` and a `- alerts` list item. Not a role overlay's
+    # `!override [role-...]`, which is for what that role leaves out.
+    awk '
+        /^ +profiles: *\[/ { s = $0; gsub(/.*\[|\].*/, "", s); n = split(s, a, / *, */)
+                              for (i = 1; i <= n; i++) print a[i]; next }
+        /^ +profiles: *$/   { inlist = 1; next }
+        inlist && /^ +- /   { s = $0; sub(/^ +- +/, "", s); print s; next }
+                            { inlist = 0 }
+    ' "$@"
+}
+
 edition_has_profile() {
     # Whether this edition's compose files define a service under profile $1.
-    # Both spellings in use: `profiles: [mcp]` and a `- alerts` list item.
-    awk -v p="$1" '
-        /^ +profiles: *\[/ { s = $0; gsub(/.*\[|\].*/, "", s); n = split(s, a, / *, */)
-                              for (i = 1; i <= n; i++) if (a[i] == p) found = 1; next }
-        /^ +profiles: *$/   { inlist = 1; next }
-        inlist && /^ +- /   { s = $0; sub(/^ +- +/, "", s); if (s == p) found = 1; next }
-                            { inlist = 0 }
-        END { exit !found }' "$EDITION_DIR"/docker-compose*.yml
+    grep -Fqx -e "$1" <(profiles_defined "$EDITION_DIR"/docker-compose*.yml)
 }
 
 # A profile list as Compose reads it: spaces around an item do not count.
@@ -42,13 +48,17 @@ profiles_clean() {
         { gsub(/^[[:space:]]+|[[:space:]]+$/, "") } $0 != "" { printf "%s%s", sep, $0; sep = "," }'
 }
 
-# Whether the list has `*`, which to Compose is every profile.
-profiles_all() {
-    [[ ",$(profiles_clean "$(env_get COMPOSE_PROFILES)")," == *",*,"* ]]
+# The list $1 for Compose, which reads `*` as every profile: here it is every
+# one that the compose files $2... name except `tunnel`, which publishes Grafana
+# and has to be named itself.
+profiles_expanded() {
+    local list
+    list="$(profiles_clean "$1")"; shift
+    { profiles_defined "$@" | grep -vx tunnel || true; tr ',' '\n' <<<"$list" | grep -vFx '*' || true; } | sort -u | paste -sd, -
 }
 
 profile_on() {
-    case ",$(profiles_clean "$(env_get COMPOSE_PROFILES)")," in *",$1,"*|*",*,"*) return 0 ;; esac
+    case ",$(profiles_clean "$(env_get COMPOSE_PROFILES)")," in *",$1,"*) return 0 ;; esac
     return 1
 }
 

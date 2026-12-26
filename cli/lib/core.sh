@@ -185,6 +185,11 @@ compose_exec() {
             && [ -f "$EDITION_DIR/docker-compose.role-probe-no-store.yml" ]; then
         extra+=(-f docker-compose.role-probe-no-store.yml)
     fi
+    if [[ ",$(profiles_clean "$p")," == *",*,"* ]]; then
+        local file files=()
+        for file in "${extra[@]:2}"; do [ "$file" = -f ] || files+=("$EDITION_DIR/$file"); done
+        p="$(profiles_expanded "$p" "${files[@]}")"
+    fi
     # 9<&-: the lock is this command's, not something a child could keep.
     ( cd "$EDITION_DIR" && COMPOSE_PROFILES="$p" docker compose "${extra[@]}" "$@" 9<&- )
 }
@@ -193,6 +198,8 @@ compose_exec() {
 HOST_ETC="${SMOKING_PI_HOST_ETC:-/etc}"
 # A Raspberry Pi's serial number; other machines have no such file.
 HOST_SERIAL="${SMOKING_PI_HOST_SERIAL:-/proc/device-tree/serial-number}"
+# macOS has ioreg here, and not every PATH does.
+HOST_SBIN="${SMOKING_PI_HOST_SBIN:-/usr/sbin}"
 
 host_ready() {
     # What the stack bind-mounts from the host's /etc must be there as a

@@ -265,7 +265,7 @@ tunnel_machine() {
     local id serial=""
     id="$(cat "$HOST_ETC/machine-id" 2>/dev/null)" || id=""
     if ! [[ "$id" =~ ^[0-9a-f]{32}$ ]]; then
-        id="$(ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null | sed -n 's/.*"IOPlatformUUID" = "\([^"]*\)".*/\1/p')" || id=""
+        id="$(PATH="$PATH:$HOST_SBIN" ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null | sed -n 's/.*"IOPlatformUUID" = "\([^"]*\)".*/\1/p')" || id=""
     fi
     [ -n "$id" ] || return 1
     [ ! -r "$HOST_SERIAL" ] || serial="$(tr -d '\0' < "$HOST_SERIAL")"
@@ -299,11 +299,7 @@ tunnel_off() {
     tunnel_profile_off || true
     tunnel_remove || return
     profile_on tunnel || return 0
-    if profiles_all; then
-        echo "The connector was removed, but COMPOSE_PROFILES has *, every profile, so the next start brings it back. Name the profiles instead: $(cli_name) config set COMPOSE_PROFILES LIST" >&2
-    else
-        echo "The connector was removed, but its profile is STILL ON, so the next start brings it back. Once $ENV_FILE can be written: $(cli_name) tunnel disable" >&2
-    fi
+    echo "The connector was removed, but its profile is STILL ON, so the next start brings it back. Once $ENV_FILE can be written: $(cli_name) tunnel disable" >&2
     return 1
 }
 

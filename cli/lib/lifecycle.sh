@@ -439,6 +439,10 @@ cmd_upgrade() {
     if [ "$doctor" = 1 ]; then run_doctor --live; fi
 }
 
+backup_stack_down() {
+    echo "The stack is DOWN: it was stopped for the backup and did not start again (see above). Once that is fixed: $(cli_name) up" >&2
+}
+
 cmd_backup() {
     local dir="" online=0
     while [ $# -gt 0 ]; do
@@ -463,6 +467,13 @@ cmd_backup() {
         echo "version=$(installed_version)"
         echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"; echo "online=$online"
     } > "$dir/manifest"
+    # Secrets and the target list: the env file is what `install` refuses to
+    # regenerate, the config directory is the YAML import/export. First, so
+    # that no backup with volumes lacks them.
+    install -m 0600 "$ENV_FILE" "$dir/env"
+    if [ -d "$(config_dir)" ]; then
+        mkdir -p "$dir/config" && cp -a "$(config_dir)/." "$dir/config/"
+    fi
     # The dump is the restore path for a PostgreSQL major (docs/upgrades.md);
     # the volume tarball below is the restore path for everything else.
     if has_service postgres && grep -qx postgres <(compose ps --status running --services 2>/dev/null); then
@@ -481,7 +492,7 @@ cmd_backup() {
         # measurements and buys a restore that works. Whatever happens
         # below, the stack comes back: a failed tar must not leave the
         # monitor down.
-        trap 'echo "backup interrupted: starting the stack again"; compose up -d' EXIT
+        trap 'echo "backup interrupted: starting the stack again"; compose up -d || backup_stack_down' EXIT
         compose down
     fi
     local key name
@@ -494,13 +505,11 @@ cmd_backup() {
     done <<< "$pairs"
     if [ "$online" = 0 ]; then
         trap - EXIT
-        compose up -d
-    fi
-    # Secrets and the target list: the env file is what `install` refuses to
-    # regenerate, the config directory is the YAML import/export.
-    install -m 0600 "$ENV_FILE" "$dir/env"
-    if [ -d "$(config_dir)" ]; then
-        mkdir -p "$dir/config" && cp -a "$(config_dir)/." "$dir/config/"
+        if ! compose up -d; then
+            backup_stack_down
+            echo "The backup is complete: $dir" >&2
+            exit 1
+        fi
     fi
     echo "Done: $dir (mode 700; it holds every secret of this install)"
 }
@@ -518,17 +527,10 @@ cmd_restore() {
     done
     [ -n "$dir" ] && [ -f "$dir/manifest" ] || { echo "usage: smoking-pi restore DIR (a directory written by 'smoking-pi backup')" >&2; exit 2; }
     dir="$(cd "$dir" && pwd)"
-    # What stops a run that would use the backup's env file, before anything is
-    # written, so that every run stops here. Compose reads * as every profile,
-    # the tunnel's too, which a restore leaves off.
     local new_env=0
     if [ "$force" = 1 ] || [ ! -f "$ENV_FILE" ]; then new_env=1; fi
     if [ "$new_env" = 1 ] && [ ! -f "$dir/env" ]; then
         echo "The restore stopped, and nothing was changed: the backup has no env file ($dir/env), which holds the passwords of its databases." >&2
-        exit 1
-    fi
-    if [ "$new_env" = 1 ] && ( ENV_FILE="$dir/env"; profiles_all ); then
-        echo "The restore stopped, and nothing was changed: COMPOSE_PROFILES in $dir/env is *, every profile, which would start the tunnel to Grafana too. Name the profiles there, such as influxdb,mcp, and run this again." >&2
         exit 1
     fi
     local b_edition; b_edition="$(sed -n 's/^edition=//p' "$dir/manifest")"

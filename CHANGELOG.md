@@ -21,8 +21,9 @@ version gets a matching GitHub release and git tag.
   the name asks for the team's login, and stops it if the login is gone once
   Grafana is behind it, or if the command is interrupted before it knows. It
   records which machine looked at the name. When a disk or a card moves to
-  another machine, the next `smoking-pi up` there turns the tunnel off, and
-  `restore` always does. `smoking-pi down` and `purge` remove a connector whose
+  another machine, the next `smoking-pi up` there turns the tunnel off. So does
+  `restore` when it uses the backup's settings. `*` in `COMPOSE_PROFILES` is
+  every profile but this one. `smoking-pi down` and `purge` remove a connector whose
   profile is off, which Compose would leave running. `smoking-pi tunnel check`
   repeats the look at the name at any time, from any computer. With `--ip` it also finds port 3000 or 8086 open on the public
   address. The tunnel's token comes from standard input or a prompt that does
@@ -222,9 +223,13 @@ version gets a matching GitHub release and git tag.
   added continued that line, and changed its value. The command now ends the line
   first.
 - **`config set COMPOSE_PROFILES` read the list differently from Compose.** Compose
-  ignores spaces around a name and reads `*` as every profile. The command took
-  ` clickhouse` for an unknown name, so its checks on the list did not apply. It
-  now drops the spaces and refuses `*`.
+  ignores spaces around a name. The command took ` clickhouse` for an unknown
+  name, so its checks on the list did not apply. It now drops the spaces.
+- **`smoking-pi backup` could leave the stack stopped with a backup of no use.**
+  If the stack did not start again, the command ended before it copied the env
+  file and the configuration, and did not say that the stack was down. A restore
+  needs that env file. The command now copies both before it stops anything, and
+  says that the stack is down.
 - **`smoking-pi links --lan auto` on a host that listens on its tailnet address
   only.** It stored the address of the default route, where no port listens, so
   every link in an alert was dead. It now stores the address that Grafana and

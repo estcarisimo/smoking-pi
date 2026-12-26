@@ -354,13 +354,7 @@ cmd_config() {
                 echo "The Cloudflare Tunnel is set with $(cli_name) tunnel enable | disable, which checks that the public name asks for a login." >&2
                 return 2
             fi
-            if [ "$key" = COMPOSE_PROFILES ]; then
-                value="$(profiles_clean "$value")"
-                if [[ ",$value," == *",*,"* ]]; then
-                    echo "To Compose, * is every profile, the tunnel's and both databases' too. Name the ones you want: $(cli_name) enable lists them." >&2
-                    return 2
-                fi
-            fi
+            [ "$key" != COMPOSE_PROFILES ] || value="$(profiles_clean "$value")"
             if [ "$key" = COMPOSE_PROFILES ] && [[ ",$value," == *,tunnel,* ]] && ! profile_on tunnel; then
                 echo "The tunnel profile is turned on with $(cli_name) tunnel enable, which checks that the public name asks for a login." >&2
                 return 2

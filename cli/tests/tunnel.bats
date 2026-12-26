@@ -86,7 +86,7 @@ case "$*" in
     "rm -f 0123456789ab") [ -z "$RM_FAILS" ] || exit 1; rm -f "$CONNECTOR" ;;
     *" restart "*cloudflared) touch "$CONNECTOR" ;;
     # The whole stack: the connector too, with its profile.
-    *" up "*) case ",$COMPOSE_PROFILES," in *,tunnel,*) touch "$CONNECTOR" ;; esac ;;
+    *" up "*) case ",$COMPOSE_PROFILES," in *,tunnel,*|*\**) touch "$CONNECTOR" ;; esac ;;
     "volume ls "*) [ -z "$VOLUMES" ] || echo pro_influxdb-data ;;
     *" config "*) echo '{"name":"pro","volumes":{"influxdb-data":{"name":"pro_influxdb-data"}},"services":{"influxdb":{"volumes":[{"type":"volume","source":"influxdb-data"}]}}}' ;;
     "ps -aq "*project=pro*service=cloudflared) [ -z "$PS_FAILS" ] || exit 1; [ ! -e "$CONNECTOR" ] || echo 0123456789ab ;;
@@ -342,27 +342,44 @@ other 4"
     [ ! -e "$CONNECTOR" ]
 }
 
-@test "restore refuses a backup with every profile before it changes anything, each time" {
-    local before
-    rm -rf b; mkdir -p b/volumes
-    printf 'edition=pro\nproject=pro\nonline=0\n' > b/manifest
-    printf 'COMPOSE_PROFILES=influxdb, *\nCLOUDFLARE_TUNNEL_TOKEN=%s\n' "$TOKEN" > b/env
-    : > b/volumes/influxdb-data.tgz
-    before="$(cat "$SMOKING_PI_ENV_FILE")"
-    for _ in 1 2; do
-        run "$CLI" restore b --force --yes
-        [ "$status" -eq 1 ]
-        [[ "$output" == *"The restore stopped, and nothing was changed"* ]]
-        [ "$(cat "$SMOKING_PI_ENV_FILE")" = "$before" ]
+# The profiles that the stub of `docker compose` was given last.
+handed() { grep '^COMPOSE_PROFILES=' "$DOCKER_ENV" | tail -1 | cut -d= -f2; }
+
+@test "a list with * runs as before, and is never the tunnel" {
+    local list args
+    for list in "*" "influxdb, *"; do
+        rm -rf b
+        printf 'COMPOSE_PROFILES=%s\n' "$list" > "$SMOKING_PI_ENV_FILE"
+        for args in up restart "upgrade --skip-doctor" "backup b" "restore b --force --yes" "config set COMPOSE_PROFILES *"; do
+            : > "$DOCKER_ENV"
+            set -f
+            # shellcheck disable=SC2086
+            run "$CLI" $args
+            set +f
+            echo "$args: $output"
+            # What the stub's tar does not write.
+            [ "$args" != "backup b" ] || : > b/volumes/influxdb-data.tgz
+            [ "$status" -eq 0 ]
+            [[ "$output" != *"unnel to Grafana"* ]]
+            [ "$(handed)" = alerts,clickhouse,dns,fleet,fleet-lead,inference,influxdb,mcp,pathmeter ] || { handed; false; }
+            [ ! -e "$CONNECTOR" ]
+        done
+        [ "$(setting COMPOSE_PROFILES)" = "*" ]
     done
-    # A fresh card, where a second run has no file of the first to keep.
-    rm "$SMOKING_PI_ENV_FILE"
-    for _ in 1 2; do
-        run "$CLI" restore b --yes
-        [ "$status" -eq 1 ]
-        [ ! -e "$SMOKING_PI_ENV_FILE" ]
-    done
-    if grep -qE '^docker (compose .* (up|down)|run|volume)' "$CALLS"; then false; fi
+    # A light probe's overlay has a profile of its own for what it leaves out.
+    echo SMOKING_PI_ROLE=probe >> "$SMOKING_PI_ENV_FILE"
+    run "$CLI" up
+    [[ "$(handed)" == *mcp* && "$(handed)" != *excluded* ]]
+    # With the tunnel's name beside it, after its check.
+    printf 'COMPOSE_PROFILES=*\n' > "$SMOKING_PI_ENV_FILE"
+    enable
+    [ "$(setting COMPOSE_PROFILES)" = "*,tunnel" ]
+    run "$CLI" up
+    [[ ",$(handed)," == *,tunnel,* ]]
+    run "$CLI" tunnel disable
+    [ "$status" -eq 0 ]
+    [ "$(setting COMPOSE_PROFILES)" = "*" ]
+    run "$CLI" up
     [ ! -e "$CONNECTOR" ]
 }
 
@@ -468,6 +485,10 @@ other_machine() { echo fedcba9876543210fedcba9876543210 > etc/machine-id; }
     [ "$status" -eq 0 ]
     [ -n "$(setting CLOUDFLARE_TUNNEL_CHECKED_ON)" ]
     run "$CLI" up
+    profiles_have_tunnel
+    # Where macOS keeps it, with a PATH that does not have that.
+    mkdir sbin; mv bin/ioreg sbin/ioreg
+    SMOKING_PI_HOST_SBIN="$PWD/sbin" run "$CLI" up
     profiles_have_tunnel
 }
 
@@ -782,12 +803,11 @@ HUP 129"
     run "$CLI" config set CLOUDFLARE_TUNNEL_TOKEN <<< "$TOKEN"
     [ "$status" -eq 2 ]
     [[ "$output" == *"tunnel enable"* ]]
-    # With a token that an earlier enable left. Compose ignores the spaces, and
-    # reads * as every profile.
+    # With a token that an earlier enable left. Compose ignores the spaces.
     enable
     "$CLI" tunnel disable
     local list
-    for list in influxdb,tunnel "influxdb, tunnel" $'influxdb,\ttunnel ,mcp' "*" "influxdb, *"; do
+    for list in influxdb,tunnel "influxdb, tunnel" $'influxdb,\ttunnel ,mcp' "*,tunnel"; do
         run "$CLI" config set COMPOSE_PROFILES "$list"
         [ "$status" -eq 2 ]
     done

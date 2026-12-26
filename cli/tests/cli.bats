@@ -961,6 +961,24 @@ stub_installed_skill() {
     [ "$(stat -c %a "$BATS_TEST_TMPDIR/made")" = 755 ]
 }
 
+@test "backup: a stack that does not start again is said, and the backup is whole" {
+    export SMOKING_PI_CONFIG_DIR="$BATS_TEST_TMPDIR/cfg"
+    mkdir "$SMOKING_PI_CONFIG_DIR"; echo x > "$SMOKING_PI_CONFIG_DIR/targets.yaml"
+    fail_docker_on ' up -d'
+    run "$CLI" backup "$BATS_TEST_TMPDIR/bk"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"The stack is DOWN"*" up"*"The backup is complete"* ]]
+    [ -f "$BATS_TEST_TMPDIR/bk/env" ]
+    [ -f "$BATS_TEST_TMPDIR/bk/config/targets.yaml" ]
+    # Cut among the volumes, with a stack that does not start either.
+    fail_docker_on 'tar czf'
+    run "$CLI" backup "$BATS_TEST_TMPDIR/cut"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"The stack is DOWN"* && "$output" != *"complete"* ]]
+    [ -f "$BATS_TEST_TMPDIR/cut/env" ]
+    [ -f "$BATS_TEST_TMPDIR/cut/config/targets.yaml" ]
+}
+
 @test "backup --online never stops the stack and says so in the manifest" {
     run "$CLI" backup "$BATS_TEST_TMPDIR/bk" --online
     [ "$status" -eq 0 ]
