@@ -1639,8 +1639,12 @@ Not tried yet:
   destination fail.
 - **An elected lead.** Today a person moves the role by command.
 - **Fleet views for ClickHouse.**
-- **Remote access to the lead set up for you**, and a role chosen at
-  install.
+- **Remote access to any lead set up for you.** Today
+  [`smoking-pi cloud apply`](lead-on-hetzner.md) installs Tailscale on the server
+  that it creates, and [`smoking-pi tunnel
+  enable`](cloudflare-tunnel-setup.md#grafana-on-pro-with-one-command) puts
+  Grafana behind a Cloudflare login. On any other lead, you install Tailscale
+  or forward the port yourself.
 - **A narrower InfluxDB token** for each probe's Fleet service.
 - **More in the heartbeat**: the probe's doctor counts, whether it
   measures, and its uplink.

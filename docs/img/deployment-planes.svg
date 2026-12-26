@@ -3,6 +3,7 @@
 <defs>
 <marker id="arrow-measurement" viewBox="0 0 10 10" refX="8.5" refY="5" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" orient="auto"><path d="M1,1 L9,5 L1,9 z" fill="#334155"/></marker>
 <marker id="arrow-person" viewBox="0 0 10 10" refX="8.5" refY="5" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" orient="auto"><path d="M1,1 L9,5 L1,9 z" fill="#7c3aed"/></marker>
+<marker id="arrow-tunnel" viewBox="0 0 10 10" refX="8.5" refY="5" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" orient="auto"><path d="M1,1 L9,5 L1,9 z" fill="#b45309"/></marker>
 <marker id="arrow-other" viewBox="0 0 10 10" refX="8.5" refY="5" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" orient="auto"><path d="M1,1 L9,5 L1,9 z" fill="#64748b"/></marker>
 <filter id="shadow" x="-4%" y="-6%" width="108%" height="116%"><feDropShadow dx="0" dy="1.5" stdDeviation="2" flood-color="#0f172a" flood-opacity="0.10"/></filter>
 </defs>
@@ -84,7 +85,7 @@
 <text x="778" y="841" font-size="12" font-weight="700" letter-spacing="1" fill="#64748b">CONTROL</text>
 <text x="778" y="863" font-size="14" fill="#1f2937">lets in only the probes that</text>
 <text x="778" y="884" font-size="14" fill="#1f2937">you added to the fleet</text>
-<rect x="555" y="213" width="59" height="22" rx="11" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="585" y="228" text-anchor="middle" font-size="12.5" font-weight="normal" font-style="italic" fill="#64748b">probes</text>
+<rect x="555" y="213" width="102" height="22" rx="11" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="606" y="228" text-anchor="middle" font-size="12.5" font-weight="normal" font-style="italic" fill="#64748b">measurements</text>
 <rect x="337" y="301" width="66" height="22" rx="11" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="370" y="316" text-anchor="middle" font-size="12.5" font-weight="normal" font-style="italic" fill="#64748b">targets</text>
 <rect x="690" y="283" width="59" height="22" rx="11" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="720" y="298" text-anchor="middle" font-size="12.5" font-weight="normal" font-style="italic" fill="#334155">points</text>
 <rect x="786" y="647" width="218" height="22" rx="11" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="895" y="662" text-anchor="middle" font-size="12.5" font-weight="normal" font-style="italic" fill="#334155">HTTPS, mutual TLS, port 8443</text>
@@ -96,6 +97,5 @@
 <text x="410" y="674" font-size="14" font-weight="400" fill="#1f2937">The lead never connects to a probe.</text>
 <path d="M36,982 h34" stroke="#334155" stroke-width="2.6" marker-end="url(#arrow-measurement)"/><text x="80" y="987" font-size="14" fill="#1f2937">where a measurement goes</text>
 <path d="M286.8,982 h34" stroke="#7c3aed" stroke-width="2.2" marker-end="url(#arrow-person)"/><text x="330.8" y="987" font-size="14" fill="#1f2937">a page that you open</text>
-<path d="M508.8,982 h34" stroke="#64748b" stroke-width="1.8" marker-end="url(#arrow-other)"/><text x="552.8" y="987" font-size="14" fill="#1f2937">targets and probes</text>
-<rect x="716" y="973" width="30" height="18" rx="5" fill="#fff7ed" stroke="#c2410c" stroke-width="1.75" stroke-dasharray="5 3"/><text x="756" y="987" font-size="14" fill="#1f2937">optional</text>
+<rect x="509" y="973" width="30" height="18" rx="5" fill="#fff7ed" stroke="#c2410c" stroke-width="1.75" stroke-dasharray="5 3"/><text x="549" y="987" font-size="14" fill="#1f2937">optional</text>
 </svg>

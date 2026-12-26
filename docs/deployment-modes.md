@@ -25,12 +25,14 @@ are a [fleet](fleet.md#what-a-fleet-is). Four jobs are divided between them:
   its own.
 - **Visualize.** The lead's Grafana shows all the probes. A probe can also run
   its own Grafana.
-- **Control.** This one does not move. You choose a probe's targets in that
-  probe's own web admin. The lead decides only which probes belong to the
-  fleet. There is no page that configures all of them.
+- **Control.** You choose a probe's targets in that probe's own web admin.
+  There is no page that configures all the probes. The lead has settings of its
+  own, for the fleet: which probes belong to it, the names it shows for them,
+  and how much each one queues for it.
 
-The last point is on purpose. A lead that is lost or taken over
-[cannot change](fleet.md#security-in-plain-words) what a probe measures.
+The lead cannot change what a probe measures, its settings or its software
+([Security in plain words](fleet.md#security-in-plain-words)). So a lead that
+someone else takes over does not control your probes.
 
 ## Where the lead can run
 
@@ -43,11 +45,15 @@ The last point is on purpose. A lead that is lost or taken over
 | **Port 8443 listens on** | Closed | Every address | The tailnet address | The public address |
 | **Grafana and InfluxDB listen on** | Every address | Every address | The tailnet address | `127.0.0.1` |
 | **You open Grafana at** | Port 3000 of the Pi | Port 3000 of the lead | Port 3000 of the tailnet address | A name of yours, after a login |
-| **Open to the Internet** | Nothing | Nothing, or 8443 if you forward it | SSH, to your address | SSH, to your address, and 8443 |
+| **Ports of Smoking Pi open to the Internet** | None | None, or 8443 if you forward it | None | 8443 |
 | **Run for real** | Yes | Yes, when the lead also measures | [Not yet](#what-has-not-run-for-real) | [Not yet](#what-has-not-run-for-real) |
 
 "Every address" is safe at home because your router keeps the Internet out. A
 rented server has no router in front of it, so B and C each choose an address.
+
+SSH is not in the table, because its port is the server's own. `smoking-pi
+cloud apply` creates a firewall that lets only your address reach it. On a
+server that you created yourself, the provider's firewall is yours to set.
 
 The web admin is on port 8080 of each machine that measures. You open it from
 that machine's network, or over the tailnet. The leads in B and C measure
@@ -55,9 +61,10 @@ nothing, and have no web admin.
 
 ### A. At home
 
-Any Pro install can lead, and go on measuring its own network. Choose this
-when all the probes are in one house, or when you can forward a port. It costs
-nothing more, and it is the mode that has run the longest.
+A Pro install on InfluxDB, the default database, can lead and go on measuring
+its own network. It has to run its own Grafana, so a light probe or a probe with
+no store cannot lead. Choose this place when all the probes are in one house, or
+when you can forward a port. You need no other machine.
 
 If the power or the connection fails in the lead's house, the lead cannot show
 you the other places until it is back.
@@ -70,13 +77,12 @@ with a better disk than an SD card. `smoking-pi role lead` makes a
 
 The lead is a dedicated one, on a server outside every place that you measure.
 It listens only on its address in your tailnet, the private network that
-Tailscale makes between your machines. Nobody can connect to it from the rest
-of the Internet.
+Tailscale makes between your machines. No port of Smoking Pi answers from the
+rest of the Internet.
 
 The cost is Tailscale on every probe and on every machine where you open
 Grafana. `smoking-pi cloud apply` puts it on the server, and you install it on
-the others. Of the two rented servers, prefer this one, because it opens no
-port of Smoking Pi to the Internet.
+the others. If every probe can run it, prefer this place to C.
 
 [Run a dedicated lead on Hetzner](lead-on-hetzner.md) creates the server too.
 For a server from another provider, use
@@ -85,8 +91,9 @@ For a server from another provider, use
 ### C. On a rented server, with Cloudflare Access
 
 Choose this when a probe cannot run Tailscale. Port 8443 is on the public
-address, so a probe needs only an outbound connection. The port accepts only a join string or a certificate of your
-fleet. Anyone can still see that a Smoking Pi lead is there.
+address, so a probe needs only an outbound connection. The port accepts only a
+join string or a certificate of your fleet. Anyone can still see that a Smoking
+Pi lead is there.
 
 Grafana stays on `127.0.0.1`. To open it from a browser without Tailscale, the
 server connects out to Cloudflare, and Cloudflare Access asks for a login
@@ -110,17 +117,21 @@ places.
 | **Set up with** | `smoking-pi fleet join` | `smoking-pi role probe` | `smoking-pi role probe --no-store` |
 | **Its own Grafana** | Yes | No | No |
 | **Its own history** | All of it | All of it | None |
-| **Who sends its alerts** | The probe | The probe | A lead that also measures |
+| **Who can send its alerts** | The probe | The probe | A lead that also measures |
 | **Choose it when** | Someone looks at it there | The Pi is short of memory | Nobody needs a copy there |
 
 A [light probe](fleet.md#a-light-probe) runs no Grafana and keeps all its data. A
 [probe with no store](probe-no-store.md) makes the lead's copy the only one.
 
+Alerts are off until you turn them on with `smoking-pi enable alerts`, on the
+machine that sends them. For a probe with no store, that machine is its lead.
+
 !!! warning "A probe with no store and a dedicated lead leave nobody to alert"
     A dedicated lead runs no alerter, and the leads in B and C are dedicated.
-    If you want alerts from a probe there, let it keep its store.
-    `smoking-pi role probe --no-store` refuses while the probe's alerts are on
-    and its lead does not alert for it.
+    If you want alerts about a probe there, let it keep its store. When the
+    probe's alerts are on and its lead does not alert for it, `smoking-pi role
+    probe --no-store` refuses. `smoking-pi role probe --no-store
+    --without-alerts` goes on, and then nothing alerts for that probe.
 
 ## What a failure costs
 
@@ -131,34 +142,54 @@ Every probe goes on measuring in all of these cases, except the first.
 | A probe | The measurements of that place, until it is back | The other probes, and its history up to then |
 | The connection between a probe and the lead | Nothing. The probe sends the rest later | The probe's own Grafana, if it runs one |
 | The lead, for hours or days | Nothing from the probes. A lead that also measures stops with its own | The same |
-| The lead's disk, for good | The history of the probes with no store. The others have theirs | The same, until another lead takes over |
+| The lead's disk, for good | The history of the probes with no store, and the lead's own measurements if it measures. The other probes have theirs | The same, until you promote a standby or restore a backup |
 | Tailscale, in B | Nothing. The probes wait as above | The same |
 | Cloudflare, in C | Nothing. The probes do not use it | Grafana through an SSH tunnel |
 
-"Later" has a limit. A probe with a store queues an estimated two weeks for
-the lead, and after that its own copy still has everything. A probe with no
-store has room for an estimated 80 days, and after that it
-stores no new points.
+"Later" has these limits:
 
-You can protect the lead's copy in two ways. A
-[standby lead](fleet.md#a-second-lead) on another machine can take over, by a
-command that you run. On a rented server, the history can be on
-[a disk of its own](install-lead-over-ssh.md#keep-the-data-on-its-own-disk),
-which stays when the server goes. `smoking-pi cloud apply` always does that.
-Neither one is a [backup](install-lead-over-ssh.md#a-data-device-is-not-a-backup).
+- **Two weeks, estimated,** for the queue of a probe with a store. After that,
+  its own copy still has everything, and the missing hours are sent when the
+  lead is back.
+- **30 to 90 days** for a probe's certificate. It lasts 90 days, and the probe
+  renews it from day 60, which needs the lead. If it expires, the probe goes on
+  measuring but cannot send until it
+  [leaves and joins again](fleet.md#when-a-probe-or-the-lead-is-offline).
+- **80 days, estimated,** for the spool of a probe with no store. When it is
+  full, new points are refused.
+
+### What protects the history
+
+- **A probe that keeps its store** has its own copy, and sends it again to a new
+  lead. This is the only protection that needs nothing from you.
+- **A [backup](install-lead-over-ssh.md#a-data-device-is-not-a-backup) of the
+  lead**, kept on another machine, has everything up to the day you made it.
+- **A [standby lead](fleet.md#a-second-lead)** can take over, by a command that
+  you run. It holds the fleet's list of probes, not their measurements. It has
+  the history of a probe with no store only if you ran `smoking-pi fleet lead
+  copy-history` on it before the first lead was lost, and only up to that run.
+- **[A disk of its own](install-lead-over-ssh.md#keep-the-data-on-its-own-disk)**
+  for the lead's data survives a lost server, but not its own failure.
+  `smoking-pi cloud apply` always uses one.
 
 ## Moving from one mode to another
 
 You can start on one machine and split later. `smoking-pi fleet init` turns an
 install that measures into a lead and deletes nothing.
 
-To move the lead, for example from A to B, install the new one as a standby
-and [hand it the role](fleet.md#moving-the-lead). Probes with a store copy their
-history to it by themselves. What a probe with no store sent before is only on
-the old lead, until you copy it: `smoking-pi fleet lead share-history` on the
-old one opens it, and `smoking-pi fleet lead copy-history` on the new one
-[brings it over](fleet.md#bringing-the-history-over). Keep the old disk until
-that is done.
+To move the lead, you install the new one as a
+[standby](fleet.md#adding-one), and then [hand it the role](fleet.md#moving-the-lead).
+The new lead has to reach port 8443 of the old one, and every probe has to reach
+the new one. For a move from A to B, install Tailscale on every probe first.
+
+A probe with a store then copies its history to the new lead by itself. The
+rest stays on the old lead: what probes with no store sent, and the history of
+probes that left or were revoked. [Bringing it
+over](fleet.md#bringing-the-history-over) takes a command on each lead.
+`smoking-pi fleet lead copy-history` on the new lead stops the first time, and
+prints the `smoking-pi fleet lead share-history --with` command to run on the
+old one. After you run that, run `copy-history` on the new lead again. Keep the
+old lead's disk until a run after the move says `Done`.
 
 ## What has not run for real
 
@@ -170,9 +201,8 @@ in tests or on throwaway machines:
 - **Hetzner.** The `smoking-pi cloud` commands have run against a fake of
   Hetzner's API. A test also installs the lead, removes it and brings it back
   on a real Ubuntu machine that is not at Hetzner.
-- **The tailnet.** The commands for B have run with a fake `tailscale`. In real
-  use, a probe reaches a lead at home over Tailscale. No lead has listened only
-  on a tailnet address yet.
+- **The tailnet.** The commands for B have run with a fake `tailscale`, not in
+  a real tailnet.
 - **Cloudflare Access.** `smoking-pi tunnel` has run against local servers that
   answer as Cloudflare does, not against an account.
 - **The history copy** has run between two leads on one computer, not between

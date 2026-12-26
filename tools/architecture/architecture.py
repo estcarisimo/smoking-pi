@@ -649,7 +649,8 @@ def excalidraw() -> dict:
 FLOW = {
     "measurement": (LINE, 2.6, "where a measurement goes"),
     "person": ("#7c3aed", 2.2, "a page that you open"),
-    "other": (MUTED, 1.8, "targets and probes"),
+    "tunnel": ("#b45309", 2.2, "a tunnel that the server opens"),
+    "other": (MUTED, 1.8, ""),  # its arrows have labels, so no legend
 }
 
 
@@ -730,7 +731,7 @@ PLANES = Drawing(
              760, 784, 270, 132, "core", icon="lock", services=("fleet-lead",)),
     ),
     edges=(
-        Edge("smokeping", "internet", "probes", "t", "b"),
+        Edge("smokeping", "internet", "measurements", "t", "b"),
         Edge("web-admin", "smokeping", "targets", "r", "l", src_at=334, dst_at=334,
              label_at=(370, 312)),
         Edge("smokeping", "own-store", "points", "r", "l", src_at=316, dst_at=316,
@@ -808,7 +809,8 @@ HOSTING = Drawing(
         Edge("away-probe", "home-fleet-lead", "", "r", "l", src_at=402, dst_at=278, bend=292,
              flow="measurement"),
         Edge("public-you", "cloudflare", "", "l", "r", src_at=853, dst_at=853, flow="person"),
-        Edge("public-grafana", "cloudflare", "", "r", "l", src_at=853, dst_at=853, flow="person"),
+        Edge("public-grafana", "cloudflare", "", "r", "l", src_at=853, dst_at=853, dashed=True,
+             flow="tunnel"),
     ),
     notes=(
         Note("A.  At home", 36, 132, heading=True),
@@ -862,8 +864,9 @@ def deployment_svg(d: Drawing) -> str:
     ]
     for e in d.edges:
         color, width, _ = FLOW[e.flow]
+        dash = ' stroke-dasharray="7 5"' if e.dashed else ""
         out.append(f'<path d="{rounded_path(route(e, d.nodes))}" fill="none" stroke="{color}" '
-                   f'stroke-width="{width}" stroke-linecap="round" '
+                   f'stroke-width="{width}" stroke-linecap="round"{dash} '
                    f'marker-end="url(#arrow-{e.flow})"/>')
     out += [_box(n) for n in d.nodes]
     out += [_pill(*label_point(e, route(e, d.nodes)), e.label, color=FLOW[e.flow][0])
@@ -873,9 +876,11 @@ def deployment_svg(d: Drawing) -> str:
             f'{escape(n.text)}</text>' for n in d.notes]
     x, y = 36, d.h - 28
     for flow in FLOW:
-        if any(e.flow == flow for e in d.edges):
-            color, width, text = FLOW[flow]
-            out.append(f'<path d="M{x},{y} h34" stroke="{color}" stroke-width="{width}" '
+        color, width, text = FLOW[flow]
+        drawn = [e for e in d.edges if e.flow == flow]
+        if drawn and text:
+            dash = ' stroke-dasharray="7 5"' if drawn[0].dashed else ""
+            out.append(f'<path d="M{x},{y} h34" stroke="{color}" stroke-width="{width}"{dash} '
                        f'marker-end="url(#arrow-{flow})"/>'
                        f'<text x="{x + 44}" y="{y + 5}" font-size="14" fill="{TEXT}">'
                        f'{escape(text)}</text>')

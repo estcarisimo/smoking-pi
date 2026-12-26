@@ -127,6 +127,18 @@ def test_the_planes_match_what_each_role_runs():
     assert left_out == set(probe) & excluded_by("probe")
 
 
+def test_the_leads_in_hosting_run_what_a_dedicated_lead_runs():
+    compose = yaml.load((ROOT / "editions/pro/docker-compose.yml").read_text(),
+                        Loader=ComposeLoader)["services"]
+    drawn_here = [n for n in arch.HOSTING.nodes if n.services]
+    assert drawn_here
+    for n in drawn_here:
+        (service,) = n.services
+        assert service not in excluded_by("lead")
+        (published,) = compose[service]["ports"]
+        assert n.lines == (f"port {published.rsplit(':', 1)[1]}",)
+
+
 def overlap(a, b) -> bool:
     return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
 

@@ -220,14 +220,9 @@ These things are not on the data device, so set them up again if you use them:
 ### A data device is not a backup
 
 The data device survives the server. It does not survive its own failure, a
-deleted volume, or a mistake that deletes data on it. Keep a second copy of
-the lead somewhere else. Either is enough:
-
-- [A standby lead](fleet.md#a-second-lead) on another host. You promote it when
-  the first lead is lost.
-- A backup, copied off the server. `sudo smoking-pi backup` stops the lead
-  while it copies. Without a directory, it writes to the current one, on the
-  server.
+deleted volume, or a mistake that deletes data on it. Keep a backup of the lead
+somewhere else. `sudo smoking-pi backup` stops the lead while it copies. Without
+a directory, it writes to the current one, on the server.
 
 ```bash
 ssh -t admin@203.0.113.7 sudo smoking-pi backup /root/lead-backup
@@ -241,6 +236,12 @@ ssh admin@203.0.113.7 sudo rm -r /root/lead-backup
 ```
 
 The backup holds the lead's passwords. Store it as you store those.
+
+[A standby lead](fleet.md#a-second-lead) on another host does not replace the
+backup. It can take over when the first lead is lost, and then the probes that
+keep their own store copy their history to it. It has no measurements of a
+[probe with no store](probe-no-store.md), unless you
+[brought them over](fleet.md#bringing-the-history-over) before the loss.
 
 ## Read the last check
 
