@@ -998,7 +998,7 @@ stub_installed_skill() {
         : > "$DOCKER_LOG"
         run "$CLI" restore "$BATS_TEST_TMPDIR/$1" --yes $2
         [ "$status" -eq 1 ]
-        [[ "$output" == *"nothing was changed: "*"$3"* ]]
+        [[ "$output" == *"nothing was changed: "*$3* ]]
         [ ! -s "$DOCKER_LOG" ]
     }
     # With a tarball that ends early.
@@ -1006,6 +1006,19 @@ stub_installed_skill() {
     mv "$BATS_TEST_TMPDIR/short" "$BATS_TEST_TMPDIR/bk/volumes/postgres-data.tgz"
     refused bk --force "postgres-data.tgz is damaged or cut"
     [ "$(cat "$SMOKING_PI_ENV_FILE")" = "$before" ]
+    # One that this user cannot read is not a damaged one. (Root reads all.)
+    if [ "$(id -u)" != 0 ]; then
+        chmod 000 "$BATS_TEST_TMPDIR/bk/volumes/postgres-data.tgz"
+        refused bk --force "this user cannot read "*"postgres-data.tgz. Run this again with sudo"
+        [[ "$output" != *damaged* ]]
+        chmod 600 "$BATS_TEST_TMPDIR/bk/volumes/postgres-data.tgz"
+    fi
+    # The edition is refused before the tarballs are read, which it says.
+    [[ "$output" == *"Checking the backup's tarballs"* ]]
+    sed -i 's/^edition=.*/edition=basic/' "$BATS_TEST_TMPDIR/bk/manifest"
+    run "$CLI" restore "$BATS_TEST_TMPDIR/bk" --force --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"backup is of the basic edition"* && "$output" != *"tarball"* ]]
     # Cut at the second volume, then on a host with no env file.
     fail_docker_on 'pro_grafana-data:/from'
     run "$CLI" backup "$BATS_TEST_TMPDIR/cut"
@@ -1048,6 +1061,13 @@ stub_installed_skill() {
     [ ! -f "$BATS_TEST_TMPDIR/edition" ]
     # A fresh card: no env file, no edition recorded.
     rm "$SMOKING_PI_ENV_FILE"
+    # A damaged tarball leaves none recorded either.
+    mv "$BATS_TEST_TMPDIR/bk/volumes/smokeping-config.tgz" "$BATS_TEST_TMPDIR/whole"
+    echo x > "$BATS_TEST_TMPDIR/bk/volumes/smokeping-config.tgz"
+    run "$CLI" restore "$BATS_TEST_TMPDIR/bk" --yes --no-start
+    [ "$status" -eq 1 ]
+    [ ! -e "$BATS_TEST_TMPDIR/edition" ]
+    mv "$BATS_TEST_TMPDIR/whole" "$BATS_TEST_TMPDIR/bk/volumes/smokeping-config.tgz"
     run "$CLI" restore "$BATS_TEST_TMPDIR/bk" --yes --no-start
     [ "$status" -eq 0 ]
     [[ "$output" == *"restoring as the backup's, basic"* ]]

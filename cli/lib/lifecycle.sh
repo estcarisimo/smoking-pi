@@ -541,26 +541,35 @@ cmd_restore() {
         echo "The restore stopped, and nothing was changed: the backup has no env file ($dir/env), which holds the passwords of its databases." >&2
         exit 1
     fi
-    # Each one read to its end, because restoring one empties its volume first.
-    local tarball
-    for tarball in "$dir"/volumes/*.tgz; do
-        if [ -e "$tarball" ] && ! tar tzf "$tarball" >/dev/null; then
-            echo "The restore stopped, and nothing was changed: $tarball is damaged or cut. Use another backup." >&2
-            exit 1
-        fi
-    done
-    local b_edition; b_edition="$(sed -n 's/^edition=//p' "$dir/manifest")"
+    local record_edition=0 b_edition; b_edition="$(sed -n 's/^edition=//p' "$dir/manifest")"
     # A fresh card (packaged, nothing installed, no edition recorded) is
     # restored as the edition it was backed up from, and records it the way
     # `install` does, so the unit starts that one.
     if [ -n "$b_edition" ] && [ "$EDITION_DEFAULTED" = 1 ] && [ "${SMOKING_PI_PACKAGED:-}" = 1 ] && [ -n "$EDITION_FILE" ] \
         && [ ! -f "$ENV_FILE" ] && [ -d "$SMOKING_PI_HOME/editions/$b_edition" ]; then
         SMOKING_PI_EDITION="$b_edition"; EDITION_DIR="$SMOKING_PI_HOME/editions/$b_edition"
-        mkdir -p "$(dirname "$EDITION_FILE")" && printf '%s\n' "$b_edition" > "$EDITION_FILE"
-        echo "  no edition recorded here: restoring as the backup's, $b_edition"
+        record_edition=1
     fi
     need_edition
     [ "$b_edition" = "$SMOKING_PI_EDITION" ] || { echo "backup is of the $b_edition edition, this is $SMOKING_PI_EDITION" >&2; exit 1; }
+    # Each one read to its end, because restoring one empties its volume first.
+    local tarball
+    echo "Checking the backup's tarballs. Large ones take minutes."
+    for tarball in "$dir"/volumes/*.tgz; do
+        [ -e "$tarball" ] || continue
+        if [ ! -r "$tarball" ]; then
+            echo "The restore stopped, and nothing was changed: this user cannot read $tarball. Run this again with sudo, or change the file's owner." >&2
+            exit 1
+        fi
+        if ! tar tzf "$tarball" >/dev/null; then
+            echo "The restore stopped, and nothing was changed: $tarball is damaged or cut. Use another backup." >&2
+            exit 1
+        fi
+    done
+    if [ "$record_edition" = 1 ]; then
+        mkdir -p "$(dirname "$EDITION_FILE")" && printf '%s\n' "$b_edition" > "$EDITION_FILE"
+        echo "  no edition recorded here: restoring as the backup's, $b_edition"
+    fi
     # The env file first: without it Compose cannot even name the project.
     local token_changed=0
     if [ "$new_env" = 0 ]; then
