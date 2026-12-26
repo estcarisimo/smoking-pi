@@ -6946,10 +6946,6 @@ share_out() {
     run "$CLI" fleet lead share-history
     [ "$status" -eq 0 ]
     [[ "$output" == *"No lead may read"*"copy-history"* ]]
-    run "$CLI" fleet lead share-history --stop
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"nothing to stop"* ]]
-    if compose_calls | grep -q ' up '; then false; fi
     echo "FLEET_LEAD_SHARE_HISTORY=x" >> "$SMOKING_PI_ENV_FILE"
     export STUB_FLEET_ADMIN_OUT='{"reader": {"lead_id": "L", "key_sha256": "K", "said": "Attic may read it since A, until B"}}\n'
     run "$CLI" fleet lead share-history
@@ -6959,6 +6955,23 @@ share_out() {
     run "$CLI" fleet lead share-history --stop
     [ "$status" -eq 0 ]
     grep -qx 'FLEET_LEAD_SHARE_HISTORY=' "$SMOKING_PI_ENV_FILE"
+    compose_calls | grep -q 'up -d fleet-lead'
+}
+
+@test "fleet lead share-history --stop that could not be applied says so, and the next one applies it" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nFLEET_LEAD_SHARE_HISTORY=x\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_SERVICES='grafana\nfleet-lead\n' STUB_UP_FAIL_MATCH=fleet-lead
+    for _ in 1 2; do
+        run "$CLI" fleet lead share-history --stop
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"Written, but not applied"*"goes by who could read before"* ]]
+        [[ "$output" != *"No lead may read"* ]]
+    done
+    grep -qx 'FLEET_LEAD_SHARE_HISTORY=' "$SMOKING_PI_ENV_FILE"
+    : > "$DOCKER_LOG"
+    STUB_UP_FAIL_MATCH="" run "$CLI" fleet lead share-history --stop
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"No lead may read this one's history."* ]]
     compose_calls | grep -q 'up -d fleet-lead'
 }
 
