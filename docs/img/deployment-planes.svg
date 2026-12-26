@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 1010" width="1100" height="1010" font-family="Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="t">
+<title id="t">The path of a measurement when Smoking Pi is split: the probe measures and sends, the lead stores and shows</title>
+<defs>
+<marker id="arrow-measurement" viewBox="0 0 10 10" refX="8.5" refY="5" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" orient="auto"><path d="M1,1 L9,5 L1,9 z" fill="#334155"/></marker>
+<marker id="arrow-person" viewBox="0 0 10 10" refX="8.5" refY="5" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" orient="auto"><path d="M1,1 L9,5 L1,9 z" fill="#7c3aed"/></marker>
+<marker id="arrow-tunnel" viewBox="0 0 10 10" refX="8.5" refY="5" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" orient="auto"><path d="M1,1 L9,5 L1,9 z" fill="#b45309"/></marker>
+<marker id="arrow-other" viewBox="0 0 10 10" refX="8.5" refY="5" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" orient="auto"><path d="M1,1 L9,5 L1,9 z" fill="#64748b"/></marker>
+<filter id="shadow" x="-4%" y="-6%" width="108%" height="116%"><feDropShadow dx="0" dy="1.5" stdDeviation="2" flood-color="#0f172a" flood-opacity="0.10"/></filter>
+</defs>
+<rect width="1100" height="1010" rx="18" fill="#ffffff"/>
+<text x="36" y="50" font-size="28" font-weight="800" fill="#0f172a">Smoking Pi on more than one machine</text>
+<text x="36" y="78" font-size="16" fill="#64748b">Each place measures, and chooses what to measure. One machine stores and shows them all.</text>
+<rect x="52" y="236" width="1018" height="354" rx="20" fill="#fafbfd" stroke="#94a3b8" stroke-width="1.5"/>
+<rect x="44" y="228" width="1018" height="354" rx="20" fill="#fafbfd" stroke="#94a3b8" stroke-width="1.5"/>
+<rect x="36" y="220" width="1018" height="354" rx="20" fill="#fafbfd" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="54" y="251" font-size="13" font-weight="800" letter-spacing="2" fill="#475569" xml:space="preserve">PROBE<tspan font-weight="400" font-size="14" letter-spacing="0" fill="#64748b">  one in each place that you measure</tspan></text>
+<rect x="36" y="738" width="1018" height="200" rx="20" fill="#fafbfd" stroke="#94a3b8" stroke-width="1.5"/>
+<text x="54" y="769" font-size="13" font-weight="800" letter-spacing="2" fill="#475569" xml:space="preserve">LEAD<tspan font-weight="400" font-size="14" letter-spacing="0" fill="#64748b">  at home, or on a rented server</tspan></text>
+<path d="M545,265 L545,183" fill="none" stroke="#64748b" stroke-width="1.8" stroke-linecap="round" marker-end="url(#arrow-other)"/>
+<path d="M333,334 L407,334" fill="none" stroke="#64748b" stroke-width="1.8" stroke-linecap="round" marker-end="url(#arrow-other)"/>
+<path d="M683,316 L757,316" fill="none" stroke="#334155" stroke-width="2.6" stroke-linecap="round" marker-end="url(#arrow-measurement)"/>
+<path d="M757,366 L730.0,366.0 Q720,366 720.0,376.0 L720.0,478.0 Q720,488 710.0,488.0 L683,488" fill="none" stroke="#334155" stroke-width="2.6" stroke-linecap="round" marker-end="url(#arrow-measurement)"/>
+<path d="M895,403 L895,423" fill="none" stroke="#334155" stroke-width="2.6" stroke-linecap="round" marker-end="url(#arrow-measurement)"/>
+<path d="M895,553 L895,781" fill="none" stroke="#334155" stroke-width="2.6" stroke-linecap="round" marker-end="url(#arrow-measurement)"/>
+<path d="M757,850 L683,850" fill="none" stroke="#334155" stroke-width="2.6" stroke-linecap="round" marker-end="url(#arrow-measurement)"/>
+<path d="M407,850 L333,850" fill="none" stroke="#334155" stroke-width="2.6" stroke-linecap="round" marker-end="url(#arrow-measurement)"/>
+<path d="M312,617 L312,553" fill="none" stroke="#7c3aed" stroke-width="2.2" stroke-linecap="round" marker-end="url(#arrow-person)"/>
+<path d="M312,699 L312,781" fill="none" stroke="#7c3aed" stroke-width="2.2" stroke-linecap="round" marker-end="url(#arrow-person)"/>
+<rect x="410" y="104" width="270" height="76" rx="14" fill="#f8fafc" stroke="#64748b" stroke-width="2.25" filter="url(#shadow)"/>
+<g transform="translate(428,119) scale(0.833)" fill="none" stroke="#64748b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0M3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18"/></g>
+<text x="458" y="135" font-size="17" font-weight="700" fill="#334155">What is measured</text>
+<text x="428" y="161" font-size="14" fill="#1f2937">sites, CDNs, DNS resolvers</text>
+<rect x="60" y="268" width="270" height="282" rx="14" fill="#eff6ff" stroke="#1e40af" stroke-width="2.25" filter="url(#shadow)"/>
+<g transform="translate(78,283) scale(0.833)" fill="none" stroke="#1e40af" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2.4" fill="#ffffff"/><circle cx="16" cy="12" r="2.4" fill="#ffffff"/><circle cx="10" cy="18" r="2.4" fill="#ffffff"/></g>
+<text x="108" y="299" font-size="17" font-weight="700" fill="#1e40af">Web admin</text>
+<text x="78" y="325" font-size="12" font-weight="700" letter-spacing="1" fill="#64748b">CONTROL</text>
+<text x="78" y="347" font-size="14" fill="#1f2937">Here you choose the targets</text>
+<text x="78" y="368" font-size="14" fill="#1f2937">and how often to measure.</text>
+<text x="78" y="397" font-size="14" fill="#1f2937">Each probe has its own</text>
+<text x="78" y="418" font-size="14" fill="#1f2937">settings. The lead cannot</text>
+<text x="78" y="439" font-size="14" fill="#1f2937">change them.</text>
+<rect x="410" y="268" width="270" height="132" rx="14" fill="#eff6ff" stroke="#1e40af" stroke-width="2.25" filter="url(#shadow)"/>
+<g transform="translate(428,283) scale(0.833)" fill="none" stroke="#1e40af" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2-5 4 10 2-5h6"/></g>
+<text x="458" y="299" font-size="17" font-weight="700" fill="#1e40af">SmokePing</text>
+<text x="428" y="325" font-size="12" font-weight="700" letter-spacing="1" fill="#64748b">MEASURE</text>
+<text x="428" y="347" font-size="14" fill="#1f2937">all day, whether or not</text>
+<text x="428" y="368" font-size="14" fill="#1f2937">the lead answers</text>
+<rect x="410" y="426" width="270" height="124" rx="14" fill="#fff7ed" stroke="#c2410c" stroke-width="2.25" stroke-dasharray="9 6" filter="url(#shadow)"/>
+<g transform="translate(428,441) scale(0.833)" fill="none" stroke="#c2410c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20v-9M10 20V4M16 20v-7M2 20h20"/></g>
+<text x="458" y="457" font-size="17" font-weight="700" fill="#c2410c">Its own Grafana</text>
+<text x="428" y="483" font-size="12" font-weight="700" letter-spacing="1" fill="#64748b">VISUALIZE</text>
+<text x="428" y="505" font-size="14" fill="#1f2937">this place alone. A light</text>
+<text x="428" y="526" font-size="14" fill="#1f2937">probe runs without it.</text>
+<path d="M760,279 v110 a135.0,11 0 0 0 270,0 v-110" fill="#ecfdf5" stroke="#047857" stroke-width="2.25" filter="url(#shadow)"/><ellipse cx="895.0" cy="279" rx="135.0" ry="11" fill="#ecfdf5" stroke="#047857" stroke-width="2.25"/>
+<g transform="translate(778,297) scale(0.833)" fill="none" stroke="#047857" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6c0-1.7 3.1-3 7-3s7 1.3 7 3-3.1 3-7 3-7-1.3-7-3zM5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"/></g>
+<text x="808" y="313" font-size="17" font-weight="700" fill="#047857">InfluxDB or a spool</text>
+<text x="778" y="339" font-size="12" font-weight="700" letter-spacing="1" fill="#64748b">STORE</text>
+<text x="778" y="361" font-size="14" fill="#1f2937">all its history, or only what</text>
+<text x="778" y="382" font-size="14" fill="#1f2937">the lead does not have yet</text>
+<rect x="760" y="426" width="270" height="124" rx="14" fill="#eff6ff" stroke="#1e40af" stroke-width="2.25" filter="url(#shadow)"/>
+<g transform="translate(778,441) scale(0.833)" fill="none" stroke="#1e40af" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v5M15 3v5M6 8h12v4a6 6 0 0 1-12 0zM12 18v3"/></g>
+<text x="808" y="457" font-size="17" font-weight="700" fill="#1e40af">Fleet agent</text>
+<text x="778" y="483" font-size="12" font-weight="700" letter-spacing="1" fill="#64748b">SEND</text>
+<text x="778" y="505" font-size="14" fill="#1f2937">a copy of each point, and</text>
+<text x="778" y="526" font-size="14" fill="#1f2937">a report every minute</text>
+<rect x="60" y="620" width="270" height="76" rx="14" fill="#f8fafc" stroke="#64748b" stroke-width="2.25" filter="url(#shadow)"/>
+<g transform="translate(78,635) scale(0.833)" fill="none" stroke="#64748b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 8a4 4 0 1 0 8 0 4 4 0 1 0-8 0M4 21a8 8 0 0 1 16 0"/></g>
+<text x="108" y="651" font-size="17" font-weight="700" fill="#334155">You</text>
+<text x="78" y="677" font-size="14" fill="#1f2937">in a browser</text>
+<rect x="60" y="784" width="270" height="132" rx="14" fill="#eff6ff" stroke="#1e40af" stroke-width="2.25" filter="url(#shadow)"/>
+<g transform="translate(78,799) scale(0.833)" fill="none" stroke="#1e40af" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20v-9M10 20V4M16 20v-7M2 20h20"/></g>
+<text x="108" y="815" font-size="17" font-weight="700" fill="#1e40af">Grafana</text>
+<text x="78" y="841" font-size="12" font-weight="700" letter-spacing="1" fill="#64748b">VISUALIZE</text>
+<text x="78" y="863" font-size="14" fill="#1f2937">every probe, one by one</text>
+<text x="78" y="884" font-size="14" fill="#1f2937">and side by side</text>
+<path d="M410,795 v110 a135.0,11 0 0 0 270,0 v-110" fill="#ecfdf5" stroke="#047857" stroke-width="2.25" filter="url(#shadow)"/><ellipse cx="545.0" cy="795" rx="135.0" ry="11" fill="#ecfdf5" stroke="#047857" stroke-width="2.25"/>
+<g transform="translate(428,813) scale(0.833)" fill="none" stroke="#047857" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6c0-1.7 3.1-3 7-3s7 1.3 7 3-3.1 3-7 3-7-1.3-7-3zM5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"/></g>
+<text x="458" y="829" font-size="17" font-weight="700" fill="#047857">InfluxDB</text>
+<text x="428" y="855" font-size="12" font-weight="700" letter-spacing="1" fill="#64748b">STORE</text>
+<text x="428" y="877" font-size="14" fill="#1f2937">each probe&#x27;s history since it</text>
+<text x="428" y="898" font-size="14" fill="#1f2937">joined, until you set a limit</text>
+<rect x="760" y="784" width="270" height="132" rx="14" fill="#eff6ff" stroke="#1e40af" stroke-width="2.25" filter="url(#shadow)"/>
+<g transform="translate(778,799) scale(0.833)" fill="none" stroke="#1e40af" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 11h14v10H5zM8 11V8a4 4 0 0 1 8 0v3"/></g>
+<text x="808" y="815" font-size="17" font-weight="700" fill="#1e40af">Fleet lead</text>
+<text x="778" y="841" font-size="12" font-weight="700" letter-spacing="1" fill="#64748b">CONTROL</text>
+<text x="778" y="863" font-size="14" fill="#1f2937">lets in only the probes that</text>
+<text x="778" y="884" font-size="14" fill="#1f2937">you added to the fleet</text>
+<rect x="555" y="213" width="102" height="22" rx="11" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="606" y="228" text-anchor="middle" font-size="12.5" font-weight="normal" font-style="italic" fill="#64748b">measurements</text>
+<rect x="337" y="301" width="66" height="22" rx="11" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="370" y="316" text-anchor="middle" font-size="12.5" font-weight="normal" font-style="italic" fill="#64748b">targets</text>
+<rect x="690" y="283" width="59" height="22" rx="11" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="720" y="298" text-anchor="middle" font-size="12.5" font-weight="normal" font-style="italic" fill="#334155">points</text>
+<rect x="786" y="647" width="218" height="22" rx="11" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="895" y="662" text-anchor="middle" font-size="12.5" font-weight="normal" font-style="italic" fill="#334155">HTTPS, mutual TLS, port 8443</text>
+<rect x="690" y="817" width="59" height="22" rx="11" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="720" y="832" text-anchor="middle" font-size="12.5" font-weight="normal" font-style="italic" fill="#334155">points</text>
+<rect x="337" y="817" width="66" height="22" rx="11" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="370" y="832" text-anchor="middle" font-size="12.5" font-weight="normal" font-style="italic" fill="#334155">history</text>
+<rect x="272" y="586" width="81" height="22" rx="11" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="312" y="602" text-anchor="middle" font-size="12.5" font-weight="normal" font-style="italic" fill="#7c3aed">port 8080</text>
+<rect x="272" y="706" width="81" height="22" rx="11" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/><text x="312" y="722" text-anchor="middle" font-size="12.5" font-weight="normal" font-style="italic" fill="#7c3aed">port 3000</text>
+<text x="410" y="652" font-size="14" font-weight="400" fill="#1f2937">The probe opens this connection.</text>
+<text x="410" y="674" font-size="14" font-weight="400" fill="#1f2937">The lead never connects to a probe.</text>
+<path d="M36,982 h34" stroke="#334155" stroke-width="2.6" marker-end="url(#arrow-measurement)"/><text x="80" y="987" font-size="14" fill="#1f2937">where a measurement goes</text>
+<path d="M286.8,982 h34" stroke="#7c3aed" stroke-width="2.2" marker-end="url(#arrow-person)"/><text x="330.8" y="987" font-size="14" fill="#1f2937">a page that you open</text>
+<rect x="509" y="973" width="30" height="18" rx="5" fill="#fff7ed" stroke="#c2410c" stroke-width="1.75" stroke-dasharray="5 3"/><text x="549" y="987" font-size="14" fill="#1f2937">optional</text>
+</svg>

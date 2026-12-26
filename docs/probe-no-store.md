@@ -169,7 +169,9 @@ lead shows, and what moving back does.
 
 After you come back to a store, the weeks without one are still only on the
 lead that led then. If the role moves later, nothing names those weeks, but
-`fleet lead copy-history` brings them over as well.
+`fleet lead copy-history` brings them over as well. There is one exception. If
+this probe becomes the lead itself, the command does not copy the probe's own
+weeks to it. Keep the old lead's disk or a backup of it.
 
 ## Dead letters
 

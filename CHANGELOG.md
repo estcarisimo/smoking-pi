@@ -11,6 +11,21 @@ version gets a matching GitHub release and git tag.
 
 ### Added
 
+- **One page for the ways to split Smoking Pi over several machines.** The
+  architecture page draws everything on one Pi. The roles, the leads on rented
+  servers and Cloudflare Access each had a guide of their own, and nothing
+  compared them. An operator had to read all of them to learn, for example, that
+  a dedicated lead alerts for no probe, or that a standby holds no measurements.
+  [Deployment modes](deployment-modes.md) has two new drawings. One shows which part
+  measures, stores, shows and controls. The other shows the three places where
+  the lead can run. The page compares who listens where, what each failure
+  costs, and what has not run on real hosts yet.
+  `tools/architecture/architecture.py` writes both drawings, and the
+  architecture drawing does not change. The guides for a lead over SSH and on
+  Hetzner said that a standby was enough in place of a backup. They now say
+  that by itself it receives no measurements, and to copy the history and keep
+  a backup before the old lead is deleted. The Fleet guide says that a lead's
+  own agent, once in the fleet, follows the role by itself.
 - **Grafana at a name of yours, behind a Cloudflare Access login, with one
   command.** `smoking-pi tunnel enable HOSTNAME --team TEAM` runs `cloudflared`
   as a service of the Pro stack. It publishes no port, and it is off by default.

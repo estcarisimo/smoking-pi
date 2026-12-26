@@ -1,6 +1,6 @@
 # Documentation site. Preview with `mkdocs serve`; CI runs `mkdocs build --strict`
 # (job "Docs build") and .github/workflows/docs.yml deploys the same build to
-# GitHub Pages on every push to main. Dependencies: docs/requirements.txt.
+# GitHub Pages after a release, never for a candidate. Dependencies: docs/requirements.txt.
 site_name: Smoking Pi
 site_description: Continuous network monitoring for your home or lab, in a box — SmokePing, Grafana, alerts with a verdict, and an MCP server for your assistant
 site_url: https://estcarisimo.github.io/smoking-pi/
@@ -15,6 +15,7 @@ nav:
   - Home: index.md
   - Getting started: getting-started.md
   - Architecture: architecture.md
+  - Deployment modes: deployment-modes.md
   - Measuring:
       - Measurement frequency: measurement-frequency.md
       - Measurement budget: measurement-budget.md

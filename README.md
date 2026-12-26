@@ -107,6 +107,7 @@ These are the usual next pages:
 - [Fleet](https://estcarisimo.github.io/smoking-pi/fleet/): several Pis, one view.
 - [Upgrading](https://estcarisimo.github.io/smoking-pi/upgrades/): what to do before a database's major version.
 - [Architecture](https://estcarisimo.github.io/smoking-pi/architecture/): every container, and what it reads and writes.
+- [Deployment modes](https://estcarisimo.github.io/smoking-pi/deployment-modes/): everything on one Pi, or the history and Grafana on another machine, at home or rented.
 
 Agents can start from [llms.txt](https://estcarisimo.github.io/smoking-pi/llms.txt).
 

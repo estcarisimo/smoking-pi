@@ -1027,7 +1027,9 @@ lead, so slightly older points from its spool can be there too.
 - **A probe that has its store again**
   ([Coming back](probe-no-store.md#coming-back)) is not named. The weeks it
   kept nothing are only on the lead that led then, and no line says so.
-  Bringing the history over covers them too.
+  Bringing the history over covers them too, except on a Pi that brings its
+  own weeks: `copy-history` skips the new lead's own measurements. Keep the
+  old lead's disk or a backup of it.
 - **A probe that left before the move** is named once it joins the fleet
   again, unless its history was brought over before that.
 
@@ -1143,11 +1145,25 @@ that backup, take the role back on the retired lead with
 ### The old lead's own probe
 
 A measuring lead's own data follows the move only if its agent is in the
-fleet. `fleet status` on it says `enrolled: yes` or `enrolled: no`. With
-`no`, run `sudo smoking-pi fleet join --self` on the active lead before the
-move. After the move, run `sudo smoking-pi fleet token --name "Home"` on
-the new lead, then `sudo smoking-pi fleet join` on the old one. The history
-it copies starts `FLEET_STORE_SEED_DAYS` before its agent joined.
+fleet and running. The `enrolled:` line of `smoking-pi fleet status` on that
+lead says what to do:
+
+- **`yes, fleet …`**: nothing. The agent follows the lead role by itself.
+- **`yes, fleet …, but the certificate expired`**: run
+  `sudo smoking-pi fleet leave --force`. Then join again, as for `no`.
+- **`no`**, or **`no, or its agent is off`**: before the move, run
+  `sudo smoking-pi fleet join --self`. After the move, run
+  `sudo smoking-pi fleet token --name "Home"` on the new lead, then
+  `sudo smoking-pi fleet join` on the old one.
+- **`not needed (this host is the lead)`** after the move, or
+  **`not known (the fleet agent is off)`**: the agent is off. Run
+  `sudo smoking-pi enable fleet` and look at the line again.
+- **Any other `not known`**, **`not as this node`** or **`revoked`**: the
+  line names the step or the page to read. Look at the line again after that.
+
+The history it copies starts `FLEET_STORE_SEED_DAYS` before its agent joined.
+Everything older stays only on the old lead, and `fleet lead copy-history`
+does not copy it. Keep that machine's disk or a backup if it matters.
 
 ### Moving back
 
@@ -1639,8 +1655,12 @@ Not tried yet:
   destination fail.
 - **An elected lead.** Today a person moves the role by command.
 - **Fleet views for ClickHouse.**
-- **Remote access to the lead set up for you**, and a role chosen at
-  install.
+- **Remote access to any lead set up for you.** Today
+  [`smoking-pi cloud apply`](lead-on-hetzner.md) installs Tailscale on the server
+  that it creates, and [`smoking-pi tunnel
+  enable`](cloudflare-tunnel-setup.md#grafana-on-pro-with-one-command) puts
+  Grafana behind a Cloudflare login. On any other lead, you install Tailscale
+  or forward the port yourself.
 - **A narrower InfluxDB token** for each probe's Fleet service.
 - **More in the heartbeat**: the probe's doctor counts, whether it
   measures, and its uplink.
