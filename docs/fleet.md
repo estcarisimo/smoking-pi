@@ -1155,11 +1155,11 @@ lead says what to do:
   `sudo smoking-pi fleet join --self`. After the move, run
   `sudo smoking-pi fleet token --name "Home"` on the new lead, then
   `sudo smoking-pi fleet join` on the old one.
-- **`not needed (this host is the lead)`**: after the move, this means only
-  that the agent is off. Run `sudo smoking-pi enable fleet` and look at the
-  line again.
-- **`not known`**, **`not as this node`** or **`revoked`**: the line names
-  the step or the page to read. Look at the line again after that.
+- **`not needed (this host is the lead)`** after the move, or
+  **`not known (the fleet agent is off)`**: the agent is off. Run
+  `sudo smoking-pi enable fleet` and look at the line again.
+- **Any other `not known`**, **`not as this node`** or **`revoked`**: the
+  line names the step or the page to read. Look at the line again after that.
 
 The history it copies starts `FLEET_STORE_SEED_DAYS` before its agent joined.
 Everything older stays only on the old lead, and `fleet lead copy-history`
