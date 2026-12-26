@@ -213,6 +213,10 @@ version gets a matching GitHub release and git tag.
   still put the unfinished file in place of the env file, and every password in
   it was lost. The command now checks the write first, keeps the old file, and
   says that nothing was written.
+- **A new setting could be joined to the last line of the env file.** When a
+  person's edit left the file without a final newline, a setting that the command
+  added continued that line, and changed its value. The command now ends the line
+  first.
 - **`config set COMPOSE_PROFILES` read the list differently from Compose.** Compose
   ignores spaces around a name and reads `*` as every profile. The command took
   ` clickhouse` for an unknown name, so its checks on the list did not apply. It

@@ -74,7 +74,7 @@ retire_profiles() {
         next="$(profiles_from "$next" remove "$p")"
     done
     [ "$next" != "$before" ] || return 0
-    env_set COMPOSE_PROFILES "$next"
+    env_set COMPOSE_PROFILES "$next" || return
     echo "Removed retired profile(s) from COMPOSE_PROFILES: now '$next'."
 }
 
@@ -518,6 +518,12 @@ cmd_restore() {
     done
     [ -n "$dir" ] && [ -f "$dir/manifest" ] || { echo "usage: smoking-pi restore DIR (a directory written by 'smoking-pi backup')" >&2; exit 2; }
     dir="$(cd "$dir" && pwd)"
+    # Compose reads * as every profile, the tunnel's too, which a restore
+    # leaves off. Before anything is written, so that every run stops here.
+    if { [ "$force" = 1 ] || [ ! -f "$ENV_FILE" ]; } && ( ENV_FILE="$dir/env"; profiles_all ); then
+        echo "The restore stopped, and nothing was changed: COMPOSE_PROFILES in $dir/env is *, every profile, which would start the tunnel to Grafana too. Name the profiles there, such as influxdb,mcp, and run this again." >&2
+        exit 1
+    fi
     local b_edition; b_edition="$(sed -n 's/^edition=//p' "$dir/manifest")"
     # A fresh card (packaged, nothing installed, no edition recorded) is
     # restored as the edition it was backed up from, and records it the way
@@ -540,11 +546,23 @@ cmd_restore() {
         # what a gateway here was given).
         [ "$(sed -n 's/^MCP_API_TOKEN=//p' "$ENV_FILE" 2>/dev/null | tail -1)" \
             = "$(sed -n 's/^MCP_API_TOKEN=//p' "$dir/env" | tail -1)" ] && [ -f "$ENV_FILE" ] || token_changed=1
-        mkdir -p "$(dirname "$ENV_FILE")" && install -m 0600 "$dir/env" "$ENV_FILE"
-        echo "  env file restored to $ENV_FILE"
+        # Put in place only once its profiles are right, so that no run that
+        # stops here leaves one that starts the tunnel.
+        local new tunnel_was=0
+        mkdir -p "$(dirname "$ENV_FILE")" && new="$(mktemp "$(dirname "$ENV_FILE")/.env.XXXXXX")"
+        if ( ENV_FILE="$dir/env"; profile_on tunnel ); then tunnel_was=1; fi
         # A backup from before a retirement brings its profile back.
-        retire_profiles
-        tunnel_unchecked "the backup is from when it was last on, and the name may have lost its login since"
+        if ! install -m 0600 "$dir/env" "$new" || ! ( ENV_FILE="$new"; retire_profiles && tunnel_profile_off ) \
+                || ! mv "$new" "$ENV_FILE"; then
+            rm -f "$new"
+            echo "The restore stopped, and nothing was changed: the env file could not be written." >&2
+            exit 1
+        fi
+        echo "  env file restored to $ENV_FILE"
+        if ! tunnel_unchecked "the backup is from when it was last on, and the name may have lost its login since" "$tunnel_was"; then
+            echo "The restore stopped before the config and the volumes: put that right, then run it again." >&2
+            exit 1
+        fi
     fi
     if [ -d "$dir/config" ]; then
         if [ -n "$(ls -A "$(config_dir)" 2>/dev/null)" ] && [ "$force" = 0 ]; then

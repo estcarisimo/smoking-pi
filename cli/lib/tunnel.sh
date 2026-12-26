@@ -242,13 +242,17 @@ tunnel_connector() {
     fi
 }
 
+tunnel_profile_off() {
+    local list
+    profile_on tunnel || return 0
+    list="$(profiles_from "$(env_get COMPOSE_PROFILES)" remove tunnel)" && env_set COMPOSE_PROFILES "$list"
+}
+
 # The connector removed, and its profile off, so that no later `up` or boot
 # starts it. Status 1: it may still run or come back, and `disable` tries again.
 tunnel_off() {
-    local list rc=0
-    if profile_on tunnel; then
-        { list="$(profiles_from "$(env_get COMPOSE_PROFILES)" remove tunnel)" && env_set COMPOSE_PROFILES "$list"; } || rc=1
-    fi
+    local rc=0
+    tunnel_profile_off || rc=1
     if ! compose rm -sf cloudflared >/dev/null; then
         echo "Docker did NOT remove the connector, so Grafana may still be public. Try again: $(cli_name) tunnel disable. Or: docker ps, then docker stop NAME" >&2
         return 1
@@ -263,10 +267,11 @@ tunnel_off() {
 }
 
 # Settings that came from somewhere else (a backup, another server's disk) may
-# say the tunnel is on, but nobody has looked at the name since. $1: why.
+# say the tunnel is on, but nobody has looked at the name since. $1: why. $2: 1
+# when they said so and the profile is off already.
 tunnel_unchecked() {
     edition_has_profile tunnel || return 0
-    if ! profile_on tunnel && [ "$(tunnel_connector)" != yes ]; then return 0; fi
+    if [ "${2:-0}" = 0 ] && ! profile_on tunnel && [ "$(tunnel_connector)" != yes ]; then return 0; fi
     tunnel_off || return
     echo "The tunnel to Grafana is turned off: $1. To turn it on again, with its token still set: $(cli_name) tunnel enable" >&2
 }
@@ -358,9 +363,22 @@ tunnel_is_off() {
     fi
 }
 
+# The connector, which Docker starts again by itself only once tunnel_keep has
+# said so: a power cut before that leaves it stopped, with its profile off.
 tunnel_connect() {
+    local id
     # Recreated: Compose does not see that a secret changed.
-    TUNNEL_STARTS=1 compose up -d --force-recreate --wait --wait-timeout 60 cloudflared
+    TUNNEL_STARTS=1 compose up --no-start --force-recreate cloudflared || return
+    id="$(compose ps -aq cloudflared)" && docker update --restart no "$id" >/dev/null || return
+    TUNNEL_STARTS=1 compose up -d --wait --wait-timeout 60 cloudflared
+}
+
+# After the second look: Docker's restart policy as the compose file has it, and
+# the profile on.
+tunnel_keep() {
+    local id
+    id="$(compose ps -aq cloudflared)" && docker update --restart unless-stopped "$id" >/dev/null || return
+    env_set COMPOSE_PROFILES "$(profiles_from "$(env_get COMPOSE_PROFILES)" add tunnel)"
 }
 
 # After a connector that did not connect: the one that ran before, with the
@@ -373,7 +391,7 @@ tunnel_back() {
     TUNNEL[team]="${TUNNEL_BEFORE[CLOUDFLARE_ACCESS_TEAM]}"
     tunnel_paths || rc=$?
     [ "$rc" = 0 ] || return 1
-    env_set COMPOSE_PROFILES "$(profiles_from "$(env_get COMPOSE_PROFILES)" add tunnel)" || return 1
+    tunnel_keep
 }
 
 tunnel_enable() {
@@ -400,9 +418,7 @@ tunnel_enable() {
     trap 'exit 143' TERM
     trap 'exit 129' HUP
     trap 'exit 141' PIPE
-    # The profile is on only once the name has passed the second look: until
-    # then the next `up`, also the one at boot, removes the connector.
-    env_set COMPOSE_PROFILES "$(profiles_from "$(env_get COMPOSE_PROFILES)" remove tunnel)" || return
+    tunnel_profile_off || return
     tunnel_settings "$token" "${TUNNEL[host]}" "${TUNNEL[team]}" || return
     echo "Starting the connector (at most a minute)."
     if ! tunnel_connect; then
@@ -426,7 +442,7 @@ tunnel_enable() {
         trap - EXIT INT TERM HUP PIPE
         return "$rc"
     fi
-    env_set COMPOSE_PROFILES "$(profiles_from "$(env_get COMPOSE_PROFILES)" add tunnel)" || return
+    tunnel_keep || return
     trap - EXIT INT TERM HUP PIPE
     echo
     echo "Grafana is at https://${TUNNEL[host]}, for whoever your Access policy lets in. Look again after every change at Cloudflare: $(cli_name) tunnel check"
@@ -496,7 +512,7 @@ tunnel_access_status() {
     local host connector
     host="$(env_get CLOUDFLARE_TUNNEL_HOST)"
     connector="$(tunnel_connector)"
-    if [ "$connector" = unknown ]; then
+    if [ "$connector" = unknown ] && { [ -n "$host" ] || profile_on tunnel; }; then
         echo "Grafana behind Cloudflare Access: Docker did not answer, so whether its connector runs here is not known."
         return 0
     fi

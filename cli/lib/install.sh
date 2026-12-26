@@ -295,16 +295,23 @@ install_never_started() {
     [ -z "$ids$vols" ]
 }
 
+# `install --role lead` over a data device from another server: the settings are
+# there, and the containers are not. Before every other check of the install,
+# because one that refuses (a new address, no tailnet yet) leaves a host where
+# `up` starts what the settings say. A subshell: cmd_install sets these later.
+install_lead_disk() (
+    SMOKING_PI_EDITION=pro; EDITION_DIR="$SMOKING_PI_HOME/editions/pro"
+    [ -n "${SMOKING_PI_ENV_FILE_SET:-}" ] || ENV_FILE="$EDITION_DIR/.env"
+    if [ ! -f "$ENV_FILE" ] || [ "$(tunnel_connector)" = yes ]; then return 0; fi
+    tunnel_unchecked "this server has no connector yet, and the one that had it may still run"
+)
+
 # `install --role lead` on a host that is a dedicated lead already: what a run
 # that was cut may have left, each step nothing to do when it is done. $1:
 # what --listen was given, or nothing.
 install_lead_settle() {
     echo "This host is already a dedicated lead: its settings and passwords stay as they are."
     [ -z "$1" ] || fleet_lead_listen "$1" || return
-    # A data device from another server brings its settings, not its containers.
-    if [ "$(tunnel_connector)" != yes ]; then
-        tunnel_unchecked "this server has no connector yet, and the one that had it may still run" || return
-    fi
     if ! compose up -d; then
         echo "The lead did not start (see above). Once it is fixed: $(cli_name) up" >&2
         return 1
@@ -360,7 +367,8 @@ cmd_install() {
     install_check_edition "$edition" "$role" "$listen_given" || exit 2
     case "$role" in
         all) ;;
-        lead) install_check_lead "$database" "$profiles" "$fleet_flags" || exit 2 ;;
+        lead) install_lead_disk || exit
+              install_check_lead "$database" "$profiles" "$fleet_flags" || exit 2 ;;
         probe) echo "A light probe is a probe of a fleet first: install, then $(cli_name) fleet join, then $(cli_name) role probe." >&2; exit 2 ;;
         *) echo "--role takes all (it measures; the default) or lead (a dedicated lead, which measures nothing)." >&2; exit 2 ;;
     esac

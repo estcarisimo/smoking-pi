@@ -79,12 +79,17 @@ compose() {
     # The connector publishes Grafana, so only the command that checks the
     # name for a login first starts it by name (cli/lib/tunnel.sh). Compose
     # starts a stopped container by name with its profile off.
+    local arg
     case "${1:-}" in
-        up|start|restart|run)
-            if [[ " $* " == *" cloudflared "* ]] && [ -z "${TUNNEL_STARTS:-}" ] && ! profile_on tunnel; then
-                echo "cloudflared is started with $(cli_name) tunnel enable, which checks that the public name asks for a login. Nothing was started." >&2
-                return 2
-            fi ;;
+        # (Not `run`: its later arguments are the container's, and no command
+        # here runs this service.)
+        up|start|restart)
+            for arg in "${@:2}"; do
+                if [ "$arg" = cloudflared ] && [ -z "${TUNNEL_STARTS:-}" ] && ! profile_on tunnel; then
+                    echo "cloudflared is started with $(cli_name) tunnel enable, which checks that the public name asks for a login. Nothing was started." >&2
+                    return 2
+                fi
+            done ;;
     esac
     case "${1:-}" in
         up|down|create|start|stop|restart|rm|kill) stack_lock ;;

@@ -42,8 +42,12 @@ profiles_clean() {
         { gsub(/^[[:space:]]+|[[:space:]]+$/, "") } $0 != "" { printf "%s%s", sep, $0; sep = "," }'
 }
 
+# Whether the list has `*`, which to Compose is every profile.
+profiles_all() {
+    [[ ",$(profiles_clean "$(env_get COMPOSE_PROFILES)")," == *",*,"* ]]
+}
+
 profile_on() {
-    # (To Compose, `*` is every profile.)
     case ",$(profiles_clean "$(env_get COMPOSE_PROFILES)")," in *",$1,"*|*",*,"*) return 0 ;; esac
     return 1
 }

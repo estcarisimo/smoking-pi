@@ -59,7 +59,8 @@ env_written() {
         # Not `|| true`: swallowing a read error here would write a file
         # holding only this one line and then rename it over every secret
         # in the deployment.
-        cat "$ENV_FILE" && printf '%s=%s\n' "$k" "$v"
+        # Its last line may have no newline, after an edit by hand.
+        cat "$ENV_FILE" && { [ -z "$(tail -c 1 "$ENV_FILE")" ] || echo; } && printf '%s=%s\n' "$k" "$v"
     else
         printf '%s=%s\n' "$k" "$v"
     fi

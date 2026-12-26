@@ -55,7 +55,9 @@ sudo smoking-pi tunnel enable grafana.example.com --team TEAM < token-file
 The command refuses a token as an argument, because `ps` and the shell's history
 would keep it. It asks for the name without cookies, starts the connector, and
 asks again. If Grafana answers without a login, the command stops the connector.
-If you interrupt it, or the SSH session drops, it turns the connector off.
+If you interrupt it, or the SSH session drops, it turns the connector off. Until
+the second answer is right, Docker does not start the connector again after a
+power cut either.
 
 To change the token or the name, run the command again. If the connector does not
 connect, the one that ran before starts again with the settings it had. If that

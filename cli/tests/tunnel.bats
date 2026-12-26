@@ -66,8 +66,11 @@ STUB
 echo "docker $*" >> "$CALLS"
 env >> "$DOCKER_ENV"
 case "$*" in
+    # The connector's restart policy is what its file holds.
+    *" up --no-start "*" cloudflared") echo unless-stopped > "$CONNECTOR" ;;
+    "update --restart "*" 0123456789ab") echo "$3" > "$CONNECTOR" ;;
     *" up "*" cloudflared")
-        touch "$CONNECTOR"
+        [ -e "$CONNECTOR" ] || echo unless-stopped > "$CONNECTOR"
         [ -z "$OPENS" ] || echo "$OPENS" > "$EDGE"
         [ -z "$SIGNAL" ] || kill -s "$SIGNAL" "$(cat "$BATS_TEST_TMPDIR/pid")"
         [ "$UP_FAILS" != 1 ] || exit 1
@@ -125,8 +128,10 @@ setting() { sed -n "s/^$1=//p" "$SMOKING_PI_ENV_FILE"; }
     # Asked before the connector starts, and after.
     [ "$(cat "$REQUESTS")" = "$(for _ in 1 2; do printf 'access %s -\n' /api/health / /d/access-check; done)" ]
     # Only the connector is started: no other service is named or recreated.
-    [ "$(grep -c '^docker compose .* up ' "$CALLS")" -eq 1 ]
-    grep -q ' up -d --force-recreate --wait --wait-timeout 60 cloudflared$' "$CALLS"
+    [ "$(grep -c '^docker compose .* up .* cloudflared$' "$CALLS")" -eq "$(grep -c '^docker compose .* up ' "$CALLS")" ]
+    # A new token needs a new container.
+    grep -q ' up --no-start --force-recreate cloudflared$' "$CALLS"
+    [ "$(cat "$CONNECTOR")" = unless-stopped ]
     [[ "$output" == *"config set GRAFANA_TUNNEL_URL https://grafana.example.com"* ]]
 }
 
@@ -327,20 +332,59 @@ other 4"
     run "$CLI" restore b --force --yes --no-start
     [ "$status" -eq 0 ]
     [ ! -e "$CONNECTOR" ]
-    # Nothing else keeps a profile that Compose reads as every one.
-    printf 'COMPOSE_PROFILES=*\nCLOUDFLARE_TUNNEL_TOKEN=%s\n' "$TOKEN" > b/env
-    run "$CLI" restore b --force --yes
-    [ "$status" -ne 0 ]
-    [[ "$output" == *"every profile"* ]]
-    if grep -q '^docker compose .* up -d$' <(tail -n 5 "$CALLS"); then false; fi
+}
+
+@test "restore refuses a backup with every profile before it changes anything, each time" {
+    local before
+    rm -rf b; mkdir -p b/volumes
+    printf 'edition=pro\nproject=pro\nonline=0\n' > b/manifest
+    printf 'COMPOSE_PROFILES=influxdb, *\nCLOUDFLARE_TUNNEL_TOKEN=%s\n' "$TOKEN" > b/env
+    : > b/volumes/influxdb-data.tgz
+    before="$(cat "$SMOKING_PI_ENV_FILE")"
+    for _ in 1 2; do
+        run "$CLI" restore b --force --yes
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"The restore stopped, and nothing was changed"* ]]
+        [ "$(cat "$SMOKING_PI_ENV_FILE")" = "$before" ]
+    done
+    # A fresh card, where a second run has no file of the first to keep.
+    rm "$SMOKING_PI_ENV_FILE"
+    for _ in 1 2; do
+        run "$CLI" restore b --yes
+        [ "$status" -eq 1 ]
+        [ ! -e "$SMOKING_PI_ENV_FILE" ]
+    done
+    if grep -qE '^docker (compose .* (up|down)|run|volume)' "$CALLS"; then false; fi
+    [ ! -e "$CONNECTOR" ]
+}
+
+@test "a restore that cannot remove the connector stops, says so, and leaves its profile off" {
+    rm -rf b; mkdir -p b/volumes
+    printf 'edition=pro\nproject=pro\nonline=0\n' > b/manifest
+    printf 'COMPOSE_PROFILES=influxdb,tunnel\nCLOUDFLARE_TUNNEL_TOKEN=%s\n' "$TOKEN" > b/env
+    : > b/volumes/influxdb-data.tgz
+    enable
+    RM_FAILS=1 run "$CLI" restore b --force --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"The restore stopped before the config and the volumes"* ]]
+    [ "$(setting COMPOSE_PROFILES)" = influxdb ]
+    [ -z "$(find . -maxdepth 1 -name '.env.*')" ]
 }
 
 @test "an install over an old lead's data disk leaves the tunnel off, and one on the same server does not" {
-    printf 'COMPOSE_PROFILES=influxdb,fleet-lead,tunnel\nSMOKING_PI_ROLE=lead\nCLOUDFLARE_TUNNEL_TOKEN=%s\n' "$TOKEN" > "$SMOKING_PI_ENV_FILE"
-    run "$CLI" install --role lead --yes
-    [[ "$output" == *"already a dedicated lead"*"The tunnel to Grafana is turned off"* ]]
-    [ ! -e "$CONNECTOR" ]
-    [ "$(setting COMPOSE_PROFILES)" = influxdb,fleet-lead ]
+    # A new server has a new address, so the install refuses the listen address:
+    # the tunnel is off all the same.
+    local args
+    for args in "--listen 192.0.2.10" "--listen tailscale" "--database clickhouse" ""; do
+        printf 'COMPOSE_PROFILES=influxdb,fleet-lead,tunnel\nSMOKING_PI_ROLE=lead\nCLOUDFLARE_TUNNEL_TOKEN=%s\nFLEET_LEAD_URLS=https://192.0.2.99:8443\n' "$TOKEN" > "$SMOKING_PI_ENV_FILE"
+        # shellcheck disable=SC2086
+        run "$CLI" install --role lead $args --yes
+        [ -z "$args" ] || [ "$status" -ne 0 ]
+        [[ "$output" == *"The tunnel to Grafana is turned off"* ]]
+        [ "$(setting COMPOSE_PROFILES)" = influxdb,fleet-lead ]
+        run "$CLI" up
+        [ ! -e "$CONNECTOR" ]
+    done
     enable
     run "$CLI" install --role lead --yes
     [ -e "$CONNECTOR" ]
@@ -366,6 +410,24 @@ other 4"
         [ "$status" -eq 2 ]
         [ ! -e "$SMOKING_PI_ENV_FILE" ]
     done
+}
+
+@test "a new setting starts its own line when the env file has no last newline" {
+    printf 'COMPOSE_PROFILES=influxdb\nGF_SECURITY_ADMIN_PASSWORD=secret' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" config set DIGEST_TZ UTC --no-apply
+    [ "$status" -eq 0 ]
+    [ "$(setting GF_SECURITY_ADMIN_PASSWORD)" = secret ]
+    [ "$(setting DIGEST_TZ)" = UTC ]
+    if grep -q '^$' "$SMOKING_PI_ENV_FILE"; then false; fi
+}
+
+@test "the name of the connector is refused as a service, not as another command's argument" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\n' > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet token --name cloudflared
+    [[ "$output" != *"tunnel enable"* ]]
+    grep -q '^docker compose .*fleet-lead python -m fleet.admin .*cloudflared' "$CALLS"
+    run "$CLI" restart cloudflared
+    [ "$status" -eq 2 ]
 }
 
 @test "an env file that cannot be written stays whole, and disable says that the profile is on" {
@@ -401,12 +463,12 @@ other 4"
     done <<< "INT 130
 TERM 143
 HUP 129"
-    # Nothing can catch this one: the profile is off, so the next `up` removes
-    # the connector, and disable finds it.
+    # Nothing can catch this one, as a power cut: Docker does not start the
+    # connector again, no `up` does, and disable finds it.
     SIGNAL=KILL run bash -c 'echo $$ > "$BATS_TEST_TMPDIR/pid"; exec "$0" tunnel enable grafana.example.com --team example' "$CLI" <<< "$TOKEN"
     [ "$status" -eq 137 ]
     [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp ]
-    [ -e "$CONNECTOR" ]
+    [ "$(cat "$CONNECTOR")" = no ]
     run "$CLI" tunnel disable
     [ ! -e "$CONNECTOR" ]
 }
@@ -418,7 +480,7 @@ HUP 129"
     UP_FAILS=once run enable
     [ "$status" -eq 5 ]
     [[ "$output" == *"The connector runs as before"* ]]
-    [ -e "$CONNECTOR" ]
+    [ "$(cat "$CONNECTOR")" = unless-stopped ]
     [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp,tunnel ]
     TOKEN="$(token fedcba9876543210fedcba9876543210)"
     UP_FAILS="$TOKEN" run enable
@@ -603,6 +665,8 @@ HUP 129"
 
 @test "the status names the tunnel to Grafana" {
     run "$CLI" tunnel
+    [[ "$output" != *"Cloudflare Access"* ]]
+    PS_FAILS=1 run "$CLI" tunnel
     [[ "$output" != *"Cloudflare Access"* ]]
     enable
     run "$CLI" tunnel
