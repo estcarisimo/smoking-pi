@@ -1143,11 +1143,17 @@ that backup, take the role back on the retired lead with
 ### The old lead's own probe
 
 A measuring lead's own data follows the move only if its agent is in the
-fleet. `fleet status` on it says `enrolled: yes` or `enrolled: no`. With
-`no`, run `sudo smoking-pi fleet join --self` on the active lead before the
-move. After the move, run `sudo smoking-pi fleet token --name "Home"` on
-the new lead, then `sudo smoking-pi fleet join` on the old one. The history
-it copies starts `FLEET_STORE_SEED_DAYS` before its agent joined.
+fleet. `fleet status` on it says `enrolled: yes` or `enrolled: no`.
+
+- **`yes`**: while the agent runs, there is nothing to do. It follows the
+  lead role by itself.
+- **`no`, before the move**: run `sudo smoking-pi fleet join --self` on it.
+- **`no`, after the move**: run `sudo smoking-pi fleet token --name "Home"`
+  on the new lead, then `sudo smoking-pi fleet join` on the old one.
+
+The history it copies starts `FLEET_STORE_SEED_DAYS` before its agent joined.
+Everything older stays only on the old lead, and `fleet lead copy-history`
+does not copy it. Keep that machine's disk or a backup if it matters.
 
 ### Moving back
 

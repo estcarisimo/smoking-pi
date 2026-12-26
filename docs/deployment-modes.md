@@ -21,10 +21,9 @@ are a [fleet](fleet.md#what-a-fleet-is). Four jobs are divided between them:
   to the network it was made from. The probe opens a connection to the lead on
   port 8443, and both sides show a certificate. The lead never connects to a
   probe, so a probe needs no open port.
-- **Store.** The lead keeps what each probe has measured since it joined, and
-  up to 30 days before that. `FLEET_STORE_SEED_DAYS` on the lead changes the 30.
-  Older history [stays on the probe](fleet.md#the-history-copy). A probe can
-  also keep its own copy of everything.
+- **Store.** The lead keeps what the probes send it. A probe can also keep its
+  own store. [What protects the history](#what-protects-the-history) says what
+  each of them holds.
 - **Visualize.** The lead's Grafana shows all the probes. A probe can also run
   its own Grafana.
 - **Control.** You choose a probe's targets in that probe's own web admin.
@@ -148,15 +147,15 @@ Every probe goes on measuring in all of these cases, except the first.
 | A probe | The measurements of that place, until it is back | The other probes, and its history up to then |
 | The connection between a probe and the lead | Nothing. The probe sends the rest later | The probe's own Grafana, if it runs one |
 | The lead, for hours or days | Nothing from the probes. A lead that also measures stops with its own | The same |
-| The lead's disk, for good | The history of the probes with no store, the lead's copy for probes that left or were revoked, and the lead's own measurements if it measures. The other probes have theirs | The same, until you promote a standby or restore a backup. [Neither brings everything back](#what-protects-the-history) |
+| The lead's disk, for good | What only that lead held, such as the history of a probe with no store, and the lead's own measurements if it measures. The other probes have theirs, for the time they had a store | The same, until [another lead takes over or you restore a backup](fleet.md#when-the-lead-is-lost) |
 | Tailscale, in B | Nothing. The probes wait as above | The same |
 | Cloudflare, in C | Nothing. The probes do not use it | Grafana through an SSH tunnel |
 
 "Later" has these limits:
 
 - **Two weeks, estimated,** for the queue of a probe with a store. After that,
-  its own copy still has everything, and the missing hours are sent when the
-  lead is back.
+  the measurements are still in its store, and the missing hours are sent when
+  the lead is back.
 - **30 to 90 days** for a probe's certificate. It lasts 90 days, and the probe
   renews it from day 60, which needs the lead. If it expires, the probe goes on
   measuring but cannot send until it
@@ -166,21 +165,30 @@ Every probe goes on measuring in all of these cases, except the first.
 
 ### What protects the history
 
-- **A probe that keeps its store** has everything it measured, whatever happens
-  to the lead. How much of it reaches the next lead depends on that lead. A
-  standby that takes over gets the probe's history from 30 days before the probe
-  last joined. With no standby and no backup, the next lead starts a new fleet.
-  Each probe has to leave the old fleet and join the new one, and sends the last
-  30 days.
-- **A [standby lead](fleet.md#a-second-lead)** can take over, by a command that
-  you run. It holds the fleet's list of probes, not their measurements. It has
-  the history of a probe with no store only if you ran `smoking-pi fleet lead
-  copy-history` on it before the first lead was lost, and only up to that run.
+!!! warning "Before you wipe a machine or delete its disk"
+    A machine that has led, or that has measured, may hold history that exists
+    nowhere else.
+
+    1. If it has led, move the role first. Then run `smoking-pi fleet lead
+       copy-history` on the lead that replaces it, until it says `Done`.
+       [Bringing the history over](fleet.md#bringing-the-history-over) has the
+       steps, and the case of more than one old lead.
+    2. If it has measured, keep its disk or a backup. `copy-history` does not
+       copy a lead's own measurements. What a machine measured more than 30 days
+       before it joined the fleet is on no other machine.
+
+Each of these holds a part of the history:
+
+- **A lead** holds a probe's history from 30 days before the probe joined, at
+  the earliest. `FLEET_STORE_SEED_DAYS` on the lead
+  [changes the 30](fleet.md#the-history-copy).
+- **A probe with a store** holds what it measured while it had the store. After
+  a time [with no store](probe-no-store.md#coming-back), it has a gap.
+- **A [standby lead](fleet.md#what-the-standby-keeps)** receives a copy of the
+  fleet's list of probes, not of their measurements.
 - **A [backup](install-lead-over-ssh.md#a-data-device-is-not-a-backup) of the
-  lead**, kept on another machine, has what the lead had on the day you made it.
-  The probes do not send again the later hours that they had already
-  [compared with the lead](fleet.md#verifying-the-leads-copy). Those hours are
-  then only on the probes that keep a store.
+  lead** holds what the lead had on the day you made it. Keep it on another
+  machine.
 - **[A disk of its own](install-lead-over-ssh.md#keep-the-data-on-its-own-disk)**
   for the lead's data survives a lost server, but not its own failure.
   `smoking-pi cloud apply` always uses one.
@@ -198,21 +206,13 @@ on the old lead. Then add the old lead's tailnet address with `smoking-pi fleet
 lead addresses`, the first step of
 [Moving an existing lead onto the tailnet](fleet.md#moving-an-existing-lead-onto-the-tailnet).
 
-!!! warning "What the old lead measured itself does not all move"
-    Its own measurements follow only if
-    [its agent is in the fleet](fleet.md#the-old-leads-own-probe) before the move
-    and joins the new lead after it. Even then, the copy starts 30 days before
-    the agent joined. Months recorded before you ran `smoking-pi fleet init` stay
-    on that machine. If they matter to you, keep its disk or a backup of it.
+Some history stays on the old lead. Before you wipe it, run `smoking-pi fleet
+lead copy-history` on the new lead until it says `Done`, and keep the old lead's
+disk or a backup if it has measured
+([the full rule](#what-protects-the-history)).
 
-A probe with a store copies its history to the new lead by itself, from 30 days
-before it last joined. Two parts stay on the old lead: what probes with no store
-sent, and the history of probes that left or were revoked. [Bringing them
-over](fleet.md#bringing-the-history-over) takes a command on each lead.
-`smoking-pi fleet lead copy-history` on the new lead stops the first time, and
-prints the `smoking-pi fleet lead share-history --with` command to run on the
-old one. After you run that, run `copy-history` on the new lead again. Keep the
-old lead's disk until a run after the move says `Done`.
+Until you remove it from the fleet, the old lead can
+[take the role back](fleet.md#moving-back), also [when the new lead is lost](fleet.md#when-the-lead-is-lost).
 
 ## What has not run for real
 

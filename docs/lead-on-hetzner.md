@@ -294,11 +294,10 @@ You lose the lead's keys and its place in the fleet, the history that the
 probes sent it, its settings and its passwords. Hetzner keeps no copy of a
 deleted volume. Before you run the command,
 [copy a backup off the server](install-lead-over-ssh.md#a-data-device-is-not-a-backup)
-or make sure that a [standby lead](fleet.md#a-second-lead) has taken over. If it
-has, [bring the history over](fleet.md#bringing-the-history-over) to it first.
-The standby lacks what a [probe with no store](probe-no-store.md), or one that
-left or was revoked, sent to this lead. After `--with-data` there is nothing to
-copy from.
+or [move the lead role](fleet.md#moving-the-lead) to another machine and run
+`smoking-pi fleet lead copy-history` there until it says `Done`
+([Bringing the history over](fleet.md#bringing-the-history-over)). After
+`--with-data` there is nothing to copy from.
 
 No other command deletes the volume. In every other run OpenTofu refuses a plan
 that would delete it, and Hetzner's own delete protection is on. `destroy
