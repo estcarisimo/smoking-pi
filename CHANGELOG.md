@@ -249,7 +249,7 @@ version gets a matching GitHub release and git tag.
   it. The same shape decided whether the ports answer on the LAN, whether the
   SSH agent has the key for a cloud lead, what the OpenClaw automations are,
   and whether one that could not be removed is still there. None of these
-  reads a pipe that closes early any more.
+  takes a writer that was cut short for the answer any more.
 
 ## [2.71.1] — 2026-12-22
 
