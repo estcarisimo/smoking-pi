@@ -19,24 +19,47 @@ inference  EXPERIMENTAL congestion and degradation detectors (docs/inference.md)
 pathmeter  EXPERIMENTAL traceroute to every destination, hourly (docs/path.md)
 fleet      Fleet node agent: this host reports to a lead (docs/fleet.md)
 fleet-lead Fleet lead: other hosts report here (docs/fleet.md)
+tunnel     Cloudflare Tunnel to Grafana, behind a login (docs/cloudflare-tunnel-setup.md; same as 'smoking-pi tunnel enable')
 dns        DNS observer on port 53 (docs/dns-observer.md; same as 'smoking-pi dns enable')
 PROFILES
 }
 
+profiles_defined() {
+    # The profiles that compose files $@ name. Both spellings in use:
+    # `profiles: [mcp]` and a `- alerts` list item. Not a role overlay's
+    # `!override [role-...]`, which is for what that role leaves out.
+    awk '
+        /^ +profiles: *\[/ { s = $0; gsub(/.*\[|\].*/, "", s); n = split(s, a, / *, */)
+                              for (i = 1; i <= n; i++) print a[i]; next }
+        /^ +profiles: *$/   { inlist = 1; next }
+        inlist && /^ +- /   { s = $0; sub(/^ +- +/, "", s); print s; next }
+                            { inlist = 0 }
+    ' "$@"
+}
+
 edition_has_profile() {
     # Whether this edition's compose files define a service under profile $1.
-    # Both spellings in use: `profiles: [mcp]` and a `- alerts` list item.
-    awk -v p="$1" '
-        /^ +profiles: *\[/ { s = $0; gsub(/.*\[|\].*/, "", s); n = split(s, a, / *, */)
-                              for (i = 1; i <= n; i++) if (a[i] == p) found = 1; next }
-        /^ +profiles: *$/   { inlist = 1; next }
-        inlist && /^ +- /   { s = $0; sub(/^ +- +/, "", s); if (s == p) found = 1; next }
-                            { inlist = 0 }
-        END { exit !found }' "$EDITION_DIR"/docker-compose*.yml
+    grep -Fqx -e "$1" <(profiles_defined "$EDITION_DIR"/docker-compose*.yml)
+}
+
+# The names in $1, a COMPOSE_PROFILES as a person may write it: no quotes, no
+# spaces around a name, no empty names.
+profiles_clean() {
+    printf '%s' "$1" | tr -d "\"'" | awk 'BEGIN { RS = "," }
+        { gsub(/^[[:space:]]+|[[:space:]]+$/, "") } $0 != "" { printf "%s%s", sep, $0; sep = "," }'
+}
+
+# The list $1 for Compose, which reads `*` as every profile: here it is every
+# one that the compose files $2... name except `tunnel`, which publishes Grafana
+# and has to be named itself.
+profiles_expanded() {
+    local list
+    list="$1"; shift
+    { profiles_defined "$@" | grep -vx tunnel || true; tr ',' '\n' <<<"$list" | grep -vFx '*' || true; } | sort -u | paste -sd, -
 }
 
 profile_on() {
-    case ",$(env_get COMPOSE_PROFILES)," in *",$1,"*) return 0 ;; esac
+    case ",$(profiles)," in *",$1,"*) return 0 ;; esac
     return 1
 }
 
@@ -70,7 +93,7 @@ cmd_services() {
         "") services_list; return 0 ;;
     esac
     local name changed=() next
-    next="$(env_get COMPOSE_PROFILES)"
+    next="$(profiles)"
     # No backend profile in the list is an env file something else broke:
     # applying it would remove InfluxDB or ClickHouse with everything else
     # the list leaves out. Fixed by hand, not compounded here.
@@ -114,6 +137,15 @@ cmd_services() {
                 return 2
             fi
             cmd_dns "$action"
+            return
+        fi
+        # What it publishes is checked from outside before and after it starts.
+        if [ "$name" = tunnel ]; then
+            if [ $# -gt 1 ]; then
+                echo "tunnel is enabled and disabled on its own: $(cli_name) $action tunnel" >&2
+                return 2
+            fi
+            cmd_tunnel "$action"
             return
         fi
         if [ "$action" = enable ]; then
@@ -180,7 +212,8 @@ cmd_services() {
 profiles_from() {
     # $1 a profile list, $2 add|remove, $3 the profile: the new list, order
     # kept, no duplicates, no empty items.
-    local list="$1" op="$2" p="$3"
+    local list op="$2" p="$3"
+    list="$1"
     if [ "$op" = add ]; then
         case ",$list," in *",$p,"*) echo "$list" ;; *) echo "${list:+$list,}$p" ;; esac
     else

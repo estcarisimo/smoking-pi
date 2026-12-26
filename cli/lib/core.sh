@@ -24,8 +24,9 @@ need_edition() {
 }
 
 profiles() {
-    # COMPOSE_PROFILES is written into the env file by setup.sh; honor it.
-    [ -f "$ENV_FILE" ] && sed -n 's/^COMPOSE_PROFILES=//p' "$ENV_FILE" | tail -1 || true
+    # This host's list, as Compose gets it. Everything that reads the setting
+    # reads it here, so that no command and Compose disagree about a service.
+    profiles_clean "$(env_value COMPOSE_PROFILES)"
 }
 
 # Where this host's measurements go (MEASUREMENT_SINK): spool only on a
@@ -79,8 +80,26 @@ compose() {
     case "${1:-}" in
         up|down|create|start|stop|restart|rm|kill) stack_lock ;;
     esac
+    case "${1:-}" in up|start|restart) tunnel_checked_or_off || return ;; esac
+    # The connector publishes Grafana, so only the command that checks the
+    # name for a login first starts it by name (cli/lib/tunnel.sh). Compose
+    # starts a stopped container by name with its profile off.
+    local arg
+    case "${1:-}" in
+        # (Not `run`: its later arguments are the container's, and no command
+        # here runs this service.)
+        up|start|restart)
+            for arg in "${@:2}"; do
+                if [ "$arg" = cloudflared ] && [ -z "${TUNNEL_STARTS:-}" ] && ! profile_on tunnel; then
+                    echo "cloudflared is started with $(cli_name) tunnel enable, which checks that the public name asks for a login. Nothing was started." >&2
+                    return 2
+                fi
+            done ;;
+    esac
     if [ "${1:-}" = up ]; then shift; compose_up "$@"; return; fi
-    compose_exec "$@"
+    compose_exec "$@" || return
+    # Compose leaves a container whose profile is off, and this one publishes.
+    if [ "${1:-}" = down ] && edition_has_profile tunnel && ! profile_on tunnel; then tunnel_remove; fi
 }
 
 # Where `fleet lead install --data-device` mounts a lead's data device
@@ -167,12 +186,21 @@ compose_exec() {
             && [ -f "$EDITION_DIR/docker-compose.role-probe-no-store.yml" ]; then
         extra+=(-f docker-compose.role-probe-no-store.yml)
     fi
+    if [[ ",$p," == *",*,"* ]]; then
+        local file files=()
+        for file in "${extra[@]:2}"; do [ "$file" = -f ] || files+=("$EDITION_DIR/$file"); done
+        p="$(profiles_expanded "$p" "${files[@]}")"
+    fi
     # 9<&-: the lock is this command's, not something a child could keep.
     ( cd "$EDITION_DIR" && COMPOSE_PROFILES="$p" docker compose "${extra[@]}" "$@" 9<&- )
 }
 
 # The host's /etc, overridable so the tests never touch the real one.
 HOST_ETC="${SMOKING_PI_HOST_ETC:-/etc}"
+# A Raspberry Pi's serial number; other machines have no such file.
+HOST_SERIAL="${SMOKING_PI_HOST_SERIAL:-/proc/device-tree/serial-number}"
+# macOS has ioreg here, and not every PATH does.
+HOST_SBIN="${SMOKING_PI_HOST_SBIN:-/usr/sbin}"
 
 host_ready() {
     # What the stack bind-mounts from the host's /etc must be there as a
@@ -513,6 +541,12 @@ repair_temp_names() {
             echo "warning: $name ($state) and $final both exist, left by an interrupted Compose recreate. Keep one: docker rm -f <the other>, then smoking-pi up" >&2
         fi
     done <<<"$listed"
+}
+
+project_assumed() {
+    # Without asking Compose, which needs an env file that renders.
+    local proj="${COMPOSE_PROJECT_NAME:-$(env_value COMPOSE_PROJECT_NAME)}"
+    echo "${proj:-$SMOKING_PI_EDITION}"
 }
 
 project() {

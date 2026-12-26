@@ -961,6 +961,75 @@ stub_installed_skill() {
     [ "$(stat -c %a "$BATS_TEST_TMPDIR/made")" = 755 ]
 }
 
+@test "backup: a stack that does not start again is said, and the backup is whole" {
+    export SMOKING_PI_CONFIG_DIR="$BATS_TEST_TMPDIR/cfg"
+    mkdir "$SMOKING_PI_CONFIG_DIR"; echo x > "$SMOKING_PI_CONFIG_DIR/targets.yaml"
+    fail_docker_on ' up -d'
+    run "$CLI" backup "$BATS_TEST_TMPDIR/bk"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"The stack is DOWN"*" up"*"The backup is complete"* ]]
+    [ -f "$BATS_TEST_TMPDIR/bk/env" ]
+    [ -f "$BATS_TEST_TMPDIR/bk/config/targets.yaml" ]
+    # Cut among the volumes, with a stack that does not start either.
+    fail_docker_on 'tar czf'
+    run "$CLI" backup "$BATS_TEST_TMPDIR/cut"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"The stack is DOWN"* && "$output" != *"complete"* ]]
+    [ -f "$BATS_TEST_TMPDIR/cut/env" ]
+    [ -f "$BATS_TEST_TMPDIR/cut/config/targets.yaml" ]
+}
+
+@test "a backup that was cut is refused before anything changes; a whole one, and one of an older release, are restored" {
+    local before case
+    before="$(cat "$SMOKING_PI_ENV_FILE")"
+    # Real tarballs, which the stub does not write.
+    sed -i 's|touch "$host/$out" ;;|tar czf "$host/$out" -T /dev/null ;;|' "$BATS_TEST_TMPDIR/bin/docker"
+    run "$CLI" backup "$BATS_TEST_TMPDIR/bk"
+    [ "$status" -eq 0 ]
+    [ "$(tail -1 "$BATS_TEST_TMPDIR/bk/manifest")" = complete=1 ]
+    [ -z "$(find "$BATS_TEST_TMPDIR/bk" -name '*.part')" ]
+    run "$CLI" restore "$BATS_TEST_TMPDIR/bk" --force --yes
+    [ "$status" -eq 0 ]
+    # A release before the mark, whole.
+    sed -i '/^format=/d; /^complete=/d' "$BATS_TEST_TMPDIR/bk/manifest"
+    run "$CLI" restore "$BATS_TEST_TMPDIR/bk" --force --yes
+    [ "$status" -eq 0 ]
+    refused() {
+        : > "$DOCKER_LOG"
+        run "$CLI" restore "$BATS_TEST_TMPDIR/$1" --yes $2
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"nothing was changed: "*$3* ]]
+        [ ! -s "$DOCKER_LOG" ]
+    }
+    # With a tarball that ends early.
+    head -c 20 "$BATS_TEST_TMPDIR/bk/volumes/postgres-data.tgz" > "$BATS_TEST_TMPDIR/short"
+    mv "$BATS_TEST_TMPDIR/short" "$BATS_TEST_TMPDIR/bk/volumes/postgres-data.tgz"
+    refused bk --force "postgres-data.tgz is damaged or cut"
+    [ "$(cat "$SMOKING_PI_ENV_FILE")" = "$before" ]
+    # One that this user cannot read is not a damaged one. (Root reads all.)
+    if [ "$(id -u)" != 0 ]; then
+        chmod 000 "$BATS_TEST_TMPDIR/bk/volumes/postgres-data.tgz"
+        refused bk --force "this user cannot read "*"postgres-data.tgz. Run this again with sudo"
+        [[ "$output" != *damaged* ]]
+        chmod 600 "$BATS_TEST_TMPDIR/bk/volumes/postgres-data.tgz"
+    fi
+    # The edition is refused before the tarballs are read, which it says.
+    [[ "$output" == *"Checking the backup's tarballs"* ]]
+    sed -i 's/^edition=.*/edition=basic/' "$BATS_TEST_TMPDIR/bk/manifest"
+    run "$CLI" restore "$BATS_TEST_TMPDIR/bk" --force --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"backup is of the basic edition"* && "$output" != *"tarball"* ]]
+    # Cut at the second volume, then on a host with no env file.
+    fail_docker_on 'pro_grafana-data:/from'
+    run "$CLI" backup "$BATS_TEST_TMPDIR/cut"
+    [ "$status" -ne 0 ]
+    [ "$(ls "$BATS_TEST_TMPDIR/cut/volumes")" = postgres-data.tgz ]
+    refused cut --force "not whole"
+    rm "$SMOKING_PI_ENV_FILE"
+    refused cut "" "not whole"
+    [ ! -e "$SMOKING_PI_ENV_FILE" ]
+}
+
 @test "backup --online never stops the stack and says so in the manifest" {
     run "$CLI" backup "$BATS_TEST_TMPDIR/bk" --online
     [ "$status" -eq 0 ]
@@ -983,7 +1052,7 @@ stub_installed_skill() {
     mkdir -p "$BATS_TEST_TMPDIR/bk/volumes"
     printf 'edition=basic\nproject=basic\nonline=0\n' > "$BATS_TEST_TMPDIR/bk/manifest"
     printf 'COMPOSE_PROFILES=\nFROM=backup\n' > "$BATS_TEST_TMPDIR/bk/env"
-    touch "$BATS_TEST_TMPDIR/bk/volumes/smokeping-config.tgz"
+    tarball "$BATS_TEST_TMPDIR/bk/volumes/smokeping-config.tgz"
     export SMOKING_PI_PACKAGED=1
     # Installed Pro (an env file, no recorded edition): a Basic backup is refused.
     run "$CLI" restore "$BATS_TEST_TMPDIR/bk" --yes --no-start
@@ -992,6 +1061,13 @@ stub_installed_skill() {
     [ ! -f "$BATS_TEST_TMPDIR/edition" ]
     # A fresh card: no env file, no edition recorded.
     rm "$SMOKING_PI_ENV_FILE"
+    # A damaged tarball leaves none recorded either.
+    mv "$BATS_TEST_TMPDIR/bk/volumes/smokeping-config.tgz" "$BATS_TEST_TMPDIR/whole"
+    echo x > "$BATS_TEST_TMPDIR/bk/volumes/smokeping-config.tgz"
+    run "$CLI" restore "$BATS_TEST_TMPDIR/bk" --yes --no-start
+    [ "$status" -eq 1 ]
+    [ ! -e "$BATS_TEST_TMPDIR/edition" ]
+    mv "$BATS_TEST_TMPDIR/whole" "$BATS_TEST_TMPDIR/bk/volumes/smokeping-config.tgz"
     run "$CLI" restore "$BATS_TEST_TMPDIR/bk" --yes --no-start
     [ "$status" -eq 0 ]
     [[ "$output" == *"restoring as the backup's, basic"* ]]
@@ -1011,13 +1087,18 @@ stub_installed_skill() {
     [ "$(cat "$BATS_TEST_TMPDIR/edition")" = pro ]
 }
 
+tarball() {
+    local f
+    for f in "$@"; do tar czf "$f" -T /dev/null; done
+}
+
 make_backup_dir() {
     # A backup taken under another project name, with a fixed-name volume
     # and a key this stack does not mount (clickhouse-data).
     mkdir -p "$BATS_TEST_TMPDIR/bk/volumes"
     printf 'edition=pro\nproject=other\nonline=%s\nvolume=postgres-data=other_postgres-data\nvolume=smokeping-config=smokeping-other-config\n' "${1:-0}" > "$BATS_TEST_TMPDIR/bk/manifest"
     printf 'COMPOSE_PROFILES=influxdb\nFROM=backup\n' > "$BATS_TEST_TMPDIR/bk/env"
-    touch "$BATS_TEST_TMPDIR/bk/volumes/postgres-data.tgz" "$BATS_TEST_TMPDIR/bk/volumes/smokeping-config.tgz" "$BATS_TEST_TMPDIR/bk/volumes/clickhouse-data.tgz"
+    tarball "$BATS_TEST_TMPDIR/bk/volumes/postgres-data.tgz" "$BATS_TEST_TMPDIR/bk/volumes/smokeping-config.tgz" "$BATS_TEST_TMPDIR/bk/volumes/clickhouse-data.tgz"
 }
 
 @test "restore resolves each key to the name THIS stack mounts (fixed name too), skips keys it does not mount, and asks first" {
@@ -10652,6 +10733,17 @@ probe_set() {
     [[ "$output" == *"already probe: nothing changed"* ]]
 }
 
+@test "role probe: the tunnel to Grafana goes with Grafana, and the role all does not bring it back" {
+    probe_ready
+    sed -i 's/^COMPOSE_PROFILES=.*/&,tunnel/' "$SMOKING_PI_ENV_FILE"
+    run "$CLI" role probe
+    [ "$status" -eq 0 ]
+    if grep -q '^COMPOSE_PROFILES=.*tunnel' "$SMOKING_PI_ENV_FILE"; then false; fi
+    run "$CLI" role all
+    [ "$status" -eq 0 ]
+    if grep -q '^COMPOSE_PROFILES=.*tunnel' "$SMOKING_PI_ENV_FILE"; then false; fi
+}
+
 @test "role probe --lead-grafana writes where the lead's Grafana is, and names this node's view there" {
     probe_ready
     run "$CLI" role probe --lead-grafana http://lead.example.net:3000/
@@ -10877,7 +10969,7 @@ probe_set() {
 @test "role: the services up refuses on a light probe are exactly those its overlay leaves out" {
     want="$(awk '/^  [a-z-]+:$/ { s = $1; sub(":", "", s) } /profiles: !override \[role-probe-excluded\]/ { print s }' "$REPO/editions/pro/docker-compose.role-probe.yml" | sort | paste -sd' ' -)"
     got="$(bash -c ". '$REPO/cli/lib/role.sh'; echo \"\$ROLE_PROBE_EXCLUDED_SERVICES\"" | tr ' ' '\n' | sort | paste -sd' ' -)"
-    [ "$want" = "grafana inference mcp-server" ]
+    [ "$want" = "cloudflared grafana inference mcp-server" ]
     [ "$want" = "$got" ]
     # ...and the profiles it turns off are those services' profiles.
     for name in $(bash -c ". '$REPO/cli/lib/role.sh'; echo \"\$ROLE_PROBE_EXCLUDED_PROFILES\""); do
@@ -10928,7 +11020,7 @@ probe_set() {
     : > "$DOCKER_LOG"
     probe_set
     make_backup_dir
-    touch "$BATS_TEST_TMPDIR/bk/volumes/grafana-data.tgz"
+    tarball "$BATS_TEST_TMPDIR/bk/volumes/grafana-data.tgz"
     fail_docker_on "volume inspect pro_grafana-data"
     run bash -c "echo pro | '$CLI' restore '$BATS_TEST_TMPDIR/bk'"
     [ "$status" -eq 0 ]

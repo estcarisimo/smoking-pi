@@ -23,6 +23,7 @@
 #                 and link to its Grafana;
 #   inference  -- the experimental detector, shaded on Grafana's Target
 #                 Detail, which is not here.
+# And cloudflared, which publishes this host's Grafana.
 # Kept: everything on the data path (smokeping and its exporters, influxdb,
 # fleet-agent, config-manager, postgres, web-admin, netmeter, mdns) and,
 # when their profiles are on, the alerter, the path meter and the DNS
@@ -35,6 +36,8 @@ services:
   mcp-server:
     profiles: !override [role-probe-excluded]
   inference:
+    profiles: !override [role-probe-excluded]
+  cloudflared:
     profiles: !override [role-probe-excluded]
 
   # Alerts keep going out from a light probe. Their Grafana links point at

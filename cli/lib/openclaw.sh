@@ -1081,7 +1081,7 @@ cmd_openclaw() {
     local p; p="$(profiles)"
     case ",$p," in
         *,mcp,*) echo "2/5  The mcp profile is already recorded." ;;
-        *) env_set COMPOSE_PROFILES "${p:+$p,}mcp"
+        *) env_set COMPOSE_PROFILES "$(profiles_from "$p" add mcp)"
            echo "2/5  Added the mcp profile to $ENV_FILE." ;;
     esac
     compose up -d mcp-server >/dev/null 2>&1 || true

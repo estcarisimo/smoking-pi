@@ -1,5 +1,7 @@
 # shellcheck shell=bash
-# smoking-pi tunnel: Cloudflare quick tunnels, public URLs for the web pages.
+# smoking-pi tunnel: public addresses through Cloudflare. `start` and `stop`
+# are the quick tunnels, for a look without an account; `enable`, `disable` and
+# `check` are Grafana at a name of yours, behind Cloudflare Access.
 # Sourced by cli/smoking-pi, never run on its own.
 
 # A quick tunnel (TryCloudflare) needs no account: cloudflared asks for a
@@ -139,13 +141,475 @@ tunnel_stop() {
     echo "Stopped: $(echo $names)"
 }
 
+# --- Grafana behind Cloudflare Access ---------------------------------------
+#
+# The connector is `cloudflared` in Pro's compose file (profile `tunnel`). It
+# runs only while its public name asks for Access's login: Access answers before
+# the request reaches a tunnel, so `enable` looks before the connector starts,
+# and again after.
+#
+# The functions below share the caller's TUNNEL: host, team, ip, listen,
+# lead-port.
+
+# tunnel_access_read enable|check [ARGS]: what a person typed, else what the env
+# file has.
+tunnel_access_read() {
+    local sub="$1" arg
+    shift
+    for arg in "$@"; do
+        case "$arg" in
+            *eyJ*) echo "Not as an argument: a tunnel token shows in 'ps' and the shell's history. Paste it when asked, or pipe it in." >&2; return 2 ;;
+        esac
+    done
+    while [ $# -gt 0 ]; do
+        case "$sub $1" in
+            *" --team"|"check --ip"|"check --listen"|"check --lead-port")
+                [ $# -ge 2 ] && [ -n "$2" ] || { echo "$1 needs a value" >&2; return 2; }
+                TUNNEL[${1#--}]="$2"; shift 2 ;;
+            *" -"*) echo "unknown option ${1%%=*}" >&2; return 2 ;;
+            *) [ -z "${TUNNEL[host]:-}" ] || { echo "one hostname only" >&2; return 2; }
+               TUNNEL[host]="$1"; shift ;;
+        esac
+    done
+    TUNNEL[host]="${TUNNEL[host]:-$(env_get CLOUDFLARE_TUNNEL_HOST)}"
+    TUNNEL[host]="${TUNNEL[host]#https://}"; TUNNEL[host]="${TUNNEL[host]%/}"; TUNNEL[host]="${TUNNEL[host],,}"
+    TUNNEL[team]="${TUNNEL[team]:-$(env_get CLOUDFLARE_ACCESS_TEAM)}"
+    TUNNEL[team]="${TUNNEL[team]#https://}"; TUNNEL[team]="${TUNNEL[team]%/}"; TUNNEL[team]="${TUNNEL[team],,}"
+    TUNNEL[team]="${TUNNEL[team]%.cloudflareaccess.com}"
+    if [ -z "${TUNNEL[host]}" ] || [ -z "${TUNNEL[team]}" ]; then
+        echo "Usage: smoking-pi tunnel $sub HOSTNAME --team TEAM   (grafana.example.com, and TEAM in TEAM.cloudflareaccess.com)" >&2; return 2
+    fi
+    # (Neither is shown: it may be a secret that is in the wrong place.)
+    [[ "${TUNNEL[host]}" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$ ]] \
+        || { echo "That is not a public hostname: one is like grafana.example.com, with no port and no path." >&2; return 2; }
+    [[ "${TUNNEL[team]}" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] \
+        || { echo "--team takes the name of your Zero Trust team: TEAM in TEAM.cloudflareaccess.com." >&2; return 2; }
+    [ -z "${TUNNEL[ip]:-}" ] || ipv4_valid "${TUNNEL[ip]}" || { echo "--ip takes an IPv4 address." >&2; return 2; }
+    [[ "${TUNNEL[listen]:-public}" =~ ^(tailscale|public)$ ]] \
+        || { echo "--listen takes tailscale or public, as 'fleet lead listen' does." >&2; return 2; }
+    [ -z "${TUNNEL[listen]:-}" ] || [ -n "${TUNNEL[ip]:-}" ] || { echo "--listen says what the fleet lead's port on --ip ADDRESS should do: give both." >&2; return 2; }
+    [ -z "${TUNNEL[lead-port]:-}" ] || [ -n "${TUNNEL[ip]:-}" ] || { echo "--lead-port is the fleet lead's port on --ip ADDRESS: give both." >&2; return 2; }
+    # This host's own, when it is a lead.
+    if [ -z "${TUNNEL[lead-port]:-}" ] && profile_on fleet-lead; then TUNNEL[lead-port]="$(env_get FLEET_LEAD_PORT)"; fi
+    TUNNEL[lead-port]="${TUNNEL[lead-port]:-8443}"
+    [[ "${TUNNEL[lead-port]}" =~ ^[1-9][0-9]{0,4}$ ]] && [ "${TUNNEL[lead-port]}" -le 65535 ] \
+        || { echo "--lead-port takes a port number, FLEET_LEAD_PORT on the lead." >&2; return 2; }
+}
+
+# One path of the name, asked with no cookies. Status 1: something answers it
+# without a login. Status 4: this does not say.
+tunnel_path() {
+    local url="https://${TUNNEL[host]}$1" answer code to
+    # (-q: no ~/.curlrc, which can add cookies or follow the redirect.)
+    answer="$(curl -q -sS -o /dev/null --max-time 15 -w '%{http_code} %{redirect_url}' "$url")" || true
+    read -r code to <<< "$answer"
+    if [[ "$code" = 302 && "$to" =~ ^https://([a-z0-9-]+)\.cloudflareaccess\.com/cdn-cgi/access/login/ ]]; then
+        if [ "${BASH_REMATCH[1]}" = "${TUNNEL[team]}" ]; then
+            echo "  $url: the login of ${TUNNEL[team]}.cloudflareaccess.com"
+            return 0
+        fi
+        echo "  $url: the login of another team, ${BASH_REMATCH[1]}.cloudflareaccess.com"
+        return 4
+    fi
+    case "$code" in
+        ""|000) echo "  $url: no answer"; return 4 ;;
+        # Cloudflare's own: nothing behind the name, or a refusal.
+        403|429|5??) echo "  $url: $code, not a login"; return 4 ;;
+    esac
+    echo "  $url: $code, WITHOUT A LOGIN"
+    return 1
+}
+
+# The three requests. /api/health first: Grafana answers it to anybody.
+tunnel_paths() {
+    local path got rc=0
+    for path in /api/health / /d/access-check; do
+        got=0
+        tunnel_path "$path" || got=$?
+        [ "$got" = 0 ] || [ "$rc" = 1 ] || rc="$got"
+    done
+    return "$rc"
+}
+
+# The connector's containers. Asked by label, not of Compose: after a `purge`
+# there is no env file to ask it with.
+tunnel_ids() {
+    docker ps -aq --filter "label=com.docker.compose.project=$(project_assumed)" \
+        --filter label=com.docker.compose.service=cloudflared
+}
+
+# Whether this host has the connector: yes, no, or unknown. Docker is asked,
+# because the profile says only what the next `up` does.
+tunnel_connector() {
+    local ids
+    if ! edition_has_profile tunnel || ! command -v docker >/dev/null 2>&1; then echo no
+    elif ! ids="$(tunnel_ids 2>/dev/null)"; then echo unknown
+    elif [ -n "$ids" ]; then echo yes
+    else echo no
+    fi
+}
+
+tunnel_remove() {
+    local ids
+    # shellcheck disable=SC2086  # one word per container
+    if ! ids="$(tunnel_ids)" || { [ -n "$ids" ] && ! docker rm -f $ids >/dev/null; }; then
+        echo "Docker did NOT remove the connector, so Grafana may still be public. Try again: $(cli_name) tunnel disable. Or: docker ps, then docker stop NAME" >&2
+        return 1
+    fi
+}
+
+# Which machine this is, as a hash: the machine id, or the hardware's on macOS,
+# and a Raspberry Pi's serial number, because a copied card has the same machine
+# id. Status 1: it has neither id.
+tunnel_machine() {
+    local id serial=""
+    id="$(cat "$HOST_ETC/machine-id" 2>/dev/null)" || id=""
+    if ! [[ "$id" =~ ^[0-9a-f]{32}$ ]]; then
+        id="$(PATH="$PATH:$HOST_SBIN" ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null | sed -n 's/.*"IOPlatformUUID" = "\([^"]*\)".*/\1/p')" || id=""
+    fi
+    [ -n "$id" ] || return 1
+    [ ! -r "$HOST_SERIAL" ] || serial="$(tr -d '\0' < "$HOST_SERIAL")"
+    printf 'smoking-pi tunnel %s %s' "$id" "$serial" \
+        | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:32])'
+}
+
+# Before the stack starts: the tunnel only if this machine is the one that
+# looked at the name. The settings may have come on another machine's disk.
+# Status 1: the profile is still on, so nothing may start.
+tunnel_checked_or_off() {
+    local here
+    if [ -n "${TUNNEL_STARTS:-}" ] || ! profile_on tunnel || ! edition_has_profile tunnel; then return 0; fi
+    if here="$(tunnel_machine)" && [ "$(env_get CLOUDFLARE_TUNNEL_CHECKED_ON)" = "$here" ]; then return 0; fi
+    tunnel_unchecked "this machine has not checked that the name asks for a login" || ! profile_on tunnel \
+        || { echo "Nothing was started." >&2; return 1; }
+}
+
+# The profile, and which machine had looked at the name.
+tunnel_profile_off() {
+    local list
+    [ -z "$(env_get CLOUDFLARE_TUNNEL_CHECKED_ON)" ] || env_set CLOUDFLARE_TUNNEL_CHECKED_ON "" || return
+    profile_on tunnel || return 0
+    list="$(profiles_from "$(profiles)" remove tunnel)" && env_set COMPOSE_PROFILES "$list"
+}
+
+# The connector removed, and its profile off, so that no later `up` or boot
+# starts it. Status 1: it may still run or come back, and `disable` tries again.
+tunnel_off() {
+    stack_lock
+    tunnel_profile_off || true
+    tunnel_remove || return
+    profile_on tunnel || return 0
+    echo "The connector was removed, but its profile is STILL ON, so the next start brings it back. Once $ENV_FILE can be written: $(cli_name) tunnel disable" >&2
+    return 1
+}
+
+# Settings that came from somewhere else (a backup, another server's disk) may
+# say the tunnel is on, but nobody has looked at the name since. $1: why. $2: 1
+# when they said so and the profile is off already.
+tunnel_unchecked() {
+    edition_has_profile tunnel || return 0
+    if [ "${2:-0}" = 0 ] && ! profile_on tunnel && [ "$(tunnel_connector)" != yes ]; then return 0; fi
+    tunnel_off || return
+    echo "The tunnel to Grafana is turned off: $1. To turn it on again, with its token still set: $(cli_name) tunnel enable" >&2
+}
+
+# After an answer without a login: this host's connector, whatever name it was
+# enabled for, because one tunnel can have a route for many names.
+tunnel_stop_open() {
+    case "$(tunnel_connector)" in
+        no) echo "This host has no connector of 'tunnel enable', so nothing was stopped. On the host that does: sudo smoking-pi tunnel disable" >&2
+            return ;;
+        unknown)
+            if [ ! -f "$ENV_FILE" ]; then
+                echo "Docker did not say whether this host has a connector, so nothing was stopped. On the host that has it: sudo smoking-pi tunnel disable" >&2
+                return
+            fi
+            echo "Docker did not say whether this host has a connector. Turning it off." >&2 ;;
+    esac
+    tunnel_off || return
+    echo "This host's connector was STOPPED and turned off: https://${TUNNEL[host]} answered without a login, and the tunnel can serve that name. Once Access protects every name of the tunnel: $(cli_name) tunnel enable" >&2
+}
+
+# Whether standard input is a tunnel token: base64 of a JSON object with the
+# account, the tunnel and its secret, as cloudflared reads it.
+tunnel_token_valid() {
+    python3 -c '
+import base64, json, re, sys
+try:
+    token = json.loads(base64.b64decode(sys.stdin.read(), validate=True))
+    good = (re.fullmatch("[0-9a-f]{32}", token["a"]) and re.fullmatch("[0-9a-f-]{36}", token["t"])
+            and base64.b64decode(token["s"], validate=True))
+except (ValueError, KeyError, TypeError):
+    good = False
+sys.exit(not good)'
+}
+
+# The token, on standard output: typed unseen or piped in, else the kept one.
+tunnel_token_read() {
+    local token="" kept
+    kept="$(env_get CLOUDFLARE_TUNNEL_TOKEN)"
+    [ ! -t 0 ] || printf 'Tunnel token (it is not shown%s): ' "${kept:+; Enter keeps the one that is set}" >&2
+    IFS= read -rs token || true
+    [ ! -t 0 ] || echo >&2
+    token="${token//[[:space:]]/}"
+    if [ -z "${token:=$kept}" ]; then
+        echo "No tunnel token: paste it when asked, or pipe it in. Nothing was changed." >&2
+        return 2
+    fi
+    if ! printf '%s' "$token" | tunnel_token_valid; then
+        echo "That is not a tunnel token. One is a long string that starts with eyJ: the last word of the install command that Cloudflare shows for the tunnel. Nothing was changed." >&2
+        return 2
+    fi
+    printf '%s' "$token"
+}
+
+# What `enable` found, for the ways it can fail: the three settings, and
+# whether the connector ran. Global, for the exit trap.
+declare -A TUNNEL_BEFORE=()
+
+tunnel_remember() {
+    local key
+    for key in CLOUDFLARE_TUNNEL_TOKEN CLOUDFLARE_TUNNEL_HOST CLOUDFLARE_ACCESS_TEAM; do
+        TUNNEL_BEFORE[$key]="$(env_get "$key")"
+    done
+    TUNNEL_BEFORE[ran]=no
+    if profile_on tunnel; then TUNNEL_BEFORE[ran]="$(tunnel_connector)"; fi
+}
+
+tunnel_settings() {
+    env_set CLOUDFLARE_TUNNEL_TOKEN "$1" && env_set CLOUDFLARE_TUNNEL_HOST "$2" \
+        && env_set CLOUDFLARE_ACCESS_TEAM "$3"
+}
+
+tunnel_settings_back() {
+    tunnel_settings "${TUNNEL_BEFORE[CLOUDFLARE_TUNNEL_TOKEN]}" "${TUNNEL_BEFORE[CLOUDFLARE_TUNNEL_HOST]}" "${TUNNEL_BEFORE[CLOUDFLARE_ACCESS_TEAM]}"
+}
+
+# The exit trap from the first change until the name has passed the second
+# look: Ctrl-C, a dropped SSH session, or an error in between.
+tunnel_interrupted() {
+    local rc=$?
+    trap - EXIT
+    trap '' INT TERM HUP PIPE
+    # (`|| true`: the terminal may be gone, and nothing below may stop here.)
+    echo "It did not finish: turning the connector off." >&2 || true
+    tunnel_settings_back || true
+    if tunnel_off; then tunnel_is_off || true; fi
+    exit "$rc"
+}
+
+# What a failed `enable` left, after tunnel_off.
+tunnel_is_off() {
+    if [ "${TUNNEL_BEFORE[ran]}" = no ]; then echo "The connector is off." >&2
+    else echo "The tunnel was on before, and is OFF now. To turn it on again: $(cli_name) tunnel enable" >&2
+    fi
+}
+
+tunnel_restarts() {
+    local ids
+    # shellcheck disable=SC2086  # one word per container
+    ids="$(tunnel_ids)" && [ -n "$ids" ] && docker update --restart "$1" $ids >/dev/null
+}
+
+# The connector, which Docker starts again by itself only once tunnel_keep has
+# said so: a power cut before that leaves it stopped, with its profile off.
+# Status 3: it was not started.
+tunnel_connect() {
+    # Recreated: Compose does not see that a secret changed.
+    if ! TUNNEL_STARTS=1 compose up --no-start --force-recreate cloudflared || ! tunnel_restarts no; then
+        echo "Docker could not prepare the connector (it says why above), so it was not started." >&2
+        return 3
+    fi
+    TUNNEL_STARTS=1 compose up -d --wait --wait-timeout 60 cloudflared
+}
+
+# After the second look: Docker's restart policy as the compose file has it,
+# this machine as the one that looked, and the profile on.
+tunnel_keep() {
+    local here
+    if ! tunnel_restarts unless-stopped; then
+        echo "Docker did not set the connector to start again after a reboot (it says why above)." >&2
+        return 1
+    fi
+    here="$(tunnel_machine)" && env_set CLOUDFLARE_TUNNEL_CHECKED_ON "$here" \
+        && env_set COMPOSE_PROFILES "$(profiles_from "$(profiles)" add tunnel)"
+}
+
+# After a connector that did not connect: the one that ran before, with the
+# settings it had. Status 1: it does not run as it did, so it has to go off.
+tunnel_back() {
+    local rc=0
+    echo "Starting the connector again with the settings that it had." >&2
+    tunnel_connect || return 1
+    TUNNEL[host]="${TUNNEL_BEFORE[CLOUDFLARE_TUNNEL_HOST]}"
+    TUNNEL[team]="${TUNNEL_BEFORE[CLOUDFLARE_ACCESS_TEAM]}"
+    tunnel_paths || rc=$?
+    [ "$rc" = 0 ] || return 1
+    tunnel_keep
+}
+
+tunnel_enable() {
+    local rc=0 token
+    local -A TUNNEL=()
+    need_edition
+    edition_has_profile tunnel || { echo "This publishes Grafana, which only the Pro edition has. For $SMOKING_PI_EDITION: docs/cloudflare-tunnel-setup.md" >&2; return 2; }
+    [ -f "$ENV_FILE" ] || { echo "Not installed on this machine yet: $(cli_name) install" >&2; return 1; }
+    if role_refuses_profile tunnel; then return 2; fi
+    if ! tunnel_machine >/dev/null; then
+        echo "This machine has no id ($HOST_ETC/machine-id), so its settings on another machine could not be told from here. The connector was not started." >&2
+        return 2
+    fi
+    tunnel_access_read enable "$@" || return
+
+    echo "Before the connector starts, the name has to ask for a login:"
+    tunnel_paths || rc=$?
+    if [ "$rc" != 0 ]; then
+        [ "$rc" != 1 ] || tunnel_stop_open || true
+        echo "https://${TUNNEL[host]} did not answer with the Access login of ${TUNNEL[team]}.cloudflareaccess.com every time, so the connector was not started. Create the Access application for the name first (docs/cloudflare-tunnel-setup.md), then run this again." >&2
+        return "$rc"
+    fi
+    token="$(tunnel_token_read)" || return
+
+    tunnel_remember
+    # What replacing it needs, tried on the one that runs, which has it already.
+    if [ "${TUNNEL_BEFORE[ran]}" = yes ] && ! tunnel_restarts unless-stopped; then
+        echo "Docker does not change the connector's restart policy (it says why above), which a new one needs. Nothing was changed, and the connector runs as before." >&2
+        return 2
+    fi
+    trap tunnel_interrupted EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    trap 'exit 141' PIPE
+    tunnel_profile_off || return
+    tunnel_settings "$token" "${TUNNEL[host]}" "${TUNNEL[team]}" || return
+    echo "Starting the connector (at most a minute)."
+    tunnel_connect || rc=$?
+    if [ "$rc" != 0 ]; then
+        if [ "$rc" != 3 ]; then
+            echo "The connector did not connect to Cloudflare. Its last lines:" >&2
+            compose logs --no-log-prefix --tail 5 cloudflared >&2 || true
+            echo "An 'Unauthorized' above is a token that Cloudflare no longer takes; a timeout is a network that blocks outbound port 7844." >&2
+        fi
+        tunnel_settings_back || return
+        if [ "${TUNNEL_BEFORE[ran]}" = yes ] && tunnel_back; then
+            echo "Nothing new was kept. The connector runs as before, at https://${TUNNEL[host]}." >&2
+        elif tunnel_off; then
+            tunnel_is_off
+        fi
+        trap - EXIT INT TERM HUP PIPE
+        return 5
+    fi
+    echo "Connected. The name again, now that Grafana is behind it:"
+    tunnel_paths || rc=$?
+    if [ "$rc" != 0 ]; then
+        echo "https://${TUNNEL[host]} did not ask for the login every time." >&2
+        if tunnel_off; then echo "The connector was STOPPED and turned off." >&2; fi
+        trap - EXIT INT TERM HUP PIPE
+        return "$rc"
+    fi
+    if ! tunnel_keep; then
+        echo "The name asks for the login, but the connector cannot stay on, for the reason above." >&2
+        if tunnel_off; then tunnel_is_off; fi
+        trap - EXIT INT TERM HUP PIPE
+        return 5
+    fi
+    trap - EXIT INT TERM HUP PIPE
+    echo
+    echo "Grafana is at https://${TUNNEL[host]}, for whoever your Access policy lets in. Look again after every change at Cloudflare: $(cli_name) tunnel check"
+    [ "$(host_role)" = lead ] || echo "For links to it in alerts and answers: $(cli_name) config set GRAFANA_TUNNEL_URL https://${TUNNEL[host]}"
+}
+
+tunnel_disable() {
+    [ $# = 0 ] || { echo "tunnel disable takes no arguments" >&2; return 2; }
+    if ! profile_on tunnel && [ "$(tunnel_connector)" = no ]; then echo "The tunnel to Grafana is off already."; return 0; fi
+    tunnel_off || return
+    if [ -z "$(env_get CLOUDFLARE_TUNNEL_TOKEN)" ]; then echo "The tunnel to Grafana is off."; return 0; fi
+    echo "The tunnel to Grafana is off. Its token is still in $ENV_FILE; to remove it: $(cli_name) config unset CLOUDFLARE_TUNNEL_TOKEN"
+}
+
+# The ports of --ip, which a connector does not need open. Status 3: one is not
+# as it should be.
+tunnel_ports() {
+    local ip="${TUNNEL[ip]}" lead="${TUNNEL[lead-port]}" port rc=0
+    echo "Ports of $ip, from this computer:"
+    for port in 3000 8086; do
+        if tcp_open "$ip" "$port"; then echo "  $port: OPEN, and it goes around the login"; rc=3
+        else echo "  $port: does not answer"
+        fi
+    done
+    case "${TUNNEL[listen]:-}" in
+        public)
+            # (-k: the fleet has its own authority, which this computer does not know.)
+            if [ "$(curl -q -sk -o /dev/null --max-time 15 -w '%{http_code}' "https://$ip:$lead/fleet/root")" = 200 ]; then
+                echo "  $lead: the fleet lead answers, as --listen public asks"
+            else echo "  $lead: THE FLEET LEAD DOES NOT ANSWER, and --listen public asks for it"; rc=3
+            fi ;;
+        *)
+            if ! tcp_open "$ip" "$lead"; then echo "  $lead: does not answer"
+            elif [ -z "${TUNNEL[listen]:-}" ]; then echo "  $lead: open. That is right for a fleet lead with --listen public, and for nothing else"
+            else echo "  $lead: OPEN, and --listen tailscale asks for it closed"; rc=3
+            fi ;;
+    esac
+    return "$rc"
+}
+
+tunnel_check() {
+    local rc=0
+    local -A TUNNEL=()
+    tunnel_access_read check "$@" || return
+    if [ -n "${TUNNEL[ip]:-}" ]; then
+        command -v timeout >/dev/null 2>&1 || { echo "--ip needs the timeout command on this computer." >&2; return 1; }
+        if host_has_v4 "${TUNNEL[ip]}"; then
+            echo "${TUNNEL[ip]} is this host's own address, so a connection to it from here passes no firewall. Run this on another computer." >&2
+            return 2
+        fi
+    fi
+    echo "https://${TUNNEL[host]}, asked without cookies:"
+    tunnel_paths || rc=$?
+    case "$rc" in
+        1) tunnel_stop_open || true ;;
+        4) echo "Not every answer was the login of ${TUNNEL[team]}.cloudflareaccess.com. This does not say whether Grafana is open to others, and nothing was stopped." >&2 ;;
+    esac
+    if [ -n "${TUNNEL[ip]:-}" ]; then
+        tunnel_ports || [ "$rc" != 0 ] || rc=3
+    else
+        echo "Ports 3000 and 8086 were not looked at. From a computer outside this network: smoking-pi tunnel check ${TUNNEL[host]} --team ${TUNNEL[team]} --ip PUBLIC-ADDRESS"
+    fi
+    echo "Not seen by this check: an Access exception on another path of the name (a Bypass policy, a second application), who your policy lets in, and ports on an IPv6 address."
+    return "$rc"
+}
+
+tunnel_access_status() {
+    local host connector
+    host="$(env_get CLOUDFLARE_TUNNEL_HOST)"
+    connector="$(tunnel_connector)"
+    if [ "$connector" = unknown ] && { [ -n "$host" ] || profile_on tunnel; }; then
+        echo "Grafana behind Cloudflare Access: Docker did not answer, so whether its connector runs here is not known."
+        return 0
+    fi
+    if [ "$connector" = yes ] && ! profile_on tunnel; then
+        echo "Grafana behind Cloudflare Access: turned off, but its connector is STILL HERE. Remove it: $(cli_name) tunnel disable"
+        return 0
+    fi
+    [ -n "$host" ] || return 0
+    if profile_on tunnel; then
+        echo "Grafana behind Cloudflare Access: https://$host, connector $(compose ps --format '{{.Status}}' cloudflared 2>/dev/null | grep . || echo "not running"). Check it: $(cli_name) tunnel check"
+    else
+        echo "Grafana behind Cloudflare Access: off (https://$host). Turn it on: $(cli_name) tunnel enable"
+    fi
+}
+
 cmd_tunnel() {
     local action="${1:-status}"; [ $# -gt 0 ] && shift
     case "$action" in
-        status) tunnel_status ;;
+        status) tunnel_access_status; tunnel_status ;;
         start) tunnel_start "$@" ;;
         stop) tunnel_stop ;;
+        enable) tunnel_enable "$@" ;;
+        disable) tunnel_disable "$@" ;;
+        check) tunnel_check "$@" ;;
         -h|--help) usage ;;
-        *) echo "unknown tunnel action: $action (status, start, stop)" >&2; return 2 ;;
+        *) echo "unknown tunnel action: $action (status, start, stop, enable, disable, check)" >&2; return 2 ;;
     esac
 }

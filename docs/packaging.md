@@ -102,6 +102,9 @@ command sets the version:
 | Clone off any tag | Unset, so `dev` | Builds the checkout |
 | Any, with `SMOKING_PI_VERSION=dev` | `dev` | Builds the checkout |
 
+ClickHouse and `cloudflared` are third-party images. The compose files pin their
+versions, the release does not publish them, and Dependabot does not follow them.
+
 `smoking-pi paths` prints which. A bare `docker compose` always means `:dev`.
 `SMOKING_PI_REGISTRY` points a fork at its own registry. The package does not
 write the version into `/etc/default/smoking-pi`, because dpkg keeps an
@@ -178,7 +181,8 @@ inconsistent, and the manifest says so. The directory is mode 700, because it
 holds every secret. Keep a copy off the Pi's SD card.
 
 `restore DIR [--force] [--no-start] [--yes]` refuses a directory with no
-manifest or of another edition. It puts back the env file and config only
+manifest or of another edition. It also refuses one that was cut before its end,
+or that has a damaged tarball, before it changes anything. It puts back the env file and config only
 where they are missing, and `--force` overwrites them. It maps each tarball's key
 to the volume this stack mounts for it, so a fixed-name volume of Basic or
 Standard lands in the right place. It stops the stack, replaces each volume's

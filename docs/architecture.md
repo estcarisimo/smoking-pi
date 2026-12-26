@@ -26,6 +26,10 @@ Wi-Fi link, and which public resolver answers.
 With ClickHouse, only Grafana does, through its own dashboards. The alerter sends
 to Telegram, OpenClaw or a webhook. The MCP server answers assistants.
 
+**Grafana from outside.** `cloudflared` connects Grafana to a public name at
+Cloudflare, where [Access](cloudflare-tunnel-setup.md) asks for a login. No port
+is open for it.
+
 **The house's DNS.** When the router forwards the house's DNS to the Pi, the
 [DNS observer](dns-observer.md) resolves it and counts which services the house
 uses. `smoking-pi dns adopt` turns the top ones into targets.

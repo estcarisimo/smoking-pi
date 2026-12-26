@@ -288,8 +288,7 @@ install_check_lead() {
 # is not asked of Compose: a settings file cut half-way does not render.
 install_never_started() {
     local proj ids vols
-    proj="${COMPOSE_PROJECT_NAME:-$(env_value COMPOSE_PROJECT_NAME)}"
-    proj="${proj:-$SMOKING_PI_EDITION}"
+    proj="$(project_assumed)"
     ids="$(docker ps -aq --filter "label=com.docker.compose.project=$proj")" || return 1
     vols="$(docker volume ls -q --filter "label=com.docker.compose.project=$proj")" || return 1
     [ -z "$ids$vols" ]
@@ -584,7 +583,7 @@ cmd_install() {
             # defaults to `off` -- which is worse to leave unsaid, not
             # better: the container stays up and healthy while nothing is
             # ever delivered. So install_followups asks below, or lists them.
-            sed -i "s/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=$database,$profiles/" "$ENV_FILE"
+            env_set COMPOSE_PROFILES "$(profiles_clean "$database,$profiles")"
             compose up -d || install_failed "starting the optional services failed"
         fi
     else

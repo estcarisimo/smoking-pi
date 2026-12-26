@@ -348,6 +348,17 @@ cmd_config() {
                 echo "Where the published ports listen is set with $(cli_name) fleet lead listen tailscale | public | ADDRESS | all, which checks the address is this host's and that the lead URLs still reach it." >&2
                 return 2
             fi
+            # What makes Grafana public: its command checks for a login first.
+            # Without a token Compose starts nothing at all.
+            if [[ "$key" = CLOUDFLARE_* ]] && { [ "$sub" = set ] || profile_on tunnel; }; then
+                echo "The Cloudflare Tunnel is set with $(cli_name) tunnel enable | disable, which checks that the public name asks for a login." >&2
+                return 2
+            fi
+            [ "$key" != COMPOSE_PROFILES ] || value="$(profiles_clean "$value")"
+            if [ "$key" = COMPOSE_PROFILES ] && [[ ",$value," == *,tunnel,* ]] && ! profile_on tunnel; then
+                echo "The tunnel profile is turned on with $(cli_name) tunnel enable, which checks that the public name asks for a login." >&2
+                return 2
+            fi
             if [ "$key" = FLEET_LEAD_SHARE_HISTORY ]; then
                 echo "Which lead may read this one's history is set with $(cli_name) fleet lead share-history, which shows the lead and its key and asks." >&2
                 return 2

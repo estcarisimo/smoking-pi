@@ -69,12 +69,12 @@ RETIRED_IMAGES="ai-insights"
 
 retire_profiles() {
     local before next p
-    before="$(env_get COMPOSE_PROFILES)"; next="$before"
+    before="$(profiles)"; next="$before"
     for p in $RETIRED_PROFILES; do
         next="$(profiles_from "$next" remove "$p")"
     done
     [ "$next" != "$before" ] || return 0
-    env_set COMPOSE_PROFILES "$next"
+    env_set COMPOSE_PROFILES "$next" || return
     echo "Removed retired profile(s) from COMPOSE_PROFILES: now '$next'."
 }
 
@@ -439,6 +439,10 @@ cmd_upgrade() {
     if [ "$doctor" = 1 ]; then run_doctor --live; fi
 }
 
+backup_stack_down() {
+    echo "The stack is DOWN: it was stopped for the backup and did not start again (see above). Once that is fixed: $(cli_name) up" >&2
+}
+
 cmd_backup() {
     local dir="" online=0
     while [ $# -gt 0 ]; do
@@ -458,11 +462,20 @@ cmd_backup() {
     mkdir -p "$dir/volumes"
     dir="$(cd "$dir" && pwd)"
     echo "Backing up project $proj to $dir"
+    # format=2: whole only with `complete=1`, which is written last. A backup
+    # of a release before that has neither.
     {
-        echo "edition=$SMOKING_PI_EDITION"; echo "project=$proj"
+        echo "format=2"; echo "edition=$SMOKING_PI_EDITION"; echo "project=$proj"
         echo "version=$(installed_version)"
         echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"; echo "online=$online"
     } > "$dir/manifest"
+    # Secrets and the target list: the env file is what `install` refuses to
+    # regenerate, the config directory is the YAML import/export. First, so
+    # that no backup with volumes lacks them.
+    install -m 0600 "$ENV_FILE" "$dir/env"
+    if [ -d "$(config_dir)" ]; then
+        mkdir -p "$dir/config" && cp -a "$(config_dir)/." "$dir/config/"
+    fi
     # The dump is the restore path for a PostgreSQL major (docs/upgrades.md);
     # the volume tarball below is the restore path for everything else.
     if has_service postgres && grep -qx postgres <(compose ps --status running --services 2>/dev/null); then
@@ -481,26 +494,26 @@ cmd_backup() {
         # measurements and buys a restore that works. Whatever happens
         # below, the stack comes back: a failed tar must not leave the
         # monitor down.
-        trap 'echo "backup interrupted: starting the stack again"; compose up -d' EXIT
+        trap 'echo "backup interrupted: starting the stack again"; compose up -d || backup_stack_down' EXIT
         compose down
     fi
     local key name
     while read -r key name; do
         [ -n "$key" ] || continue
         docker run --rm -v "$name:/from:ro" -v "$dir/volumes:/to" alpine:3.20 \
-            tar czf "/to/$key.tgz" -C /from .
+            tar czf "/to/$key.tgz.part" -C /from .
+        mv "$dir/volumes/$key.tgz.part" "$dir/volumes/$key.tgz"
         echo "volume=$key=$name" >> "$dir/manifest"
         echo "  volumes/$key.tgz ($(du -h "$dir/volumes/$key.tgz" | cut -f1)) from $name"
     done <<< "$pairs"
+    echo "complete=1" >> "$dir/manifest"
     if [ "$online" = 0 ]; then
         trap - EXIT
-        compose up -d
-    fi
-    # Secrets and the target list: the env file is what `install` refuses to
-    # regenerate, the config directory is the YAML import/export.
-    install -m 0600 "$ENV_FILE" "$dir/env"
-    if [ -d "$(config_dir)" ]; then
-        mkdir -p "$dir/config" && cp -a "$(config_dir)/." "$dir/config/"
+        if ! compose up -d; then
+            backup_stack_down
+            echo "The backup is complete: $dir" >&2
+            exit 1
+        fi
     fi
     echo "Done: $dir (mode 700; it holds every secret of this install)"
 }
@@ -518,21 +531,48 @@ cmd_restore() {
     done
     [ -n "$dir" ] && [ -f "$dir/manifest" ] || { echo "usage: smoking-pi restore DIR (a directory written by 'smoking-pi backup')" >&2; exit 2; }
     dir="$(cd "$dir" && pwd)"
-    local b_edition; b_edition="$(sed -n 's/^edition=//p' "$dir/manifest")"
+    if grep -qx 'format=2' "$dir/manifest" && ! grep -qx 'complete=1' "$dir/manifest"; then
+        echo "The restore stopped, and nothing was changed: the backup is not whole, because it was cut before its end. Use another one." >&2
+        exit 1
+    fi
+    local new_env=0
+    if [ "$force" = 1 ] || [ ! -f "$ENV_FILE" ]; then new_env=1; fi
+    if [ "$new_env" = 1 ] && [ ! -f "$dir/env" ]; then
+        echo "The restore stopped, and nothing was changed: the backup has no env file ($dir/env), which holds the passwords of its databases." >&2
+        exit 1
+    fi
+    local record_edition=0 b_edition; b_edition="$(sed -n 's/^edition=//p' "$dir/manifest")"
     # A fresh card (packaged, nothing installed, no edition recorded) is
     # restored as the edition it was backed up from, and records it the way
     # `install` does, so the unit starts that one.
     if [ -n "$b_edition" ] && [ "$EDITION_DEFAULTED" = 1 ] && [ "${SMOKING_PI_PACKAGED:-}" = 1 ] && [ -n "$EDITION_FILE" ] \
         && [ ! -f "$ENV_FILE" ] && [ -d "$SMOKING_PI_HOME/editions/$b_edition" ]; then
         SMOKING_PI_EDITION="$b_edition"; EDITION_DIR="$SMOKING_PI_HOME/editions/$b_edition"
-        mkdir -p "$(dirname "$EDITION_FILE")" && printf '%s\n' "$b_edition" > "$EDITION_FILE"
-        echo "  no edition recorded here: restoring as the backup's, $b_edition"
+        record_edition=1
     fi
     need_edition
     [ "$b_edition" = "$SMOKING_PI_EDITION" ] || { echo "backup is of the $b_edition edition, this is $SMOKING_PI_EDITION" >&2; exit 1; }
+    # Each one read to its end, because restoring one empties its volume first.
+    local tarball
+    echo "Checking the backup's tarballs. Large ones take minutes."
+    for tarball in "$dir"/volumes/*.tgz; do
+        [ -e "$tarball" ] || continue
+        if [ ! -r "$tarball" ]; then
+            echo "The restore stopped, and nothing was changed: this user cannot read $tarball. Run this again with sudo, or change the file's owner." >&2
+            exit 1
+        fi
+        if ! tar tzf "$tarball" >/dev/null; then
+            echo "The restore stopped, and nothing was changed: $tarball is damaged or cut. Use another backup." >&2
+            exit 1
+        fi
+    done
+    if [ "$record_edition" = 1 ]; then
+        mkdir -p "$(dirname "$EDITION_FILE")" && printf '%s\n' "$b_edition" > "$EDITION_FILE"
+        echo "  no edition recorded here: restoring as the backup's, $b_edition"
+    fi
     # The env file first: without it Compose cannot even name the project.
     local token_changed=0
-    if [ -f "$ENV_FILE" ] && [ "$force" = 0 ]; then
+    if [ "$new_env" = 0 ]; then
         echo "keeping the existing $ENV_FILE (--force overwrites it with the backup's)"
     else
         # Whether the MCP token this host had is the one coming back (none
@@ -540,10 +580,23 @@ cmd_restore() {
         # what a gateway here was given).
         [ "$(sed -n 's/^MCP_API_TOKEN=//p' "$ENV_FILE" 2>/dev/null | tail -1)" \
             = "$(sed -n 's/^MCP_API_TOKEN=//p' "$dir/env" | tail -1)" ] && [ -f "$ENV_FILE" ] || token_changed=1
-        mkdir -p "$(dirname "$ENV_FILE")" && install -m 0600 "$dir/env" "$ENV_FILE"
-        echo "  env file restored to $ENV_FILE"
+        # Put in place only once its profiles are right, so that no run that
+        # stops here leaves one that starts the tunnel.
+        local new tunnel_was=0
+        mkdir -p "$(dirname "$ENV_FILE")" && new="$(mktemp "$(dirname "$ENV_FILE")/.env.XXXXXX")"
+        if ( ENV_FILE="$dir/env"; profile_on tunnel ); then tunnel_was=1; fi
         # A backup from before a retirement brings its profile back.
-        retire_profiles
+        if ! install -m 0600 "$dir/env" "$new" || ! ( ENV_FILE="$new"; retire_profiles && tunnel_profile_off ) \
+                || ! mv "$new" "$ENV_FILE"; then
+            rm -f "$new"
+            echo "The restore stopped, and nothing was changed: the env file could not be written." >&2
+            exit 1
+        fi
+        echo "  env file restored to $ENV_FILE"
+        if ! tunnel_unchecked "the backup is from when it was last on, and the name may have lost its login since" "$tunnel_was"; then
+            echo "The restore stopped before the config and the volumes: put that right, then run it again." >&2
+            exit 1
+        fi
     fi
     if [ -d "$dir/config" ]; then
         if [ -n "$(ls -A "$(config_dir)" 2>/dev/null)" ] && [ "$force" = 0 ]; then
@@ -577,7 +630,10 @@ cmd_restore() {
     fi
     # As destructive as purge, so the same gate.
     [ "$yes" = 1 ] || confirm_typed "$proj"
-    compose down
+    if ! compose down; then
+        echo "The restore stopped before the volumes: put that right, then run it again." >&2
+        exit 1
+    fi
     local failed=""
     while read -r key name; do
         [ -n "$key" ] || continue
