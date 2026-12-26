@@ -15,6 +15,7 @@ import argparse
 import copy
 import json
 import threading
+import time
 from dataclasses import dataclass
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -179,6 +180,7 @@ class FakeHetzner:
         log: Path | None = None,
         sold_out: tuple[str, ...] = (),
         max_per_page: int = 50,
+        hold_detach: Path | None = None,
     ) -> None:
         self.token = token
         self.max_per_page = max_per_page
@@ -219,6 +221,9 @@ class FakeHetzner:
                 except ApiError as exc:
                     status = exc.status
                     answer = {"error": {"code": exc.code, "message": exc.code}}
+                if hold_detach and url.path.endswith("/actions/detach"):
+                    while hold_detach.exists():
+                        time.sleep(0.05)
                 payload = b"" if answer is None else json.dumps(answer).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -487,9 +492,16 @@ def main() -> None:
     parser.add_argument("--log", type=Path, required=True)
     parser.add_argument("--sold-out", action="append", default=[], metavar="TYPE")
     parser.add_argument("--max-per-page", type=int, default=50)
+    parser.add_argument(
+        "--hold-detach", type=Path, metavar="FILE", help="answer once FILE is gone"
+    )
     args = parser.parse_args()
     with FakeHetzner(
-        args.token, args.log, tuple(args.sold_out), args.max_per_page
+        args.token,
+        args.log,
+        tuple(args.sold_out),
+        args.max_per_page,
+        args.hold_detach,
     ) as fake:
         print(fake.endpoint, flush=True)
         threading.Event().wait()

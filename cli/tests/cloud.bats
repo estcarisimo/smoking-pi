@@ -37,8 +37,9 @@ setup() {
     cd "$BATS_TEST_TMPDIR/bin"
     # TOFU_CUT: the module whose apply is the last thing that the command does
     # before something kills it; or the signal that it gets in the middle of
-    # one, once Hetzner was asked for the volume; or `detach`, Ctrl-C once
-    # Hetzner was asked to detach it. Each plan that is applied is kept.
+    # one, once Hetzner was asked for the volume; or `detach`, Ctrl-C while
+    # Hetzner detaches it: the answer waits until OpenTofu knows that it has to
+    # stop. Each plan that is applied is kept.
     cat > tofu <<STUB
 #!/bin/sh
 echo "tofu \$*" >> "$CALLS"
@@ -47,10 +48,13 @@ case "\$*" in *" apply -json "*) for plan; do :; done; cp "\$plan" "$BATS_TEST_T
 case "\$TOFU_CUT:\$*" in
     detach:*/host\ apply*)
         trap : INT
-        "$REAL_TOFU" "\$@" &
+        touch "$BATS_TEST_TMPDIR/hold"
+        "$REAL_TOFU" "\$@" > "$BATS_TEST_TMPDIR/cut" &
         until grep -q '/actions/detach\$' "$LOG"; do sleep 0.05; done
         kill -INT \$PPID
-        wait; wait; exit ;;
+        until grep -q "Stopping operation" "$BATS_TEST_TMPDIR/cut"; do sleep 0.05; done
+        sleep 1; rm "$BATS_TEST_TMPDIR/hold"
+        wait; cat "$BATS_TEST_TMPDIR/cut"; exit ;;
     keep:*/keep\ apply*|host:*/host\ apply*) "$REAL_TOFU" "\$@"; kill -KILL \$PPID; exit ;;
     INT:*/keep\ apply*|KILL:*/keep\ apply*)
         trap : INT
@@ -165,7 +169,7 @@ hetzner() {
     fi
     [ -z "${FAKE_PID:-}" ] || kill "$FAKE_PID"
     PYTHONDONTWRITEBYTECODE=1 "$REAL_PYTHON" "$REPO/shared/cloud/hetzner/tests/fake_hetzner.py" \
-        --token "$TOKEN" --log "$LOG" "$@" > "$BATS_TEST_TMPDIR/endpoint" 3>&- &
+        --token "$TOKEN" --log "$LOG" --hold-detach "$BATS_TEST_TMPDIR/hold" "$@" > "$BATS_TEST_TMPDIR/endpoint" 3>&- &
     FAKE_PID=$!
     for _ in $(seq 100); do [ ! -s "$BATS_TEST_TMPDIR/endpoint" ] || break; sleep 0.1; done
     HCLOUD_ENDPOINT="$(cat "$BATS_TEST_TMPDIR/endpoint")"
