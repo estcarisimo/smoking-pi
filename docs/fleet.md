@@ -674,7 +674,9 @@ from your own addresses in the provider's firewall.
 
 **Over Tailscale, recommended.** A lead that listens on its tailnet address
 cannot be found from the Internet. Each probe needs Tailscale on its host,
-signed in to the same tailnet. Smoking Pi never installs Tailscale.
+signed in to the same tailnet. You install it there and on the lead, with one
+exception: `smoking-pi cloud apply` installs Tailscale on
+[the server that it creates](lead-on-hetzner.md#create-the-auth-key).
 
 **On a public port.** Use `fleet lead listen public`. The lead's port is
 then the only published port on the public address, and Grafana, InfluxDB

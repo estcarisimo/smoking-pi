@@ -23,6 +23,12 @@ case "$cmd" in
         [ ! -f "$SIM/mounted" ] || echo "data_ready yes"
         [ ! -f "$SIM/package" ] || echo "package $(cat "$SIM/package")"
         [ ! -f "$SIM/package" ] || [ -f "$SIM/older" ] || echo "settles yes"
+        [ ! -f "$SIM/tailnet_kept" ] || [ ! -f "$SIM/mounted" ] || echo "tailnet_kept yes"
+        PATH="$SIM/bin:$PATH"
+        if [ -f "$SIM/bin/tailscale" ]; then
+            printf 'tailscale %s\ntailnet %s\n' "$(tailscale state)" "$(tailscale ip -4)"
+            [ ! -f "$SIM/expires" ] || echo "tailnet_expires $(cat "$SIM/expires")"
+        fi
         [ ! -f "$SIM/volumes" ] || echo "traces $(cat "$SIM/volumes")"
         if [ -f "$SIM/role" ]; then
             echo "env yes"; echo "edition pro"; echo "role $(cat "$SIM/role")"
@@ -36,6 +42,15 @@ case "$cmd" in
         [ ! -f "$SIM/busy" ] || { echo "/var/lib/docker/volumes is in use there, and could not be unmounted." >&2; exit 1; }
         rm -f "$SIM/up" "$SIM/mounted"
         cut_here release && exit 255 ;;
+    "sudo -n bash -s -- tailscale")
+        [ -f "$SIM/mounted" ] || { echo "The data device is not mounted" >&2; exit 1; }
+        mkdir -p "$SIM/bin"; cp "$FAKE_TAILSCALE" "$SIM/bin/tailscale"; touch "$SIM/tailnet_kept"
+        cut_here tailscale && exit 255 ;;
+    "sudo -n bash -s -- tailnet")
+        # The script itself, from a pipe as over SSH, with a /run of this host.
+        cut_here tailnet && exit 255
+        cat "$SSH_LOG.stdin.$n" | sed "s#/run/#$SIM/run-#" | PATH="$SIM/bin:$PATH" bash -s -- tailnet
+        rc=$?; cut_here signed && exit 255; exit "$rc" ;;
     *"bash -s -- '/dev/"*)
         [ "$(cat "$SIM/disk")" != blank ] || echo "$n" >> "$SIM/formatted"
         echo ours > "$SIM/disk"

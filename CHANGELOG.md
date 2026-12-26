@@ -26,10 +26,22 @@ version gets a matching GitHub release and git tag.
   deletes the server and keeps the volume, and `cloud apply NAME` brings the
   same lead back on it. Before a server goes, the lead is stopped and its
   volume unmounted over SSH. Only `cloud destroy --with-data` deletes the
-  volume. With `--listen tailscale`, the command creates the server, says how
-  to put it in the tailnet, and exits 4: the same command then installs the
-  lead. None of this has run against Hetzner's real API
+  volume. None of this has run against Hetzner's real API
   (docs/lead-on-hetzner.md).
+- **A lead on Hetzner that only your tailnet can reach, from one command.**
+  `smoking-pi cloud apply NAME` now installs Tailscale on the server that it
+  created and signs it in with an auth key of yours, before anything there
+  listens. Until now it stopped after it created the server. The operator logged
+  in, installed Tailscale, and ran the command again. After every
+  `--replace`, the server was a new machine in the tailnet with another address,
+  and no probe found the lead until somebody corrected that in Tailscale's
+  console. Hetzner billed the server meanwhile. Tailscale's state is now on the
+  volume, so the new server has the same address and needs no new key. The key
+  comes from `TS_AUTHKEY` or a prompt that does not show it, and goes to the
+  server on SSH's standard input. It is in no argument, no file on your machine,
+  no OpenTofu state and no cloud-init. Without a key, the command says what is
+  left and exits 4. `fleet lead install` still installs no Tailscale. This has
+  not run in a real tailnet (docs/lead-on-hetzner.md).
 - **What a dedicated lead on Hetzner would cost, before paying for it.**
   `smoking-pi cloud plan NAME`, run on your own machine, reads the prices and
   the stock from Hetzner and shows the server, the IPv4, the volume, the open
@@ -177,6 +189,11 @@ version gets a matching GitHub release and git tag.
 
 ### Fixed
 
+- **`smoking-pi links --lan auto` on a host that listens on its tailnet address
+  only.** It stored the address of the default route, where no port listens, so
+  every link in an alert was dead. It now stores the address that Grafana and
+  the web admin listen on. `--lan mdns` is refused there, because the `.local`
+  name leads to the same dead address.
 - **Other users of the host could read a backup while it was written.**
   `smoking-pi backup` made its directory private only at the end, so the
   database dump and the volumes were readable for minutes, or for good when

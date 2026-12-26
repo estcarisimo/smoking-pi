@@ -175,7 +175,7 @@ jobs:
           set -eo pipefail
           lead() { ./cli/smoking-pi fleet lead install "$USER@$HOST_ADDR" --init --version "$DEB_VERSION" --listen "$HOST_ADDR" "$@"; }
           drop_mounts() {
-            for at in /etc/smoking-pi /var/lib/docker/volumes /var/lib/smoking-pi-data; do
+            for at in /var/lib/tailscale /etc/smoking-pi /var/lib/docker/volumes /var/lib/smoking-pi-data; do
               if sudo mountpoint -q "$at"; then sudo umount "$at"; fi
             done
           }
@@ -183,13 +183,15 @@ jobs:
           new_server() {
             { sudo docker ps -q || true; } | xargs -r sudo docker kill > /dev/null
             sudo systemctl disable -q --now smoking-pi docker.socket docker containerd
+            if command -v tailscale > /dev/null; then sudo systemctl disable -q --now tailscaled; fi
             drop_mounts
             # shellcheck disable=SC2046
             sudo env DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq $(dpkg-query -W -f '${db:Status-Status} ${Package}\n' \
-              | awk '$1 == "installed" && $2 ~ /^(smoking-pi|docker|containerd|runc|moby)/ { print $2 }') > purge.log
+              | awk '$1 == "installed" && $2 ~ /^(smoking-pi|docker|containerd|runc|moby|tailscale)/ { print $2 }') > purge.log
             sudo rm -rf --one-file-system /etc/smoking-pi /var/lib/smoking-pi /var/lib/smoking-pi-data /var/lib/docker /var/lib/containerd \
-              /etc/docker /usr/libexec/docker /usr/local/lib/docker /etc/apt/sources.list.d/smoking-pi.list \
-              /etc/systemd/system/docker.service.d/smoking-pi-data.conf /etc/ssh/ssh_host_*
+              /etc/docker /var/lib/tailscale /usr/libexec/docker /usr/local/lib/docker /etc/apt/sources.list.d/smoking-pi.list \
+              /etc/systemd/system/docker.service.d/smoking-pi-data.conf /etc/ssh/ssh_host_* \
+              /etc/systemd/system/tailscaled.service.d /etc/systemd/system/smoking-pi.service.d
             sudo sed -i '/smoking-pi/d' /etc/fstab
             sudo systemctl daemon-reload
             sudo ssh-keygen -A && sudo systemctl restart ssh
@@ -400,12 +402,102 @@ jobs:
           [ "$(grep -cx 'POST /v1/volumes' requests)" = 1 ]
           [ "$(grep -cx 'POST /v1/servers' requests)" = 2 ]
           if grep 'DELETE /v1/volumes' requests; then exit 1; fi
+      # The same in a tailnet. A stub stands in for Tailscale, as a package with
+      # its unit: it is on the network while it runs, and its state says who it is.
+      - name: smoking-pi cloud keeps Tailscale's state on the volume, and a new server has the same address
+        timeout-minutes: 15
+        run: |
+          . "$RUNNER_TEMP/device.sh"
+          new_server
+          DISK=$(readlink -f /dev/disk/by-id/scsi-0HC_Volume_101)
+          sudo losetup -d "$DISK"
+          truncate -s 2G "$RUNNER_TEMP/tailnet.img"
+          DISK=$(sudo losetup -f --show "$RUNNER_TEMP/tailnet.img")
+          sudo ln -sf "$DISK" /dev/disk/by-id/scsi-0HC_Volume_101
+          # Another project, and no state of the lead before. In a tailnet the
+          # second server has another public address.
+          rm -r ~/.local/state/smoking-pi/cloud
+          pkill -f fake_hetzner.py
+          sudo ip addr add 203.0.113.103/32 dev lo
+          HCLOUD_TOKEN=$(printf 'x%.0s' {1..64})
+          rm endpoint
+          nohup python3 shared/cloud/hetzner/tests/fake_hetzner.py --token "$HCLOUD_TOKEN" --log requests-tailnet > endpoint 2> fake.log &
+          for _ in $(seq 50); do [ -s endpoint ] && break; sleep 0.2; done
+          HCLOUD_ENDPOINT=$(cat endpoint)
+          export HCLOUD_TOKEN HCLOUD_ENDPOINT
+          apply() { ./cli/smoking-pi cloud apply office --version "$DEB_VERSION" --get-tofu --confirm office "$@"; }
+
+          mkdir -p stub/DEBIAN stub/usr/bin stub/usr/lib/systemd/system
+          printf 'Package: tailscale\nVersion: 0.0.1\nArchitecture: all\nMaintainer: CI <ci@invalid>\nDescription: a stub\n' > stub/DEBIAN/control
+          cat > stub/usr/bin/tailscale <<'EOF'
+          #!/bin/sh
+          state=/var/lib/tailscale/tailscaled.state
+          case "$1" in
+            ip) ip -4 -o addr show dev ts-stub | sed -n 's/.* inet \([0-9.]*\).*/\1/p' ;;
+            status) if ip link show ts-stub > /dev/null 2>&1; then s=Running; else s=NeedsLogin; fi; printf '{\n  "BackendState": "%s"\n}\n' "$s" ;;
+            up) for a; do case "$a" in --auth-key=file:*) key=$(cat "${a#*=file:}") ;; esac; done
+                [ "$key" = tskey-auth-kCI-NotARealSecret ] || exit 1
+                echo "100.64.0.$(shuf -i 2-250 -n 1)" > "$state"; exec systemctl restart tailscaled ;;
+          esac
+          EOF
+          cat > stub/usr/lib/systemd/system/tailscaled.service <<'EOF'
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          StateDirectory=tailscale
+          StateDirectoryMode=0700
+          ExecStart=/bin/sh -c '[ ! -s /var/lib/tailscale/tailscaled.state ] || { ip link add ts-stub type dummy; ip addr add $$(cat /var/lib/tailscale/tailscaled.state)/32 dev ts-stub; ip link set ts-stub up; }'
+          ExecStop=-/sbin/ip link delete ts-stub
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          chmod +x stub/usr/bin/tailscale
+          dpkg-deb --root-owner-group -b stub tailscale-stub.deb
+          sudo dpkg -i tailscale-stub.deb
+
+          export TS_AUTHKEY=tskey-auth-kCI-NotARealSecret
+          apply --init --ssh-from 192.0.2.1 | tee tailnet.log
+          unset TS_AUTHKEY
+          HOST_ADDR=$(tailscale ip)
+          grep -F "The server is in your tailnet, at $HOST_ADDR." tailnet.log
+          if grep -F NotARealSecret tailnet.log || sudo ls /run/smoking-pi-tailscale-key; then exit 1; fi
+          [ "$(sudo findmnt -no SOURCE -T /var/lib/tailscale)" = "${DISK}[/tailscale]" ]
+          # Nothing of it on the public address.
+          for port in 3000 8086 8443; do
+            [ "$(sudo ss -Hltn "sport = :$port" | awk '{print $4}' | sort | xargs)" = "$(printf '%s\n' "$HOST_ADDR:$port" "127.0.0.1:$port" | sort | xargs)" ]
+          done
+          now=$(date +%s)
+          influx 'write?org=smokeping&bucket=smokeping&precision=s' "$(for i in 1 2 3 4 5; do echo "kept,host=ci value=$i $((now - i * 60))"; done)"
+          same_lead | tee "$RUNNER_TEMP/lead"
+          [ "$(grep -c ',ci' "$RUNNER_TEMP/lead")" = 5 ]
+
+          # Without its mount Tailscale does not start as a new machine, and what
+          # the command prints for a lead that was stopped starts all of it.
+          sudo systemctl stop smoking-pi docker.socket docker tailscaled
+          drop_mounts
+          sudo cp /etc/fstab "$RUNNER_TEMP/fstab"
+          sudo sed -i '/ \/var\/lib\/tailscale /d' /etc/fstab
+          sudo systemctl daemon-reload
+          if sudo systemctl start tailscaled; then exit 1; fi
+          sudo cp "$RUNNER_TEMP/fstab" /etc/fstab
+          sudo systemctl daemon-reload
+          sudo systemctl start docker smoking-pi
+          same_lead | diff "$RUNNER_TEMP/lead" -
+
+          ./cli/smoking-pi cloud destroy office --get-tofu --confirm office
+          if sudo findmnt -S "$DISK" || systemctl is-active docker || ip link show ts-stub; then exit 1; fi
+          new_server
+          sudo dpkg -i tailscale-stub.deb
+          apply | tee back.log
+          grep -F "The server is in your tailnet, at $HOST_ADDR." back.log
+          grep -F 'is back, with its data' back.log
+          same_lead | diff "$RUNNER_TEMP/lead" -
       - name: What went wrong
         if: failure()
         run: |
           tail -n 40 ./*.log || true
           lsblk -f; findmnt -t ext4; cat /etc/fstab
-          sudo systemctl status --no-pager docker 'var-lib-*.mount' 'etc-smoking*.mount' || true
+          sudo systemctl status --no-pager docker tailscaled 'var-lib-*.mount' 'etc-smoking*.mount' || true
           sudo smoking-pi status || true
           sudo journalctl -u smoking-pi --no-pager | tail -n 50
           docker ps -aq | xargs -r -n1 docker logs --tail 30

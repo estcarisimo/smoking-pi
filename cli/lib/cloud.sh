@@ -10,6 +10,10 @@
 #
 # `apply` looks at what exists before every step, so the same command goes on
 # after a cut. What a person chose is in CLOUD_DIR/NAME/lead.json.
+#
+# Two secrets: the project's token goes to Hetzner and to OpenTofu, and a
+# Tailscale auth key goes to the server on SSH's standard input. Neither is in
+# an argument, a file here, a state or cloud-init.
 
 # The release that CI runs the modules with, and the SHA-256 of its archives
 # (tofu_VERSION_SHA256SUMS, signed by OpenTofu's key E3E6E43D84CB852EADB0051D0C0AF313E5FD9F80).
@@ -124,6 +128,14 @@ cloud_ask_token() {
         || { echo "That is not a Hetzner Cloud API token: one is 64 letters and digits. Hetzner was not asked anything." >&2; return 2; }
 }
 
+# Whether CLOUD_TS_KEY is an auth key. An API token or an OAuth client's secret
+# opens more than one machine's sign-in, and no such thing goes to a server.
+cloud_ts_key_valid() {
+    [[ "$CLOUD_TS_KEY" =~ ^tskey-auth-[A-Za-z0-9_-]+$ ]] && return 0
+    echo "That is not a Tailscale auth key: one starts with tskey-auth-. (An API access token and an OAuth client secret do more, and are not taken.)" >&2
+    return 2
+}
+
 # The public IPv4 address this machine leaves from, as Cloudflare's resolver
 # address sees it, or nothing.
 cloud_own_v4() {
@@ -222,7 +234,7 @@ cloud_read() {
             --listen)
                 [[ "$2" =~ ^(tailscale|public)$ ]] \
                     || { echo "--listen $2: tailscale, or public (the lead's port 8443 open to every address)." >&2; return 2; }
-                CLOUD_ARGS+=("$1" "$2") ;;
+                CLOUD_ARGS+=("$1" "$2"); CLOUD[listen]="$2" ;;
             *) CLOUD_ARGS+=("$1" "$2") ;;
         esac
         CLOUD_GIVEN+=("$1" "$2"); shift 2
@@ -272,6 +284,10 @@ cloud_read_lead() {
     fi
     [[ "${CLOUD[version]}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(~rc\.[0-9]+)?$ ]] || { echo "--version ${CLOUD[version]}: X.Y.Z, a published release." >&2; return 2; }
     CLOUD_ARGS+=(--version-text "smoking-pi ${CLOUD[version]}$([ "${CLOUD[version]}" != "$own" ] || echo ", the same as this command")")
+    if [ "$sub" = apply ] && [ -n "$CLOUD_TS_KEY" ] && [ "${CLOUD[listen]:-}" != public ] \
+        && [ "$(cloud_chosen "$name" settings public)" != True ]; then
+        cloud_ts_key_valid || { echo "It came from TS_AUTHKEY. Nothing was changed." >&2; return 2; }
+    fi
     cloud_find_tofu "${CLOUD[get]:-0}" || return
     if [ "$sub" = plan ]; then cloud_ask_token "a read-only one is enough"
     else cloud_ask_token "with read and write permission"
@@ -436,7 +452,7 @@ cloud_wait() {
 cloud_apply() {
     local js="" listen=tailscale public name urls url us=() rc=0 LEAD_HOST_IN_FLEET=""
     # Shared with cloud_server and leadhost.sh, for this command only.
-    local LEAD_HOST_SSH="" LEAD_HOST_KNOWN="" LEAD_HOST_SUDO="" LEAD_HOST_AT="" LEAD_HOST_DEVICE=""
+    local LEAD_HOST_SSH="" LEAD_HOST_KNOWN="" LEAD_HOST_SUDO="" LEAD_HOST_AT="" LEAD_HOST_DEVICE="" LEAD_HOST_REFUSED=0
     local -A LEAD_HOST=()
     cloud_read_lead apply "$@" || return
     # Piped in, a join string is checked before anything costs money. On a
@@ -468,10 +484,7 @@ cloud_apply() {
     [ -z "$name" ] || set -- "$@" --name "$name"
     IFS=, read -ra us <<< "$urls"
     for url in "${us[@]}"; do set -- "$@" --url "$url"; done
-    if [ "$listen" = tailscale ] && ! ipv4_valid "${LEAD_HOST[tailnet]:-}"; then
-        cloud_tailscale_next "$@"
-        return 4
-    fi
+    [ "$listen" != tailscale ] || cloud_tailnet || return
 
     echo; echo "== Installing the lead on it: smoking-pi fleet lead install$(printf ' %q' "$@")"
     if [ -n "$js" ]; then fleet_lead_install "$@" < <(printf '%s\n' "$js") || rc=$?
@@ -490,24 +503,67 @@ cloud_apply() {
     cloud_show "${CLOUD[name]}" || [ "$rc" != 0 ] || rc=1
     LEAD_HOST_AT="${LEAD_HOST[tailnet]:-}"
     echo "Grafana: $(lead_host_grafana "$listen")"
+    [ "$listen" != tailscale ] || [ -z "${LEAD_HOST[tailnet_expires]:-}" ] \
+        || echo "The server's sign-in to Tailscale ends on ${LEAD_HOST[tailnet_expires]%%T*}, and then no probe reaches the lead. In Tailscale's admin console, turn off key expiry for it."
     return "$rc"
 }
 
-# The server is there and is not in the tailnet. Arguments: what `fleet lead
-# install` takes.
-cloud_tailscale_next() {
-    cat <<NEXT
+# The server in the tailnet, before anything there listens: Tailscale installed,
+# its sign-in on the volume, and an auth key only when that signs in to nothing.
+# Status 4: it is not in the tailnet yet.
+cloud_tailnet() {
+    local rc=0 used=""
+    if [ "${LEAD_HOST[tailnet_kept]:-}" != yes ] || ! ipv4_valid "${LEAD_HOST[tailnet]:-}"; then
+        if [ "${LEAD_HOST[data_ready]:-}" != yes ]; then
+            lead_host_check_data > /dev/null
+            [ "$LEAD_HOST_REFUSED" = 0 ] || { lead_host_check_data >&2; return 1; }
+            lead_host_prepare_data || return
+        fi
+        echo; echo "== Installing Tailscale on $LEAD_HOST_SSH"
+        lead_host_tailscale_script | lead_ssh "${LEAD_HOST_SUDO}bash -s -- tailscale" || rc=$?
+        [ "$rc" = 0 ] || { lead_ssh_failed "$rc" "installing Tailscale"; return 1; }
+        lead_host_read || { lead_ssh_failed 255 "looking at the server again"; return 1; }
+    fi
+    if [ "${LEAD_HOST[tailscale]:-}" = NeedsLogin ]; then
+        if [ -z "$CLOUD_TS_KEY" ] && [ -t 0 ]; then
+            printf "A Tailscale auth key, for one use and with a tag (Tailscale's admin console, Settings, Keys; it is not shown or kept; none: sign the server in by hand): " >&2
+            IFS= read -rs CLOUD_TS_KEY || true
+            echo >&2
+            CLOUD_TS_KEY="${CLOUD_TS_KEY//[[:space:]]/}"
+        fi
+        if [ -n "$CLOUD_TS_KEY" ] && cloud_ts_key_valid; then
+            echo; echo "== Signing $LEAD_HOST_SSH in to your tailnet"
+            { lead_host_tailnet_script; printf '%s\n' "$CLOUD_TS_KEY"; } | lead_ssh "${LEAD_HOST_SUDO}bash -s -- tailnet" || rc=$?
+            used=1
+            [ "$rc" != 255 ] || { lead_ssh_failed "$rc" "signing the server in to Tailscale"; return 1; }
+            lead_host_read || { lead_ssh_failed 255 "looking at the server again"; return 1; }
+        fi
+    fi
+    [ -z "$CLOUD_TS_KEY" ] || [ -n "$used" ] || echo "The Tailscale auth key was not used."
+    CLOUD_TS_KEY=""
+    if ! ipv4_valid "${LEAD_HOST[tailnet]:-}"; then cloud_tailnet_next; return 4; fi
+    echo "The server is in your tailnet, at ${LEAD_HOST[tailnet]}."
+}
 
-The server runs, and it is not a lead yet: it is not in your tailnet, and this
-command does not install Tailscale. Two steps are left:
-  1. On the server (ssh $LEAD_HOST_SSH), put it in your tailnet:
-       curl -fsSL https://tailscale.com/install.sh | sh
-       sudo tailscale up
-     In Tailscale's admin console, turn off key expiry for it.$([ -z "$LEAD_HOST_IN_FLEET" ] || printf '\n     Its volume holds a lead whose probes look for it at %s:\n     remove the old machine there, and give this one its address.' "${LEAD_HOST[urls]}")
-  2. Here, the same command again: smoking-pi cloud apply ${CLOUD[name]}
-     It goes on with the install, which by hand is:
-       smoking-pi fleet lead install$(printf ' %q' "$@")
+# The server is there, with Tailscale on it, and is not in the tailnet.
+cloud_tailnet_next() {
+    echo
+    echo "The server runs, and it is not a lead yet: it is not in your tailnet. What is left:"
+    case "${LEAD_HOST[tailscale]:-}" in
+        NeedsMachineAuth) echo "  1. Approve it in Tailscale's admin console." ;;
+        NeedsLogin)
+            cat <<NEXT
+  1. Create an auth key in Tailscale's admin console, under Settings, Keys: for
+     one use, with a tag, and not ephemeral. The command in step 2 asks for it on
+     a terminal, and takes it from TS_AUTHKEY.
+     Or sign the server in yourself, and turn off key expiry for it there:
+       ssh -t $LEAD_HOST_SSH sudo tailscale up --accept-dns=false
 NEXT
+            ;;
+        *) echo "  1. See why Tailscale does not connect (it says: ${LEAD_HOST[tailscale]:-nothing}): ssh $LEAD_HOST_SSH sudo tailscale status" ;;
+    esac
+    [ -z "$LEAD_HOST_IN_FLEET" ] || printf '     The volume holds a lead whose probes look for it at %s.\n     If the server gets another address, give it that one in the admin console.\n' "${LEAD_HOST[urls]:-its old address}"
+    echo "  2. Run the same command again: smoking-pi cloud apply ${CLOUD[name]}"
 }
 
 cloud_destroy() {
@@ -552,8 +608,11 @@ cmd_cloud() {
     # Shared with the functions above, for this command only.
     local CLOUD_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/smoking-pi/cloud"
     local CLOUD_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/smoking-pi/tofu"
-    local CLOUD_TOFU="" CLOUD_TOKEN="" CLOUD_ARGS=() CLOUD_GIVEN=()
+    local CLOUD_TOFU="" CLOUD_TOKEN="" CLOUD_TS_KEY="${TS_AUTHKEY:-}" CLOUD_ARGS=() CLOUD_GIVEN=()
     local -A CLOUD=()
+    # Not for the programs that this one runs.
+    unset TS_AUTHKEY
+    CLOUD_TS_KEY="${CLOUD_TS_KEY//[[:space:]]/}"
     case "$sub" in
         plan) shift ;;
         status) shift; needs+=" timeout" ;;
@@ -564,6 +623,7 @@ cmd_cloud() {
         case "$arg" in
             -h|--help) command_help cloud; return 0 ;;
             spfleet*|-*=spfleet*) lead_string_refused; return ;;
+            *tskey-*) echo "Not as an argument: a Tailscale key shows in 'ps' and the shell's history. Paste it when asked, or set TS_AUTHKEY." >&2; return 2 ;;
         esac
     done
     if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ]; then

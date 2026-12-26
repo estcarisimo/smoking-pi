@@ -28,7 +28,8 @@ The host needs:
   arm64, with about 2 GB of memory and 10 GB of free disk.
 - A user with `sudo` that asks for no password, or root.
 - Tailscale, signed in, when the probes reach the lead over your tailnet.
-  This command does not install it.
+  This command does not install it. `smoking-pi cloud apply` does, on the server
+  that it creates.
 - A blank disk, such as a provider's volume, when you want to be able to
   [replace the server](#keep-the-data-on-its-own-disk) and keep the lead.
 
@@ -211,7 +212,8 @@ lead's address already leads to the new server, give that address with
 
 These things are not on the data device, so set them up again if you use them:
 
-- Tailscale's identity. A new server is a new machine in your tailnet.
+- Tailscale's identity. A new server is a new machine in your tailnet. (On a
+  server that `smoking-pi cloud apply` created, it is on the data device.)
 - The [watchdog](watchdog.md), and your changes to `/etc/default/smoking-pi`.
 - The images. The new server downloads them.
 
