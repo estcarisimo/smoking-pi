@@ -40,8 +40,10 @@ version gets a matching GitHub release and git tag.
   comes from `TS_AUTHKEY` or a prompt that does not show it, and goes to the
   server on SSH's standard input. It is in no argument, no file on your machine,
   no OpenTofu state and no cloud-init. Without a key, the command says what is
-  left and exits 4. `fleet lead install` still installs no Tailscale. This has
-  not run in a real tailnet (docs/lead-on-hetzner.md).
+  left and exits 4. It does the same when the server's sign-in ended, or when
+  the tailnet has to approve the server: Tailscale has an address then, and is
+  not connected. `fleet lead install` still installs no Tailscale. This has not
+  run in a real tailnet (docs/lead-on-hetzner.md).
 - **What a dedicated lead on Hetzner would cost, before paying for it.**
   `smoking-pi cloud plan NAME`, run on your own machine, reads the prices and
   the stock from Hetzner and shows the server, the IPv4, the volume, the open

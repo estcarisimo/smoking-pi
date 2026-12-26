@@ -513,7 +513,7 @@ cloud_apply() {
 # Status 4: it is not in the tailnet yet.
 cloud_tailnet() {
     local rc=0 used=""
-    if [ "${LEAD_HOST[tailnet_kept]:-}" != yes ] || ! ipv4_valid "${LEAD_HOST[tailnet]:-}"; then
+    if [ "${LEAD_HOST[tailnet_kept]:-}" != yes ] || ! lead_host_in_tailnet; then
         if [ "${LEAD_HOST[data_ready]:-}" != yes ]; then
             lead_host_check_data > /dev/null
             [ "$LEAD_HOST_REFUSED" = 0 ] || { lead_host_check_data >&2; return 1; }
@@ -541,7 +541,7 @@ cloud_tailnet() {
     fi
     [ -z "$CLOUD_TS_KEY" ] || [ -n "$used" ] || echo "The Tailscale auth key was not used."
     CLOUD_TS_KEY=""
-    if ! ipv4_valid "${LEAD_HOST[tailnet]:-}"; then cloud_tailnet_next; return 4; fi
+    if ! lead_host_in_tailnet; then cloud_tailnet_next; return 4; fi
     echo "The server is in your tailnet, at ${LEAD_HOST[tailnet]}."
 }
 

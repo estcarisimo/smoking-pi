@@ -905,6 +905,30 @@ POST volumes/N/actions/change_protection" ] || { happened; false; }
     says "The volume holds a lead whose probes look for it at https://100.64.0.7:8443."
 }
 
+@test "cloud apply in a tailnet whose sign-in ended: the address alone is not the tailnet, and a good key renews it" {
+    hetzner
+    create_lead office
+    not_in_the_tailnet() {
+        exits 4
+        says "it is not in your tailnet"
+        says "Create an auth key"
+        says_not "The server is in your tailnet"
+        if happened | grep 'smoking-pi \(install\|fleet\)'; then false; fi
+    }
+    : > "$LOG"; : > "$TAILNET/log"
+    # Tailscale keeps the address of a sign-in that ended.
+    : > "$SIMS/101/expired"
+    cloud apply office
+    not_in_the_tailnet
+    TS_AUTHKEY=tskey-auth-kOld-Used cloud apply office
+    says "invalid key"
+    not_in_the_tailnet
+    TS_AUTHKEY="$(auth_key)" cloud apply office
+    exits 0
+    says "The server is in your tailnet, at 100.64.0.7."
+    [ "$(wc -l < "$TAILNET/machines")" -eq 1 ]
+}
+
 @test "cloud apply in a tailnet without a key: the server stays, it says what is left, and then the lead comes" {
     hetzner
     cloud apply office --init --confirm office

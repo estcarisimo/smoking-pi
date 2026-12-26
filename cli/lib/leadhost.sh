@@ -389,6 +389,12 @@ lead_host_check_ports() {
     fi
 }
 
+# The host is in its tailnet. An address alone does not say so: Tailscale keeps
+# it when the sign-in ended, and has it before an administrator approves the host.
+lead_host_in_tailnet() {
+    [ "${LEAD_HOST[tailscale]:-}" = Running ] && ipv4_valid "${LEAD_HOST[tailnet]:-}"
+}
+
 # --listen, against the addresses the host holds. Sets LEAD_HOST_AT, where
 # the lead's port will listen (empty: every address). No choice here puts
 # Grafana or InfluxDB on a public address: `public` is the lead's port alone.
@@ -407,7 +413,7 @@ lead_host_check_listen() {
             fi ;;
         tailscale)
             LEAD_HOST_AT="${LEAD_HOST[tailnet]:-}"
-            if ipv4_valid "$LEAD_HOST_AT"; then
+            if lead_host_in_tailnet; then
                 lead_host_row ok listen "the tailnet address $LEAD_HOST_AT only"
             else
                 LEAD_HOST_AT=""
