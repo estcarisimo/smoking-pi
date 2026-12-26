@@ -926,7 +926,19 @@ POST volumes/N/actions/change_protection" ] || { happened; false; }
     TS_AUTHKEY="$(auth_key)" cloud apply office
     exits 0
     says "The server is in your tailnet, at 100.64.0.7."
+    # Once more, and Tailscale started since: it has no address then.
+    echo restarted > "$SIMS/101/expired"
+    : > "$LOG"
+    TS_AUTHKEY=tskey-auth-kOld-Used cloud apply office
+    says "invalid key"
+    not_in_the_tailnet
+    # The refused key left Tailscale in no state at all, and a good one is taken.
+    TS_AUTHKEY="$(auth_key)" cloud apply office
+    exits 0
+    says "The server is in your tailnet, at 100.64.0.7."
+    # The same machine throughout. An ended sign-in needs no --force-reauth.
     [ "$(wc -l < "$TAILNET/machines")" -eq 1 ]
+    if grep -e --force-reauth "$TAILNET/log"; then false; fi
 }
 
 @test "cloud apply in a tailnet without a key: the server stays, it says what is left, and then the lead comes" {

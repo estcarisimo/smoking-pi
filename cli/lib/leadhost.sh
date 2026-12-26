@@ -739,6 +739,7 @@ file=/run/smoking-pi-tailscale-key
 trap 'rm -f "$file"' EXIT
 printf '%s\n' "$line" > "$file"
 # Never the server's DNS: a container keeps the resolver that it started with.
+# No --force-reauth: with a key, `up` signs in again after a sign-in that ended.
 tailscale up --accept-dns=false --timeout=60s --auth-key="file:$file" </dev/null
 exit
 }

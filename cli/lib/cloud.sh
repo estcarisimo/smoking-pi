@@ -524,7 +524,8 @@ cloud_tailnet() {
         [ "$rc" = 0 ] || { lead_ssh_failed "$rc" "installing Tailscale"; return 1; }
         lead_host_read || { lead_ssh_failed 255 "looking at the server again"; return 1; }
     fi
-    if [ "${LEAD_HOST[tailscale]:-}" = NeedsLogin ]; then
+    # (NoState: also what a refused key leaves after a sign-in that ended.)
+    if [[ "${LEAD_HOST[tailscale]:-}" =~ ^(NeedsLogin|NoState)$ ]]; then
         if [ -z "$CLOUD_TS_KEY" ] && [ -t 0 ]; then
             printf "A Tailscale auth key, for one use and with a tag (Tailscale's admin console, Settings, Keys; it is not shown or kept; none: sign the server in by hand): " >&2
             IFS= read -rs CLOUD_TS_KEY || true
@@ -551,7 +552,7 @@ cloud_tailnet_next() {
     echo "The server runs, and it is not a lead yet: it is not in your tailnet. What is left:"
     case "${LEAD_HOST[tailscale]:-}" in
         NeedsMachineAuth) echo "  1. Approve it in Tailscale's admin console." ;;
-        NeedsLogin)
+        NeedsLogin|NoState)
             cat <<NEXT
   1. Create an auth key in Tailscale's admin console, under Settings, Keys: for
      one use, with a tag, and not ephemeral. The command in step 2 asks for it on

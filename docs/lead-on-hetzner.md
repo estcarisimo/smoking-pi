@@ -264,10 +264,11 @@ The new server has the same address. For `--listen public`, Hetzner keeps the
 IPv4. In a tailnet, Tailscale's state is on the volume, so the new server is the
 same machine there and needs no new auth key.
 
-If you removed that machine in Tailscale's admin console, or its sign-in ended,
-the command asks for an auth key. The server can then get another address, where
-no probe looks for the lead. The command refuses that, and names the address.
-Give it to the server in the admin console, and run the command again.
+If its sign-in ended, or you removed that machine in Tailscale's admin console,
+the command asks for an auth key and signs the server in again. A machine that
+you removed can get another address, where no probe looks for the lead. The
+command refuses that, and names the old address. Give that one to the server in
+the admin console, and run the command again.
 
 ## Destroy it
 
