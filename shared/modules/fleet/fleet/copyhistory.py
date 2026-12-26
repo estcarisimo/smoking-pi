@@ -650,7 +650,7 @@ class Copy:
         now = row._replace(state="gone" if total < row.total else "done", term=self.term,
                            total=max(total, row.total), why=None)
         if total == 0 or (row.state == "done" and total == row.total and reconcile.complete(
-                theirs, self._patient(lambda: self.here.count(name, hour, folded=False)))):
+                theirs, self._held(name, row))):
             self.ledger.record(name, hour, now)
             return
         for _ in range(TRIES):
@@ -673,6 +673,14 @@ class Copy:
         self.ledger.record(name, hour, now._replace(
             state="failed", term=None,
             why=why or f"{total} values there, {len(here)} of them here"))
+
+    def _held(self, name: str, row: Row) -> dict[str, int]:
+        """The values here from the hour's first copied point to its last. In
+        the hour of a move this lead gets points of its own after that, and
+        they would hide a loss. Between the two it can hold more than was
+        copied: an exporter writes a point late, or this lead led then too."""
+        return self._patient(lambda: self.here.count(
+            name, row.since, row.until + 1, folded=False))
 
     def _write(self, name: str, body: bytes) -> str | None:
         """None, or why InfluxDB here did not take every point."""
@@ -798,8 +806,7 @@ class Copy:
             self.say(f"{self._named(name)}: counting here the {len(copied)} hours that an earlier "
                      "run copied")
         for ledger, hour, row in copied:
-            here = self._patient(lambda: self.here.count(name, hour, folded=False))
-            if sum(here.values()) < row.total:
+            if sum(self._held(name, row).values()) < row.total:
                 ledger.record(name, hour, row._replace(
                     state="failed", term=None, why="it was copied, and is not here any more"))
 
