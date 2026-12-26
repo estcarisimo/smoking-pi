@@ -2739,12 +2739,10 @@ fleet_lead_share_history() {
     done
     if [ "$stop" = 1 ]; then
         [ -z "$ref" ] || { echo "--with or --stop, not both" >&2; return 2; }
-        if [ -z "$(env_get FLEET_LEAD_SHARE_HISTORY)" ]; then
-            echo "No lead may read this one's history; nothing to stop."
-            return 0
-        fi
+        # Applied when nothing is set too: an earlier --stop may have been
+        # written and not applied.
         fleet_lead_share_history_set "" || return 1
-        echo "No lead may read this one's history any more."
+        echo "No lead may read this one's history."
         return 0
     fi
     about="$(fleet_admin share-history ${ref:+--with "$ref"})" || return 1
@@ -2789,7 +2787,7 @@ fleet_lead_id_and_key() {
 # Write who may read ("" for nobody), and recreate the lead service with it.
 fleet_lead_share_history_set() {
     env_set FLEET_LEAD_SHARE_HISTORY "$1" || { echo "FLEET_LEAD_SHARE_HISTORY could not be written; nothing changed." >&2; return 1; }
-    config_apply FLEET_LEAD_SHARE_HISTORY || { echo "Written, but not applied (see above): $(cli_name) up" >&2; return 1; }
+    config_apply FLEET_LEAD_SHARE_HISTORY || { echo "Written, but not applied (see above): until '$(cli_name) up' works, this lead goes by who could read before. '$(cli_name) fleet lead share-history' says who that is." >&2; return 1; }
 }
 
 # On the active lead: a lead join string for the host that becomes a standby.
