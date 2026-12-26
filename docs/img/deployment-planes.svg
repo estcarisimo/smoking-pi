@@ -77,8 +77,8 @@
 <g transform="translate(428,813) scale(0.833)" fill="none" stroke="#047857" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6c0-1.7 3.1-3 7-3s7 1.3 7 3-3.1 3-7 3-7-1.3-7-3zM5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 12c0 1.7 3.1 3 7 3s7-1.3 7-3"/></g>
 <text x="458" y="829" font-size="17" font-weight="700" fill="#047857">InfluxDB</text>
 <text x="428" y="855" font-size="12" font-weight="700" letter-spacing="1" fill="#64748b">STORE</text>
-<text x="428" y="877" font-size="14" fill="#1f2937">the history of every probe,</text>
-<text x="428" y="898" font-size="14" fill="#1f2937">kept until you set a limit</text>
+<text x="428" y="877" font-size="14" fill="#1f2937">each probe&#x27;s history since it</text>
+<text x="428" y="898" font-size="14" fill="#1f2937">joined, until you set a limit</text>
 <rect x="760" y="784" width="270" height="132" rx="14" fill="#eff6ff" stroke="#1e40af" stroke-width="2.25" filter="url(#shadow)"/>
 <g transform="translate(778,799) scale(0.833)" fill="none" stroke="#1e40af" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 11h14v10H5zM8 11V8a4 4 0 0 1 8 0v3"/></g>
 <text x="808" y="815" font-size="17" font-weight="700" fill="#1e40af">Fleet lead</text>

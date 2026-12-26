@@ -724,7 +724,7 @@ PLANES = Drawing(
              ("Visualize:", "every probe, one by one", "and side by side"),
              60, 784, 270, 132, "core", icon="chart", services=("grafana",)),
         Node("lead-store", "InfluxDB",
-             ("Store:", "the history of every probe,", "kept until you set a limit"),
+             ("Store:", "each probe's history since it", "joined, until you set a limit"),
              410, 784, 270, 132, "store", icon="db", services=("influxdb",)),
         Node("fleet-lead", "Fleet lead",
              ("Control:", "lets in only the probes that", "you added to the fleet"),

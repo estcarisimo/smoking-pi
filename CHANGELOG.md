@@ -23,7 +23,8 @@ version gets a matching GitHub release and git tag.
   `tools/architecture/architecture.py` writes both drawings, and the
   architecture drawing does not change. The guides for a lead over SSH and on
   Hetzner said that a standby was enough in place of a backup. They now say what
-  a standby does not hold.
+  a standby does not hold, and to copy the history before the old lead is
+  deleted.
 - **Grafana at a name of yours, behind a Cloudflare Access login, with one
   command.** `smoking-pi tunnel enable HOSTNAME --team TEAM` runs `cloudflared`
   as a service of the Pro stack. It publishes no port, and it is off by default.
