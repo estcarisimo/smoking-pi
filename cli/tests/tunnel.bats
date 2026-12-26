@@ -71,14 +71,21 @@ case "$*" in
         [ -z "$OPENS" ] || echo "$OPENS" > "$EDGE"
         [ -z "$SIGNAL" ] || kill -s "$SIGNAL" "$(cat "$BATS_TEST_TMPDIR/pid")"
         [ "$UP_FAILS" != 1 ] || exit 1
+        # (`once`: only the first one.)
+        if [ "$UP_FAILS" = once ] && [ ! -e "$BATS_TEST_TMPDIR/failed" ]; then touch "$BATS_TEST_TMPDIR/failed"; exit 1; fi
         [ -z "$UP_FAILS" ] || ! grep -q "=$UP_FAILS$" "$SMOKING_PI_ENV_FILE" || exit 1 ;;
     *" rm -sf cloudflared") [ -z "$RM_FAILS" ] || exit 1; rm -f "$CONNECTOR" ;;
+    *" restart "*cloudflared) touch "$CONNECTOR" ;;
+    # The whole stack: the connector too, with its profile.
+    *" up "*) case ",$COMPOSE_PROFILES," in *,tunnel,*) touch "$CONNECTOR" ;; esac ;;
+    *" config "*) echo '{"name":"pro","volumes":{"influxdb-data":{"name":"pro_influxdb-data"}},"services":{"influxdb":{"volumes":[{"type":"volume","source":"influxdb-data"}]}}}' ;;
     *" ps -aq cloudflared") [ -z "$PS_FAILS" ] || exit 1; [ ! -e "$CONNECTOR" ] || echo 0123456789ab ;;
     *" logs "*" cloudflared") echo "ERR Unauthorized: Invalid tunnel secret" ;;
     *" ps --format "*" cloudflared") echo "Up 2 minutes (healthy)" ;;
 esac
 STUB
     printf '#!/bin/sh\necho "2: eth0    inet 192.0.2.10/24 brd 192.0.2.255"\n' > bin/ip
+    printf '#!/bin/sh\nexit 1\n' > bin/systemctl
     chmod +x bin/*
     PATH="$PWD/bin:$PATH"
 }
@@ -101,6 +108,8 @@ port() { awk -v n="$1" '$1 == n { print $2 }' "$BATS_TEST_TMPDIR/ports"; }
 edge() { port "$1" > "$EDGE"; }
 
 enable() { "$CLI" tunnel enable grafana.example.com --team example <<< "$TOKEN"; }
+
+profiles_have_tunnel() { [[ ",$(setting COMPOSE_PROFILES)," == *,tunnel,* ]]; }
 
 setting() { sed -n "s/^$1=//p" "$SMOKING_PI_ENV_FILE"; }
 
@@ -296,6 +305,90 @@ other 4"
     failed
 }
 
+@test "restore leaves the tunnel off, keeps its token, and says how to turn it on" {
+    local list
+    for list in influxdb,tunnel "influxdb, tunnel"; do
+        # Taken with the tunnel on; off since, and the name has lost its login.
+        rm -rf b; mkdir -p b/volumes
+        printf 'edition=pro\nproject=pro\nonline=0\n' > b/manifest
+        printf "COMPOSE_PROFILES='%s'\nCLOUDFLARE_TUNNEL_TOKEN=%s\nCLOUDFLARE_TUNNEL_HOST=grafana.example.com\nCLOUDFLARE_ACCESS_TEAM=example\n" "$list" "$TOKEN" > b/env
+        : > b/volumes/influxdb-data.tgz
+        run "$CLI" restore b --force --yes
+        [ "$status" -eq 0 ]
+        [[ "$output" == *"The tunnel to Grafana is turned off"*"tunnel enable"* ]]
+        [ ! -e "$CONNECTOR" ]
+        [ "$(setting COMPOSE_PROFILES)" = influxdb ]
+        [ "$(setting CLOUDFLARE_TUNNEL_TOKEN)" = "$TOKEN" ]
+        run "$CLI" up
+        [ ! -e "$CONNECTOR" ]
+    done
+    # One that runs meanwhile goes too: `down` leaves it, its profile being off.
+    touch "$CONNECTOR"
+    run "$CLI" restore b --force --yes --no-start
+    [ "$status" -eq 0 ]
+    [ ! -e "$CONNECTOR" ]
+    # Nothing else keeps a profile that Compose reads as every one.
+    printf 'COMPOSE_PROFILES=*\nCLOUDFLARE_TUNNEL_TOKEN=%s\n' "$TOKEN" > b/env
+    run "$CLI" restore b --force --yes
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"every profile"* ]]
+    if grep -q '^docker compose .* up -d$' <(tail -n 5 "$CALLS"); then false; fi
+}
+
+@test "an install over an old lead's data disk leaves the tunnel off, and one on the same server does not" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead,tunnel\nSMOKING_PI_ROLE=lead\nCLOUDFLARE_TUNNEL_TOKEN=%s\n' "$TOKEN" > "$SMOKING_PI_ENV_FILE"
+    run "$CLI" install --role lead --yes
+    [[ "$output" == *"already a dedicated lead"*"The tunnel to Grafana is turned off"* ]]
+    [ ! -e "$CONNECTOR" ]
+    [ "$(setting COMPOSE_PROFILES)" = influxdb,fleet-lead ]
+    enable
+    run "$CLI" install --role lead --yes
+    [ -e "$CONNECTOR" ]
+    [ "$(setting COMPOSE_PROFILES)" = influxdb,fleet-lead,tunnel ]
+}
+
+@test "commands that change other profiles, and a new install, do not turn the tunnel on" {
+    enable
+    "$CLI" tunnel disable
+    local args
+    for args in "disable mcp" "enable pathmeter mcp" "upgrade --skip-doctor" up "role lead --stop-measuring"; do
+        # shellcheck disable=SC2086
+        run "$CLI" $args
+        [ "$status" -eq 0 ]
+    done
+    [[ "$(setting COMPOSE_PROFILES)" == *fleet-lead* ]]
+    [ ! -e "$CONNECTOR" ]
+    if profiles_have_tunnel; then false; fi
+    rm "$SMOKING_PI_ENV_FILE"
+    local list
+    for list in tunnel "mcp,tunnel" "*"; do
+        run "$CLI" install --yes --profiles "$list"
+        [ "$status" -eq 2 ]
+        [ ! -e "$SMOKING_PI_ENV_FILE" ]
+    done
+}
+
+@test "an env file that cannot be written stays whole, and disable says that the profile is on" {
+    enable
+    local before real name
+    before="$(cat "$SMOKING_PI_ENV_FILE")"
+    # A full disk: what replaces a line fails, and what copies the file does.
+    for name in awk cat; do
+        real="$(PATH="${PATH#*:}" command -v "$name")"
+        printf '#!/bin/sh\ncase "$*" in *k=COMPOSE_PROFILES*|"$SMOKING_PI_ENV_FILE") exit 2 ;; esac\nexec "%s" "$@"\n' "$real" > "bin/$name"
+    done
+    run "$CLI" tunnel disable
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"its profile is STILL ON"* && "$output" != *"is off"* ]]
+    [ "$("$real" "$SMOKING_PI_ENV_FILE")" = "$before" ]
+    [ ! -e "$CONNECTOR" ]
+    # A key that the file does not have yet, under `||`.
+    run bash -c 'ENV_FILE="$SMOKING_PI_ENV_FILE"; . "$0/cli/lib/env.sh"; env_set NEW_KEY x || echo refused' "$REPO"
+    [[ "$output" == *"refused"* ]]
+    [ "$("$real" "$SMOKING_PI_ENV_FILE")" = "$before" ]
+    [ -z "$(find . -maxdepth 1 -name '.env.*')" ]
+}
+
 @test "an interrupted enable leaves no connector, no profile and the settings that were there" {
     local signal want
     while read -r signal want; do
@@ -318,9 +411,15 @@ HUP 129"
     [ ! -e "$CONNECTOR" ]
 }
 
-@test "a new token that does not connect brings back the connector and the token of before" {
+@test "a connector that does not connect gives way to the one that ran before" {
     local first="$TOKEN"
     enable
+    # The same token: to change the name, say.
+    UP_FAILS=once run enable
+    [ "$status" -eq 5 ]
+    [[ "$output" == *"The connector runs as before"* ]]
+    [ -e "$CONNECTOR" ]
+    [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp,tunnel ]
     TOKEN="$(token fedcba9876543210fedcba9876543210)"
     UP_FAILS="$TOKEN" run enable
     [ "$status" -eq 5 ]
@@ -331,6 +430,7 @@ HUP 129"
     # The old one does not connect either.
     UP_FAILS=1 run enable
     [ "$status" -eq 5 ]
+    [[ "$output" == *"The tunnel was on before, and is OFF now"* ]]
     [ "$(setting CLOUDFLARE_TUNNEL_TOKEN)" = "$first" ]
     [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp ]
     [ ! -e "$CONNECTOR" ]
@@ -470,7 +570,11 @@ HUP 129"
     done
     run "$CLI" up cloudflared
     [[ "$output" == *"tunnel enable"* ]]
-    if grep -q '^docker compose .* up -d cloudflared' "$CALLS"; then false; fi
+    # Compose starts a stopped one by name, whatever its profile.
+    run "$CLI" restart cloudflared
+    [ "$status" -eq 2 ]
+    [ ! -e "$CONNECTOR" ]
+    if grep -qE '^docker compose .* (up -d|restart) cloudflared' "$CALLS"; then false; fi
     # Spaces that name something else are only dropped.
     run "$CLI" config set COMPOSE_PROFILES "influxdb, mcp, alerts" --no-apply
     [ "$status" -eq 0 ]
@@ -504,6 +608,12 @@ HUP 129"
     run "$CLI" tunnel
     [ "$status" -eq 0 ]
     [[ "$output" == *"https://grafana.example.com, connector Up 2 minutes (healthy)"* ]]
+    PS_FAILS=1 run "$CLI" tunnel
+    [[ "$output" == *"Docker did not answer"* && "$output" != *"not running"* ]]
+    # What a failed removal leaves.
+    RM_FAILS=1 run "$CLI" tunnel disable
+    PS_FAILS=1 run "$CLI" tunnel
+    [[ "$output" == *"Docker did not answer"* && "$output" != *"off"* ]]
     "$CLI" tunnel disable
     run "$CLI" tunnel
     [[ "$output" == *"off (https://grafana.example.com)"* ]]

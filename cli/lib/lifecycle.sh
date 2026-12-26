@@ -544,6 +544,7 @@ cmd_restore() {
         echo "  env file restored to $ENV_FILE"
         # A backup from before a retirement brings its profile back.
         retire_profiles
+        tunnel_unchecked "the backup is from when it was last on, and the name may have lost its login since"
     fi
     if [ -d "$dir/config" ]; then
         if [ -n "$(ls -A "$(config_dir)" 2>/dev/null)" ] && [ "$force" = 0 ]; then

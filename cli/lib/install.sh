@@ -301,6 +301,10 @@ install_never_started() {
 install_lead_settle() {
     echo "This host is already a dedicated lead: its settings and passwords stay as they are."
     [ -z "$1" ] || fleet_lead_listen "$1" || return
+    # A data device from another server brings its settings, not its containers.
+    if [ "$(tunnel_connector)" != yes ]; then
+        tunnel_unchecked "this server has no connector yet, and the one that had it may still run" || return
+    fi
     if ! compose up -d; then
         echo "The lead did not start (see above). Once it is fixed: $(cli_name) up" >&2
         return 1

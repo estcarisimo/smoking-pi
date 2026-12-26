@@ -10652,6 +10652,17 @@ probe_set() {
     [[ "$output" == *"already probe: nothing changed"* ]]
 }
 
+@test "role probe: the tunnel to Grafana goes with Grafana, and the role all does not bring it back" {
+    probe_ready
+    sed -i 's/^COMPOSE_PROFILES=.*/&,tunnel/' "$SMOKING_PI_ENV_FILE"
+    run "$CLI" role probe
+    [ "$status" -eq 0 ]
+    if grep -q '^COMPOSE_PROFILES=.*tunnel' "$SMOKING_PI_ENV_FILE"; then false; fi
+    run "$CLI" role all
+    [ "$status" -eq 0 ]
+    if grep -q '^COMPOSE_PROFILES=.*tunnel' "$SMOKING_PI_ENV_FILE"; then false; fi
+}
+
 @test "role probe --lead-grafana writes where the lead's Grafana is, and names this node's view there" {
     probe_ready
     run "$CLI" role probe --lead-grafana http://lead.example.net:3000/

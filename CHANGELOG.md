@@ -209,6 +209,10 @@ version gets a matching GitHub release and git tag.
   token, the value was in the arguments of `awk` for a moment, and `ps` shows
   those to every user. It is now in the environment of that process, which only
   its own user and root can read.
+- **A full disk could empty the env file.** When a write failed, some commands
+  still put the unfinished file in place of the env file, and every password in
+  it was lost. The command now checks the write first, keeps the old file, and
+  says that nothing was written.
 - **`config set COMPOSE_PROFILES` read the list differently from Compose.** Compose
   ignores spaces around a name and reads `*` as every profile. The command took
   ` clickhouse` for an unknown name, so its checks on the list did not apply. It

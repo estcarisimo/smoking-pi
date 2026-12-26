@@ -76,6 +76,16 @@ stack_lock() {
 
 compose() {
     need_edition
+    # The connector publishes Grafana, so only the command that checks the
+    # name for a login first starts it by name (cli/lib/tunnel.sh). Compose
+    # starts a stopped container by name with its profile off.
+    case "${1:-}" in
+        up|start|restart|run)
+            if [[ " $* " == *" cloudflared "* ]] && [ -z "${TUNNEL_STARTS:-}" ] && ! profile_on tunnel; then
+                echo "cloudflared is started with $(cli_name) tunnel enable, which checks that the public name asks for a login. Nothing was started." >&2
+                return 2
+            fi ;;
+    esac
     case "${1:-}" in
         up|down|create|start|stop|restart|rm|kill) stack_lock ;;
     esac
@@ -408,12 +418,6 @@ compose_up() {
                     return 2 ;;
             esac
         done
-    fi
-    # The connector publishes Grafana, so only the command that checks the
-    # name for a login first starts it by name (cli/lib/tunnel.sh).
-    if [[ " $* " == *" cloudflared "* ]] && [ -z "${TUNNEL_STARTS:-}" ] && ! profile_on tunnel; then
-        echo "cloudflared is started with $(cli_name) tunnel enable, which checks that the public name asks for a login. Nothing was started." >&2
-        return 2
     fi
     # Containers Docker could not bind to the listen address before it
     # appeared (listen_unbound) are recreated first: starting them again,

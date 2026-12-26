@@ -30,25 +30,37 @@ env_set() {
     # Add or replace VAR=value, keeping the rest of the file and its mode:
     # this file holds every secret, so a widened mode here undoes what
     # `passwords` checks for.
+    # Each write is checked here, because a caller in an `if` or a `||` runs
+    # without errexit: with a full disk, a file cut short or empty would
+    # replace the one with every password.
     local k="$1" v tmp
     v="$(env_quote "$2")"
-    tmp="$(mktemp "$(dirname "$ENV_FILE")/.env.XXXXXX")"
+    tmp="$(mktemp "$(dirname "$ENV_FILE")/.env.XXXXXX")" || return 1
+    if ! env_written "$k" "$v" > "$tmp" \
+            || ! { chmod --reference="$ENV_FILE" "$tmp" 2>/dev/null || chmod 600 "$tmp"; } \
+            || ! mv "$tmp" "$ENV_FILE"; then
+        rm -f "$tmp"
+        echo "$k could not be written: $ENV_FILE is as it was." >&2
+        return 1
+    fi
+}
+
+# The env file with VAR=value in it, on standard output.
+env_written() {
+    local k="$1" v="$2"
     if grep -q "^$k=" "$ENV_FILE" 2>/dev/null; then
         # awk, not sed: the value is substituted literally, so a `&` or a
         # `/` in it cannot turn into a regex replacement. In its environment,
         # not its arguments, which `ps` shows to every user.
         SETTING="$v" awk -v k="$k" \
             'index($0, k "=") == 1 && !done { print k "=" ENVIRON["SETTING"]; done = 1; next } { print }' \
-            "$ENV_FILE" > "$tmp"
+            "$ENV_FILE"
     elif [ -f "$ENV_FILE" ]; then
         # Not `|| true`: swallowing a read error here would write a file
         # holding only this one line and then rename it over every secret
         # in the deployment.
-        cat "$ENV_FILE" > "$tmp"
-        printf '%s=%s\n' "$k" "$v" >> "$tmp"
+        cat "$ENV_FILE" && printf '%s=%s\n' "$k" "$v"
     else
-        printf '%s=%s\n' "$k" "$v" > "$tmp"
+        printf '%s=%s\n' "$k" "$v"
     fi
-    chmod --reference="$ENV_FILE" "$tmp" 2>/dev/null || chmod 600 "$tmp"
-    mv "$tmp" "$ENV_FILE"
 }

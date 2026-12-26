@@ -352,9 +352,10 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      stdin), never as an argument. Starts only when HOSTNAME
                      already asks for the login of TEAM.cloudflareaccess.com,
                      and stops again if it does not once Grafana is behind it.
-                     HOSTNAME, TEAM and the token are remembered. With a new
-                     token that does not connect, the connector that ran
-                     before runs again. Interrupted, it leaves the tunnel off.
+                     HOSTNAME, TEAM and the token are remembered. If the
+                     connector does not connect, the one that ran before runs
+                     again with its settings. Interrupted, it leaves the
+                     tunnel off.
   tunnel check [HOSTNAME --team TEAM]
         [--ip ADDRESS [--listen tailscale|public] [--lead-port PORT]]
                      The name as a stranger sees it: three requests without
@@ -385,7 +386,8 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      that exist); then, after you type the project name, stop
                      the stack, replace each volume's contents from DIR's
                      tarballs and start it (--no-start: leave it stopped to
-                     inspect first).
+                     inspect first). The tunnel to Grafana comes back off:
+                     'tunnel enable' checks its name first.
   purge [--config] [--yes]
                      Stop the stack and delete its Docker volumes -- a year of
                      measurements -- after you type the project name.

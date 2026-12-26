@@ -243,17 +243,32 @@ tunnel_connector() {
 }
 
 # The connector removed, and its profile off, so that no later `up` or boot
-# starts it. Status 1: it may still run, and `disable` tries again.
+# starts it. Status 1: it may still run or come back, and `disable` tries again.
 tunnel_off() {
-    env_set COMPOSE_PROFILES "$(profiles_from "$(env_get COMPOSE_PROFILES)" remove tunnel)"
+    local list rc=0
+    if profile_on tunnel; then
+        { list="$(profiles_from "$(env_get COMPOSE_PROFILES)" remove tunnel)" && env_set COMPOSE_PROFILES "$list"; } || rc=1
+    fi
     if ! compose rm -sf cloudflared >/dev/null; then
         echo "Docker did NOT remove the connector, so Grafana may still be public. Try again: $(cli_name) tunnel disable. Or: docker ps, then docker stop NAME" >&2
         return 1
     fi
-    if profile_on tunnel; then
+    if [ "$rc" != 0 ]; then
+        echo "The connector was removed, but its profile is STILL ON, so the next start brings it back. Once $ENV_FILE can be written: $(cli_name) tunnel disable" >&2
+    elif profile_on tunnel; then
         echo "The connector was removed, but COMPOSE_PROFILES has *, every profile, so the next start brings it back. Name the profiles instead: $(cli_name) config set COMPOSE_PROFILES LIST" >&2
-        return 1
+        rc=1
     fi
+    return "$rc"
+}
+
+# Settings that came from somewhere else (a backup, another server's disk) may
+# say the tunnel is on, but nobody has looked at the name since. $1: why.
+tunnel_unchecked() {
+    edition_has_profile tunnel || return 0
+    if ! profile_on tunnel && [ "$(tunnel_connector)" != yes ]; then return 0; fi
+    tunnel_off || return
+    echo "The tunnel to Grafana is turned off: $1. To turn it on again, with its token still set: $(cli_name) tunnel enable" >&2
 }
 
 # After an answer without a login: this host's connector, whatever name it was
@@ -315,9 +330,8 @@ tunnel_remember() {
 }
 
 tunnel_settings() {
-    env_set CLOUDFLARE_TUNNEL_TOKEN "$1"
-    env_set CLOUDFLARE_TUNNEL_HOST "$2"
-    env_set CLOUDFLARE_ACCESS_TEAM "$3"
+    env_set CLOUDFLARE_TUNNEL_TOKEN "$1" && env_set CLOUDFLARE_TUNNEL_HOST "$2" \
+        && env_set CLOUDFLARE_ACCESS_TEAM "$3"
 }
 
 tunnel_settings_back() {
@@ -331,10 +345,17 @@ tunnel_interrupted() {
     trap - EXIT
     trap '' INT TERM HUP PIPE
     # (`|| true`: the terminal may be gone, and nothing below may stop here.)
-    echo "Interrupted before the name was checked: turning the connector off." >&2 || true
+    echo "Stopped before the name was checked: turning the connector off." >&2 || true
     tunnel_settings_back || true
-    if tunnel_off; then echo "The connector is off, and its settings are as they were." >&2 || true; fi
+    if tunnel_off; then tunnel_is_off || true; fi
     exit "$rc"
+}
+
+# What a failed `enable` left, after tunnel_off.
+tunnel_is_off() {
+    if [ "${TUNNEL_BEFORE[ran]}" = no ]; then echo "The connector is off." >&2
+    else echo "The tunnel was on before, and is OFF now. To turn it on again: $(cli_name) tunnel enable" >&2
+    fi
 }
 
 tunnel_connect() {
@@ -342,17 +363,17 @@ tunnel_connect() {
     TUNNEL_STARTS=1 compose up -d --force-recreate --wait --wait-timeout 60 cloudflared
 }
 
-# After a token that did not connect: the connector that ran before, with its
-# own token and name. Status 1: it is off.
+# After a connector that did not connect: the one that ran before, with the
+# settings it had. Status 1: it does not run as it did, so it has to go off.
 tunnel_back() {
     local rc=0
-    echo "Starting the connector again with the token that it had." >&2
+    echo "Starting the connector again with the settings that it had." >&2
     tunnel_connect || return 1
     TUNNEL[host]="${TUNNEL_BEFORE[CLOUDFLARE_TUNNEL_HOST]}"
     TUNNEL[team]="${TUNNEL_BEFORE[CLOUDFLARE_ACCESS_TEAM]}"
     tunnel_paths || rc=$?
     [ "$rc" = 0 ] || return 1
-    env_set COMPOSE_PROFILES "$(profiles_from "$(env_get COMPOSE_PROFILES)" add tunnel)"
+    env_set COMPOSE_PROFILES "$(profiles_from "$(env_get COMPOSE_PROFILES)" add tunnel)" || return 1
 }
 
 tunnel_enable() {
@@ -381,18 +402,18 @@ tunnel_enable() {
     trap 'exit 141' PIPE
     # The profile is on only once the name has passed the second look: until
     # then the next `up`, also the one at boot, removes the connector.
-    env_set COMPOSE_PROFILES "$(profiles_from "$(env_get COMPOSE_PROFILES)" remove tunnel)"
-    tunnel_settings "$token" "${TUNNEL[host]}" "${TUNNEL[team]}"
+    env_set COMPOSE_PROFILES "$(profiles_from "$(env_get COMPOSE_PROFILES)" remove tunnel)" || return
+    tunnel_settings "$token" "${TUNNEL[host]}" "${TUNNEL[team]}" || return
     echo "Starting the connector (at most a minute)."
     if ! tunnel_connect; then
         echo "The connector did not connect to Cloudflare. Its last lines:" >&2
         compose logs --no-log-prefix --tail 5 cloudflared >&2 || true
         echo "An 'Unauthorized' above is a token that Cloudflare no longer takes; a timeout is a network that blocks outbound port 7844." >&2
-        tunnel_settings_back
-        if [ "${TUNNEL_BEFORE[ran]}" = yes ] && [ "${TUNNEL_BEFORE[CLOUDFLARE_TUNNEL_TOKEN]}" != "$token" ] && tunnel_back; then
-            echo "The new token was not kept. The connector runs as before, at https://${TUNNEL[host]}." >&2
+        tunnel_settings_back || return
+        if [ "${TUNNEL_BEFORE[ran]}" = yes ] && tunnel_back; then
+            echo "Nothing new was kept. The connector runs as before, at https://${TUNNEL[host]}." >&2
         elif tunnel_off; then
-            echo "The connector is off, and its settings are as they were." >&2
+            tunnel_is_off
         fi
         trap - EXIT INT TERM HUP PIPE
         return 5
@@ -405,7 +426,7 @@ tunnel_enable() {
         trap - EXIT INT TERM HUP PIPE
         return "$rc"
     fi
-    env_set COMPOSE_PROFILES "$(profiles_from "$(env_get COMPOSE_PROFILES)" add tunnel)"
+    env_set COMPOSE_PROFILES "$(profiles_from "$(env_get COMPOSE_PROFILES)" add tunnel)" || return
     trap - EXIT INT TERM HUP PIPE
     echo
     echo "Grafana is at https://${TUNNEL[host]}, for whoever your Access policy lets in. Look again after every change at Cloudflare: $(cli_name) tunnel check"
@@ -472,9 +493,14 @@ tunnel_check() {
 }
 
 tunnel_access_status() {
-    local host
+    local host connector
     host="$(env_get CLOUDFLARE_TUNNEL_HOST)"
-    if ! profile_on tunnel && [ "$(tunnel_connector)" = yes ]; then
+    connector="$(tunnel_connector)"
+    if [ "$connector" = unknown ]; then
+        echo "Grafana behind Cloudflare Access: Docker did not answer, so whether its connector runs here is not known."
+        return 0
+    fi
+    if [ "$connector" = yes ] && ! profile_on tunnel; then
         echo "Grafana behind Cloudflare Access: turned off, but its connector is STILL HERE. Remove it: $(cli_name) tunnel disable"
         return 0
     fi

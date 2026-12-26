@@ -57,12 +57,16 @@ would keep it. It asks for the name without cookies, starts the connector, and
 asks again. If Grafana answers without a login, the command stops the connector.
 If you interrupt it, or the SSH session drops, it turns the connector off.
 
-To change the token, run the command again. If the new token does not connect,
-the connector starts again with the token it had.
+To change the token or the name, run the command again. If the connector does not
+connect, the one that ran before starts again with the settings it had. If that
+one does not connect either, the tunnel is off, and the command says so.
 
 The token stays in the env file, beside the stack's other secrets. Whoever has
 it can run your tunnel. A `backup` holds it too, so turn the tunnel off on the
-old host before you restore a backup on a new one.
+old host before you restore a backup on a new one. `restore` always leaves the
+tunnel off, because the name may have lost its login since the backup. So does an
+install on a new server that has an old lead's data disk. Run
+`sudo smoking-pi tunnel enable` there, and press Enter to keep the token.
 
 ### 3. Check it from outside
 
@@ -98,7 +102,7 @@ would end the TLS that the lead and its probes
 | 2 | The command was typed wrong, or cannot do that on this host |
 | 3 | A port is not as it should be |
 | 4 | An answer is not your team's login, and it does not say whether Grafana is open: a 403, a 5xx, another team's login, or no answer. Nothing was stopped |
-| 5 | `enable` only: the connector did not connect. It is off, or runs again with the token it had |
+| 5 | `enable` only: the connector did not connect. It is off, or runs again with the settings it had |
 
 The check cannot see these:
 
