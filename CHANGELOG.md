@@ -50,25 +50,26 @@ version gets a matching GitHub release and git tag.
   replacing its disk or its Pi loses it. A lead with
   `FLEET_LEAD_SHARE_HISTORY=true` now answers a lead of the same fleet with
   one hour of one bucket at a time: each probe's bucket, those of probes
-  that left or were revoked, and the `fleet` bucket. It first asks the fleet's
-  other leads who leads, so a lead removed since the move reads nothing, and
-  neither does one that was replaced and still believes that it leads. The
-  setting is off by default, and nothing is written or deleted on the lead
-  that answers. See [The history another lead
-  reads](fleet-reference.md#the-history-another-lead-reads).
+  that left or were revoked, and the `fleet` bucket. It first follows the lead
+  role from the lead that it handed it to, and never goes by what the caller
+  says of itself. So a lead removed since the move reads nothing. When one of
+  the leads does not answer, nobody reads until it does, or until the active
+  lead runs `fleet lead standby` for the old one. The setting is off by
+  default, and nothing is written or deleted on the lead that answers. See
+  [The history another lead reads](fleet-reference.md#the-history-another-lead-reads).
 - **`smoking-pi fleet lead copy-history` brings the history to the new
   lead.** After the lead role moved, the months a probe with no store had
   sent were on the old lead only. The new lead's charts started at the move,
   and the old lead's disk had to be kept for good. The command runs on a
   standby or on the lead that took the role. It copies every hour the other
   lead holds: the buckets of all probes, also of those that left or were
-  revoked, and the `fleet` bucket. Each hour is counted on both leads. A run
-  that is stopped goes on from the hours it has, and `--status` lists the
-  hours done, pending, failed and gone (deleted on the other lead before
-  they were copied). `fleet nodes` and `fleet status` stop naming a period
-  only when its points are here and the lead that sent them counted them
-  again after the move. The rest stays named, and the command prints the
-  reason. After two moves, run it once for each earlier lead. It checks the
+  revoked, and the `fleet` bucket. Each hour is read back here, value by
+  value. A run that is stopped goes on from the hours it has, and `--status`
+  lists the hours done, pending, failed and gone (deleted on the other lead
+  before they were copied). `fleet nodes` and `fleet status` stop naming a
+  period only when its points are here and the lead that sent them counted
+  them again after the move. The rest stays named, and the command prints
+  the reason. After two moves, run it once for each earlier lead. It checks the
   free disk first, refuses when `FLEET_STORE_RETENTION_DAYS` would delete the
   copy, and deletes nothing on either lead. See [Bringing the history
   over](fleet.md#bringing-the-history-over).
