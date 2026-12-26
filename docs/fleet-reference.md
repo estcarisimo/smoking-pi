@@ -250,8 +250,8 @@ does not pin.
 
 A standby, a retired, a superseded lead and one missing from its own
 roster answer only `GET /fleet/root`, `POST /fleet/lead/handover` and
-`POST /fleet/lead/state`. A retired lead can also
-[share its history](#the-history-another-lead-reads). They refuse the rest:
+`POST /fleet/lead/state`. A lead that led also answers for
+[its history](#the-history-another-lead-reads). They refuse the rest:
 
 | Route | Answer | The node |
 | --- | --- | --- |
@@ -357,7 +357,7 @@ leaves no lead key on the host.
 | `GET /fleet/lead/snapshot` | the active lead | a standby | the registry copy |
 | `POST /fleet/lead/handover` | the active lead | a standby, or a retired lead moving back | the final registry copy |
 | `POST /fleet/lead/state` | every lead | any roster lead | `LeadStateResponse` |
-| `POST /fleet/lead/history`, `/count` and `/points` | a lead that leads or led, when it [shares its history](#the-history-another-lead-reads) | any roster lead | `LeadHistoryResponse`, `LeadHistoryCount`, line protocol |
+| `POST /fleet/lead/history`, `/count` and `/points` | a lead that leads or led | the one lead [named on it](#the-history-another-lead-reads) | `LeadHistoryResponse`, `LeadHistoryCount`, line protocol |
 
 All but enrollment need a lead client certificate, issued by the caller's
 own intermediate, which names a lead (`urn:smoking-pi:lead:<id>`). A node's
@@ -545,55 +545,42 @@ has nothing to copy to a new lead. A person copies its history
 
 ### The history another lead reads
 
-A lead with `FLEET_LEAD_SHARE_HISTORY=true` lets another lead of its fleet
-read what it holds of every probe (`fleet/history.py`). It is off by
-default, because it opens the measurements of every probe, while the
-registry copy that a standby always takes holds none.
+A lead can let one other lead read what it holds of every probe
+(`fleet/history.py`). Nobody may until a person names that lead on it. This
+opens the measurements of every probe, while the registry copy that a
+standby always takes holds none.
 
-- **Who may read**: a lead on the fleet's current list, whatever its role,
-  with its lead client certificate. A probe's certificate gets
-  `unauthenticated`.
-- **How it knows that list**: a removed lead keeps its key and may run other
-  code, so what the caller says never speaks for it. The lead that is asked
-  starts from what it knew before: itself while it serves, or the lead that
-  it handed the role to. It asks that lead who leads
-  (`POST /fleet/lead/state`) and follows the role from one lead to the next.
-  The list is that of the lead that serves. When the role went to the caller
-  itself, it is the list by which it went there. An answer counts for 30 s.
-- **Every other lead on that list has to answer**, and none may say that the
-  role went on, because a lead can take the role without the one that had
-  it. A lead removed after a move therefore reads nothing, and one that
-  joined after it reads.
-- **When it cannot tell**, it answers `leads_unconfirmed` and nothing else.
-  Its log says why, and what to do depends on it:
-
-    | Why | What to do |
-    | --- | --- |
-    | A lead does not answer, and it comes back | Start it. Upgrade it if it runs an older release. |
-    | A lead does not answer and is gone, or a removed lead says that it leads | On the active lead, `smoking-pi fleet lead remove LEAD` for that lead, then `smoking-pi fleet lead standby OLD` for the one that is asked. |
-    | The lead that had the role is lost, and another took it with `--old-lead-gone` | The same two commands, on the lead that took the role. |
-    | The lead that asks took the role from this one and handed it on | On the active lead, `smoking-pi fleet lead standby OLD`. |
-    | A lead that was replaced still serves | Turn it off, or let it step down (it asks once a minute). |
-    | The one that is asked was replaced and has not stepped down yet | Nothing: it asks once a minute. |
-
-- **`fleet lead standby OLD`** gives the old lead the fleet's list. It takes
-  it from the active lead within 10 minutes, and again every 10 minutes from
-  then on. Do it after each move, while the lead that took the role still
-  has it. The old lead then hears of every lead that joins or is removed.
-- **A lead that the old one never heard of** cannot be confirmed: it joined
-  after the move, and then took the role with `--old-lead-gone`. Nobody whom
-  the old lead can ask names it, and the old lead does not ask it for a
-  registry copy either. Start the lost lead once, because its list names the
-  new one. If that lead is gone for good, no lead can read the old one's
-  history. An old lead that was made a standby in time, and is on, hears of
-  the new one.
-- **What this does not stop**: two attacks by a removed lead that runs other
-  code, both only until the old lead is a standby with a current list. One is
-  by the lead that the old one handed the role to, when the old one never
-  heard of the lead that replaced it. In the other, any lead still on the old
-  one's list poses as the active lead while that one is off, and the old lead
-  takes its registry copy from it. Turn `FLEET_LEAD_SHARE_HISTORY` off once
-  the history is copied.
+- **Who may read**: the lead that `smoking-pi fleet lead share-history --with
+  LEAD_ID:KEY_SHA256` named on the lead that is asked. Its client
+  certificate has to carry that id and that key. `KEY_SHA256` is the SHA-256
+  of the certificate's public key (the DER of its `SubjectPublicKeyInfo`).
+  Every other lead gets `history_not_shared`, the active one too, and the log
+  says why. A probe's certificate gets `unauthenticated`.
+- **Why the key**: a lead that was removed from the fleet keeps its signing
+  key, so it can sign a certificate for any lead id. It cannot sign a TLS
+  handshake with a key that it does not have.
+- **Nothing else counts**. The lead that is asked goes by no role, by no
+  roster and by nothing that a lead says of itself or of another. It asks no
+  other lead.
+- **Where the id and the key come from**: `fleet lead copy-history` prints
+  them on the lead that wants to read, and the person takes them to the other
+  one. The lead that is asked never shows the key of a caller that it
+  refused, because it could be anybody's.
+- **It ends after 7 days**, or with `--stop`. The same command starts it
+  again. The lead that is asked does not hear that the one it named was
+  removed from the fleet, so a name that nobody takes back would stay good
+  until that lead's key changed.
+- **A new key needs a new name**. A lead makes itself a new client key about
+  every 20 days, and reads nothing with it until it is named again. Before
+  `copy-history` prints a key that would change within the 7 days, it makes
+  the new one and prints that.
+- **The setting** is `FLEET_LEAD_SHARE_HISTORY`, as
+  `LEAD_ID:KEY_SHA256,SINCE`. The command writes it and restarts the lead
+  service. Any other value names nobody.
+- **What this does not stop**: a person can name the wrong host. The command
+  shows the name that its own list gives to that id, which does not prove
+  whose key it is. A lead that is removed from the fleet while it is named
+  goes on reading until `--stop` or the 7 days.
 - **Which leads answer**: one that leads or led, also once it is a standby
   again. One that never led has nothing to share and answers
   `not_current_lead`.
@@ -695,8 +682,9 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
 - **A standby that leaves** (`fleet lead leave`) keeps the buckets it
   copied, and no `smoking-pi` command deletes them there.
 - **Waiting**: the command waits up to 15 minutes for a lead that restarts,
-  asks to wait, is short of memory or cannot reach the active lead, then
-  stops with what it has.
+  asks to wait or is short of memory, then stops with what it has. It does
+  not wait for `history_not_shared`: it prints the command that names this
+  lead there, and stops.
 - **A probe's data deleted on the source during a run** stops the run. The
   next one goes on with the other buckets.
 - **Disk**: it counts 208 KiB for each hour of a probe, which is 1.7 GiB a
@@ -2098,7 +2086,7 @@ A probe that cannot send its history to another lead.
 
 #### LeadHistoryRequest
 
-``POST /fleet/lead/history``, over mTLS with the caller's lead client certificate, to a lead that leads or led: the buckets of the fleet's history it holds. Answered only while that lead shares its history (``FLEET_LEAD_SHARE_HISTORY``).
+``POST /fleet/lead/history``, over mTLS with the caller's lead client certificate, to a lead that leads or led: the buckets of the fleet's history it holds. Answered only to the lead that its operator named (``smoking-pi fleet lead share-history``).
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
@@ -2178,13 +2166,13 @@ Every non-2xx body. ``message`` is a fixed sentence chosen by ``code``, never de
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
 | `protocol` | integer | yes | Version of this answer. (1..65535) |
-| `code` | token | yes | What went wrong (open; unknown = internal). (known: `bad_request`, `protocol_unsupported`, `unauthenticated`, `token_invalid`, `revoked`, `node_exists`, `duplicate_node`, `lead_exists`, `lead_removed`, `history_not_shared`, `leads_unconfirmed`, `not_current_lead`, `too_large`, `rate_limited`, `internal`, `unavailable`) |
+| `code` | token | yes | What went wrong (open; unknown = internal). (known: `bad_request`, `protocol_unsupported`, `unauthenticated`, `token_invalid`, `revoked`, `node_exists`, `duplicate_node`, `lead_exists`, `lead_removed`, `history_not_shared`, `not_current_lead`, `too_large`, `rate_limited`, `internal`, `unavailable`) |
 | `message` | string | yes | A fixed, human sentence. (≤ 300 chars) |
 | `error_id` | string | yes | Find the detail in the sender's log. |
 | `reasons` | list of string | no | bad_request: which fields failed (schema paths). (0..32 items) |
 | `supported_min` | integer | no | protocol_unsupported: lowest the lead speaks. (1..65535) |
 | `supported_max` | integer | no | protocol_unsupported: highest the lead speaks. (1..65535) |
-| `retry_after` | integer | no | rate_limited, leads_unconfirmed, unavailable: seconds to wait. (1..86400) |
+| `retry_after` | integer | no | rate_limited, unavailable: seconds to wait. (1..86400) |
 | `lead_endpoints` | `LeadEndpoints` | no | not_current_lead: where the lead is. |
 
 #### Error codes
@@ -2200,8 +2188,7 @@ Every non-2xx body. ``message`` is a fixed sentence chosen by ``code``, never de
 | `duplicate_node` | 409 | stop | Two installations are using this node id. |
 | `lead_exists` | 409 | stop | That lead id or address is already one of this fleet's leads. |
 | `lead_removed` | 403 | stop | This lead was removed from the fleet's leads. |
-| `history_not_shared` | 403 | stop | This lead does not share its history with other leads. |
-| `leads_unconfirmed` | 503 | backoff | This lead could not confirm with the others which leads the fleet has. |
+| `history_not_shared` | 403 | stop | This lead does not share its history with the lead that asks. |
 | `not_current_lead` | 421 | next_lead | This lead is not the current one. |
 | `too_large` | 413 | fix_request | The request body is too large. |
 | `rate_limited` | 429 | backoff | Too many requests. |

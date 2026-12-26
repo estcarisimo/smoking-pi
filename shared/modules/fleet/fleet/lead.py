@@ -136,6 +136,9 @@ def lead_facts(paths: LeadPaths, ca: pki.CA | None, registry: Registry | None,
             out["store"].update(state="not_used", detail=why)
     if lead_state is not None:
         out.update(lead_state.facts())
+        reader = settings.history_reader()
+        out["history_reader"] = (None if reader is None else
+                                 reader_facts(reader, lead_state.roster, time.time()))
         if registry is not None:
             try:
                 # Probes that hold a newer lead list than this lead's: the
@@ -208,6 +211,21 @@ def lead_facts(paths: LeadPaths, ca: pki.CA | None, registry: Registry | None,
         except Exception:  # a locked or damaged registry must not stop the status
             out["nodes"] = None
     return out
+
+
+def reader_facts(reader: settings.HistoryReader, leads: list[dict], now: float) -> dict:
+    """The lead that may read this one's history, as a person is told of it:
+    its id and key as named, and its name and role by this lead's list
+    (none when it is not on it)."""
+    entry = next((e for e in leads if e["lead_id"] == reader.lead_id),
+                 {"lead_id": reader.lead_id})
+    since, until = pki.rfc3339(_utc(reader.since)), pki.rfc3339(_utc(reader.until))
+    who = roster.lead_described(entry)
+    ended = now >= reader.until
+    return dict(roster.lead_about(entry), role=entry.get("role"), key_sha256=reader.key_sha256,
+                since=since, until=until, ended=ended,
+                said=f"nobody may read it: the time of {who} ended {until}" if ended
+                else f"{who} may read it since {since}, until {until}")
 
 
 def _utc(ts):

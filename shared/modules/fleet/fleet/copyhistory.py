@@ -29,6 +29,7 @@ in which the role moved, this lead also has points of its own.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import fcntl
 import gzip
 import json
@@ -256,8 +257,10 @@ class Ledger:
 class Remote:
     """The other lead's history routes (fleet/service.py)."""
 
-    def __init__(self, paths: LeadPaths, lead_id: str, entry: dict, transport: Transport):
-        self.entry, self.lead_id, self.transport = entry, lead_id, transport
+    def __init__(self, paths: LeadPaths, ca: pki.CA, lead_id: str, entry: dict,
+                 transport: Transport):
+        self.paths, self.ca, self.lead_id = paths, ca, lead_id
+        self.entry, self.transport = entry, transport
         self.name = roster.lead_label(entry)
         self.urls = [u.rstrip("/") for u in entry["urls"]]
         # Pinned to this one lead: its answer decides what is on it alone.
@@ -288,35 +291,33 @@ class Remote:
             raise Later(f"{self.name} answers with an error", AWAY_SECONDS) from None
         if error.code == "too_large":
             return b""
-        if error.code == "leads_unconfirmed":
-            raise Later(
-                f"{self.name} cannot tell whether this Pi is one of the fleet's leads (why, on it: "
-                "smoking-pi logs fleet-lead). If a lead is off, start it. If it is gone, run on "
-                "the active lead: sudo smoking-pi fleet lead remove LEAD. Then, also there: sudo "
-                f"smoking-pi fleet lead standby {self.entry['lead_id'][:8]}. {self.name} takes "
-                "the fleet's list from it within 10 minutes",
-                error.retry_after or AWAY_SECONDS)
+        if error.code == "history_not_shared":
+            # A key that lasts as long as the name will (fleet/settings.py HistoryReader).
+            pki.ensure_lead_client(self.paths, self.ca, self.lead_id, dt.datetime.now(
+                dt.timezone.utc) + dt.timedelta(days=settings.HISTORY_READER_DAYS))
+            raise Refusal(
+                f"{self.name} does not let this lead read its history. On {self.name}, run:\n"
+                f"  sudo smoking-pi fleet lead share-history --with {self.lead_id}:{self.key()}\n"
+                "It shows this id and this key before it asks. Then run this again here: it goes "
+                "on from what it has.")
         if UNKNOWN_BUCKET in (error.reasons or ()):
             raise Refusal(f"Stopped: a probe's data was deleted on {self.name} during this run. "
                           "What was copied stays. Run this again: it goes on with the rest.")
         said = {
-            "history_not_shared":
-                f"{self.name} does not share its history. On it, run: sudo smoking-pi config set "
-                "FLEET_LEAD_SHARE_HISTORY true. Then run this again here.",
             "bad_request":
                 f"{self.name} does not know this request: it runs an older release. Upgrade it "
                 "(smoking-pi upgrade), then run this again here.",
             "not_current_lead":
                 f"{self.name} never led this fleet: it holds no history to copy.",
-            "unauthenticated":
-                f"This Pi is not on the fleet's list of leads, as {self.name} has it from the "
-                "active lead. On the active lead: smoking-pi fleet lead list.",
-            "lead_removed":
-                f"{self.name} says this lead was removed from the fleet's leads.",
         }.get(error.code)
         if said:
             raise Refusal(said)
         raise Later(f"{self.name} asks to wait", error.retry_after or AWAY_SECONDS)
+
+    def key(self) -> str:
+        """The SHA-256 of the key this lead shows the other one."""
+        _key, leaf, _intermediate = pki.read_server_pair(self.paths.lead_client)
+        return pki.public_key_sha256(leaf.public_key())
 
     def _decoded(self, cls: type, body: bytes) -> Any:
         try:
@@ -472,7 +473,7 @@ class Copy:
         self.leads = roster.roster_of(self.fleet) or []
         self.role = next((e["role"] for e in self.leads if e["lead_id"] == self.me), None)
         self.entry = self._source(ref)
-        self.remote = Remote(paths, self.me, self.entry, transport)
+        self.remote = Remote(paths, self.ca, self.me, self.entry, transport)
         self.here = History(self.store, sleep=sleep)
         self.writer = (Influx(http_sender(self.store.cfg.url, self.store.cfg.token, WRITE_TIMEOUT))
                        if self.store.configured else None)
@@ -507,6 +508,8 @@ class Copy:
             raise Refusal(f"This Pi's InfluxDB cannot be used now: {self.store.detail}.")
         pki.ensure_lead_client(self.paths, self.ca, self.me)
         listing = self._patient(self.remote.buckets)
+        self.say(f"{self.remote.name} lets this lead read its history: id {self.me}, key SHA-256 "
+                 f"{self.remote.key()}.")
         self.terms = [protocol.encode(t) for t in listing.terms]
         if listing.role == "retired":
             self.term = (self.terms[-1] if self.terms else {}).get("until", "retired")
@@ -684,7 +687,7 @@ class Copy:
                      "again after one ('smoking-pi fleet nodes'): until then this lead records "
                      f"that the earlier history is on {there}.")
         self.say(f"{there} does not need to share its history any more. On it: sudo smoking-pi "
-                 "config set FLEET_LEAD_SHARE_HISTORY false")
+                 "fleet lead share-history --stop")
         return True
 
     def _settle(self, node: dict, listed: bool, waiting: list[str], staying: list[str]) -> None:

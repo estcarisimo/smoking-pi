@@ -234,15 +234,23 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      the role (after it): copy here the history another lead
                      holds of the fleet, one hour at a time, each hour
                      read back here. Stop it and run it again at any time: it
-                     goes on from there. The other lead must share its
-                     history first ('config set FLEET_LEAD_SHARE_HISTORY
-                     true' on it). Deletes nothing on either. --status: hours
+                     goes on from there. The other lead has to let this
+                     one read first; until then this prints the command to
+                     run on it. Deletes nothing on either. --status: hours
                      done, pending, failed and gone.
   fleet lead catch-up [--yes]
                      Probes hold a newer lead list than this lead's (a lead
                      restored from an older backup), or another lead's at its
                      epoch: publish one above it (asks first; the lead's Fleet
                      service restarts). Never while another lead still serves.
+  fleet lead share-history [--with LEAD_ID:KEY_SHA256 | --stop] [--yes]
+                     On a lead that leads or led: let one other lead read the
+                     history this one holds of every probe, for 7 days, while
+                     it copies it. 'fleet lead copy-history' on that lead
+                     prints the command with its id and its key; compare them
+                     before you type its name here. Alone: who may read, and
+                     until when. --stop: nobody. The lead's Fleet service
+                     restarts.
   fleet lead credential [--rotate]
                      On a lead: give its service its own InfluxDB credential
                      (buckets and bucket write tokens, nothing else) instead

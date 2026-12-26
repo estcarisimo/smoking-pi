@@ -20,7 +20,7 @@ from test_agent_lead import join_string, node_cfg
 from test_data_joint import _WsgiConn
 from test_standby import STANDBY_URL, Wsgi, run_join, standby_cfg, token
 
-from fleet import admin, copyhistory, join, lead, promote, protocol, standby
+from fleet import admin, copyhistory, join, lead, pki, promote, protocol, settings, standby
 from fleet.agent import Agent
 from fleet.layout import node_paths
 from fleet.transport import TransportError
@@ -58,13 +58,16 @@ class _Upstream:
         return _WsgiConn(self.leads[base], self.paths.chain.read_text()), base_url[len(base):]
 
 
-def copy_registry(service, own_urls: tuple[str, ...]) -> str:
-    """A lead that does not serve takes its next registry copy
-    (standby.copy_loop): what became of it."""
-    copy = standby.CopyState()
-    standby.copy_once(service.paths, service.lead, service.fleet.fleet_id, service.ca,
-                      service.transport, copy, own_urls)
-    return copy.state
+def reader_of(paths) -> str:
+    """LEAD_ID:KEY_SHA256 of the lead with these files, from its client certificate."""
+    _key, leaf, _inter = pki.read_server_pair(paths.lead_client)
+    return f"{pki.lead_id_of(leaf)}:{pki.public_key_sha256(leaf.public_key())}"
+
+
+def share(service, paths, reader, now: float) -> None:
+    """The lead with the files ``reader`` is named on ``service``, whose are ``paths``."""
+    value = admin.share_history(paths, reader_of(reader), now)["new"]["value"]
+    service.history_reader = settings.history_reader({"FLEET_LEAD_SHARE_HISTORY": value})
 
 
 class Home:
@@ -80,7 +83,6 @@ class Home:
         apaths, l1 = make_lead(tmp_path / "active", clock=self.clock)
         self.fakes = {url: PointInflux(self.clock) for url in (LEAD_URL, STANDBY_URL)}
         self.leads = {LEAD_URL: l1}
-        self.connect(l1)
         if store_ready:
             self.start_store()
         spaths, *_ = run_join(tmp_path, apaths, l1, token(apaths))
@@ -92,12 +94,6 @@ class Home:
         self.env = {"SMOKING_PI_VERSION": "2.69.0", "SPOOL_PATH": str(tmp_path / "s.db"),
                     "COMPOSE_PROFILES": "fleet", "MEASUREMENT_SINK": "spool"}
         self.start_agent()
-
-    def connect(self, service) -> None:
-        """The lead reaches the others where they are at that moment."""
-        service.transport = Wsgi()
-        service.transport.leads = self.leads
-        service.monotonic = self.clock
 
     def join_lead(self, url: str, name: str, to: str = LEAD_URL) -> None:
         """One more host joins the active lead at ``to`` as a standby."""
@@ -111,10 +107,22 @@ class Home:
 
     def start_standby(self, url: str = STANDBY_URL) -> None:
         self.start_lead(url)
-        assert copy_registry(self.leads[url], (url,)) == "ok"
+        self.copy_registry(url)
+
+    def copy_registry(self, url: str) -> None:
+        """The lead at ``url``, which does not serve, takes its next registry copy."""
+        service, copy = self.leads[url], standby.CopyState()
+        standby.copy_once(service.paths, service.lead, service.fleet.fleet_id, service.ca,
+                          Wsgi(**self.leads), copy, (url,))
+        assert copy.state == "ok", copy.state
 
     def lead_id(self, url: str) -> str:
         return json.loads(self.paths[url].fleet.read_text())["lead_id"]
+
+    def share(self, by: str, url: str = LEAD_URL) -> None:
+        """`fleet lead share-history --with` the lead at ``by``, on the one at
+        ``url``, and its restart."""
+        share(self.leads[url], self.paths[url], self.paths[by], self.clock())
 
     def start_store(self) -> None:
         attach_store(self.leads[LEAD_URL], self.fakes[LEAD_URL], env=self.store_env,
@@ -141,7 +149,6 @@ class Home:
         """The lead's service started after a promote, as its restart does."""
         service, *_ = lead.build(standby_cfg((url,)), self.paths[url])
         service.clock = service.registry.clock = self.clock
-        self.connect(service)
         since = getattr(service.store, "active_since", None)
         store = attach_store(service, self.fakes[url], env=self.store_env, clock=self.clock)
         store.active_since = since
@@ -211,9 +218,6 @@ class FullHome(Home):
             status, out = call(service, "POST", "/fleet/heartbeat", dict(body, store_id=store_id),
                                cert_pem=self.attic.cert_chain[0])
             assert status == 200, out
-
-    def share(self, url: str = LEAD_URL) -> None:
-        self.leads[url].shares_history = True
 
     def copier(self, to: str = STANDBY_URL, ref=None, transport=None, env=None,
                own_node_id=None, sleep=lambda _s: None):

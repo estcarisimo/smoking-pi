@@ -900,7 +900,7 @@ def check_mcp_tools_documented(repo: Repo) -> CheckResult:
 
 # The types `smoking-pi config set` knows how to check (validate_setting in
 # cli/lib/config.sh), and the flags it reads.
-SETTING_TYPES = {"int", "float", "bool", "time", "date", "tz", "url", "origin", "ipv4"}
+SETTING_TYPES = {"int", "float", "bool", "time", "date", "tz", "url", "origin", "ipv4", "reader"}
 SETTING_FLAGS = {"secret", "install"}
 # The name patterns the command also applies, as a net (is_secret_key,
 # is_install_key): a key they catch must say so in the template too.

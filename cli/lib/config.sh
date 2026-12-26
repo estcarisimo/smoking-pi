@@ -10,8 +10,8 @@ template_keys() { sed -n 's/^\([A-Z][A-Z0-9_]*\)=.*/\1/p' "$(template_file)" | a
 
 # The template is also the settings' schema. `## Name` starts a section;
 # a `#: ...` line describes the key right below it: its type (int, float,
-# bool, enum:a|b, time, date, tz, url, origin, ipv4), bounds (min=N, gt=N: above
-# N, max=N, allow=V: V although out of bounds), and flags
+# bool, enum:a|b, time, date, tz, url, origin, ipv4, reader), bounds (min=N,
+# gt=N: above N, max=N, allow=V: V although out of bounds), and flags
 # (secret: never printed unless asked; install: fixed at install). The plain
 # comment lines above a key, up to a blank line, are its description.
 # One awk pass, KEY SECTION META TEMPLATE-VALUE DESCRIPTION per declared key,
@@ -105,6 +105,10 @@ validate_setting() {
             # A dotted IPv4 address, as Docker takes it before a published
             # port ("100.64.0.7:8086:8086"); Compose refuses anything else.
             ipv4_valid "$value" || { echo "$key takes an IPv4 address like 192.168.1.10, not '$value'." >&2; return 2; } ;;
+        reader)
+            # The lead that `fleet lead share-history` names, its key and
+            # since when (fleet/settings.py history_reader).
+            [[ "$value" =~ ^[0-9a-f-]{36}:[0-9a-f]{64},[0-9T:-]+Z$ ]] || { echo "$key takes LEAD_ID:KEY_SHA256,SINCE, not '$value'." >&2; return 2; } ;;
         *)
             # A type this command does not know is the template's mistake
             # (the doctor flags it); refusing every value would be worse.
@@ -342,6 +346,10 @@ cmd_config() {
             # this host's and that the lead URLs still reach it.
             if [ "$key" = SMOKING_PI_LISTEN_ADDRESS ] || [ "$key" = FLEET_LEAD_LISTEN_ADDRESS ]; then
                 echo "Where the published ports listen is set with $(cli_name) fleet lead listen tailscale | public | ADDRESS | all, which checks the address is this host's and that the lead URLs still reach it." >&2
+                return 2
+            fi
+            if [ "$key" = FLEET_LEAD_SHARE_HISTORY ]; then
+                echo "Which lead may read this one's history is set with $(cli_name) fleet lead share-history, which shows the lead and its key and asks." >&2
                 return 2
             fi
             if [ "$key" = FLEET_LEAD_MODE ] && [ "$(host_role)" = lead ] && [ "$sub" = set ] && [ "${value,,}" != dedicated ]; then

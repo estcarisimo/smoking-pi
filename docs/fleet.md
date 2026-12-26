@@ -1034,14 +1034,25 @@ fleet. It covers every probe, those that left or were revoked, and the
 fleet's own records. It does not copy the other lead's own measurements
 ([The old lead's own probe](#the-old-leads-own-probe)).
 
-On the old lead, allow it. This opens the measurements of every probe to
-the other leads of the fleet, so it is off by default:
+On the new lead:
 
 ```bash
-sudo smoking-pi config set FLEET_LEAD_SHARE_HISTORY true
+sudo smoking-pi fleet lead copy-history
 ```
 
-On the new lead:
+The first run stops, because no lead may read another one's history until a
+person says so on that lead. It prints the command to run there:
+
+```text
+Home does not let this lead read its history. On Home, run:
+  sudo smoking-pi fleet lead share-history --with 1c52…:9f3a…
+```
+
+Run that command on the old lead. It shows the new lead's name, id and key.
+Compare the id and the key with the ones on the new lead before you say yes,
+because you open the measurements of every probe to whoever holds that key.
+
+Then run the copy on the new lead again:
 
 ```bash
 sudo smoking-pi fleet lead copy-history
@@ -1049,6 +1060,7 @@ sudo smoking-pi fleet lead copy-history --status    # hours done, pending, faile
 ```
 
 ```text
+Home lets this lead read its history: id 1c52…, key SHA-256 9f3a….
 Copying from Home: up to 1.7 GiB, with 40.2 GiB free here. A run that is stopped goes on from where it was.
 Cabin: 8760 hours, 2026-01-31 05:00 to 2027-01-31 05:00
 Cabin: 65 of 8760 hours, about 134 min left
@@ -1098,30 +1110,18 @@ and it goes on from the hours it has.
   and run it again, that data comes back.
 - **Do it before `fleet lead remove`** of the old lead. The command asks
   only a lead that is still in the fleet's list of leads.
-- **The old lead checks with the fleet's other leads** that this Pi is one
-  of them, starting from the lead that it handed the role to. When one of
-  them does not answer, the command waits and says so. Start that lead. If
-  it is gone for good, or if it was lost and this Pi took the role without
-  it, run these two on the active lead. The old lead takes the fleet's list
-  from it within 10 minutes, while the command waits:
-
-    ```bash
-    sudo smoking-pi fleet lead remove LOST
-    sudo smoking-pi fleet lead standby Home    # the old lead
-    ```
-
-- **Make the old lead a standby after each move**, with the second of these
-  commands. It then hears of every lead that joins or is removed. An old
-  lead that never heard of the lead that took the role cannot be read
-  ([the reference](fleet-reference.md#the-history-another-lead-reads) says
-  what helps then).
+- **One lead at a time, for 7 days.** After that the old lead stops
+  answering this one, and so it does when you name another lead there. The
+  copy then stops and prints the command again. What it copied stays.
+- **`smoking-pi fleet status` on the old lead** says who may read its
+  history, and until when.
 - **`--from LEAD`** names the lead to copy from. Without it, that is the
   active lead, or the lead this one took the role from.
 
-Then turn the setting off on the old lead:
+When the copy is done, take the permission back on the old lead:
 
 ```bash
-sudo smoking-pi config set FLEET_LEAD_SHARE_HISTORY false
+sudo smoking-pi fleet lead share-history --stop
 ```
 
 ### If it stops half-way
@@ -1576,7 +1576,7 @@ Most are in the env file's `## Fleet` section, changed with
 | `FLEET_STORE_RETENTION_DAYS` | `0` (forever) | lead | **Setting it deletes older data on the lead.** |
 | `FLEET_STORE_QUEUE_MB` | `256` | lead | Each probe's queue for the lead, in MiB. |
 | `FLEET_STORE_SEED_DAYS` | `30` | lead | Days of history a probe copies when it joins. |
-| `FLEET_LEAD_SHARE_HISTORY` | `false` | lead | Lets the fleet's other leads read the history this one holds of its probes ([Bringing the history over](#bringing-the-history-over)). |
+| `FLEET_LEAD_SHARE_HISTORY` | empty | lead | The one lead that may read the history this one holds of its probes. Written by `fleet lead share-history` ([Bringing the history over](#bringing-the-history-over)). |
 | `FLEET_SEED_KIBPS` | `64` | probe | The history copy's top speed, in KiB/s. |
 
 Fleet's services are `fleet-agent` on a probe (profile `fleet`, turned on

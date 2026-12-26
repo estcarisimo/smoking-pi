@@ -5,17 +5,17 @@ real leads, a probe with no store, one that keeps its own, and a revoked one
 import gzip
 import json
 import math
+import re
 import shutil
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 from leadkit import LEAD_URL, NODE, NODE2
-from movekit import HOUR, NODE3, THIRD_URL, FullHome, iso
-from test_lead_history import relist
+from movekit import HOUR, NODE3, THIRD_URL, FullHome, iso, reader_of
 from test_standby import STANDBY_URL, Wsgi
 
-from fleet import admin, copyhistory, directory, protocol, stepdown
+from fleet import admin, copyhistory, directory, pki, protocol, settings, stepdown
 from fleet.admin import Refusal
 from fleet.copyhistory import Row, Source, Term
 from fleet.history import TooLarge
@@ -35,7 +35,7 @@ def moved(tmp_path, **kw) -> FullHome:
     home.clock.advance(60)
     home.measure(hours=3)
     home.report(STANDBY_URL)
-    home.share()
+    home.share(STANDBY_URL)
     return home
 
 
@@ -72,7 +72,7 @@ def test_the_whole_history_comes_over_and_the_record_closes(home):
     assert "History not here" not in admin.nodes_text([view], home.clock())
     # The revoked probe's bucket is one this lead knows, and can delete.
     assert home.view(STANDBY_URL, NODE3)["data"]["state"] == "closed"
-    assert said[-1].endswith("FLEET_LEAD_SHARE_HISTORY false")
+    assert said[-1].endswith("fleet lead share-history --stop")
 
 
 def test_after_the_copy_the_probe_reports_as_before(home):
@@ -131,7 +131,7 @@ def test_a_copy_before_the_move_leaves_only_what_changed_since(tmp_path):
     home = FullHome(tmp_path)
     home.start_standby()
     home.measure(hours=30)
-    home.share()
+    home.share(STANDBY_URL)
     copy, said = home.copier()
     assert copy.run() is True and "run this again after the move" in said[-1]
     old = home.fakes[LEAD_URL]
@@ -192,7 +192,7 @@ def test_this_leads_own_points_do_not_stand_for_those_that_did_not_arrive(tmp_pa
     home.clock.advance(120)
     home.measure(hours=0.7, every=300)
     home.report(STANDBY_URL)
-    home.share()
+    home.share(STANDBY_URL)
     name = f"node-{NODE}"
     assert home.counts(LEAD_URL, name)[hour] == 2 < home.counts(STANDBY_URL, name)[hour]
 
@@ -241,7 +241,7 @@ def test_a_probe_that_did_not_report_yet_is_said_and_closed_by_another_run(tmp_p
     home = FullHome(tmp_path)
     home.measure(hours=30)
     home.move(STANDBY_URL)
-    home.share()
+    home.share(STANDBY_URL)
     copy, said = home.copier()
     assert copy.run() is True
     assert any("Kitchen Pi" in text and "no report to this lead" in text for text in said)
@@ -283,9 +283,49 @@ def refused(home, **kw) -> str:
     return str(err.value)
 
 
-def test_a_lead_that_does_not_share_says_what_to_run_there(home):
-    home.leads[LEAD_URL].shares_history = False
-    assert "sudo smoking-pi config set FLEET_LEAD_SHARE_HISTORY true" in refused(home)
+def test_a_lead_that_was_not_named_there_says_what_to_run(home, monkeypatch):
+    old, paths = home.leads[LEAD_URL], home.paths[STANDBY_URL]
+    old.history_reader = None
+
+    def command(text) -> str:
+        return re.search(r"^  sudo smoking-pi fleet lead share-history --with (.*)$", text,
+                         re.MULTILINE)[1]
+
+    ref = command(refused(home))
+    assert ref == reader_of(paths)
+    # A key that would change within the days that the name is good for makes
+    # way for a new one first.
+    paths.lead_client.unlink()
+    with monkeypatch.context() as patched:
+        patched.setattr(pki, "LEAD_CLIENT_LIFETIME_DAYS",
+                        pki.LEAD_CLIENT_RENEW_DAYS + settings.HISTORY_READER_DAYS)
+        pki.ensure_lead_client(paths, home.leads[STANDBY_URL].ca, home.lead_id(STANDBY_URL))
+    short = reader_of(paths)
+    ref = command(refused(home))
+    assert ref == reader_of(paths) != short and command(refused(home)) == ref
+    # What it says is what the other lead takes.
+    value = admin.share_history(home.paths[LEAD_URL], ref, home.clock())["new"]["value"]
+    old.history_reader = settings.history_reader({"FLEET_LEAD_SHARE_HISTORY": value})
+    copy, said = home.copier()
+    assert copy.run() is True and ref.replace(":", ", key SHA-256 ") in said[0]
+
+
+def test_a_copy_that_loses_its_leave_half_way_goes_on_once_it_is_named_again(home):
+    copy, _ = home.copier()
+    count = copy.remote.count
+
+    def ends(name, hour):
+        if len(copy.ledger.hours(f"node-{NODE}")) == 5:
+            home.clock.advance(settings.HISTORY_READER_DAYS * 86400)
+        return count(name, hour)
+
+    copy.remote.count = ends
+    with pytest.raises(Refusal, match="fleet lead share-history --with"):
+        copy.run()
+    home.share(STANDBY_URL)
+    copy, _ = home.copier()
+    assert copy.run() is True
+    assert_all_here(home)
 
 
 def test_a_lead_of_an_older_release_is_asked_to_upgrade(home):
@@ -622,8 +662,8 @@ def three(tmp_path):
     home.move(THIRD_URL)
     home.measure(hours=3)
     home.report(THIRD_URL)
-    home.share()
-    home.share(STANDBY_URL)
+    for url in (LEAD_URL, STANDBY_URL):
+        home.share(THIRD_URL, url)
     return home
 
 
@@ -666,7 +706,7 @@ def test_moving_back_leaves_no_period_that_nobody_led(tmp_path, silent):
     home.move(LEAD_URL)
     home.measure(hours=3)
     home.report(LEAD_URL)
-    home.share(STANDBY_URL)
+    home.share(LEAD_URL, STANDBY_URL)
     assert len(gaps(home, LEAD_URL)) == 1
     before = times(home, LEAD_URL)
     copy, said = home.copier(to=LEAD_URL)
@@ -759,7 +799,7 @@ def test_hours_a_standby_copied_and_the_lead_then_lost_stay_on_record(tmp_path):
     home = FullHome(tmp_path)
     home.start_standby()
     home.measure(hours=30)
-    home.share()
+    home.share(STANDBY_URL)
     copy, _ = home.copier()
     assert copy.run() is True
     start = min(times(home, LEAD_URL)) // HOUR * HOUR
@@ -785,8 +825,8 @@ def test_a_third_lead_that_led_for_minutes_stays_on_record(tmp_path, led):
     home.measure(hours=led / 60, every=60)
     home.move(THIRD_URL)
     home.measure(hours=3, every=60)
-    home.share()
-    home.share(STANDBY_URL)
+    for url in (LEAD_URL, STANDBY_URL):
+        home.share(THIRD_URL, url)
     copy, said = home.copier(to=THIRD_URL, ref=home.lead_id(LEAD_URL))
     assert copy.run() is True and any("--from LEAD" in text for text in said)
     assert_missing_on_record(home, THIRD_URL, times(home, STANDBY_URL))
@@ -807,8 +847,9 @@ def test_a_lead_that_was_lost_and_came_back_is_copied_from(tmp_path, monkeypatch
     home.take(STANDBY_URL)
     home.measure(hours=3)
     home.leads[LEAD_URL] = lost
-    assert stepdown.check_once(lost.paths, lost.lead, lost.ca, lost.registry, lost.transport)
-    home.share()
+    assert stepdown.check_once(lost.paths, lost.lead, lost.ca, lost.registry,
+                               Wsgi(**home.leads))
+    home.share(STANDBY_URL)
     copy, _ = home.copier()
     assert copy.run() is True and gaps(home, STANDBY_URL) == []
     assert times(home, LEAD_URL) <= times(home, STANDBY_URL)
@@ -844,7 +885,7 @@ def test_a_standby_copies_from_a_lead_that_retired_before(tmp_path):
     home.move(STANDBY_URL)
     home.measure(hours=3)
     home.report(STANDBY_URL)
-    home.share()
+    home.share(THIRD_URL)
     copy, said = home.copier(to=THIRD_URL, ref=home.lead_id(LEAD_URL))
     assert copy.run() is True
     assert not any("still leads" in text for text in said)
@@ -858,29 +899,22 @@ def test_a_standby_copies_from_a_lead_that_retired_before(tmp_path):
     assert copy.run() is True and home.fakes[LEAD_URL].read == []
     [(since, until)] = gaps(home, THIRD_URL)  # the second lead's three hours
     assert 3 * HOUR <= until - since < 5 * HOUR
-    home.share(STANDBY_URL)
+    home.share(THIRD_URL, STANDBY_URL)
     copy, _ = home.copier(to=THIRD_URL)
     assert copy.run() is True and gaps(home, THIRD_URL) == []
 
 
 def test_only_the_active_lead_changes_what_it_has_on_record(tmp_path):
     """The first lead led twice. It copies from the second one, which led in
-    between, while a third one leads, and again when it leads. The second one
-    hears only from the first that the third has the role, which counts for
-    nothing."""
+    between, while a third one leads, and again when it leads."""
     home = FullHome(tmp_path)
     home.join_lead(THIRD_URL, "Third")
     for url in (STANDBY_URL, LEAD_URL, THIRD_URL):
         home.measure(hours=5)
         home.move(url)
     home.measure(hours=5)
-    home.share(STANDBY_URL)
+    home.share(LEAD_URL, STANDBY_URL)
     lacked = gaps(home, LEAD_URL)
-    copy, _ = home.copier(to=LEAD_URL, ref=home.lead_id(STANDBY_URL))
-    with pytest.raises(Refusal, match="cannot tell whether this Pi is one of"):
-        copy.run()
-    relist(home, THIRD_URL, old=STANDBY_URL)
-    home.share(STANDBY_URL)
     copy, _ = home.copier(to=LEAD_URL, ref=home.lead_id(STANDBY_URL))
     assert copy.run() is True and gaps(home, LEAD_URL) == lacked != []
     home.move(LEAD_URL)
@@ -905,20 +939,11 @@ def test_a_host_that_joined_after_the_move_copies_from_the_old_lead(tmp_path):
     home = FullHome(tmp_path)
     home.move(STANDBY_URL)
     home.join_lead(THIRD_URL, "Third", to=STANDBY_URL)
-    home.share()
+    home.share(THIRD_URL)
     copy, _ = home.copier(to=THIRD_URL, ref=home.lead_id(LEAD_URL))
     assert copy.run() is True
     for name in (f"node-{NODE2}", f"node-{NODE3}", "fleet"):
         assert home.fakes[THIRD_URL].points[name] == home.fakes[LEAD_URL].points[name]
-
-
-def test_an_old_lead_that_cannot_ask_the_others_says_what_to_run(home):
-    del home.leads[STANDBY_URL]
-    copy, said = home.copier()
-    with pytest.raises(Refusal, match="after 15 minutes"):
-        copy.run()
-    assert "fleet lead remove LEAD" in said[0]
-    assert f"fleet lead standby {home.lead_id(LEAD_URL)[:8]}." in said[0]
 
 
 # -- the command's outputs ------------------------------------------------------------
