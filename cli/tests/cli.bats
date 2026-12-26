@@ -2841,6 +2841,21 @@ links_setup() {
     [[ "$output" == *"which no enabled profile runs"* ]]
 }
 
+@test "links --lan auto and mdns, with the ports on the tailnet address only" {
+    links_setup
+    echo SMOKING_PI_LISTEN_ADDRESS=100.64.0.7 >> "$SMOKING_PI_ENV_FILE"
+    run "$CLI" links --lan auto
+    [ "$status" -eq 0 ]
+    grep -qx 'PUBLIC_BASE_HOST=100.64.0.7' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"http://100.64.0.7:3000/ (Grafana)"* ]]
+    [[ "$output" == *"the phone that reads the alerts must reach it"* ]]
+    # The .local name leads to the address of the local network.
+    STUB_MDNS='{\n "name": "smoking-pi.local",\n "state": "announced"\n}\n' run "$CLI" links --lan mdns
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Nothing was changed."* ]]
+    grep -qx 'PUBLIC_BASE_HOST=100.64.0.7' "$SMOKING_PI_ENV_FILE"
+}
+
 @test "links --lan mdns stores the name the mdns service holds, not MDNS_NAME" {
     links_setup
     STUB_MDNS='{\n "name": "smoking-pi-2.local",\n "state": "announced"\n}\n' run "$CLI" links --lan mdns
