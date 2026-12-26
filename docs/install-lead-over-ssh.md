@@ -238,10 +238,11 @@ ssh admin@203.0.113.7 sudo rm -r /root/lead-backup
 The backup holds the lead's passwords. Store it as you store those.
 
 [A standby lead](fleet.md#a-second-lead) on another host does not replace the
-backup. It can take over when the first lead is lost, but it receives no copy of
-the measurements. [What protects the
-history](deployment-modes.md#what-protects-the-history) says what each machine
-holds.
+backup. It can take over when the first lead is lost, but by itself it receives
+no copy of the measurements.
+[`copy-history`](fleet.md#bringing-the-history-over) on the standby brings them.
+[What protects the history](deployment-modes.md#what-protects-the-history) says
+what each machine holds.
 
 ## Read the last check
 

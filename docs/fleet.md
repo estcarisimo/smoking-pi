@@ -1027,7 +1027,9 @@ lead, so slightly older points from its spool can be there too.
 - **A probe that has its store again**
   ([Coming back](probe-no-store.md#coming-back)) is not named. The weeks it
   kept nothing are only on the lead that led then, and no line says so.
-  Bringing the history over covers them too.
+  Bringing the history over covers them too, except on a Pi that brings its
+  own weeks: `copy-history` skips the new lead's own measurements. Keep the
+  old lead's disk or a backup of it.
 - **A probe that left before the move** is named once it joins the fleet
   again, unless its history was brought over before that.
 
@@ -1143,13 +1145,21 @@ that backup, take the role back on the retired lead with
 ### The old lead's own probe
 
 A measuring lead's own data follows the move only if its agent is in the
-fleet. `fleet status` on it says `enrolled: yes` or `enrolled: no`.
+fleet and running. The `enrolled:` line of `smoking-pi fleet status` on that
+lead says what to do:
 
-- **`yes`**: while the agent runs, there is nothing to do. It follows the
-  lead role by itself.
-- **`no`, before the move**: run `sudo smoking-pi fleet join --self` on it.
-- **`no`, after the move**: run `sudo smoking-pi fleet token --name "Home"`
-  on the new lead, then `sudo smoking-pi fleet join` on the old one.
+- **`yes, fleet …`**: nothing. The agent follows the lead role by itself.
+- **`yes, fleet …, but the certificate expired`**: run
+  `sudo smoking-pi fleet leave --force`. Then join again, as for `no`.
+- **`no`**, or **`no, or its agent is off`**: before the move, run
+  `sudo smoking-pi fleet join --self`. After the move, run
+  `sudo smoking-pi fleet token --name "Home"` on the new lead, then
+  `sudo smoking-pi fleet join` on the old one.
+- **`not needed (this host is the lead)`**: after the move, this means only
+  that the agent is off. Run `sudo smoking-pi enable fleet` and look at the
+  line again.
+- **`not known`**, **`not as this node`** or **`revoked`**: the line names
+  the step or the page to read. Look at the line again after that.
 
 The history it copies starts `FLEET_STORE_SEED_DAYS` before its agent joined.
 Everything older stays only on the old lead, and `fleet lead copy-history`

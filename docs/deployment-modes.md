@@ -166,16 +166,18 @@ Every probe goes on measuring in all of these cases, except the first.
 ### What protects the history
 
 !!! warning "Before you wipe a machine or delete its disk"
-    A machine that has led, or that has measured, may hold history that exists
-    nowhere else.
+    Its history may exist nowhere else. For a machine that has led, do both:
 
-    1. If it has led, move the role first. Then run `smoking-pi fleet lead
-       copy-history` on the lead that replaces it, until it says `Done`.
+    1. Move the lead role. Then run `smoking-pi fleet lead copy-history` on the
+       new lead until it says `Done`.
        [Bringing the history over](fleet.md#bringing-the-history-over) has the
        steps, and the case of more than one old lead.
-    2. If it has measured, keep its disk or a backup. `copy-history` does not
-       copy a lead's own measurements. What a machine measured more than 30 days
-       before it joined the fleet is on no other machine.
+    2. Keep the machine's disk, or a backup of it that `smoking-pi backup` made
+       after step 1. `copy-history` does not copy everything. It leaves the old
+       lead's own measurements. It also leaves the new lead's own history from a
+       time when that machine ran [with no store](probe-no-store.md).
+
+    For a machine that measured and never led, keep its disk or a backup.
 
 Each of these holds a part of the history:
 
@@ -184,8 +186,10 @@ Each of these holds a part of the history:
   [changes the 30](fleet.md#the-history-copy).
 - **A probe with a store** holds what it measured while it had the store. After
   a time [with no store](probe-no-store.md#coming-back), it has a gap.
-- **A [standby lead](fleet.md#what-the-standby-keeps)** receives a copy of the
-  fleet's list of probes, not of their measurements.
+- **A [standby lead](fleet.md#what-the-standby-keeps)** receives by itself a
+  copy of the fleet's list of probes, not of their measurements.
+  [`copy-history`](fleet.md#bringing-the-history-over) on the standby brings
+  those.
 - **A [backup](install-lead-over-ssh.md#a-data-device-is-not-a-backup) of the
   lead** holds what the lead had on the day you made it. Keep it on another
   machine.
@@ -207,12 +211,13 @@ lead addresses`, the first step of
 [Moving an existing lead onto the tailnet](fleet.md#moving-an-existing-lead-onto-the-tailnet).
 
 Some history stays on the old lead. Before you wipe it, run `smoking-pi fleet
-lead copy-history` on the new lead until it says `Done`, and keep the old lead's
-disk or a backup if it has measured
+lead copy-history` on the new lead until it says `Done`, and also keep the old
+lead's disk or a backup of it, because `copy-history` does not copy everything
 ([the full rule](#what-protects-the-history)).
 
 Until you remove it from the fleet, the old lead can
-[take the role back](fleet.md#moving-back), also [when the new lead is lost](fleet.md#when-the-lead-is-lost).
+[take the role back](fleet.md#moving-back), also
+[when the new lead is lost](fleet.md#when-the-lead-is-lost).
 
 ## What has not run for real
 

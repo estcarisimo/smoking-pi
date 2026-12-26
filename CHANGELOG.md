@@ -23,9 +23,9 @@ version gets a matching GitHub release and git tag.
   `tools/architecture/architecture.py` writes both drawings, and the
   architecture drawing does not change. The guides for a lead over SSH and on
   Hetzner said that a standby was enough in place of a backup. They now say
-  that it receives no measurements, and to copy the history before the old lead
-  is deleted. The Fleet guide says that a lead's own agent, once in the fleet,
-  follows the role by itself.
+  that by itself it receives no measurements, and to copy the history and keep
+  a backup before the old lead is deleted. The Fleet guide says that a lead's
+  own agent, once in the fleet, follows the role by itself.
 - **Grafana at a name of yours, behind a Cloudflare Access login, with one
   command.** `smoking-pi tunnel enable HOSTNAME --team TEAM` runs `cloudflared`
   as a service of the Pro stack. It publishes no port, and it is off by default.
