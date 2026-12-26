@@ -102,6 +102,16 @@ the probe's views on the lead
 too old to say all answer `no`. Check that line before you rely on the
 lead.
 
+`fleet status` on the lead names the probes that nothing alerts for:
+
+```text
+  NO ALERTS:  nothing alerts for Cabin: a probe with no store runs no alerter, and alerts are off on this lead: smoking-pi enable alerts (docs/probe-no-store.md, "Who alerts")
+```
+
+A [dedicated lead](fleet.md#a-dedicated-lead) runs no alerter, and
+`enable alerts` is refused there. Under one, only a probe that keeps its store
+can have alerts.
+
 Two rules decide what the lead says about a probe:
 
 - **15 minutes behind: not judged.** Points arrive behind the spool, in
@@ -169,9 +179,10 @@ lead shows, and what moving back does.
 
 After you come back to a store, the weeks without one are still only on the
 lead that led then. If the role moves later, nothing names those weeks, but
-`fleet lead copy-history` brings them over as well. There is one exception. If
-this probe becomes the lead itself, the command does not copy the probe's own
-weeks to it. Keep the old lead's disk or a backup of it.
+`fleet lead copy-history` brings them over as well. If this probe becomes the
+lead itself, the command puts them in the probe's own InfluxDB, where its own
+charts show them
+([This Pi's own weeks](fleet.md#this-pis-own-weeks)).
 
 ## Dead letters
 

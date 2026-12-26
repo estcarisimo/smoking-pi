@@ -622,6 +622,11 @@ Commands that would measure are refused with what to do instead, such as
 `backup` covers InfluxDB, Grafana, the lead's state and the volumes a
 converted host kept. `purge` deletes those kept volumes too.
 
+**This lead sends no alerts**, and the commands that make one end by saying so.
+A probe that keeps its store alerts for itself. Nothing alerts for a
+[probe with no store](probe-no-store.md#who-alerts) under a dedicated lead, and
+`fleet status` here names it under `NO ALERTS`.
+
 On a converted host, the lead service's InfluxDB credential still reaches
 the history the host kept, although Grafana no longer shows it.
 
@@ -1027,9 +1032,8 @@ lead, so slightly older points from its spool can be there too.
 - **A probe that has its store again**
   ([Coming back](probe-no-store.md#coming-back)) is not named. The weeks it
   kept nothing are only on the lead that led then, and no line says so.
-  Bringing the history over covers them too, except on a Pi that brings its
-  own weeks: `copy-history` skips the new lead's own measurements. Keep the
-  old lead's disk or a backup of it.
+  Bringing the history over covers them too, also when that probe is now the
+  lead ([This Pi's own weeks](#this-pis-own-weeks)).
 - **A probe that left before the move** is named once it joins the fleet
   again, unless its history was brought over before that.
 
@@ -1126,6 +1130,32 @@ and it goes on from the hours it has.
 - **`--from LEAD`** names the lead to copy from. Without it, that is the
   active lead, or the lead this one took the role from.
 
+#### This Pi's own weeks
+
+A new lead that was a probe of the old one has its own measurements in its own
+InfluxDB. The old lead has a copy of them. When this Pi ran
+[with no store](probe-no-store.md) for some weeks, that copy is the only one of
+those weeks. `copy-history` compares the two copies hour by hour, and writes to
+this Pi's own InfluxDB only the values that it lacks:
+
+```text
+This Pi's own measurements: 1344 hours that its own InfluxDB did not have whole are here now, copied from Home.
+```
+
+- **When this Pi lacks nothing**, the command says `Not copied: this Pi's own
+  measurements, which are in its own InfluxDB`. Counting a year of hours takes a
+  while the first time, and the command says how far it is.
+- **A value that this Pi has stays as it is.** What the
+  [inference service](inference.md) found and later withdrew here does not come
+  back either.
+- **The size that the command shows first** does not count these hours. It
+  stops when less than 1 GiB is free here, as for any probe.
+- **`NOT COMPARED`** means that an earlier release made the copy, without this
+  comparison, and that the old lead does not answer now. Keep its disk, and run
+  the command again when it is on.
+- **When a second old lead can have some of them**, the command names it. Run
+  it once more with `--from` that lead.
+
 When the command says that the old lead does not need to share its history
 any more, take the permission back there:
 
@@ -1151,13 +1181,20 @@ lead says what to do:
 - **`yes, fleet …`**: nothing. The agent follows the lead role by itself.
 - **`yes, fleet …, but the certificate expired`**: run
   `sudo smoking-pi fleet leave --force`. Then join again, as for `no`.
-- **`no`**, or **`no, or its agent is off`**: before the move, run
+- **`no`**, or **`no, or its agent is off: its own measurements would not
+  follow the lead role`**: before the move, run
   `sudo smoking-pi fleet join --self`. After the move, run
   `sudo smoking-pi fleet token --name "Home"` on the new lead, then
   `sudo smoking-pi fleet join` on the old one.
-- **`not needed (this host is the lead)`** after the move, or
-  **`not known (the fleet agent is off)`**: the agent is off. Run
-  `sudo smoking-pi enable fleet` and look at the line again.
+- **`no, or its agent is off: this host is not the fleet's active lead`**,
+  after the move or on a standby: what it measures reaches the active lead only
+  through its agent. Run `sudo smoking-pi enable fleet` and look at the line
+  again. If it then says `no`, join as above.
+- **`not known (the fleet agent is off)`**: run `sudo smoking-pi enable fleet`
+  and look at the line again.
+- **`not needed`**: this host measures nothing, or you set
+  `FLEET_LEAD_MODE=dedicated` to keep its measurements out of the fleet. On the
+  active lead, `not needed (this host is the lead)`.
 - **Any other `not known`**, **`not as this node`** or **`revoked`**: the
   line names the step or the page to read. Look at the line again after that.
 

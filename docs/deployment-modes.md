@@ -137,6 +137,8 @@ with `smoking-pi alerts`, they are only logged.
     probe's alerts are on and its lead does not alert for it, `smoking-pi role
     probe --no-store` refuses. `smoking-pi role probe --no-store
     --without-alerts` goes on, and then nothing alerts for that probe.
+    `smoking-pi fleet status` on the lead then names the probe under
+    `NO ALERTS`.
 
 ## What a failure costs
 
@@ -174,8 +176,7 @@ Every probe goes on measuring in all of these cases, except the first.
        steps, and the case of more than one old lead.
     2. Keep the machine's disk, or a backup of it that `smoking-pi backup` made
        after step 1. `copy-history` does not copy everything. It leaves the old
-       lead's own measurements. It also leaves the new lead's own history from a
-       time when that machine ran [with no store](probe-no-store.md).
+       lead's own measurements.
 
     For a machine that measured and never led, keep its disk or a backup.
 
