@@ -1087,6 +1087,7 @@ and it goes on from the hours it has.
 - **When it says `Done`** after the move, `fleet nodes` and `fleet status`
   no longer name the periods that are here. A probe that has not reported
   since the move is listed. Run the command again after its next report.
+  That run also works when the old lead is off or no longer shares.
 - **What stays on record**: a period goes only when its points are here and
   the lead that sent them counted them again after the move. The command
   prints each period that stays, with the reason:
@@ -1120,7 +1121,8 @@ and it goes on from the hours it has.
 - **`--from LEAD`** names the lead to copy from. Without it, that is the
   active lead, or the lead this one took the role from.
 
-When the copy is done, take the permission back on the old lead:
+When the command says that the old lead does not need to share its history
+any more, take the permission back there:
 
 ```bash
 sudo smoking-pi fleet lead share-history --stop

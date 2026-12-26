@@ -221,6 +221,17 @@ class Ledger:
                 if hour not in rows or rows[hour].state != "done"
                 or term not in (None, rows[hour].term)]
 
+    def confirmed(self) -> str | None:
+        """When the other lead stopped leading, if every hour it held then is
+        here and was counted there since. None: there is more to ask it."""
+        [term] = self.db.execute("SELECT MAX(term) FROM sources WHERE source = ?",
+                                 (self.source,)).fetchone()
+        return None if any(self.todo(name, term) for name in self.buckets()) else term
+
+    def bucket_ids(self) -> dict[str, str]:
+        return dict(self.db.execute("SELECT name, bucket_id FROM buckets WHERE source = ?",
+                                    (self.source,)))
+
     def sources(self, name: str, bucket_id: str) -> list[Source]:
         """What each lead that was copied from after it stopped leading said of
         the bucket, and what of that is in this lead's one."""
@@ -508,12 +519,19 @@ class Copy:
         if self.store.check(force=True) != "ready":
             raise Refusal(f"This Pi's InfluxDB cannot be used now: {self.store.detail}.")
         pki.ensure_lead_client(self.paths, self.ca, self.me)
-        listing = self._patient(self.remote.buckets)
+        self.term = self._confirmed()
+        try:
+            listing = (self._patient(self.remote.buckets) if self.term is None
+                       else self.remote.buckets())
+        except (Refusal, Later) as err:
+            if self.term is None:
+                raise
+            return self._finish(self.ledger.buckets(), unread=str(err))
         self.say(f"{self.remote.name} lets this lead read its history: id {self.me}, key SHA-256 "
                  f"{self.remote.key()}.")
         self.terms = [protocol.encode(t) for t in listing.terms]
-        if listing.role == "retired":
-            self.term = (self.terms[-1] if self.terms else {}).get("until", "retired")
+        self.term = (None if listing.role != "retired" else
+                     (self.terms[-1] if self.terms else {}).get("until", "retired"))
         own = bucket_name(self.store.own_node_id) if self.store.own_node_id else None
         plan = {b.name: b for b in listing.buckets if b.name != own}
         for name in plan:
@@ -524,6 +542,18 @@ class Copy:
         for name in plan:
             self._bucket(name)
         return self._finish(plan.keys())
+
+    def _confirmed(self) -> str | None:
+        """Ledger.confirmed, if this lead is the active one and what it says
+        is here was not deleted since."""
+        if self.role != "active":
+            return None
+        org = self.store.org_id()
+        for name, bucket_id in self.ledger.bucket_ids().items():
+            bucket = self.store.influx.find_bucket(org, name)
+            if bucket is None or bucket.id != bucket_id:
+                return None
+        return self.ledger.confirmed()
 
     def _fits(self, plan: dict[str, protocol.HistoryBucket]) -> None:
         """Refuse before anything is written what would be deleted again or
@@ -647,7 +677,8 @@ class Copy:
 
     # -- the end --------------------------------------------------------------------
 
-    def _finish(self, listed: Collection[str]) -> bool:
+    def _finish(self, listed: Collection[str], unread: str | None = None) -> bool:
+        """``unread``: why the other lead was not read in this run."""
         there = self.remote.name
         failed, gone = ([(name, hour, row.why) for name in self.ledger.buckets()
                          for hour, row in sorted(self.ledger.hours(name).items())
@@ -669,7 +700,8 @@ class Copy:
                      "leads, so run this again after the move: it copies what came since, and "
                      "counts these hours there once more.")
             return True
-        self.say(f"Done: every hour {there} holds is here, read back value by value.")
+        self.say(f"Done without {there}: every hour it held at the last run is here." if unread else
+                 f"Done: every hour {there} holds is here, read back value by value.")
         if gone:
             name, hour, _why = gone[0]
             self.say(f"DELETED on {there}: {len(gone)} hours, the first {self._named(name)} "
@@ -683,12 +715,15 @@ class Copy:
             return True
         for text in staying:
             self.say(text)
+        if staying and unread:
+            self.say(f"If {there} led again since that run, it can hold more. {unread}")
         if waiting:
             self.say(f"{', '.join(waiting)}: no report to this lead since the move. Run this "
                      "again after one ('smoking-pi fleet nodes'): until then this lead records "
                      f"that the earlier history is on {there}.")
-        self.say(f"{there} does not need to share its history any more. On it: sudo smoking-pi "
-                 "fleet lead share-history --stop")
+        elif not unread:
+            self.say(f"{there} does not need to share its history any more. On it: sudo smoking-pi "
+                     "fleet lead share-history --stop")
         return True
 
     def _settle(self, node: dict, listed: bool, waiting: list[str], staying: list[str]) -> None:

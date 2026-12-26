@@ -238,7 +238,10 @@ def test_an_hour_too_dense_to_read_back_is_not_done(home):
     assert home.view(STANDBY_URL)["history"] is not None
 
 
-def test_a_probe_that_did_not_report_yet_is_said_and_closed_by_another_run(tmp_path):
+@pytest.mark.parametrize("old", ["shares", "stopped sharing", "is off"])
+def test_a_probe_that_did_not_report_yet_is_said_and_closed_by_another_run(tmp_path, old):
+    """That run needs nothing of the old lead: every hour was counted there
+    after the move."""
     home = FullHome(tmp_path)
     home.measure(hours=30)
     home.move(STANDBY_URL)
@@ -246,12 +249,55 @@ def test_a_probe_that_did_not_report_yet_is_said_and_closed_by_another_run(tmp_p
     copy, said = home.copier()
     assert copy.run() is True
     assert any("Kitchen Pi" in text and "no report to this lead" in text for text in said)
+    assert not any("--stop" in text for text in said)
     home.measure(hours=1)
+    home.report(STANDBY_URL)
     assert home.view(STANDBY_URL)["history"] is not None
-    copy, said = home.copier()
+    if old == "stopped sharing":
+        home.leads[LEAD_URL].history_reader = None
+    elif old == "is off":
+        del home.leads[LEAD_URL]
+    waits = []
+    copy, said = home.copier(sleep=waits.append)
     home.fakes[LEAD_URL].read.clear()
-    assert copy.run() is True and home.fakes[LEAD_URL].read == []
+    assert copy.run() is True and home.fakes[LEAD_URL].read == waits == []
     assert home.view(STANDBY_URL)["history"] is None
+    assert any("--stop" in text for text in said) == (old == "shares")
+
+
+def test_a_run_without_the_other_lead_keeps_on_record_what_that_lead_got_since(tmp_path):
+    home = FullHome(tmp_path)
+    home.measure(hours=3)
+    home.move(STANDBY_URL)
+    home.measure(hours=3)
+    home.share(STANDBY_URL)
+    assert home.copier()[0].run() is True
+    assert home.view(STANDBY_URL)["history"] is None
+    home.move(LEAD_URL)
+    home.measure(hours=3)
+    home.move(STANDBY_URL)
+    home.measure(hours=1)
+    home.report(STANDBY_URL)
+    home.leads[LEAD_URL].history_reader = None
+    copy, said = home.copier()
+    assert copy.run() is True
+    assert home.view(STANDBY_URL)["history"]["missing"]
+    assert "led again since" in said[-1] and "share-history --with" in said[-1]
+
+
+def test_a_run_that_lacks_something_does_not_do_without_the_other_lead(home):
+    share = home.leads[LEAD_URL].history_reader
+    copy, _ = home.copier()
+    cut(copy, min(times(home, LEAD_URL)) // HOUR * HOUR)
+    assert copy.run() is False
+    home.leads[LEAD_URL].history_reader = None
+    assert "fleet lead share-history --with" in refused(home)
+    home.leads[LEAD_URL].history_reader = share
+    assert home.copier()[0].run() is True
+    home.leads[LEAD_URL].history_reader = None
+    assert home.copier()[0].run() is True
+    assert home.leads[STANDBY_URL].store.delete_data(NODE3) == "deleted"
+    assert "fleet lead share-history --with" in refused(home)
 
 
 def test_hours_copied_to_a_bucket_that_was_deleted_are_copied_again(home):

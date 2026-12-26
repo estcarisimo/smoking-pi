@@ -695,6 +695,9 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
   asks to wait or is short of memory, then stops with what it has. It does
   not wait for `history_not_shared`: it prints the command that names this
   lead there, and stops.
+- **Without the other lead**: when every hour that it held is `done` and has
+  its `term`, the active lead asks it once for news. If it does not answer
+  or does not share, the run closes from the ledger what it can.
 - **A probe's data deleted on the source during a run** stops the run. The
   next one goes on with the other buckets.
 - **Disk**: it counts 208 KiB for each hour of a probe, which is 1.7 GiB a
