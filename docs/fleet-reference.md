@@ -684,8 +684,9 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
 - **A probe that left or was revoked** before this lead led will not
   report, so no period opens for it. A run after the move gives it a closed
   row, so `fleet nodes` lists its data and `fleet delete-data` finds it. The
-  row's `gaps` are what the leads that were copied from lack, and the hours
-  of theirs that are not here whole. The next lead gets them as `lacks`.
+  same rule leaves in the row's `gaps` what is not here, from
+  `FLEET_STORE_SEED_DAYS` before the probe first joined until it left. The
+  next lead gets them as `lacks`.
 - **When such a probe joins again**, its row keeps those `gaps`, and the
   probe is asked for its own measurements as if it were new to this lead. If
   no run ended after the move, all that it sent to the other lead goes on

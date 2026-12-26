@@ -843,6 +843,24 @@ def test_what_the_other_lead_deleted_before_the_copy_stays_on_record(home):
     assert_missing_on_record(home, STANDBY_URL, measured)
 
 
+@pytest.mark.parametrize("kept", [0, 10])
+def test_what_the_other_lead_deleted_of_a_probe_that_left_stays_on_record(tmp_path, kept):
+    """Its retention keeps the last hours, or none."""
+    home = FullHome(tmp_path)
+    home.measure(hours=30)
+    leaves(home)
+    home.clock.advance(5 * HOUR)
+    home.move(STANDBY_URL)
+    measured, left = times(home, LEAD_URL), max(times(home, LEAD_URL))
+    drop(home, LEAD_URL, 0, left + HOUR if kept == 0 else left // HOUR * HOUR - kept * HOUR)
+    home.share(STANDBY_URL)
+    copy, said = home.copier()
+    assert copy.run() is True
+    assert_missing_on_record(home, STANDBY_URL, measured)
+    assert gaps(home, STANDBY_URL) == [[home.joined_at, min(times(home, LEAD_URL), default=left)]]
+    assert any("Kitchen Pi" in text and "stays on record" in text for text in said)
+
+
 def test_what_a_probe_measured_before_it_joined_stays_on_record(home):
     """The probe had a store when it joined, and sent 30 days of it. The other
     lead deleted them."""
@@ -1231,7 +1249,8 @@ def test_what_a_probe_sent_between_its_last_report_and_its_leaving_stays_on_reco
 
 @pytest.mark.parametrize("both", [False, True])
 def test_a_probe_that_joins_again_after_a_whole_copy_lacks_nothing(tmp_path, both):
-    """``both``: it joined the old lead again first, and left it once more."""
+    """``both``: it joined the old lead again first, and left it once more.
+    That lead then cannot say that it was sent nothing from before."""
     home = FullHome(tmp_path)
     home.measure(hours=10)
     leaves(home)
@@ -1250,7 +1269,8 @@ def test_a_probe_that_joins_again_after_a_whole_copy_lacks_nothing(tmp_path, bot
     copy, _ = home.copier()
     assert copy.run() is True
     reports(home, STANDBY_URL, comes_back(home, STANDBY_URL), hours=3)
-    assert home.view(STANDBY_URL)["history"] is None
+    assert home.view(STANDBY_URL)["history"] == (
+        {"starts": iso(min(times(home, LEAD_URL))), "missing": []} if both else None)
 
 
 # -- the command's outputs ------------------------------------------------------------

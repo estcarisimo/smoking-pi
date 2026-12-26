@@ -635,8 +635,8 @@ class Registry:
         with self._db() as conn:
             rows = conn.execute(
                 "SELECT nodes.*, sites.name AS site_name,"
-                " (SELECT MIN(issued_at) FROM certs WHERE certs.node_id = nodes.node_id)"
-                "  AS first_joined,"
+                " COALESCE((SELECT MIN(issued_at) FROM certs WHERE certs.node_id ="
+                "  nodes.node_id), enrolled_at) AS first_joined,"
                 " (SELECT MAX(not_after) FROM certs WHERE certs.node_id = nodes.node_id"
                 "  AND revoked = 0) AS cert_not_after"
                 " FROM nodes JOIN sites USING (site_id) ORDER BY sites.name, node_name"

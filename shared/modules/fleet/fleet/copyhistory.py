@@ -760,23 +760,24 @@ class Copy:
                 if listed:
                     waiting.append(node["node_name"])  # its first report opens the period
                 return
-        gone = node["state"] != "active" and listed and (row is None or only_copied(row))
-        if gone:
+        start, end = 0, math.inf  # when a lead can have taken points of it
+        if node["state"] != "active" and listed and (row is None or only_copied(row)):
             # It left or was revoked before this lead led, so no report of it
             # opens a period: all of its time is on record until it is seen here.
-            row = self.store.keep_copy(node_id, [[0, int(self.clock())]])
+            start = node["first_joined"] - self.store.cfg.seed_days * 86400
+            end = node["state_at"]
+            if row is None or row["gap_since"] is not None:
+                row = self.store.keep_copy(node_id, [[0, int(self.clock())]])
         gaps = gaps_of(row or {})
         if not gaps:
             return
         self._count(name, row["bucket_id"], gaps)
-        sources = self.ledger.sources(name, row["bucket_id"])
-        if gone:  # no lead took anything of it after that
-            until = node["state_at"]
-            sources = [s._replace(lacks=_both(s.lacks, [(-math.inf, until)])) for s in sources]
+        sources = [s._replace(lacks=_both(s.lacks, [(-math.inf, end)]))
+                   for s in self.ledger.sources(name, row["bucket_id"])]
         left = still_missing(
             gaps, Source(self.me, _terms(roster.terms_of(self.fleet)), gaps), sources,
-            lambda since, until: [] if gone else self._patient(
-                lambda: self.here.silences(name, since, until, SILENCE_SECONDS)))
+            lambda since, until: self._patient(lambda: self.here.silences(
+                name, max(since, start), min(until, end), SILENCE_SECONDS)))
         periods = [[since, until] for since, until, _why in left]
         if periods != gaps:
             self.registry.update_store(node_id, gaps=json.dumps(periods) if periods else None)
