@@ -678,7 +678,9 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
   `earlier_elsewhere`, so the probe's own `fleet status` changes too.
 - **A probe that left or was revoked** before this lead led gets a closed
   row here, so `fleet nodes` lists its data and `fleet delete-data` finds
-  it.
+  it. The row says nothing of how much of the probe's time is here. When the
+  probe joins again, it is asked for its own measurements as if it were new
+  to this lead (`FLEET_STORE_SEED_DAYS`).
 - **A standby that leaves** (`fleet lead leave`) keeps the buckets it
   copied, and no `smoking-pi` command deletes them there.
 - **Waiting**: the command waits up to 15 minutes for a lead that restarts,

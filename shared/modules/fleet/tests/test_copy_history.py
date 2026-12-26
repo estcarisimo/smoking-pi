@@ -11,9 +11,9 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from leadkit import LEAD_URL, NODE, NODE2
+from leadkit import LEAD_URL, NODE, NODE2, call, enroll, heartbeat_body
 from movekit import HOUR, NODE3, THIRD_URL, FullHome, iso, reader_of
-from test_standby import STANDBY_URL, Wsgi
+from test_standby import STANDBY_URL, Wsgi, standby_cfg
 
 from fleet import admin, copyhistory, directory, pki, protocol, settings, stepdown
 from fleet.admin import Refusal
@@ -944,6 +944,68 @@ def test_a_host_that_joined_after_the_move_copies_from_the_old_lead(tmp_path):
     assert copy.run() is True
     for name in (f"node-{NODE2}", f"node-{NODE3}", "fleet"):
         assert home.fakes[THIRD_URL].points[name] == home.fakes[LEAD_URL].points[name]
+
+
+def joins_again(home, url: str, node_id: str) -> None:
+    with home.leads[url].registry._db(write=True) as db:
+        db.execute("UPDATE nodes SET state = 'active', enrolled_at = ? WHERE node_id = ?",
+                   (int(home.clock()), node_id))
+
+
+@pytest.mark.parametrize("how", ["left before the move", "revoked before its first report",
+                                 "joined the other lead, which led again"])
+def test_a_copy_does_not_shorten_what_a_probe_sends_when_it_joins_again(tmp_path, how):
+    """The probe keeps its own measurements. What was copied here ends where
+    it left the other lead, and more of its time may be on a third one."""
+    def since(copied: bool) -> int:
+        home = FullHome(tmp_path / str(copied))
+        home.measure(hours=2)
+        home.move(STANDBY_URL)
+        new, node_id = home.leads[STANDBY_URL], NODE3
+        if how == "revoked before its first report":
+            node_id = NODE2
+            admin.revoke(home.paths[STANDBY_URL], NODE2, standby_cfg((STANDBY_URL,)))
+        if copied:
+            home.share(STANDBY_URL)
+            copy, _ = home.copier()
+            assert copy.run() is True
+            assert home.view(STANDBY_URL, node_id)["data"]["state"] == "closed"
+        home.clock.advance(10 * 86400)
+        if how == "joined the other lead, which led again":
+            home.move(LEAD_URL)
+            joins_again(home, LEAD_URL, node_id)
+            home.clock.advance(5 * 86400)
+            new = home.move(STANDBY_URL)
+        else:
+            joins_again(home, STANDBY_URL, node_id)
+        row = new.store.ensure_bucket(node_id)
+        assert row["seed_wanted"] and row["closed_at"] is None
+        return row["seed_since"] - home.joined_at
+
+    assert since(copied=True) == since(copied=False)
+
+
+@pytest.mark.parametrize("copied", [False, True])
+def test_a_probe_with_no_store_that_joins_again_is_verified_from_when_it_joined(tmp_path, copied):
+    """InfluxDB was down when it joined, so its first points waited in its queue."""
+    home = FullHome(tmp_path)
+    home.move(STANDBY_URL)
+    home.share(STANDBY_URL)
+    if copied:
+        assert home.copier()[0].run() is True
+    new, fake = home.leads[STANDBY_URL], home.fakes[STANDBY_URL]
+    fake.down = True
+    _key, joined = enroll(new, home.paths[STANDBY_URL], node_id=NODE3, name="Shed")
+    assert joined.store is None
+    fake.down = False
+    home.clock.advance(2 * HOUR)
+    new.store.check(force=True)
+    status, _ = call(new, "POST", "/fleet/heartbeat", heartbeat_body(
+        node_id=NODE3, epoch=new.endpoints.epoch, node_name="Shed",
+        capabilities=["influxdb", "replication", "reconcile"]), cert_pem=joined.cert_chain[0])
+    assert status == 200
+    assert new.registry.node_store(NODE3)["seed_since"] == \
+        new.registry.node(NODE3)["enrolled_at"]
 
 
 # -- the command's outputs ------------------------------------------------------------

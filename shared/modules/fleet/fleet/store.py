@@ -47,11 +47,10 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from . import protocol
-from .registry import RegistryRetired
 from .influx import (Influx, InfluxError, InfluxRefused, InfluxUnreachable, connector,
                      http_sender, split_url, valid_id)
 from .protocol import Secret
-from .registry import Registry
+from .registry import Registry, RegistryRetired, only_copied
 
 log = logging.getLogger("fleet.store")
 
@@ -346,7 +345,7 @@ class Store:
         bucket, the gap since it left for a node that joins again (its
         bucket kept its data)."""
         org = self.org_id()
-        row = self.registry.node_store(node_id)
+        row = self._row(node_id)
         now = int(self.clock())
         horizon = now - self.cfg.seed_days * 86400
         try:
@@ -384,6 +383,23 @@ class Store:
         if hint is not None:
             self.registry.drop_seed_hint(node_id)
         return self.registry.node_store(node_id)
+
+    def _row(self, node_id: str) -> dict | None:
+        """The store row of a node that joins or reports. One that only a copy
+        made is none: the node is taken in as for a new bucket."""
+        row = self.registry.node_store(node_id)
+        return None if only_copied(row) else row
+
+    def keep_copy(self, node_id: str) -> None:
+        """A closed row for a node that sent nothing here, whose bucket holds
+        what was copied from another lead (fleet/copyhistory.py): `fleet
+        nodes`, `fleet delete-data` and the next lead find it by its row."""
+        org = self.org_id()
+        bucket, _created = self.influx.ensure_bucket(org, bucket_name(node_id),
+                                                     self.cfg.retention_seconds)
+        now = int(self.clock())
+        self.registry.update_store(node_id, bucket_id=bucket.id, bucket_name=bucket.name,
+                                   org_id=org, created_at=now, closed_at=now)
 
     def issue(self, node_id: str, via: str,
               directive: str | None = None) -> protocol.StoreDescriptor | None:
@@ -529,7 +545,7 @@ class Store:
         if self.is_lead_self(node_id) or not self.ready():
             return []
         store_id = self.store_id()
-        row = self.registry.node_store(node_id)
+        row = self._row(node_id)
         if row is not None:
             self._results(node_id, row, req.directive_results)
             row = self.registry.node_store(node_id)

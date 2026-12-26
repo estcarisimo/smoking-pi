@@ -250,6 +250,13 @@ REGISTRY_PROBLEMS: dict[type, str] = {
 }
 
 
+def only_copied(row: dict | None) -> bool:
+    """Whether a store row is one that Store.keep_copy made: closed, and no
+    write token was ever issued for it. The probe never sent anything here,
+    and what another lead held of it may not be all that it measured."""
+    return row is not None and row["closed_at"] is not None and row["token_issued_at"] is None
+
+
 def keeps_history(node: dict) -> bool | None:
     """Whether a probe keeps its own measurements, so that another lead can
     get its history from it. False: a probe with no store (it replicates and
@@ -1146,9 +1153,10 @@ class Registry:
         upserted (a row this registry has is updated in place: a node's
         store row may point at it). The store's id is dropped, so every
         probe is told to repoint here; what each probe last reported here
-        is cleared. A seed hint is left for every node without a store row
-        here: copy from when it joined, minus ``seed_days`` (the range the
-        handing-over lead held). Idempotent. Returns the nodes imported."""
+        is cleared. A seed hint is left for every node that never sent
+        anything here: copy from when it joined, minus ``seed_days`` (the
+        range the handing-over lead held). Idempotent. Returns the nodes
+        imported."""
         now = self.now() if now is None else now
         with self._db(write=True, retired_ok=True) as conn:
             # A retired lead taking the role back: it serves again.
@@ -1179,11 +1187,12 @@ class Registry:
                      n["site_by_operator"], n["state"], n.get("state_reason"), n["state_at"],
                      n["enrolled_at"], n.get("last_seen"), n["instance_id"], n.get("version"),
                      n.get("edition"), n.get("lead_epoch")))
-                has_store = conn.execute("SELECT 1 FROM node_stores WHERE node_id = ?",
-                                         (n["node_id"],)).fetchone()
+                store = conn.execute("SELECT closed_at, token_issued_at FROM node_stores"
+                                     " WHERE node_id = ?", (n["node_id"],)).fetchone()
                 # No hint for this lead's own installation (``skip``): its
                 # data is its own bucket, never a copy.
-                if n["state"] == "active" and has_store is None and n["node_id"] != skip:
+                if (n["state"] == "active" and (store is None or only_copied(store))
+                        and n["node_id"] != skip):
                     conn.execute(
                         "INSERT INTO seed_hints (node_id, since) VALUES (?, ?)"
                         " ON CONFLICT(node_id) DO UPDATE SET since = excluded.since",

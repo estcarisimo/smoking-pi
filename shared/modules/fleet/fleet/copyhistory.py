@@ -700,11 +700,8 @@ class Copy:
                     waiting.append(node["node_name"])  # its first report opens the period
                 return
         elif row is None and listed:
-            # A probe that left or was revoked before this lead led: its
-            # bucket, closed, so that `fleet nodes` and `fleet delete-data`
-            # know it.
-            self.store.ensure_bucket(node_id)
-            self.registry.close_store(node_id)
+            # A probe that left or was revoked before this lead led.
+            self.store.keep_copy(node_id)
             return
         gaps = gaps_of(row or {})
         if not gaps:
