@@ -95,6 +95,16 @@ cloud_get_tofu() {
     return "$rc"
 }
 
+# One run at a time for each lead, from what it shows a person to the end of
+# what it does. This shell keeps the file open until the command ends, and so
+# do its children: Python goes on with OpenTofu when the terminal closes.
+cloud_lock() {
+    local file="$CLOUD_DIR/${CLOUD[name]}.lock" fd
+    ( umask 077 && mkdir -p "$CLOUD_DIR" && : >> "$file" ) || return 1
+    exec {fd}>> "$file"
+    cloud_py lock --name "${CLOUD[name]}" --fd "$fd"
+}
+
 # The project's API token, into CLOUD_TOKEN: HCLOUD_TOKEN, or typed unseen.
 # $1: which kind the command needs.
 cloud_ask_token() {
@@ -159,7 +169,8 @@ cloud_key_usable() {
 
 # cloud_read plan|apply|destroy|status [ARGS]: what a person typed, checked as
 # far as this machine can, into the caller's CLOUD, CLOUD_ARGS (what
-# cloud_hetzner.py takes) and CLOUD_GIVEN (as typed, to repeat it).
+# cloud_hetzner.py takes) and CLOUD_GIVEN (as typed, to repeat it). For apply
+# and destroy, with the lead's lock.
 cloud_read() {
     local sub="$1" takes=" --get-tofu " networks
     shift
@@ -220,6 +231,7 @@ cloud_read() {
     if [ -n "${CLOUD[confirm]:-}" ] && [ "${CLOUD[confirm]}" != "${CLOUD[name]}" ]; then
         echo "--confirm ${CLOUD[confirm]} is not the name of this lead, ${CLOUD[name]}. Nothing was changed." >&2; return 2
     fi
+    case "$sub" in apply|destroy) cloud_lock ;; esac
 }
 
 # cloud_read_lead plan|apply [ARGS]: what both check of the lead asked for, on
@@ -282,12 +294,12 @@ cloud_plan() {
 }
 
 # The lead's server as this machine's state has it, into LEAD_HOST_SSH and
-# LEAD_HOST_DEVICE. Both are empty when there is none that was ever finished.
+# LEAD_HOST_DEVICE. Both are empty without a server, or without its address.
 cloud_server() {
     local id="" found pinned="$CLOUD_DIR/${CLOUD[name]}/pinned"
     found="$(cloud_py where --name "${CLOUD[name]}")" || return
     read -r id LEAD_HOST_SSH LEAD_HOST_DEVICE <<< "$found"
-    [ -n "$id" ] || return 0
+    [ -n "$LEAD_HOST_SSH" ] || return 0
     LEAD_HOST_KNOWN="${CLOUD_DIR%/cloud}/known_hosts"
     ( umask 077 && touch "$LEAD_HOST_KNOWN" ) || return 1
     [ "$(cat "$pinned" 2>/dev/null)" != "$id" ] || return 0
@@ -312,22 +324,32 @@ cloud_confirm() {
     [ "$typed" = "${CLOUD[name]}" ] || { echo "That is not ${CLOUD[name]}. Nothing was changed." >&2; return 2; }
 }
 
-# What cloud_hetzner.py just proposed: a person confirms it, the lead is
-# stopped and its volume unmounted when the server goes or stops, and only then
-# Hetzner is asked to change anything.
+# cloud_propose COMMAND [ARGS]: a command of cloud_hetzner.py that shows what
+# it would do, and the same for cloud_carry_out, into CLOUD[proposed]. No other
+# run can read or write it there, as it could in a file.
+cloud_propose() {
+    { CLOUD[proposed]="$(cloud_py "$@" 3>&1 >&4)"; } 4>&1
+}
+
+# cloud_carry_out apply|destroy [ARGS]: what was just proposed. A person
+# confirms it, the lead is stopped and its volume unmounted when the server goes
+# or stops, and only then Hetzner is asked to change anything.
 cloud_carry_out() {
-    local proposed cost answers=""
-    proposed="$(cat "$CLOUD_DIR/${CLOUD[name]}/proposed.json")" || return 1
+    local proposed="${CLOUD[proposed]}" cost answers="" server
     cloud_server || return
-    if [ -n "$LEAD_HOST_SSH" ] && [ "$(fleet_json_get "$proposed" stops)" = yes ]; then
+    if [ "$(fleet_json_get "$proposed" stops)" = yes ]; then
+        server="${LEAD_HOST_SSH:-The server}"
         # Before the question: whoever answers it knows what comes first.
-        if lead_ssh "sudo -n true" </dev/null; then
+        if [ -z "$LEAD_HOST_SSH" ]; then
+            echo "The address of the server is not in this machine's state." >&2
+        elif lead_ssh "sudo -n true" </dev/null; then
             answers=1
-        elif [ -n "${CLOUD[gone]:-}${CLOUD[with_data]:-}" ]; then
-            echo "$LEAD_HOST_SSH does not answer over SSH (above): this goes on without stopping its lead or unmounting the volume."
-        else
+        fi
+        if [ -z "$answers" ] && [ -n "${CLOUD[gone]:-}${CLOUD[with_data]:-}" ]; then
+            echo "$server does not answer over SSH (above): this goes on without stopping its lead or unmounting the volume."
+        elif [ -z "$answers" ]; then
             {
-                echo "$LEAD_HOST_SSH does not answer over SSH (above), so its lead cannot be stopped and its volume unmounted first. Nothing was changed."
+                echo "$server does not answer over SSH (above), so its lead cannot be stopped and its volume unmounted first. Nothing was changed."
                 echo "The firewall lets SSH in only from $(cloud_chosen "${CLOUD[name]}" settings ssh_from). If this machine has another address now: smoking-pi cloud apply ${CLOUD[name]} --ssh-from ADDRESS"
                 echo "If the server is broken or gone, add --server-gone: what it has not written to the volume is lost, and the rest stays."
             } >&2
@@ -349,7 +371,7 @@ cloud_carry_out() {
             echo "That failed. The volume is deleted all the same."
         fi
     fi
-    cloud_py change --name "${CLOUD[name]}"
+    cloud_py "$@" --name "${CLOUD[name]}" <<< "$proposed"
 }
 
 # Until the server lets this machine in, SMOKING_PI_CLOUD_WAIT seconds at most
@@ -385,8 +407,8 @@ cloud_apply() {
         js="$(fleet_lead_string_read "")"
         fleet_lead_string_check "$js" || return
     fi
-    cloud_py plan --save --name "${CLOUD[name]}" "${CLOUD_ARGS[@]}" || return
-    cloud_carry_out || return
+    cloud_propose plan --propose --name "${CLOUD[name]}" "${CLOUD_ARGS[@]}" || return
+    cloud_carry_out apply || return
     cloud_server || return
     cloud_wait || return
 
@@ -448,8 +470,8 @@ cloud_destroy() {
     cloud_read destroy "$@" || return
     cloud_find_tofu "${CLOUD[get]:-0}" || return
     cloud_ask_token "with read and write permission" || return
-    cloud_py destroy --name "${CLOUD[name]}" "${CLOUD_ARGS[@]}" || return
-    cloud_carry_out
+    cloud_propose plan-destroy --name "${CLOUD[name]}" "${CLOUD_ARGS[@]}" || return
+    cloud_carry_out destroy "${CLOUD_ARGS[@]}"
 }
 
 cloud_status() {

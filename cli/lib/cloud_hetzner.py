@@ -3,8 +3,11 @@
 The internals of ``smoking-pi cloud`` (cli/lib/cloud.sh), which checks what a
 person typed and calls this; never run on its own. It sends Hetzner's API
 nothing but GET. Every change goes through OpenTofu, and in two steps: ``plan
---save`` or ``destroy`` writes what it would do into proposed.json, cloud.sh
-has a person confirm it, and ``change`` makes those changes and no others.
+--propose`` or ``plan-destroy`` shows what it would do and gives the same to
+cloud.sh, which has a person confirm it and passes it to ``apply`` or
+``destroy``. That makes those changes and no others. The proposal is in no
+file, so a run can only carry out its own, and cloud.sh holds the lead's lock
+(``lock``) from the proposal to its end.
 
 The token comes in HCLOUD_TOKEN. It goes to that API and to OpenTofu's
 environment, never into a file or an argument.
@@ -17,6 +20,7 @@ have what OpenTofu created.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import ipaddress
 import json
 import os
@@ -34,7 +38,8 @@ from decimal import Decimal
 from pathlib import Path
 
 ENDPOINT = "https://api.hetzner.cloud/v1"
-LABEL = "managed-by=smoking-pi"
+#: The user that the host module's cloud-init creates (host/main.tf).
+SSH_USER = "smokingpi"
 MODULES = ("keep", "host")
 #: OpenTofu's type of each resource, the API's collection, and our word for it.
 RESOURCES = (
@@ -102,22 +107,6 @@ class Hetzner:
             items += answer[kind]
             page = answer["meta"]["pagination"]["next_page"]
         return items
-
-    def labeled(self, kind: str, name: str = "") -> list[dict]:
-        """What the modules label as a lead's: of lead `name`, or of any."""
-        selector = f"{LABEL},lead={name}" if name else LABEL
-        return self.all(kind, label_selector=selector)
-
-    def leads(self, name: str = "") -> dict[str, dict[str, list[dict]]]:
-        """The same of every collection: lead, then collection, then resources."""
-        found: dict[str, dict[str, list[dict]]] = {}
-        for kind in COLLECTIONS:
-            for resource in self.labeled(kind, name):
-                lead = found.setdefault(
-                    resource["labels"].get("lead", "?"), {k: [] for k in COLLECTIONS}
-                )
-                lead[kind].append(resource)
-        return found
 
 
 def monthly(prices: list[dict], location: str) -> Decimal:
@@ -193,7 +182,8 @@ class State:
     def __init__(self, home: Path) -> None:
         self.home = home
         raw = {m: self.read(home / m / "terraform.tfstate") for m in MODULES}
-        #: Module, then OpenTofu's type of a resource, then its attributes.
+        #: Module, then OpenTofu's type of a resource, then its attributes. Not
+        #: the outputs: a destroy deletes those first, and may stop there.
         self.modules = {
             module: {
                 r["type"]: r["instances"][0]["attributes"]
@@ -201,11 +191,6 @@ class State:
                 if r["instances"]
             }
             for module, state in raw.items()
-        }
-        #: What the host module says of its server, once it was all created.
-        self.host = {
-            name: output["value"]
-            for name, output in raw["host"].get("outputs", {}).items()
         }
 
     @staticmethod
@@ -227,7 +212,8 @@ class State:
 
     def ids(self, kind: str) -> set[str]:
         (tofu_type,) = [t for t, k, _ in RESOURCES if k == kind]
-        return {str(self.get(tofu_type).get("id"))}
+        resource = self.get(tofu_type)
+        return {str(resource["id"])} if resource else set()
 
     def kept(self) -> dict:
         """The ids that keep gives to host, or that host was given: for when
@@ -255,7 +241,8 @@ class Lead:
         self.state = State(self.home)
         #: What a person chose: `settings` for the modules, `install` for the
         #: server, and `replacing`, a server that an unfinished run replaces.
-        self.chosen = self.read("lead.json")
+        chosen = self.home / "lead.json"
+        self.chosen = json.loads(chosen.read_text()) if chosen.exists() else {}
         self.tofu = Tofu(args.tofu, args.modules, self.home)
         if self.state and not self.chosen:
             raise Refused(
@@ -263,15 +250,11 @@ class Lead:
                 " directory from the machine that created the lead."
             )
 
-    def read(self, file: str) -> dict:
-        path = self.home / file
-        return json.loads(path.read_text()) if path.exists() else {}
-
-    def write(self, file: str, content: dict) -> None:
+    def choose(self, chosen: dict) -> None:
         self.home.mkdir(parents=True, exist_ok=True)
-        part = self.home / f"{file}.part"
-        part.write_text(json.dumps(content, indent=2) + "\n")
-        part.replace(self.home / file)
+        part = self.home / "lead.json.part"
+        part.write_text(json.dumps(chosen, indent=2) + "\n")
+        part.replace(self.home / "lead.json")
 
     def settings(self) -> dict:
         """What was chosen, or the defaults."""
@@ -309,7 +292,12 @@ class Tofu:
         )
 
     def plan(
-        self, module: str, settings: dict, *options: str, lock: str = "-lock=false"
+        self,
+        module: str,
+        settings: dict,
+        *options: str,
+        protect: bool = True,
+        lock: str = "-lock=false",
     ) -> dict[str, str]:
         """What an apply would do now: our word for a resource, then the action."""
         state = self.home / module / "terraform.tfstate"
@@ -334,7 +322,7 @@ class Tofu:
             *options,
             *(
                 f"-var={name}={value if isinstance(value, str) else json.dumps(value)}"
-                for name, value in variables(module, settings).items()
+                for name, value in variables(module, settings, protect).items()
             ),
         )
         events = [json.loads(line) for line in planned.stdout.splitlines()]
@@ -351,13 +339,23 @@ class Tofu:
         return {word: actions[t] for t, word in WORDS.items() if t in actions}
 
     def apply(
-        self, module: str, settings: dict, confirmed: dict[str, str], *options: str
+        self,
+        module: str,
+        settings: dict,
+        confirmed: dict[str, str],
+        *options: str,
+        protect: bool = True,
     ) -> None:
         """Make the changes that a person confirmed, and refuse any other."""
         saved = self.home / module / "plan"
         try:
             changes = self.plan(
-                module, settings, f"-out={saved}", *options, lock="-lock-timeout=60s"
+                module,
+                settings,
+                f"-out={saved}",
+                *options,
+                protect=protect,
+                lock="-lock-timeout=60s",
             )
             if other := dict(changes.items() - confirmed.items()):
                 what = ", ".join(f"{action} {word}" for word, action in other.items())
@@ -479,14 +477,12 @@ def say(line: str) -> None:
         pass
 
 
-def variables(module: str, settings: dict) -> dict:
-    """The module's variables (shared/cloud/hetzner/*/variables.tf)."""
+def variables(module: str, settings: dict, protect: bool) -> dict:
+    """The module's variables (shared/cloud/hetzner/*/variables.tf). Without
+    `protect`, which only a destroy --with-data asks for, keep can be deleted."""
     public = settings["public"]
     given = {k: settings[k] for k in ("name", "location", "public")}
     if module == "keep":
-        # The only place that lifts these, and only change() asks for it, in a
-        # destroy --with-data that was confirmed.
-        protect = not settings.get("delete_data", False)
         return given | {
             "volume_gb": settings["volume_gb"],
             "protect_volume": protect,
@@ -520,9 +516,30 @@ def not_in_state(state: State, found: dict[str, list[dict]]) -> str:
     )
 
 
+def owned(api: Hetzner, states: dict[str, State]) -> dict[str, dict[str, list[dict]]]:
+    """What the project has of each lead: lead, then collection, then resources.
+
+    A resource is a lead's when this machine's state has it, or by the modules'
+    labels. Labels alone are not enough: anyone can edit them in the console.
+    """
+    found: dict[str, dict[str, list[dict]]] = {}
+    for kind in COLLECTIONS:
+        ours = {i: name for name, state in states.items() for i in state.ids(kind)}
+        for resource in api.all(kind):
+            labels = resource["labels"]
+            name = ours.get(str(resource["id"]))
+            if name is None and labels.get("managed-by") == "smoking-pi":
+                name = labels.get("lead", "?")
+            if name is not None:
+                found.setdefault(name, {k: [] for k in COLLECTIONS})[kind].append(
+                    resource
+                )
+    return found
+
+
 def find(api: Hetzner, state: State, name: str) -> dict[str, list[dict]]:
-    """What the project has of a lead, by collection. Empty: nothing."""
-    found = api.leads(name).get(name, {})
+    """What the project has of one lead, by collection. Empty: nothing."""
+    found = owned(api, {name: state}).get(name, {})
     if state and not found:
         raise Refused(
             f'This machine has the state of a lead "{name}", and this Hetzner project'
@@ -625,8 +642,42 @@ def refuse_strangers(lead: Lead, found: dict[str, list[dict]]) -> None:
         )
 
 
+def lock(args: argparse.Namespace) -> int:
+    """Take a lead's lock on --fd, a file that cloud.sh keeps open until it ends."""
+    try:
+        fcntl.flock(args.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise Refused(
+            f'Another "smoking-pi cloud" is at work on the lead "{args.name}" on this'
+            " machine, or waits for an answer in another terminal. Nothing was"
+            " changed. Run this again when that one has ended."
+        ) from None
+    return 0
+
+
+def propose(args: argparse.Namespace, command: str, **what: object) -> None:
+    """Give cloud.sh what was just shown, on file descriptor 3."""
+    with os.fdopen(3, "w") as out:
+        json.dump({"lead": args.name, "command": command} | what, out)
+
+
+def read_proposal(args: argparse.Namespace, command: str) -> dict:
+    """What cloud.sh got from this run's proposal and a person confirmed."""
+    proposed = json.load(sys.stdin)
+    if (proposed["lead"], proposed["command"]) != (args.name, command):
+        raise Refused(
+            f"What was confirmed is not '{command}' of the lead \"{args.name}\"."
+            " Nothing was changed."
+        )
+    return proposed
+
+
+def replace_option(replace: bool) -> list[str]:
+    return ["-replace=hcloud_server.lead"] if replace else []
+
+
 def plan(args: argparse.Namespace) -> int:
-    """What `cloud apply` would do; with --save, for `change` to do it."""
+    """What `cloud apply` would do; with --propose, for `apply` to do it."""
     api, lead = Hetzner(), Lead(args)
     settings = choose(args, lead)
     given = {"mode": args.mode, "urls": args.urls, "name": args.lead_name}
@@ -673,11 +724,10 @@ def plan(args: argparse.Namespace) -> int:
         why = obstacle(current, server)
     if why:
         replacing = current["id"]
-    options = ["-replace=hcloud_server.lead"] if why else []
     ids = lead.state.kept()
     changes = {
         "keep": lead.tofu.plan("keep", settings),
-        "host": lead.tofu.plan("host", settings | ids, *options),
+        "host": lead.tofu.plan("host", settings | ids, *replace_option(bool(why))),
     }
     server_change = changes["host"].get("server")
     new_server = server_change in ("create", "replace")
@@ -740,22 +790,20 @@ def plan(args: argparse.Namespace) -> int:
             " created now is empty, and so is the lead on it."
         )
 
-    if args.save:
+    if args.propose:
         total = sum((row[3] for row in rows), Decimal(0))
         billed = any({"server", "IPv4", "volume"} & set(c) for c in changes.values())
-        lead.write(
-            "proposed.json",
-            {
-                "command": "apply",
-                "settings": settings,
-                "install": install,
-                "replacing": replacing,
-                "options": options,
-                "changes": changes,
-                "cost": prices.show(total),
-                "confirm": "yes" if billed else "no",
-                "stops": "yes" if stops else "no",
-            },
+        propose(
+            args,
+            "apply",
+            settings=settings,
+            install=install,
+            replacing=replacing,
+            replace=bool(why),
+            changes=changes,
+            cost=prices.show(total),
+            confirm="yes" if billed else "no",
+            stops="yes" if stops else "no",
         )
     elif any(changes.values()):
         print(f"Nothing was created or changed. To do it: {args.apply}", end="")
@@ -768,8 +816,26 @@ def plan(args: argparse.Namespace) -> int:
     return 0
 
 
-def destroy(args: argparse.Namespace) -> int:
-    """What `cloud destroy` would delete, for `change` to do it."""
+def apply(args: argparse.Namespace) -> int:
+    """Do what plan --propose showed, once a person said yes. It has no way to
+    delete what keep holds."""
+    lead, proposed = Lead(args), read_proposal(args, "apply")
+    settings, changes = proposed["settings"], proposed["changes"]
+    # Before the first request: a run that is cut goes on from this.
+    lead.choose({k: proposed[k] for k in ("settings", "install", "replacing")})
+    lead.tofu.apply("keep", settings, changes["keep"])
+    settings |= State(lead.home).kept()
+    options = replace_option(proposed["replace"])
+    lead.tofu.apply("host", settings, changes["host"], *options)
+    return 0
+
+
+def destroy_command(args: argparse.Namespace) -> str:
+    return "destroy --with-data" if args.with_data else "destroy"
+
+
+def plan_destroy(args: argparse.Namespace) -> int:
+    """What `cloud destroy` would delete, for `destroy` to do it."""
     api, lead = Hetzner(), Lead(args)
     found = find(api, lead.state, args.name)
     refuse_strangers(lead, found)
@@ -781,8 +847,7 @@ def destroy(args: argparse.Namespace) -> int:
         ids = lead.state.kept()
         changes["host"] = lead.tofu.plan("host", settings | ids, "-destroy")
     if args.with_data:
-        unprotected = settings | {"delete_data": True}
-        changes["keep"] = lead.tofu.plan("keep", unprotected, "-destroy")
+        changes["keep"] = lead.tofu.plan("keep", settings, "-destroy", protect=False)
 
     prices = Prices(api)
     print(f'Lead "{args.name}" on Hetzner (prices read now from Hetzner, without VAT)')
@@ -808,52 +873,36 @@ def destroy(args: argparse.Namespace) -> int:
             f"It keeps the volume{' and the IPv4' if settings['public'] else ''}, and"
             f" the lead comes back on it with: smoking-pi cloud apply {args.name}"
         )
-    lead.write(
-        "proposed.json",
-        {
-            "command": "destroy",
-            "changes": changes,
-            "confirm": "yes" if goes else "no",
-            "stops": "yes" if changes["host"].get("server") else "no",
-        },
+    propose(
+        args,
+        destroy_command(args),
+        changes=changes,
+        confirm="yes" if goes else "no",
+        stops="yes" if changes["host"].get("server") else "no",
     )
     return 0
 
 
-def change(args: argparse.Namespace) -> int:
-    """Do what the last plan --save or destroy proposed, once a person said yes."""
+def destroy(args: argparse.Namespace) -> int:
+    """Do what plan-destroy showed, once a person said yes. Only --with-data on
+    this command, and not the proposal, deletes what keep holds."""
     lead = Lead(args)
-    proposed = lead.read("proposed.json")
-    # Good for one time: what exists is another thing afterwards.
-    (lead.home / "proposed.json").unlink()
-    confirmed = proposed["changes"]
-    if proposed["command"] == "apply":
-        # Before the first request: a run that is cut goes on from this.
-        lead.write(
-            "lead.json",
-            {k: proposed[k] for k in ("settings", "install", "replacing")},
-        )
-        settings = proposed["settings"]
-        lead.tofu.apply("keep", settings, confirmed["keep"])
-        settings |= State(lead.home).kept()
-        lead.tofu.apply("host", settings, confirmed["host"], *proposed["options"])
-        return 0
-
+    changes = read_proposal(args, destroy_command(args))["changes"]
     settings = lead.settings() | lead.state.kept()
     if lead.state.modules["host"]:
-        lead.tofu.apply("host", settings, confirmed["host"], "-destroy")
-    api = Hetzner()
-    if confirmed["keep"]:
-        settings["delete_data"] = True
+        lead.tofu.apply("host", settings, changes["host"], "-destroy")
+    if args.with_data and (keep := changes["keep"]):
         # The provider does not lift Hetzner's own protection in a destroy.
         lead.tofu.apply(
             "keep",
             settings,
-            {word: "update" for word in confirmed["keep"]},
-            *(f"-target={KEPT[word]}" for word in confirmed["keep"]),
+            dict.fromkeys(keep, "update"),
+            *(f"-target={KEPT[word]}" for word in keep),
+            protect=False,
         )
-        lead.tofu.apply("keep", settings, confirmed["keep"], "-destroy")
-    left = api.leads(args.name).get(args.name)
+        lead.tofu.apply("keep", settings, keep, "-destroy", protect=False)
+    api = Hetzner()
+    left = find(api, State(lead.home), args.name)
     if not left:
         shutil.rmtree(lead.home)
         print(f'Hetzner has nothing of the lead "{args.name}" now, and bills nothing.')
@@ -868,25 +917,28 @@ def change(args: argparse.Namespace) -> int:
 
 def where(args: argparse.Namespace) -> int:
     """The server for cloud.sh to log in to: its id, USER@ADDRESS and the data
-    device. Nothing without a server, or with one that was never finished."""
-    lead = Lead(args)
-    server, host = lead.state.get("hcloud_server"), lead.state.host
-    if server and host:
-        login = f"{host['ssh_user']}@{server['ipv4_address']}"
-        print(server["id"], login, host["data_device"])
+    device. Only the id when the state has no address, and nothing without a
+    server."""
+    state = Lead(args).state
+    if server := state.get("hcloud_server"):
+        found = [server["id"]]
+        if address := server.get("ipv4_address"):
+            device = state.get("hcloud_volume").get("linux_device", "")
+            found += [f"{SSH_USER}@{address}", device]
+        print(*found)
     return 0
 
 
 def finished(args: argparse.Namespace) -> int:
     """The lead is on its server: another --replace is for another time."""
     lead = Lead(args)
-    lead.write("lead.json", lead.chosen | {"replacing": None})
+    lead.choose(lead.chosen | {"replacing": None})
     return 0
 
 
 def address(args: argparse.Namespace) -> int:
     """The public IPv4 of a lead's server, for cloud.sh to try its ports."""
-    for server in Hetzner().labeled("servers", args.name):
+    for server in find(Hetzner(), Lead(args).state, args.name).get("servers", ()):
         if own := server["public_net"]["ipv4"]:
             print(own["ip"])
     return 0
@@ -988,7 +1040,7 @@ def leads(args: argparse.Namespace) -> int:
     """Every lead of this machine's states and, with a token, of its project."""
     states = {d.name: state for d in args.dir.glob("*") if (state := State(d))}
     api = Hetzner() if os.environ["HCLOUD_TOKEN"] else None
-    found = api.leads() if api else {}
+    found = owned(api, states) if api else {}
     for name in sorted({*states, *found}):
         where = []
         if name in states:
@@ -1040,9 +1092,11 @@ def networks(args: argparse.Namespace) -> int:
 
 
 COMMANDS = {
+    "lock": lock,
     "plan": plan,
+    "apply": apply,
+    "plan-destroy": plan_destroy,
     "destroy": destroy,
-    "change": change,
     "where": where,
     "finished": finished,
     "status": status,
@@ -1072,7 +1126,8 @@ def main() -> int:
     parser.add_argument("--replace", action="store_true")
     parser.add_argument("--version-text")
     parser.add_argument("--apply")
-    parser.add_argument("--save", action="store_true")
+    parser.add_argument("--propose", action="store_true")
+    parser.add_argument("--fd", type=int)
     parser.add_argument("--with-data", action="store_true")
     parser.add_argument("--tried", nargs="*", default=[])
     parser.add_argument("--answered", nargs="*", default=[])

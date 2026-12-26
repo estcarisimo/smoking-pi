@@ -18,16 +18,18 @@ version gets a matching GitHub release and git tag.
   mistake there left SSH open to the Internet, or the history on a disk that
   goes away with the server. Before anything costs money the command shows the
   price for a month and asks for the lead's name. `--yes` does not answer that,
-  and `--confirm NAME` does it from a script. The same command goes on after a
-  cut and creates nothing twice. `--replace`, or a `--type` that Hetzner does
-  not give to a server that exists, puts the lead on a new server with the same
-  volume. `smoking-pi cloud destroy NAME` deletes the server and keeps the
-  volume, and `cloud apply NAME` brings the same lead back on it. Before a
-  server goes, the lead is stopped and its volume unmounted over SSH. Only
-  `cloud destroy --with-data` deletes the volume. With `--listen tailscale`,
-  the command creates the server, says how to put it in the tailnet, and exits
-  4: the same command then installs the lead. None of this has run against
-  Hetzner's real API (docs/lead-on-hetzner.md).
+  and `--confirm NAME` does it from a script. The name confirms what that run
+  showed and nothing else: two runs for one lead cannot overlap on a machine.
+  The same command goes on after a cut and creates nothing twice. `--replace`,
+  or a `--type` that Hetzner does not give to a server that exists, puts the
+  lead on a new server with the same volume. `smoking-pi cloud destroy NAME`
+  deletes the server and keeps the volume, and `cloud apply NAME` brings the
+  same lead back on it. Before a server goes, the lead is stopped and its
+  volume unmounted over SSH. Only `cloud destroy --with-data` deletes the
+  volume. With `--listen tailscale`, the command creates the server, says how
+  to put it in the tailnet, and exits 4: the same command then installs the
+  lead. None of this has run against Hetzner's real API
+  (docs/lead-on-hetzner.md).
 - **What a dedicated lead on Hetzner would cost, before paying for it.**
   `smoking-pi cloud plan NAME`, run on your own machine, reads the prices and
   the stock from Hetzner and shows the server, the IPv4, the volume, the open

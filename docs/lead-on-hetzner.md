@@ -203,6 +203,9 @@ the firewall and the SSH key. It keeps the volume and, for `--listen public`,
 the IPv4 address, and says what they cost each month. `smoking-pi cloud apply
 office` creates a new server with the same choices, and the same lead is back.
 
+If the server does not answer over SSH, the command changes nothing. When the
+server is broken or gone, add `--server-gone`.
+
 To delete the data too:
 
 ```bash
@@ -223,6 +226,9 @@ protection off there.
 
 ## When it refuses
 
+- **Another run is at work on the lead.** For each lead, your machine runs one
+  `cloud apply` or `cloud destroy` at a time. A run that waits for you to type
+  the name counts. Answer it or stop it, and run yours again.
 - **SSH would be open to the whole Internet.** `--ssh-from` takes networks of
   /16 or smaller. If the command cannot find this machine's address, it asks
   for `--ssh-from` instead of opening the port to everyone.
@@ -241,7 +247,8 @@ nothing twice, and goes on. After Ctrl-C the command waits until OpenTofu ends
 the request it is in, so that it can write down what it created.
 
 What a stopped run created costs money until you delete it. `cloud status`
-shows it, and `cloud destroy` deletes it.
+shows it, and `cloud destroy` deletes it. A server that was created a moment ago
+may not answer over SSH yet. To delete it without waiting, add `--server-gone`.
 
 | Exit status | Meaning |
 | --- | --- |

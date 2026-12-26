@@ -37,12 +37,20 @@ setup() {
     cd "$BATS_TEST_TMPDIR/bin"
     # TOFU_CUT: the module whose apply is the last thing that the command does
     # before something kills it; or the signal that it gets in the middle of
-    # one, once Hetzner was asked for the volume.
+    # one, once Hetzner was asked for the volume; or `detach`, Ctrl-C once
+    # Hetzner was asked to detach it. Each plan that is applied is kept.
     cat > tofu <<STUB
 #!/bin/sh
 echo "tofu \$*" >> "$CALLS"
 [ -z "\$OLD_TOFU" ] || { echo "{\"terraform_version\": \"\$OLD_TOFU\"}"; exit; }
+case "\$*" in *" apply -json "*) for plan; do :; done; cp "\$plan" "$BATS_TEST_TMPDIR/plan.\$\$" ;; esac
 case "\$TOFU_CUT:\$*" in
+    detach:*/host\ apply*)
+        trap : INT
+        "$REAL_TOFU" "\$@" &
+        until grep -q '/actions/detach\$' "$LOG"; do sleep 0.05; done
+        kill -INT \$PPID
+        wait; wait; exit ;;
     keep:*/keep\ apply*|host:*/host\ apply*) "$REAL_TOFU" "\$@"; kill -KILL \$PPID; exit ;;
     INT:*/keep\ apply*|KILL:*/keep\ apply*)
         trap : INT
@@ -70,7 +78,7 @@ read -r server volume <<WORLD
 \$world
 WORLD
 [ -n "\$server" ] && [ -z "\$SIM_DOWN" ] || { echo "ssh: connect to host \$SIM_ADDR port 22: Connection timed out" >&2; exit 255; }
-SIM="\$SIMS/\$volume" SIM_HOSTKEY="hostkey-\$server"
+SIM="\$SIMS/\$volume" SIM_HOSTKEY="../hostkey-\$server"
 mkdir -p "\$SIM"
 [ -f "\$SIM/disk" ] || echo blank > "\$SIM/disk"
 [ "\$(cat "\$SIM/server" 2>/dev/null)" = "\$server" ] || rm -f "\${SIM:?}/package" "\${SIM:?}/mounted" "\${SIM:?}/up"
@@ -233,6 +241,12 @@ only_read() {
 
 # Only looked at, at Hetzner and on the server.
 only_looked() { if happened | grep .; then false; fi; }
+
+# internals COMMAND [ARGS]: cloud_hetzner.py, as cloud.sh runs it.
+internals() {
+    HCLOUD_TOKEN="$TOKEN" "$REAL_PYTHON" "$REPO/cli/lib/cloud_hetzner.py" "$1" --dir "$STATES" --name office \
+        --modules "$SMOKING_PI_HOME/shared/cloud/hetzner" --tofu "$BATS_TEST_TMPDIR/bin/tofu" "${@:2}"
+}
 
 not_asked() { [ ! -s "$LOG" ] || { cat "$LOG"; false; }; }
 
@@ -686,7 +700,7 @@ Set HCLOUD_TOKEN to look for leads in its Hetzner project too." ] || { echo "$ou
     OPEN_PORTS="22 8443" cloud apply office --init --listen public --name Home --confirm office
     exits 0
     says "Hetzner bills EUR 6.56/month for it, without VAT, until it is deleted, whether the lead is used or not."
-    says "$(ssh-keygen -l -f "$SIMS"/101/hostkey-*.pub | cut -d' ' -f2)"
+    says "$(ssh-keygen -l -f "$SIMS"/hostkey-*.pub | cut -d' ' -f2)"
     says "the lead answers at https://203.0.113.102:8443"
     says "It is as the modules of this release ask for."
     says "Grafana: ssh -L 3000:localhost:3000 smokingpi@203.0.113.102, then http://localhost:3000/"
@@ -694,6 +708,22 @@ Set HCLOUD_TOKEN to look for leads in its Hetzner project too." ] || { echo "$ou
         "ssh sudo -n bash -s -- '/dev/disk/by-id/scsi-0HC_Volume_101'" \
         "ssh sudo -n smoking-pi install --role lead --listen public --yes" \
         "ssh sudo -n smoking-pi fleet init --yes --url 'https://203.0.113.102:8443' --name 'Home'"
+    # This command logs in as the user that the module creates.
+    grep -A1 '"ssh_user": {' "$STATES/office/host/terraform.tfstate" | grep -q '"value": "smokingpi"'
+    # The token is in no file: not in a state, in lead.json or in a saved plan,
+    # which is a compressed archive.
+    grep -q office-data "$STATES/office/keep/terraform.tfstate"
+    if grep -rF "$TOKEN" "$HOME" "$CALLS" "$SIMS" "$SSH_LOG"; then false; fi
+    "$REAL_PYTHON" - "$TOKEN" "$BATS_TEST_TMPDIR"/plan.* <<'PY'
+import sys, zipfile
+
+token, *plans = sys.argv[1:]
+assert len(plans) == 2, plans
+for plan in plans:
+    with zipfile.ZipFile(plan) as parts:
+        text = b"".join(parts.read(part) for part in parts.namelist())
+    assert b"office" in text and token.encode() not in text, plan
+PY
     # What was chosen is remembered, and nobody is asked about nothing.
     : > "$LOG"
     OPEN_PORTS="22 8443" cloud apply office
@@ -881,6 +911,71 @@ POST volumes/N/actions/change_protection" ] || { happened; false; }
     says "22 from 198.51.100.7/32"
 }
 
+@test "cloud apply: the name confirms what this run showed, whatever another run proposed since" {
+    hetzner
+    command -v script >/dev/null || skip "no script(1) for a pty"
+    create_lead office
+    export SIM_TAILNET=100.64.0.7
+    cloud destroy office --confirm office
+    exits 0
+    # One terminal waits for the name, to bring the lead back on its volume.
+    mkfifo typed
+    HCLOUD_TOKEN="$TOKEN" SHELL=/bin/bash script -qefc "'$CLI' cloud apply office" /dev/null < typed > screen 3>&- &
+    local first=$! second said
+    exec 8> typed
+    for _ in $(seq 300); do ! grep -qs "Type the lead's name" screen || break; sleep 0.1; done
+    # In another one, somebody starts to delete the data, and does not go on.
+    cloud destroy office --with-data 8>&-
+    second="$status" said="$output"
+    echo office >&8
+    wait "$first" || true
+    exec 8>&-
+    if grep 'DELETE /v1/volumes\|change_protection' "$LOG"; then cat screen; false; fi
+    output="$(cat screen)"
+    says "is back, with its data."
+    status="$second" output="$said"
+    exits 1
+    says 'Another "smoking-pi cloud" is at work on the lead "office" on this machine'
+}
+
+@test "cloud apply cannot delete the data, whatever proposal it is given" {
+    hetzner
+    create_lead office public
+    local files
+    files="$(ls -A "$STATES/office")"
+    cloud destroy office --with-data
+    exits 2
+    [ "$(ls -A "$STATES/office")" = "$files" ]
+    internals plan-destroy --with-data 3> deletes >/dev/null
+    grep -q '"volume": "delete"' deletes
+    if grep -F "$TOKEN" deletes; then false; fi
+    : > "$LOG"; : > "$CALLS"
+    run internals apply < deletes
+    exits 1
+    says "Nothing was changed."
+    run internals destroy < deletes
+    exits 1
+    says "Nothing was changed."
+    not_asked
+    # One that says that it is this command's, and asks for more than it can do.
+    "$REAL_PYTHON" - > forged <<PY
+import json
+
+forged = json.load(open("deletes"))
+forged |= json.load(open("$STATES/office/lead.json")) | {"command": "apply", "replace": False, "options": ["-destroy"]}
+forged["settings"] |= {"delete_data": True, "protect": False, "protect_volume": False}
+print(json.dumps(forged))
+PY
+    run internals apply < forged
+    exits 0
+    sed -i 's/"command": "apply"/"command": "destroy"/' forged
+    run internals destroy < forged
+    exits 0
+    says "volume   10 GB"
+    if happened | grep 'DELETE \(volumes\|primary_ips\)\|change_protection'; then false; fi
+    if grep 'protect_\(volume\|ipv4\)=false\|keep .*-destroy' "$CALLS"; then false; fi
+}
+
 # --- cloud apply: another type, another server -----------------------------------
 
 @test "cloud apply --type: a larger one in place, with the lead stopped first" {
@@ -1007,6 +1102,71 @@ POST volumes/N/actions/change_protection" ] || { happened; false; }
     if grep 'DELETE /v1/volumes' "$LOG"; then false; fi
 }
 
+@test "cloud destroy that stopped half-way: the next run stops the lead again before its server goes" {
+    hetzner
+    create_lead office
+    export SIM_TAILNET=100.64.0.7
+    # Ctrl-C, and then a server that somebody protected in the console.
+    TOFU_CUT=detach cloud destroy office --confirm office
+    exits 1
+    says "Stopped."
+    if grep '^DELETE /v1/servers' "$LOG"; then false; fi
+    console POST servers /actions/change_protection '{"delete": true}'
+    cloud destroy office --confirm office
+    exits 1
+    says "protected"
+    happened_in_order "ssh sudo -n bash -s" "DELETE servers/N"
+    # The lead may be running again by now. Without an answer nothing goes, for
+    # either command.
+    console POST servers /actions/change_protection '{"delete": false}'
+    local command
+    for command in destroy "apply --replace"; do
+        # shellcheck disable=SC2086
+        SIM_DOWN=1 cloud $command office --confirm office
+        exits 1
+        says "does not answer over SSH (above), so its lead cannot be stopped"
+    done
+    if happened | grep -v '^ssh'; then false; fi
+    cloud apply office --replace --confirm office
+    exits 0
+    happened_in_order "ssh sudo -n bash -s" "DELETE servers/N" "POST servers"
+    # A state that does not say where the server is.
+    sed -i 's/"ipv4_address": "[^"]*"/"ipv4_address": ""/' "$STATES/office/host/terraform.tfstate"
+    : > "$LOG"
+    cloud destroy office --confirm office
+    exits 1
+    says "The address of the server is not in this machine's state."
+    says "add --server-gone"
+    if happened | grep .; then false; fi
+    cloud destroy office --server-gone --confirm office
+    exits 0
+}
+
+@test "cloud destroy: a volume that lost its labels in the console is still the lead's" {
+    hetzner
+    create_lead office
+    export SIM_TAILNET=100.64.0.7
+    console PUT volumes "" '{"labels": {}}'
+    cloud destroy office --confirm office
+    exits 0
+    says_not "bills nothing"
+    [[ "$output" =~ "What is left, and Hetzner bills until it is deleted too:"$'\n'"  volume"\ +"10 GB" ]] || { echo "$output"; false; }
+    cloud status office
+    says "volume   10 GB"
+    says "The volume is not as asked for."
+    HCLOUD_TOKEN="$TOKEN" run "$CLI" cloud status
+    says "no server, only what a destroy keeps, EUR 0.57/month"
+    cloud apply office --confirm office
+    exits 0
+    says "is back, with its data."
+    # Without them it is deleted when that is what was asked for, and only then.
+    console PUT volumes "" '{"labels": {}}'
+    cloud destroy office --with-data --confirm office
+    exits 0
+    says "bills nothing"
+    happened_in_order "DELETE servers/N" "DELETE volumes/N"
+}
+
 @test "cloud destroy --with-data: says what is lost, needs the name, and only then lifts the protection" {
     hetzner
     create_lead office public
@@ -1048,7 +1208,6 @@ POST volumes/N/actions/change_protection" ] || { happened; false; }
     grep -q 'protect_volume=true' "$CALLS"
     if grep 'protect_\(volume\|ipv4\)=false' "$CALLS"; then false; fi
     if grep 'keep .*-destroy' "$CALLS"; then false; fi
-    [ "$(sed -n 's/.*"delete_data": //p' "$REPO/cli/lib/cloud_hetzner.py" | wc -l)" -eq 1 ]
 }
 
 @test "cloud apply and destroy: a lead that this machine has no state for is refused, with what to do" {
