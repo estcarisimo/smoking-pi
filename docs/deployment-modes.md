@@ -123,8 +123,11 @@ places.
 A [light probe](fleet.md#a-light-probe) runs no Grafana and keeps all its data. A
 [probe with no store](probe-no-store.md) makes the lead's copy the only one.
 
-Alerts are off until you turn them on with `smoking-pi enable alerts`, on the
-machine that sends them. For a probe with no store, that machine is its lead.
+Alerts have to be on, on the machine that sends them. For a probe with no store,
+that machine is its lead. The guided install selects them unless you say no. An
+install that asks nothing leaves them off, and `smoking-pi enable alerts` turns
+them on. Until you choose where they go with `smoking-pi alerts`, they are only
+logged.
 
 !!! warning "A probe with no store and a dedicated lead leave nobody to alert"
     A dedicated lead runs no alerter, and the leads in B and C are dedicated.
