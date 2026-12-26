@@ -13,12 +13,14 @@
 # Docker is there: Docker's named volumes, /etc/smoking-pi (the env file's
 # tokens are the ones that InfluxDB holds) and the newest release that ran on
 # them (data_release_record, cli/lib/core.sh). A new server with that disk is
-# the same lead. Tailscale's identity is not on it: Tailscale has to be signed
-# in before this command runs.
+# the same lead. This command does not install Tailscale, which has to be signed
+# in before. `cloud apply` installs it on the server that it creates, and keeps
+# the sign-in on the disk too (lead_host_tailscale_script).
 #
-# One secret crosses, a lead join string, and only on SSH's standard input.
-# Everything else is in the remote command line, where anyone on the host can
-# read it: only values checked here against a list of plain characters.
+# Two secrets cross, a lead join string and a Tailscale auth key, and only on
+# SSH's standard input. Everything else is in the remote command line, where
+# anyone on the host can read it: only values checked here against a list of
+# plain characters.
 
 # The hosts of docs/packaging.md, "Supported hosts" (a test compares them).
 LEAD_HOST_SYSTEMS="debian:12 debian:13 ubuntu:22.04 ubuntu:24.04 ubuntu:26.04"
@@ -106,6 +108,10 @@ say uplink "$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\)
 say addresses "$(ip -4 -o addr show 2>/dev/null | awk '{ sub("/.*", "", $4); print $4 }' | tr '\n' ' ')"
 say public_v6 "$(ip -6 -o addr show scope global 2>/dev/null | awk '$4 ~ /^[23]/ { sub("/.*", "", $4); print $4 }' | head -n 1)"
 say tailnet "$(tailscale ip -4 2>/dev/null | head -n 1)"
+told() { tailscale status --json --peers=false 2>/dev/null | sed -n "s/^ *\"$1\": *\"\([^\"]*\)\".*/\1/p" | head -n 1; }
+say tailscale "$(told BackendState)"
+say tailnet_expires "$(told KeyExpiry)"
+[ ! -e /var/lib/tailscale ] || ! $as test -e /var/lib/tailscale/.smoking-pi-data || say tailnet_kept yes
 say package "$(dpkg-query -W -f '${db:Status-Status} ${Version}' smoking-pi 2>/dev/null | sed -n 's/^installed //p')"
 # (Whether this command can go on with that package.)
 case "$(smoking-pi fleet --help 2>/dev/null)" in *"--data-device"*) say settles yes ;; esac
@@ -115,7 +121,7 @@ labeled() { $as blkid -c /dev/null -o device -t LABEL=smoking-pi-data | xargs -r
 data_kind() {
     [ -b "$dev" ] || { echo missing; return; }
     mounts="$(findmnt -nro TARGET -S "$dev")"
-    other="$(printf '%s\n' "$mounts" | grep -vxF -e "$at" -e /var/lib/docker/volumes -e /etc/smoking-pi | head -n 1)"
+    other="$(printf '%s\n' "$mounts" | grep -vxF -e "$at" -e /var/lib/docker/volumes -e /etc/smoking-pi -e /var/lib/tailscale | head -n 1)"
     known="$($as blkid -p -o value -s TYPE -s PTTYPE "$dev" 2>/dev/null | tr '\n' ' ')"
     twin="$(labeled 2>/dev/null | grep -vxF "$dev" | head -n 1)"
     if [ -n "$on" ] && [ "$on" != "$dev" ]; then echo "another $on"
@@ -212,7 +218,7 @@ lead_host_read() {
     while read -r key value; do
         case "$key" in
             system|system_name|arch|sudo|ram_mb|disk_mb|listening|uplink|addresses|public_v6|tailnet|package|env|edition|role|settles|fleet|docker|traces|\
-            data|data_size|data_ready|data_release|docker_root|own|urls)
+            data|data_size|data_ready|data_release|docker_root|own|urls|tailscale|tailnet_expires|tailnet_kept)
                 LEAD_HOST[$key]="$value" ;;
         esac
     done <<< "$(printf '%s\n' "$out" | LC_ALL=C tr -cd '[:print:]\n')"
@@ -383,6 +389,12 @@ lead_host_check_ports() {
     fi
 }
 
+# The host is in its tailnet. An address alone does not say so: Tailscale keeps
+# it when the sign-in ended, and has it before an administrator approves the host.
+lead_host_in_tailnet() {
+    [ "${LEAD_HOST[tailscale]:-}" = Running ] && ipv4_valid "${LEAD_HOST[tailnet]:-}"
+}
+
 # --listen, against the addresses the host holds. Sets LEAD_HOST_AT, where
 # the lead's port will listen (empty: every address). No choice here puts
 # Grafana or InfluxDB on a public address: `public` is the lead's port alone.
@@ -401,7 +413,7 @@ lead_host_check_listen() {
             fi ;;
         tailscale)
             LEAD_HOST_AT="${LEAD_HOST[tailnet]:-}"
-            if ipv4_valid "$LEAD_HOST_AT"; then
+            if lead_host_in_tailnet; then
                 lead_host_row ok listen "the tailnet address $LEAD_HOST_AT only"
             else
                 LEAD_HOST_AT=""
@@ -587,6 +599,16 @@ echo "$device is mounted for /var/lib/docker/volumes and /etc/smoking-pi, and Do
 SH
 }
 
+# lead_host_prepare_data: the script above, over SSH, and the host read again.
+# Mounted, a disk that lost its server shows what was written last.
+lead_host_prepare_data() {
+    local rc=0
+    echo; echo "== Preparing $LEAD_HOST_DEVICE on $LEAD_HOST_SSH"
+    lead_host_data_script | lead_ssh "${LEAD_HOST_SUDO}bash -s -- '$LEAD_HOST_DEVICE'" || rc=$?
+    [ "$rc" = 0 ] || { lead_ssh_failed "$rc" "preparing the data device"; return 1; }
+    lead_host_read || { lead_ssh_failed 255 "looking at the host again"; return 1; }
+}
+
 # The lead stopped and its data device let go, for a server that is about to
 # lose it (cloud_carry_out, cli/lib/cloud.sh). Each step may be done already.
 lead_host_release_script() {
@@ -603,7 +625,8 @@ systemctl stop smoking-pi.service >/dev/null 2>&1 || true
 # (The socket too: a question to Docker would start it again.)
 systemctl stop docker.socket docker.service >/dev/null 2>&1 || true
 ! systemctl is-active -q docker.service || no "Docker is running and does not stop."
-for where in /etc/smoking-pi /var/lib/docker/volumes /var/lib/smoking-pi-data; do
+! mountpoint -q /var/lib/tailscale || systemctl stop tailscaled.service >/dev/null 2>&1 || true
+for where in /var/lib/tailscale /etc/smoking-pi /var/lib/docker/volumes /var/lib/smoking-pi-data; do
     ! mountpoint -q "$where" || umount "$where" || no "$where is in use there, and could not be unmounted."
 done
 sync
@@ -612,15 +635,9 @@ echo "The lead is stopped, and the volume is unmounted."
 SH
 }
 
-# The package, on the host: this project's apt repository, and first Docker's
-# on Debian 12, which has no Compose v2 of its own (docs/packaging.md).
-# Arguments: the version, and the repository's URL.
-lead_host_package_script() {
+# For the scripts that install packages: apt-get, and what waits for another one.
+lead_host_apt_functions() {
     cat <<'SH'
-{
-set -euo pipefail
-version="$1" repo="$2"
-export DEBIAN_FRONTEND=noninteractive LC_ALL=C
 get() { apt-get -q -o DPkg::Lock::Timeout=300 "$@"; }
 # A new machine updates itself at its first boot, and a run whose connection
 # dropped goes on alone: wait for either, five minutes at most.
@@ -634,6 +651,113 @@ unlocked() {
     printf '%s\n' "$out" >&2
     return 1
 }
+SH
+}
+
+# Tailscale, on the server that `cloud apply` created: its state on the data
+# device, so that a server that replaces this one is the same machine in the
+# tailnet, with the same address and no new key. Then its package, from its own
+# apt repository. The data device is mounted already.
+lead_host_tailscale_script() {
+    cat <<'SH'
+{
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive LC_ALL=C
+at=/var/lib/smoking-pi-data own=/var/lib/tailscale
+no() { printf '%s\n' "$*" >&2; exit 1; }
+SH
+    lead_host_apt_functions
+    cat <<'SH'
+if ! mountpoint -q "$own"; then
+    exec 9>/run/smoking-pi-data.lock
+    flock -w 300 9 || no "Another run of this command is still at work on the data device."
+    mountpoint -q "$at" || no "The data device is not mounted on $at."
+    systemctl stop tailscaled.service >/dev/null 2>&1 || true
+    ! systemctl is-active -q tailscaled.service || no "Tailscale is running and does not stop."
+    install -d -m 0700 "$at/tailscale"
+    if [ ! -e "$at/tailscale/.smoking-pi-data" ]; then
+        # Somebody signed this server in by hand: that is what is kept.
+        [ ! -d "$own" ] || cp -a "$own/." "$at/tailscale/"
+        touch "$at/tailscale/.smoking-pi-data"
+    fi
+    # Over an empty directory Tailscale would be a new machine, with another
+    # address, so it does not start without the device. And the lead starts it.
+    install -d -m 0755 /etc/systemd/system/tailscaled.service.d /etc/systemd/system/smoking-pi.service.d
+    cat > /etc/systemd/system/tailscaled.service.d/smoking-pi-data.conf <<'UNIT'
+# Smoking Pi's data device (smoking-pi cloud apply): Tailscale's state is on it.
+[Unit]
+RequiresMountsFor=/var/lib/tailscale
+AssertPathExists=/var/lib/tailscale/.smoking-pi-data
+UNIT
+    cat > /etc/systemd/system/smoking-pi.service.d/tailscale.conf <<'UNIT'
+# smoking-pi cloud apply: the lead's ports listen on the tailnet address.
+[Unit]
+Wants=tailscaled.service
+UNIT
+    if ! grep -q "^$at/tailscale $own " /etc/fstab; then
+        [ -z "$(tail -c 1 /etc/fstab)" ] || echo >> /etc/fstab
+        echo "$at/tailscale $own none bind,nofail 0 0" >> /etc/fstab
+    fi
+    systemctl daemon-reload
+    install -d -m 0700 "$own"
+    mount "$own"
+    exec 9>&-
+fi
+if [ "$(dpkg-query -W -f '${db:Status-Status}' tailscale 2>/dev/null)" != installed ]; then
+    . /etc/os-release
+    from="https://pkgs.tailscale.com/stable/$ID/$VERSION_CODENAME"
+    curl -fsSL "$from.noarmor.gpg" -o /usr/share/keyrings/tailscale-archive-keyring.gpg
+    curl -fsSL "$from.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list
+    unlocked dpkg --configure -a
+    unlocked get update
+    get install -y tailscale
+fi
+systemctl enable -q --now tailscaled.service
+# With a sign-in on the device it connects by itself.
+for _ in $(seq 30); do
+    case "$(tailscale status --json --peers=false 2>/dev/null | sed -n 's/^ *"BackendState": *"\(.*\)".*/\1/p')" in
+        Running|NeedsLogin|NeedsMachineAuth|Stopped) break ;;
+    esac
+    sleep 1
+done
+echo "Tailscale is installed, and its sign-in is kept on the data device."
+} </dev/null
+SH
+}
+
+# The server signed in to the tailnet. The auth key is the line after this
+# script, on the same standard input: bash reads a pipe no further than the
+# command that it runs. It ends with `exit`, or bash would take what comes next
+# as a command, and print it.
+lead_host_tailnet_script() {
+    cat <<'SH'
+{
+IFS= read -r line
+set -euo pipefail
+umask 077
+file=/run/smoking-pi-tailscale-key
+trap 'rm -f "$file"' EXIT
+printf '%s\n' "$line" > "$file"
+# Never the server's DNS: a container keeps the resolver that it started with.
+# No --force-reauth: with a key, `up` signs in again after a sign-in that ended.
+tailscale up --accept-dns=false --timeout=60s --auth-key="file:$file" </dev/null
+exit
+}
+SH
+}
+
+# The package, on the host: this project's apt repository, and first Docker's
+# on Debian 12, which has no Compose v2 of its own (docs/packaging.md).
+# Arguments: the version, and the repository's URL.
+lead_host_package_script() {
+    cat <<'SH'
+{
+set -euo pipefail
+version="$1" repo="$2"
+export DEBIAN_FRONTEND=noninteractive LC_ALL=C
+SH
+    lead_host_apt_functions
+    cat <<'SH'
 . /etc/os-release
 # (An apt that a dropped connection killed may have left packages half set up.)
 unlocked dpkg --configure -a
@@ -877,12 +1001,7 @@ fleet_lead_install() {
     fi
 
     if [ "$plan" = 0 ] && [ -n "$LEAD_HOST_DEVICE" ] && [ "${LEAD_HOST[data_ready]:-}" != yes ]; then
-        echo; echo "== Preparing $LEAD_HOST_DEVICE on $LEAD_HOST_SSH"
-        lead_host_data_script | lead_ssh "${LEAD_HOST_SUDO}bash -s -- '$LEAD_HOST_DEVICE'" || rc=$?
-        [ "$rc" = 0 ] || { lead_ssh_failed "$rc" "preparing the data device"; return 1; }
-        # Mounted, it is read again: a disk that lost its server shows what was
-        # written last only then.
-        lead_host_read || { lead_ssh_failed 255 "looking at the host again"; return 1; }
+        lead_host_prepare_data || return
         if ! checks="$(lead_host_check "$listen" "$version" "$mode" "$their" "$urls")"; then
             printf '%s\n' "$checks"
             echo "The device is mounted, and nothing else was changed on the host." >&2

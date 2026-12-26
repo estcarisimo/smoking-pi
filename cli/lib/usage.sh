@@ -302,25 +302,30 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      enough here. By default a cx23 in nbg1 with a 10 GB
                      volume, SSH open to this machine's public address only,
                      and nothing else (--listen public opens the lead's port
-                     8443 too). Of a lead that exists, what each option would
-                     change. --get-tofu: when this machine has no OpenTofu 1.12
-                     or later, download one for this command, its SHA-256
-                     checked. docs/lead-on-hetzner.md
+                     8443 too). With --listen tailscale, the default, the server
+                     gets Tailscale and joins your tailnet. Of a lead that
+                     exists, what each option would change. --get-tofu: when
+                     this machine has no OpenTofu 1.12 or later, download one
+                     for this command, its SHA-256 checked.
+                     docs/lead-on-hetzner.md
   cloud apply NAME [the options of 'cloud plan'] [--server-gone] [--confirm NAME]
                      A dedicated lead on a new server at Hetzner, or the changes
                      to one that exists: the plan, the lead's name typed as the
                      answer to its cost (--confirm NAME from a script; --yes
-                     answers nothing here), the server, then 'fleet lead
-                     install' on it. --init creates a fleet, --join makes it a
-                     standby lead; --url and --name are that command's. What
-                     was chosen is remembered: the same command, or only
+                     answers nothing here), the server, Tailscale on it,
+                     then 'fleet lead install'. The auth key for your tailnet
+                     (one use, with a tag) comes from TS_AUTHKEY, or is asked for
+                     unseen; a new server on the same volume needs none.
+                     --init creates a fleet, --join makes it a standby lead;
+                     --url and --name are 'fleet lead install's. What was
+                     chosen is remembered: the same command, or only
                      'cloud apply NAME', goes on after a cut and creates nothing
                      twice. --replace: a new server on the same volume. Before
                      a server goes or stops, its lead is stopped and its volume
                      unmounted over SSH; --server-gone goes on when it does not
                      answer. Exits 3 when the lead runs and its public address
-                     does not answer from here, and 4 when the server still has
-                     to join your tailnet (it says how).
+                     does not answer from here, and 4 when the server is not in
+                     your tailnet yet (it says what is left).
   cloud destroy NAME [--with-data] [--server-gone] [--confirm NAME] [--get-tofu]
                      Deletes the server, its firewall and its SSH key. Keeps the
                      volume and, with --listen public, the IPv4, says what they

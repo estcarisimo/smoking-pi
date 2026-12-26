@@ -16,11 +16,13 @@ setup() {
     # What Hetzner was asked and what ran on the server, in order.
     LOG="$BATS_TEST_TMPDIR/requests"
     export HOME="$BATS_TEST_TMPDIR/me" CALLS="$BATS_TEST_TMPDIR/calls"
-    # What the stubs answer: this machine's address, the open ports, and the
-    # server's address in the tailnet, when it is in one.
-    export OWN_V4=203.0.113.9 OPEN_PORTS=22 SIM_TAILNET=""
+    # What the stubs answer: this machine's address, and the open ports.
+    export OWN_V4=203.0.113.9 OPEN_PORTS=22
+    # The tailnet that a server signs in to (fake_tailscale.sh).
+    export FAKE_TAILSCALE="$BATS_TEST_DIRNAME/fake_tailscale.sh" TAILNET="$BATS_TEST_TMPDIR/tailnet"
+    mkdir "$TAILNET"; : > "$TAILNET/keys"; : > "$TAILNET/log"
     export SIMS="$BATS_TEST_TMPDIR/hosts" SSH_LOG="$BATS_TEST_TMPDIR/ssh" SMOKING_PI_CLOUD_WAIT=0
-    unset XDG_STATE_HOME XDG_CACHE_HOME SUDO_USER HCLOUD_TOKEN SMOKING_PI_APT_URL SSH_AUTH_SOCK SIM_CUT TOFU_CUT \
+    unset XDG_STATE_HOME XDG_CACHE_HOME SUDO_USER HCLOUD_TOKEN TS_AUTHKEY SMOKING_PI_APT_URL SSH_AUTH_SOCK SIM_CUT TOFU_CUT \
         SMOKING_PI_ENV_FILE SMOKING_PI_PACKAGED SMOKING_PI_VERSION SMOKING_PI_EDITION
     STATES="$HOME/.local/state/smoking-pi/cloud"
     : > "$LOG"; : > "$CALLS"
@@ -90,11 +92,11 @@ WORLD
 SIM="\$SIMS/\$volume" SIM_HOSTKEY="../hostkey-\$server"
 mkdir -p "\$SIM"
 [ -f "\$SIM/disk" ] || echo blank > "\$SIM/disk"
-[ "\$(cat "\$SIM/server" 2>/dev/null)" = "\$server" ] || rm -f "\${SIM:?}/package" "\${SIM:?}/mounted" "\${SIM:?}/up"
+[ "\$(cat "\$SIM/server" 2>/dev/null)" = "\$server" ] || rm -rf "\${SIM:?}/package" "\${SIM:?}/mounted" "\${SIM:?}/up" "\${SIM:?}/bin"
 echo "\$server" > "\$SIM/server"
 [ -f "\$SIM/\$SIM_HOSTKEY" ] || ssh-keygen -q -t ed25519 -N '' -f "\$SIM/\$SIM_HOSTKEY"
 printf '%s\n' "system ubuntu:24.04" "system_name Ubuntu 24.04" "arch amd64" "sudo yes" "ram_mb 3800" "disk_mb 35000" "uplink \$SIM_ADDR" \
-    "addresses 127.0.0.1 \$SIM_ADDR \$SIM_TAILNET" "tailnet \$SIM_TAILNET" > "\$SIM/base"
+    "addresses 127.0.0.1 \$SIM_ADDR" > "\$SIM/base"
 exec "$REPO/cli/tests/fake_ssh.sh" "\$@"
 STUB
     # The running server at an address, when the firewall lets this machine
@@ -165,7 +167,7 @@ STUB
     cat > timeout <<'STUB'
 #!/bin/sh
 while [ $# -gt 2 ]; do shift; done
-[ "$1" != "$SIM_TAILNET" ] || exit 0
+case "$1" in 100.64.*) exit 0 ;; esac
 case " $OPEN_PORTS " in *" $2 "*) exit 0 ;; esac
 exit 1
 STUB
@@ -212,12 +214,21 @@ create_lead() {
     local listen=tailscale open=22
     [ $# -eq 1 ] || { listen=public; open="22 8443"; }
     [ -r "$HOME/.ssh/$1.pub" ] || ssh-keygen -q -t ed25519 -N '' -f "$HOME/.ssh/$1"
-    SIM_TAILNET=100.64.0.7 OPEN_PORTS="$open" cloud apply "$1" --init --listen "$listen" --ssh-key "$HOME/.ssh/$1.pub" --confirm "$1"
+    TS_AUTHKEY="$(auth_key)" OPEN_PORTS="$open" cloud apply "$1" --init --listen "$listen" --ssh-key "$HOME/.ssh/$1.pub" --confirm "$1"
     [[ "$output" == *"smoking-pi fleet token --name NAME"* ]] || { echo "$output"; false; }
     # The log shows a change when there is one, so its absence means something.
     grep -q '^POST /v1/servers$' "$LOG"
     : > "$LOG"
 }
+
+# auth_key: a new one of the tailnet, for one use.
+auth_key() {
+    local key; key="tskey-auth-kNotReal$(wc -l < "$TAILNET/keys")CNTRL-NotARealSecret$RANDOM"
+    echo "$key" | tee -a "$TAILNET/keys"
+}
+
+# How many machines the tailnet has.
+machines() { cat "$TAILNET/machines" 2>/dev/null | wc -l; }
 
 # happened: what Hetzner was asked to change and what ran on the server, in
 # order, without what only looks.
@@ -281,6 +292,7 @@ not_asked() { [ ! -s "$LOG" ] || { cat "$LOG"; false; }; }
   volume   10 GB                      kept by destroy      EUR 0.57/month
   total                                                    EUR 6.56/month
   open     22 from 203.0.113.9/32 only (listen: tailscale)
+  tailnet  Tailscale on the server, installed and signed in with your key if it is not
   SSH key  ssh-ed25519 ...$(cut -d' ' -f2 "$HOME/.ssh/id_ed25519.pub" | tail -c 13) operator@laptop
   version  smoking-pi 9.9.9, the same as this command
 OpenTofu would, in the lead's two states:
@@ -305,6 +317,7 @@ Nothing was created or changed. To do it: smoking-pi cloud apply office --init
     [[ "$output" =~ "IPv4"\ +"kept by destroy  EUR 0.50/month" ]]
     says "open     22 from 198.51.100.7/32, 192.0.2.0/24 only (listen: public)"
     says "open     8443 from everywhere, for the probes (listen: public)"
+    says_not "Tailscale"
     says "second@laptop"
     says "keep     create   volume, IPv4"
     says "smoking-pi cloud apply office --type cax11 --volume-gb 50 --listen public --ssh-from 198.51.100.7 --ssh-from 192.0.2.0/24 --ssh-key $HOME/second.pub --version 9.9.9 --join --url https://lead.example:8443 --name Server\\ \\(2\\)"
@@ -443,7 +456,7 @@ Nothing was created or changed. To do it: smoking-pi cloud apply office --init
     cloud plan office --replace
     exits 0
     says "(--replace asks for it)"
-    says "In your tailnet it is a new machine too, with another address"
+    says "Its sign-in to your tailnet is on the volume too, and with it its address there."
     # Its probes know it by its address.
     cloud plan office --listen public
     exits 1
@@ -813,32 +826,202 @@ POST volumes/N/actions/change_protection" ] || { happened; false; }
     [ "$(happened | grep -cx 'POST volumes')" -eq 1 ]
 }
 
-@test "cloud apply --listen tailscale: the server, then what to do, and the same command ends it" {
+@test "cloud apply --listen tailscale: from nothing to a lead in the tailnet, and the key is nowhere else" {
+    hetzner
+    local key; key="$(auth_key)"
+    TS_AUTHKEY="$key" cloud apply office --init --confirm office
+    exits 0
+    says "tailnet  Tailscale on the server, installed and signed in with your key if it is not"
+    says "The server is in your tailnet, at 100.64.0.7."
+    says "Grafana: http://100.64.0.7:3000/"
+    # In the tailnet, with its sign-in on the volume, before anything listens.
+    happened_in_order "POST servers" "ssh sudo -n bash -s -- '/dev/disk/by-id/scsi-0HC_Volume_101'" \
+        "ssh sudo -n bash -s -- tailscale" "ssh sudo -n bash -s -- tailnet" \
+        "ssh sudo -n smoking-pi install --role lead --listen tailscale --yes" \
+        "ssh sudo -n smoking-pi fleet init --yes --url 'https://100.64.0.7:8443'"
+    # Tailscale reads it from a file of root's, which is gone.
+    [ "$(cat "$TAILNET/log")" = "up --accept-dns=false --timeout=60s --auth-key=file:$SIMS/101/run-smoking-pi-tailscale-key
+-rw-------" ] || { cat "$TAILNET/log"; false; }
+    [ ! -e "$SIMS/101/run-smoking-pi-tailscale-key" ]
+    # It crossed once, on standard input, and is nowhere else: no argument, no
+    # environment of another program, no file here, no state, no output.
+    [ "$(grep -lF -- "$key" "$SSH_LOG".stdin.* | wc -l)" -eq 1 ]
+    if grep -rF -- "$key" "$HOME" "$SIMS" "$CALLS" "$LOG" "$SSH_LOG" "$SSH_LOG.env" "$TAILNET" "$BATS_TEST_TMPDIR"/plan.*; then false; fi
+    says_not NotARealSecret
+    # Port 8443 stays closed to everyone at Hetzner.
+    [ "$(internals chosen --keys settings public)" = False ]
+    cloud status office
+    says "open     22 from 203.0.113.9/32"
+    says_not 8443/
+    # Once more needs no key, and does not touch Tailscale.
+    : > "$LOG"
+    TS_AUTHKEY="$(auth_key)" cloud apply office
+    exits 0
+    says "The Tailscale auth key was not used."
+    if happened | grep -v '^ssh'; then false; fi
+    if happened | grep 'tailscale$\|tailnet$'; then false; fi
+    [ "$(machines)" -eq 1 ]
+}
+
+@test "cloud apply in a tailnet, cut after every step: the same command goes on, and one key is enough" {
+    hetzner
+    local again=(apply office --init --confirm office) step
+    export TS_AUTHKEY; TS_AUTHKEY="$(auth_key)"
+    for step in format mount tailscale tailnet signed package install start fleet; do
+        SIM_CUT="$step" cloud "${again[@]}"
+        exits 1
+        says "failed or dropped"
+        cut_again
+        # A key is for one use. After it, the sign-in is on the volume.
+        [ "$step" != signed ] || unset TS_AUTHKEY
+    done
+    cloud "${again[@]}"
+    exits 0
+    [ "$(machines)" -eq 1 ]
+    [ "$(host_file formatted | wc -l)" -eq 1 ]
+    [ "$(host_file created | wc -l)" -eq 1 ]
+    [ "$(happened | grep -cx 'POST servers')" -eq 1 ]
+}
+
+@test "cloud apply in a tailnet: a new server on the same volume has the same address, and needs no key" {
+    hetzner
+    create_lead office
+    cloud apply office --replace --confirm office
+    exits 0
+    says "Its sign-in to your tailnet is on the volume too"
+    says "The server is in your tailnet, at 100.64.0.7."
+    says "is back, with its data."
+    cloud destroy office --confirm office
+    exits 0
+    cloud apply office --confirm office
+    exits 0
+    says "Grafana: http://100.64.0.7:3000/"
+    [ "$(machines)" -eq 1 ]
+    # Signed out since, or removed from the tailnet: the address is another
+    # one, and no probe looks for the lead there.
+    rm "$SIMS/101/tailnet"
+    cloud apply office
+    exits 4
+    says "The volume holds a lead whose probes look for it at https://100.64.0.7:8443."
+}
+
+@test "cloud apply in a tailnet whose sign-in ended: the address alone is not the tailnet, and a good key renews it" {
+    hetzner
+    create_lead office
+    not_in_the_tailnet() {
+        exits 4
+        says "it is not in your tailnet"
+        says "Create an auth key"
+        says_not "The server is in your tailnet"
+        if happened | grep 'smoking-pi \(install\|fleet\)'; then false; fi
+    }
+    : > "$LOG"; : > "$TAILNET/log"
+    # Tailscale keeps the address of a sign-in that ended.
+    : > "$SIMS/101/expired"
+    cloud apply office
+    not_in_the_tailnet
+    TS_AUTHKEY=tskey-auth-kOld-Used cloud apply office
+    says "invalid key"
+    not_in_the_tailnet
+    TS_AUTHKEY="$(auth_key)" cloud apply office
+    exits 0
+    says "The server is in your tailnet, at 100.64.0.7."
+    # Once more, and Tailscale started since: it has no address then.
+    echo restarted > "$SIMS/101/expired"
+    : > "$LOG"
+    TS_AUTHKEY=tskey-auth-kOld-Used cloud apply office
+    says "invalid key"
+    not_in_the_tailnet
+    # The refused key left Tailscale in no state at all, and a good one is taken.
+    TS_AUTHKEY="$(auth_key)" cloud apply office
+    exits 0
+    says "The server is in your tailnet, at 100.64.0.7."
+    # The same machine throughout. An ended sign-in needs no --force-reauth.
+    [ "$(wc -l < "$TAILNET/machines")" -eq 1 ]
+    if grep -e --force-reauth "$TAILNET/log"; then false; fi
+}
+
+@test "cloud apply in a tailnet without a key: the server stays, it says what is left, and then the lead comes" {
     hetzner
     cloud apply office --init --confirm office
     exits 4
-    says "The server runs, and it is not a lead yet"
-    says "sudo tailscale up"
+    says "The server runs, and it is not a lead yet: it is not in your tailnet."
+    says "Create an auth key"
+    says_not "not a Tailscale auth key"
+    says "ssh -t smokingpi@203.0.113.102 sudo tailscale up --accept-dns=false"
     says "smoking-pi cloud apply office"
-    says "smoking-pi fleet lead install smokingpi@203.0.113.102 --listen tailscale --init --data-device /dev/disk/by-id/scsi-0HC_Volume_101 --version 9.9.9"
-    if happened | grep '^ssh'; then false; fi
+    if happened | grep 'smoking-pi install'; then false; fi
+    # One that was used, or never was: Tailscale's own words, and the same end.
+    TS_AUTHKEY=tskey-auth-kOld-Used cloud apply office
+    exits 4
+    says "invalid key"
+    says "Create an auth key"
+    says_not kOld
+    # A tailnet where an administrator approves each machine. The key is used up.
+    touch "$TAILNET/approval"
+    TS_AUTHKEY="$(auth_key)" cloud apply office
+    exits 4
+    says "Approve it in Tailscale's admin console."
+    cloud apply office
+    exits 4
+    says "Approve it"
+    says_not "Create an auth key"
+    rm "$SIMS/101/approve"
+    # That sign-in ends some day.
+    echo 2027-06-23T10:11:12Z > "$SIMS/101/expires"
     : > "$LOG"
-    export SIM_TAILNET=100.64.0.7
     cloud apply office
     exits 0
-    says "version  smoking-pi 9.9.9, the same as this command"
-    says "Grafana: http://100.64.0.7:3000/"
+    says "The server's sign-in to Tailscale ends on 2027-06-23, and then no probe reaches the lead."
     if happened | grep -v '^ssh'; then false; fi
     happened_in_order "ssh sudo -n smoking-pi install --role lead --listen tailscale --yes" \
         "ssh sudo -n smoking-pi fleet init --yes --url 'https://100.64.0.7:8443'"
+    # Out of the tailnet's admin console, and not out of this command.
+    cloud destroy office --with-data --confirm office
+    exits 0
+    says "Remove it in Tailscale's admin console."
+}
+
+@test "cloud apply: a Tailscale key is typed unseen, and what is not an auth key costs nothing" {
+    hetzner
+    local wrong key
+    for wrong in tskey-api-kX-hunter2 tskey-client-kX-hunter2 hunter2 "tskey-auth-kX-hunter2'; id"; do
+        TS_AUTHKEY="$wrong" cloud apply office --init --confirm office
+        exits 2
+        says "That is not a Tailscale auth key: one starts with tskey-auth-."
+        says_not hunter2
+    done
+    for wrong in "office --init tskey-auth-kX-hunter2" "office --init --ts-key=tskey-auth-kX-hunter2" "office --init --confirm tskey-auth-kX-hunter2"; do
+        # shellcheck disable=SC2086
+        cloud apply $wrong
+        exits 2
+        says "Not as an argument: a Tailscale key shows in 'ps'"
+        says_not hunter2
+    done
+    not_asked
+    command -v script >/dev/null || skip "no script(1) for a pty"
+    key="$(auth_key)"
+    {
+        for _ in $(seq 300); do ! grep -qs "A Tailscale auth key" screen || break; sleep 0.1; done
+        printf '%s\n' "$key"
+        # (Until the command ends: a terminal that closes ends it.)
+        for _ in $(seq 300); do ! grep -qs "^Grafana: " screen || break; sleep 0.1; done
+    } | HCLOUD_TOKEN="$TOKEN" SHELL=/bin/bash script -qefc "'$CLI' cloud apply office --init --confirm office" /dev/null > screen
+    output="$(cat screen)"
+    says "The server is in your tailnet, at 100.64.0.7."
+    says_not NotARealSecret
+    # A public lead has no use for one, whatever it is.
+    ssh-keygen -q -t ed25519 -N '' -f "$HOME/.ssh/second"
+    TS_AUTHKEY=other OPEN_PORTS="22 8443" cloud apply second --init --listen public --ssh-key "$HOME/.ssh/second.pub" --confirm second
+    exits 0
+    if happened | grep -c 'tailnet$' | grep -vx 1; then false; fi
 }
 
 @test "cloud apply --version: kept until the lead is installed, and the plan says what will be" {
     hetzner
     cloud apply office --init --version 9.9.8 --confirm office
     exits 4
-    export SIM_TAILNET=100.64.0.7
-    SIM_CUT=mount cloud apply office
+    TS_AUTHKEY="$(auth_key)" SIM_CUT=package cloud apply office
     exits 1
     says "version  smoking-pi 9.9.8"
     cloud plan office
@@ -946,7 +1129,6 @@ POST volumes/N/actions/change_protection" ] || { happened; false; }
 @test "cloud apply: what cannot change on a lead that exists is refused, and what can is changed" {
     hetzner
     create_lead office
-    export SIM_TAILNET=100.64.0.7
     cloud apply office --listen public --confirm office
     exits 1
     says "This command does not move a lead to another one."
@@ -966,7 +1148,6 @@ POST volumes/N/actions/change_protection" ] || { happened; false; }
     hetzner
     command -v script >/dev/null || skip "no script(1) for a pty"
     create_lead office
-    export SIM_TAILNET=100.64.0.7
     # This machine's address changed.
     export OWN_V4=198.51.100.7
     cloud apply office
@@ -997,7 +1178,6 @@ POST volumes/N/actions/change_protection" ] || { happened; false; }
     hetzner
     command -v script >/dev/null || skip "no script(1) for a pty"
     create_lead office
-    export SIM_TAILNET=100.64.0.7
     cloud destroy office --confirm office
     exits 0
     # One terminal waits for the name, to bring the lead back on its volume.
@@ -1064,7 +1244,6 @@ PY
 @test "cloud apply --type: a larger one in place, with the lead stopped first" {
     hetzner
     create_lead office
-    export SIM_TAILNET=100.64.0.7
     cloud apply office --type cx33 --confirm office
     exits 0
     says "The lead is stopped and its volume unmounted first, over SSH."
@@ -1094,7 +1273,6 @@ PY
 @test "cloud apply --replace: cut after the new server, the same command does not replace it again" {
     hetzner
     create_lead office
-    export SIM_TAILNET=100.64.0.7
     # Stopped, and cut there: nothing at Hetzner changed.
     SIM_CUT=release cloud apply office --replace --confirm office
     exits 1
@@ -1116,7 +1294,6 @@ PY
 @test "cloud apply --replace: when the new server is broken too, there is a way to replace it" {
     hetzner
     create_lead office
-    export SIM_TAILNET=100.64.0.7
     TOFU_CUT=host cloud apply office --replace --confirm office
     exits 137
     SIM_DOWN=1 cloud apply office --replace --confirm office
@@ -1145,7 +1322,6 @@ PY
     hetzner
     own_release 9.9.8
     create_lead office
-    export SIM_TAILNET=100.64.0.7
     # The lead was upgraded on its server since.
     echo 9.9.9 | tee "$SIMS/101/release" > "$SIMS/101/package"
     SIM_DOWN=1 cloud apply office --replace --server-gone
@@ -1174,7 +1350,6 @@ PY
     hetzner
     own_release 9.9.8
     create_lead office
-    export SIM_TAILNET=100.64.0.7
     echo 9.9.9 | tee "$SIMS/101/release" > "$SIMS/101/package"
     cp "$STATES/office/lead.json" before.json
     cloud destroy office --confirm office
@@ -1199,7 +1374,6 @@ PY
 @test "cloud: a volume that was made larger in the console stays so, and can be deleted" {
     hetzner
     create_lead office
-    export SIM_TAILNET=100.64.0.7
     console POST volumes /actions/resize '{"size": 50}'
     cloud status office
     exits 1
@@ -1222,7 +1396,6 @@ PY
 @test "cloud apply: only another type changes a server in a way that powers it off" {
     hetzner
     create_lead office
-    export SIM_TAILNET=100.64.0.7
     # A server's attributes that the modules set and somebody can change in the
     # console. OpenTofu does not read its addresses back.
     console PUT servers "" '{"labels": {}, "public_net": {"firewalls": [], "floating_ips": [],
@@ -1241,7 +1414,6 @@ POST firewalls/N/actions/apply_to_resources" ] || { happened; false; }
 @test "cloud apply --replace: a server that does not answer, or does not let go of the volume, stays" {
     hetzner
     create_lead office
-    export SIM_TAILNET=100.64.0.7
     SIM_DOWN=1 cloud apply office --replace --confirm office
     exits 1
     says "does not answer over SSH (above), so its lead cannot be stopped and its volume unmounted first. Nothing was changed."
@@ -1361,7 +1533,6 @@ POST firewalls/N/actions/apply_to_resources" ] || { happened; false; }
 @test "cloud: what Hetzner would refuse is said before the lead is stopped" {
     hetzner
     create_lead office
-    export SIM_TAILNET=100.64.0.7
     local command
     console POST servers /actions/change_protection '{"delete": true}'
     for command in destroy "destroy --with-data" "apply --replace"; do
@@ -1392,7 +1563,6 @@ POST firewalls/N/actions/apply_to_resources" ] || { happened; false; }
 @test "cloud: a change that fails once the lead is stopped says how to start it again" {
     hetzner
     create_lead office
-    export SIM_TAILNET=100.64.0.7
     TOFU_CUT=lock cloud apply office --type cx33 --confirm office
     exits 1
     says "locked"
@@ -1413,7 +1583,6 @@ POST firewalls/N/actions/apply_to_resources" ] || { happened; false; }
 @test "cloud destroy that stopped half-way: the next run stops the lead again before its server goes" {
     hetzner
     create_lead office
-    export SIM_TAILNET=100.64.0.7
     # Ctrl-C, and then a server that somebody protected in the meantime.
     TOFU_CUT=detach cloud destroy office --confirm office
     exits 1
@@ -1453,7 +1622,6 @@ POST firewalls/N/actions/apply_to_resources" ] || { happened; false; }
 @test "cloud destroy: a volume that lost its labels in the console is still the lead's" {
     hetzner
     create_lead office
-    export SIM_TAILNET=100.64.0.7
     console PUT volumes "" '{"labels": {}}'
     cloud destroy office --confirm office
     exits 0
@@ -1507,7 +1675,6 @@ POST firewalls/N/actions/apply_to_resources" ] || { happened; false; }
 @test "cloud destroy --with-data cut before the volume went: it is unprotected, status says so, and apply protects it again" {
     hetzner
     create_lead office
-    export SIM_TAILNET=100.64.0.7
     TOFU_CUT=keep cloud destroy office --with-data --confirm office
     exits 137
     [ "$(happened | tail -n 1)" = "POST volumes/N/actions/change_protection" ]
@@ -1526,7 +1693,6 @@ POST firewalls/N/actions/apply_to_resources" ] || { happened; false; }
 @test "the volume is deleted by one command only: no other asks OpenTofu for less than its protection" {
     hetzner
     create_lead office
-    export SIM_TAILNET=100.64.0.7
     cloud apply office --replace --confirm office
     exits 0
     cloud destroy office --confirm office
@@ -1576,6 +1742,14 @@ systemctl is-active -q docker.service
 umount /etc/smoking-pi
 umount /var/lib/docker/volumes
 umount /var/lib/smoking-pi-data" ] || { cat "$at/log"; false; }
+    # With Tailscale's state on the volume, it stops too, after the lead.
+    : > "$at/log"
+    touch "$at/_var_lib_tailscale" "$at/_var_lib_smoking-pi-data"
+    released
+    exits 0
+    [ "$(tail -n 3 "$at/log")" = "systemctl stop tailscaled.service
+umount /var/lib/tailscale
+umount /var/lib/smoking-pi-data" ] || { cat "$at/log"; false; }
     # Again, with nothing left to do.
     released
     exits 0
@@ -1584,4 +1758,55 @@ umount /var/lib/smoking-pi-data" ] || { cat "$at/log"; false; }
     released
     exits 1
     says "/var/lib/docker/volumes is in use there, and could not be unmounted."
+}
+
+@test "Tailscale's state goes to the volume before Tailscale is there, and a sign-in by hand goes with it" {
+    local at="$BATS_TEST_TMPDIR/host" run
+    mkdir -p "$at/var/lib/smoking-pi-data" "$at/etc/systemd/system" "$at/run" "$at/bin"
+    printf 'UUID=1 /var/lib/smoking-pi-data ext4 defaults,nofail 0 2' > "$at/etc/fstab"
+    # A host in a directory: a bind mount is a link, and apt-get "installs".
+    printf '#!/bin/sh\n[ -L "$2" ] || [ "$2" = "%s/var/lib/smoking-pi-data" ]\n' "$at" > bin/mountpoint
+    printf '#!/bin/sh\necho "mount" >> "%s/log"\nrm -r "$1"; ln -s "%s/var/lib/smoking-pi-data/tailscale" "$1"\n' "$at" "$at" > bin/mount
+    printf '#!/bin/sh\necho "systemctl $*" >> "%s/log"\n[ "$1" != is-active ]\n' "$at" > bin/systemctl
+    printf '#!/bin/sh\necho installed > "%s/package"\necho "apt-get" >> "%s/log"\n' "$at" "$at" > bin/apt-get
+    printf '#!/bin/sh\ncat "%s/package" 2>/dev/null\n' "$at" > bin/dpkg-query
+    printf '#!/bin/sh\n' > bin/dpkg
+    printf '#!/bin/sh\nwhile [ "$1" != -o ]; do [ "$1" = -fsSL ] || echo "$1" >> "%s/urls"; shift; done; : > "$2"\n' "$at" > bin/curl
+    printf '#!/bin/sh\nprintf "{\\n  \\"BackendState\\": \\"NeedsLogin\\",\\n"\n' > bin/tailscale
+    chmod +x bin/*
+    mkdir -p "$at/usr/share/keyrings" "$at/etc/apt/sources.list.d"
+    printf 'ID=ubuntu\nVERSION_CODENAME=noble\n' > "$at/etc/os-release"
+    moved() {
+        run bash -c '. "$1"; lead_host_tailscale_script | sed -E "s#(^|[ =\">])(/run/|/etc/|/var/|/usr/)#\1$2\2#g" | bash' _ "$REPO/cli/lib/leadhost.sh" "$at"
+    }
+    moved
+    exits 0
+    # Mounted before the package comes, which starts Tailscale by itself.
+    [ "$(grep -v 'is-active\|^systemctl stop' "$at/log" | uniq)" = "systemctl daemon-reload
+mount
+apt-get
+systemctl enable -q --now tailscaled.service" ] || { cat "$at/log"; false; }
+    [ "$(cat "$at/urls")" = "https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg
+https://pkgs.tailscale.com/stable/ubuntu/noble.tailscale-keyring.list" ]
+    [ -e "$at/var/lib/tailscale/.smoking-pi-data" ]
+    [ "$(wc -l < "$at/etc/fstab")" -eq 2 ]
+    grep -q "^AssertPathExists=" "$at/etc/systemd/system/tailscaled.service.d/smoking-pi-data.conf"
+    # Again changes nothing.
+    : > "$at/log"
+    moved
+    exits 0
+    if grep 'mount\|apt-get\|stop' "$at/log"; then false; fi
+    # A new server, where Tailscale already ran: what the volume has stays.
+    echo ours > "$at/var/lib/smoking-pi-data/tailscale/tailscaled.state"
+    rm "$at/var/lib/tailscale"; mkdir "$at/var/lib/tailscale"; echo another > "$at/var/lib/tailscale/tailscaled.state"
+    moved
+    exits 0
+    [ "$(cat "$at/var/lib/tailscale/tailscaled.state")" = ours ]
+    [ "$(wc -l < "$at/etc/fstab")" -eq 2 ]
+    # A volume that has none takes the one that a person made by hand.
+    rm -r "$at/var/lib/tailscale" "$at/var/lib/smoking-pi-data/tailscale"
+    mkdir "$at/var/lib/tailscale"; echo by-hand > "$at/var/lib/tailscale/tailscaled.state"
+    moved
+    exits 0
+    [ "$(cat "$at/var/lib/smoking-pi-data/tailscale/tailscaled.state")" = by-hand ]
 }

@@ -840,6 +840,11 @@ def plan(args: argparse.Namespace) -> int:
     opened += ["8443 from everywhere, for the probes"] if public else []
     for ports in opened or ["nothing"]:
         print(f"  open     {ports} (listen: {listen(settings)})")
+    if not public:
+        print(
+            "  tailnet  Tailscale on the server, installed and signed in with your key"
+            " if it is not"
+        )
     print("  SSH key  " + " ".join([key[0], f"...{key[1][-12:]}", *key[2:]]))
     if new_server or lead.chosen.get("installed") != str(current["id"]):
         version = args.version_text
@@ -877,8 +882,8 @@ def plan(args: argparse.Namespace) -> int:
         )
         if not public:
             print(
-                "In your tailnet it is a new machine too, with another address:"
-                ' docs/lead-on-hetzner.md, "Replace the server".'
+                "Its sign-in to your tailnet is on the volume too, and with it its"
+                " address there."
             )
     if gigabytes > asked_gb:
         print(
@@ -984,6 +989,11 @@ def plan_destroy(args: argparse.Namespace) -> int:
         )
         if settings["public"]:
             print("The IPv4 address is lost too, and the probes look for it there.")
+        else:
+            print(
+                "Your tailnet goes on listing the server. Remove it in Tailscale's"
+                " admin console."
+            )
     else:
         print(
             f"It keeps the volume{' and the IPv4' if settings['public'] else ''}, and"

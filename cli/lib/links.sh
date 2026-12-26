@@ -103,10 +103,19 @@ cmd_links() {
     fi
     if [ -n "$lan" ]; then
         if [ "$lan" = auto ]; then
-            lan="$(lan_address)"
+            # With a listen address, no other one opens Grafana.
+            lan="$(listen_address)"
+            if [ -z "$lan" ]; then lan="$(lan_address)"
+            elif ! listen_on_lan; then
+                echo "Links use $lan, where Grafana and the web admin listen. It is not on the local network, so the phone that reads the alerts must reach it (a tailnet address, with Tailscale)." >&2
+            fi
             [ -n "$lan" ] || { echo "No IPv4 default route here; give the address: --lan 192.168.1.20" >&2; return 1; }
         fi
         if [ "$lan" = mdns ]; then
+            if ! listen_on_lan; then
+                echo "Grafana and the web admin listen on $(listen_address) only, and a .local name leads to this host's address on the local network, where nothing listens: $(cli_name) links --lan auto. Nothing was changed." >&2
+                return 1
+            fi
             # The name it holds now, not MDNS_NAME: after a conflict it is
             # smoking-pi-2.local, and a link to the other host's name opens
             # the other host.

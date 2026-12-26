@@ -174,7 +174,10 @@ sudo smoking-pi links                                         # show where links
 ```
 
 `--lan auto` takes the address the local network sees, which is the source
-of the default route, not the address an SSH session came in on. `--lan mdns`
+of the default route, not the address an SSH session came in on. When the ports
+listen on one address only (`smoking-pi fleet lead listen`), it takes that one.
+For a tailnet address, the phone needs Tailscale. `--lan mdns` is refused there,
+because the name leads to the local network. `--lan mdns`
 stores the `.local` name the [mdns service](mdns.md) holds now, which
 survives a new DHCP lease. After a name conflict that name is
 `smoking-pi-2.local`, and `smoking-pi links` warns if the stored and held

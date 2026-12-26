@@ -2841,6 +2841,21 @@ links_setup() {
     [[ "$output" == *"which no enabled profile runs"* ]]
 }
 
+@test "links --lan auto and mdns, with the ports on the tailnet address only" {
+    links_setup
+    echo SMOKING_PI_LISTEN_ADDRESS=100.64.0.7 >> "$SMOKING_PI_ENV_FILE"
+    run "$CLI" links --lan auto
+    [ "$status" -eq 0 ]
+    grep -qx 'PUBLIC_BASE_HOST=100.64.0.7' "$SMOKING_PI_ENV_FILE"
+    [[ "$output" == *"http://100.64.0.7:3000/ (Grafana)"* ]]
+    [[ "$output" == *"the phone that reads the alerts must reach it"* ]]
+    # The .local name leads to the address of the local network.
+    STUB_MDNS='{\n "name": "smoking-pi.local",\n "state": "announced"\n}\n' run "$CLI" links --lan mdns
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Nothing was changed."* ]]
+    grep -qx 'PUBLIC_BASE_HOST=100.64.0.7' "$SMOKING_PI_ENV_FILE"
+}
+
 @test "links --lan mdns stores the name the mdns service holds, not MDNS_NAME" {
     links_setup
     STUB_MDNS='{\n "name": "smoking-pi-2.local",\n "state": "announced"\n}\n' run "$CLI" links --lan mdns
@@ -9449,7 +9464,7 @@ lead_host_setup() {
     KNOWN="$HOME/.local/state/smoking-pi/known_hosts"
     mkdir -p "$SIM" "$HOME" "$BATS_TEST_TMPDIR/bin8"
     : > "$SSH_LOG"; : > "$SSH_LOG.env"
-    printf 'system debian:13\nsystem_name Debian GNU/Linux 13 (trixie)\narch amd64\nsudo yes\nram_mb 3900\ndisk_mb 35000\nlistening 0016\nuplink 203.0.113.7\naddresses 127.0.0.1 203.0.113.7 100.64.0.7\ntailnet 100.64.0.7\n' > "$SIM/base"
+    printf 'system debian:13\nsystem_name Debian GNU/Linux 13 (trixie)\narch amd64\nsudo yes\nram_mb 3900\ndisk_mb 35000\nlistening 0016\nuplink 203.0.113.7\naddresses 127.0.0.1 203.0.113.7 100.64.0.7\ntailnet 100.64.0.7\ntailscale Running\n' > "$SIM/base"
     ssh-keygen -q -t ed25519 -N '' -C sim -f "$SIM/hostkey"
     cp "$REPO/cli/tests/fake_ssh.sh" "$BATS_TEST_TMPDIR/bin8/ssh"
     # The two ways this machine looks out: the repository's index, a port.
@@ -9568,6 +9583,8 @@ lead_install() { run "$CLI" fleet lead install admin@192.0.2.10 "$@" < /dev/null
     says_no listening "0016 0BB8" "in use by something else: 3000" --listen public
     says_no traces "pro_influxdb-data" "whose settings are not here" --listen public
     says_no tailnet "" "Tailscale is not connected there. This command does not install it" --listen tailscale
+    # An address, and a sign-in that ended.
+    says_no tailscale NeedsLogin "Tailscale is not connected there" --listen tailscale
     says_no uplink 10.0.0.5 "not a public one" --listen public
     says_no uplink 203.0.113.7 "203.0.113.7 is public, and Grafana and InfluxDB would be there too" --listen 203.0.113.7
     says_no uplink 203.0.113.7 "one of its addresses is public (203.0.113.7)" --listen all --url https://203.0.113.7:8443

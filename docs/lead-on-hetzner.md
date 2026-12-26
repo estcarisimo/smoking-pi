@@ -13,11 +13,12 @@ server, and deletes it. You run it on your own machine.
 
 !!! note "What has not been tried yet"
 
-    No one has run these commands against the real Hetzner. The tests run them
-    against a fake of its API. One of those tests creates a lead, destroys it and
+    No one has run these commands against the real Hetzner, or signed a server in
+    to a real tailnet with them. The tests run them against a fake of Hetzner's
+    API and a fake `tailscale`. One of those tests creates a lead, destroys it and
     creates it again on a real Ubuntu server, but that server is not at Hetzner.
-    On your first run, look at the project in Hetzner's console after each
-    command.
+    On your first run, look at the project in Hetzner's console and at the machine
+    in Tailscale's after each command.
 
 ## Before you start
 
@@ -37,6 +38,8 @@ need:
   OpenTofu's GitHub page, for these commands only, and runs it only if its
   SHA-256 is the one this release of Smoking Pi expects.
 - `python3`, `curl`, `ssh` and `timeout`. macOS does not have `timeout`.
+- A Tailscale auth key, unless you use `--listen public`
+  ([Create the auth key](#create-the-auth-key)).
 
 The first run downloads Hetzner's plugin for OpenTofu (26 MB).
 
@@ -64,6 +67,7 @@ Lead "office" on Hetzner, nbg1 (prices read now from Hetzner, without VAT)
   volume   10 GB                      kept by destroy      EUR 0.57/month
   total                                                    EUR 6.56/month
   open     22 from 203.0.113.9/32 only (listen: tailscale)
+  tailnet  Tailscale on the server, installed and signed in with your key if it is not
   SSH key  ssh-ed25519 ...5J0tdRvmw0e operator@laptop
   version  smoking-pi 2.72.0, the same as this command
 OpenTofu would, in the lead's two states:
@@ -82,7 +86,7 @@ The total leaves out VAT and any traffic above what the server includes.
 | `--type cax11`, a Hetzner server type | `cx23` |
 | `--location hel1`, a Hetzner location | `nbg1` |
 | `--volume-gb 50`, the disk for the measurements | 10 |
-| `--listen public`, which opens port 8443 to every address, for probes outside your tailnet | `tailscale`: no port open for the probes |
+| `--listen public`, which opens port 8443 to every address, for probes outside your tailnet | `tailscale`: no port open for the probes, and Tailscale on the server |
 | `--ssh-from 198.51.100.7`, who can reach port 22. Repeat it for more than one address or network | The public IPv4 address of this machine, as 1.1.1.1 sees it |
 | `--ssh-key FILE.pub` | See [Before you start](#before-you-start) |
 | `--url`, `--name`, as in [Install a dedicated lead over SSH](install-lead-over-ssh.md) | The lead's address, and no name |
@@ -92,10 +96,43 @@ The first `cloud apply` that you confirm writes your choices to
 `~/.local/state/smoking-pi/cloud/office/lead.json`. After that you give only
 the options that you want to change.
 
+## Create the auth key
+
+With `--listen tailscale`, the default, the probes and your browser reach the
+lead over your tailnet. The command installs Tailscale on the server that it
+created, and signs it in with an auth key of yours. No other host gets
+Tailscale from it.
+
+Create the key in Tailscale's admin console, under **Settings**, **Keys**:
+
+- For one use. **Reusable** is off.
+- With a tag, such as `tag:lead`. The sign-in of a tagged machine does not
+  expire. Without a tag, turn off key expiry for the server in the console, or
+  the probes lose the lead when it ends. The command says that date when there
+  is one.
+- Not ephemeral. Tailscale removes an ephemeral machine when it is offline, and
+  the next one gets another address.
+- Pre-approved, if your tailnet approves its machines by hand.
+
+If your tailnet has access rules, let the probes reach port 8443 of the tag,
+and your own machines ports 3000 and 8443.
+
+The command asks for the key when the server is ready for it, and does not show
+what you paste. For a run without a terminal, put it in the environment:
+
+```bash
+read -rs TS_AUTHKEY && export TS_AUTHKEY
+```
+
+The key goes to the server on SSH's standard input. There it is in a file that
+only root can read, in memory, until Tailscale has used it. It is in no
+argument, no file on your machine, no OpenTofu state and no cloud-init. The
+command refuses an API access token and an OAuth client secret.
+
 ## Create it
 
 ```bash
-smoking-pi cloud apply office --init --listen public
+smoking-pi cloud apply office --init
 ```
 
 1. The command shows the plan and the monthly cost, and asks for the lead's
@@ -105,24 +142,42 @@ smoking-pi cloud apply office --init --listen public
    creates the server, behind a firewall that opens port 22 to you only.
 3. It waits until the server takes your SSH key, and shows the server's host
    key.
-4. It runs [`fleet lead install`](install-lead-over-ssh.md) on the server, with
+4. It mounts the volume, installs Tailscale from Tailscale's own apt repository,
+   and signs the server in to your tailnet. `--listen public` skips this step.
+5. It runs [`fleet lead install`](install-lead-over-ssh.md) on the server, with
    the volume as its data device.
-5. It ends with what `cloud status` shows, and how to reach Grafana.
+6. It ends with what `cloud status` shows, and how to reach Grafana.
 
 For a standby lead, use `--join` in place of `--init`. The command asks for the
 [lead join string](install-lead-over-ssh.md#install-it-as-a-standby-of-your-fleet)
 when the server is ready for it. From a script, pipe the string in.
 
-### With Tailscale
+### What listens where
 
-Without `--listen public`, the lead listens on its tailnet address. The command
-does not put the server in your tailnet. It creates the server, prints the steps
-that are left, and ends with exit status 4:
+| `--listen` | Hetzner's firewall lets in | Lead's port 8443 | Grafana 3000 |
+| --- | --- | --- | --- |
+| `tailscale` | 22 from your address | The tailnet address | The tailnet address |
+| `public` | 22 from your address, 8443 from everywhere | The public address | `127.0.0.1` on the server |
 
-1. On the server, install Tailscale and run `sudo tailscale up`.
-2. In Tailscale's admin console, turn off key expiry for the server.
-3. On your machine, run `smoking-pi cloud apply office` again. It creates
-   nothing more, and installs the lead.
+InfluxDB 8086 listens where Grafana does. In a tailnet, a dedicated lead shows
+its probes in Grafana, at `http://100.64.0.7:3000/` for a server with that
+address. It has no web admin of its own.
+
+Tailscale never changes the server's DNS (`--accept-dns=false`). To update it,
+run `sudo apt update && sudo apt install tailscale` on the server.
+
+### Without an auth key
+
+The command creates the server, installs Tailscale on it, prints what is left,
+and ends with exit status 4. It does the same if Tailscale refuses the key, or
+if your tailnet still has to approve the machine. Sign the server in yourself:
+
+```bash
+ssh -t smokingpi@203.0.113.104 sudo tailscale up --accept-dns=false
+```
+
+In the admin console, turn off key expiry for it. Then run `smoking-pi cloud
+apply office` again. It creates nothing more, and installs the lead.
 
 ## See what exists
 
@@ -205,10 +260,15 @@ After a cut, the same command goes on with the new server and does not replace
 it a second time. If the new server is broken too, delete it with `smoking-pi
 cloud destroy office`, and create another with `smoking-pi cloud apply office`.
 
-With `--listen public`, the new server has the same address. In a tailnet it is
-a new machine, and the command ends with exit status 4 again. In Tailscale's
-admin console, remove the old machine and give its address to the new one.
-Then run `smoking-pi cloud apply office`.
+The new server has the same address. For `--listen public`, Hetzner keeps the
+IPv4. In a tailnet, Tailscale's state is on the volume, so the new server is the
+same machine there and needs no new auth key.
+
+If its sign-in ended, or you removed that machine in Tailscale's admin console,
+the command asks for an auth key and signs the server in again. A machine that
+you removed can get another address, where no probe looks for the lead. The
+command refuses that, and names the old address. Give that one to the server in
+the admin console, and run the command again.
 
 ## Destroy it
 
@@ -243,6 +303,10 @@ gone. If that run is cut before it deletes the volume, the volume stays without
 its protection: `cloud status office` says so, and the next `cloud apply office`
 turns it on again. Hetzner's console can still delete a volume, once someone
 turns the protection off there.
+
+Your tailnet goes on listing the server. After `--with-data`, remove it in
+Tailscale's admin console. Without `--with-data`, leave it there: the next
+server needs it.
 
 ## When it refuses
 
@@ -283,7 +347,7 @@ may not answer over SSH yet. To delete it without waiting, add `--server-gone`.
 | 1 | A check or a step failed. For `cloud status`: something differs, a port answers that should not, or there is no such lead. |
 | 2 | An option, the token or the confirmation is missing or wrong. Nothing was changed. |
 | 3 | The lead runs, but its public address does not answer from here. |
-| 4 | The server runs, and still has to join your tailnet. |
+| 4 | The server runs, and is not in your tailnet yet. The command says what is left. |
 
 ## A lost state
 
