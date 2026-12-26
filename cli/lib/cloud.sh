@@ -1,13 +1,15 @@
 # shellcheck shell=bash
-# smoking-pi cloud: `cloud plan` and `cloud status`: what a dedicated lead on
-# Hetzner Cloud would create and cost, and what exists
-# (docs/plan-lead-on-hetzner.md).
+# smoking-pi cloud: a dedicated lead on Hetzner Cloud: `plan`, `apply`,
+# `status` and `destroy` (docs/lead-on-hetzner.md).
 # Sourced by cli/smoking-pi, never run on its own.
 #
 # It runs on the operator's machine, as `fleet lead install` does: no env
-# file, no sudo. This file reads what a person typed, asks for the token and
-# finds OpenTofu. cloud_hetzner.py does the rest, over the modules in
-# shared/cloud/hetzner. Neither command changes anything at Hetzner.
+# file, no sudo. This file reads what a person typed, asks for the token,
+# finds OpenTofu and does what goes over SSH. cloud_hetzner.py does what goes
+# to Hetzner, over the modules in shared/cloud/hetzner.
+#
+# `apply` looks at what exists before every step, so the same command goes on
+# after a cut. What a person chose is in CLOUD_DIR/NAME/lead.json.
 
 # The release that CI runs the modules with, and the SHA-256 of its archives
 # (tofu_VERSION_SHA256SUMS, signed by OpenTofu's key E3E6E43D84CB852EADB0051D0C0AF313E5FD9F80).
@@ -30,10 +32,16 @@ cloud_py() {
     )
 }
 
-# Whether this machine's states of lead $1 hold a resource of type $2 (any,
-# without $2).
-cloud_state_has() {
-    grep -qs "\"type\": \"${2:-hcloud_}" "$CLOUD_DIR/$1/keep/terraform.tfstate" "$CLOUD_DIR/$1/host/terraform.tfstate"
+# Whether this machine's states of lead $1 hold anything.
+cloud_has_state() {
+    grep -qs '"type": "hcloud_' "$CLOUD_DIR/$1/keep/terraform.tfstate" "$CLOUD_DIR/$1/host/terraform.tfstate"
+}
+
+# cloud_chosen NAME KEY...: what a person chose for lead NAME before. It fails
+# when that cannot be read, which is not the same as nothing.
+cloud_chosen() {
+    local name="$1"; shift
+    [ ! -e "$CLOUD_DIR/$name/lead.json" ] || cloud_py chosen --name "$name" --keys "$@"
 }
 
 # The OpenTofu to run, into CLOUD_TOFU: the one in the PATH when the modules
@@ -88,11 +96,22 @@ cloud_get_tofu() {
     return "$rc"
 }
 
+# One run at a time for each lead, from what it shows a person to the end of
+# what it does. This shell keeps the file open until the command ends, and so
+# do its children: Python goes on with OpenTofu when the terminal closes.
+cloud_lock() {
+    local file="$CLOUD_DIR/${CLOUD[name]}.lock" fd
+    ( umask 077 && mkdir -p "$CLOUD_DIR" && : >> "$file" ) || return 1
+    exec {fd}>> "$file"
+    cloud_py lock --name "${CLOUD[name]}" --fd "$fd"
+}
+
 # The project's API token, into CLOUD_TOKEN: HCLOUD_TOKEN, or typed unseen.
+# $1: which kind the command needs.
 cloud_ask_token() {
     CLOUD_TOKEN="${HCLOUD_TOKEN:-}"
     if [ -z "$CLOUD_TOKEN" ] && [ -t 0 ]; then
-        printf 'Hetzner Cloud API token (a read-only one is enough; it is not shown or kept): ' >&2
+        printf 'Hetzner Cloud API token (%s; it is not shown or kept): ' "$1" >&2
         IFS= read -rs CLOUD_TOKEN || true
         echo >&2
     fi
@@ -128,109 +147,403 @@ cloud_key_valid() {
 
 cloud_name_valid() {
     [[ "$1" =~ ^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$ ]] && return 0
-    echo "'$1' is not a lead's name: 1 to 40 lowercase letters, digits and hyphens, and no hyphen at either end." >&2
+    # (Not shown: it may be a secret that is in the wrong place.)
+    echo "That is not a lead's name: 1 to 40 lowercase letters, digits and hyphens, and no hyphen at either end." >&2
     return 2
 }
 
-cloud_plan() {
-    local name="" version="" key="" get=0 own networks="" network rc=0
-    local given=() args=() from=()
+# Whether ssh logs in with the public key $1 and asks nothing, as every step
+# here needs: an agent has it, or a file that ssh tries by itself does, with no
+# passphrase.
+cloud_key_usable() {
+    local want config agent file
+    want="$(cut -d' ' -f1,2 <<< "$1")"
+    config="$(ssh -G -- smokingpi@192.0.2.1 2>/dev/null)" || config=""
+    # (A password manager's agent may be named in ~/.ssh/config only.)
+    agent="$(sed -n 's/^identityagent //p' <<< "$config")"
+    case "$agent" in ""|none|SSH_AUTH_SOCK) agent="${SSH_AUTH_SOCK:-}" ;; esac
+    if SSH_AUTH_SOCK="${agent/#\~/$HOME}" ssh-add -L 2>/dev/null | cut -d' ' -f1,2 | grep -qxF -- "$want"; then return 0; fi
+    while read -r file; do
+        [ "$(ssh-keygen -y -P '' -f "${file/#\~/$HOME}" 2>/dev/null </dev/null | cut -d' ' -f1,2)" != "$want" ] || return 0
+    done <<< "$(sed -n 's/^identityfile //p' <<< "$config")"
+    return 1
+}
+
+# cloud_read plan|apply|destroy|status [ARGS]: what a person typed, checked as
+# far as this machine can, into the caller's CLOUD, CLOUD_ARGS (what
+# cloud_hetzner.py takes) and CLOUD_GIVEN (as typed, to repeat it). For apply
+# and destroy, with the lead's lock.
+cloud_read() {
+    local sub="$1" takes=" --get-tofu " networks
+    shift
+    case "$sub" in
+        plan|apply) takes+="--type --location --volume-gb --listen --ssh-from --ssh-key --version --url --name --init --join --replace " ;;
+        destroy) takes+="--with-data " ;;
+    esac
+    case "$sub" in apply|destroy) takes+="--confirm --server-gone --yes -y " ;; esac
     while [ $# -gt 0 ]; do
         case "$1" in
-            --type|--location|--volume-gb|--listen|--ssh-from|--ssh-key|--version)
-                [ $# -ge 2 ] && [ -n "$2" ] || { echo "$1 needs a value" >&2; return 2; }
-                given+=("$1" "$2")
-                case "$1" in
-                    --ssh-from) from+=("$1" "$2") ;;
-                    --ssh-key)
-                        [ -r "$2" ] || { echo "--ssh-key $2: no such file here." >&2; return 2; }
-                        key="$(head -n 1 "$2")"
-                        cloud_key_valid "$key" || { echo "The first line of $2 is not an SSH public key. Give the .pub file, never the private key." >&2; return 2; } ;;
-                    --version) version="$2" ;;
-                    --volume-gb)
-                        { [[ "$2" =~ ^[1-9][0-9]{1,4}$ ]] && [ "$2" -le 10240 ]; } \
-                            || { echo "--volume-gb $2: a whole number from 10 to 10240." >&2; return 2; }
-                        args+=("$1" "$2") ;;
-                    --listen)
-                        [[ "$2" =~ ^(tailscale|public)$ ]] \
-                            || { echo "--listen $2: tailscale, or public (the lead's port 8443 open to every address)." >&2; return 2; }
-                        args+=("$1" "$2") ;;
-                    *) args+=("$1" "$2") ;;
-                esac
-                shift 2 ;;
-            --get-tofu) get=1; shift ;;
-            -h|--help) command_help cloud; return 0 ;;
-            -*) echo "unknown option $1" >&2; return 2 ;;
-            *) [ -z "$name" ] || { echo "one NAME only" >&2; return 2; }
-               name="$1"; shift ;;
+            -*) [[ "$takes" == *" $1 "* ]] || { echo "unknown option ${1%%=*}" >&2; return 2; } ;;
+            *) [ -z "${CLOUD[name]:-}" ] || { echo "one NAME only" >&2; return 2; }
+               cloud_name_valid "$1" || return
+               CLOUD[name]="$1"; shift; continue ;;
         esac
+        case "$1" in
+            --get-tofu) CLOUD[get]=1; shift; continue ;;
+            --server-gone) CLOUD[gone]=1; shift; continue ;;
+            --with-data) CLOUD_ARGS+=("$1"); shift; continue ;;
+            --replace) CLOUD_ARGS+=("$1"); CLOUD_GIVEN+=("$1"); shift; continue ;;
+            --init|--join)
+                [ -z "${CLOUD[mode]:-}" ] || [ "${CLOUD[mode]}" = "${1#--}" ] \
+                    || { echo "--init creates a fleet and --join joins one: only one of them." >&2; return 2; }
+                CLOUD[mode]="${1#--}"; CLOUD_GIVEN+=("$1"); shift; continue ;;
+            --yes|-y)
+                echo "--yes answers nothing here: this command spends money or deletes a server. Type the lead's name when it asks, or give --confirm NAME." >&2
+                return 2 ;;
+        esac
+        [ $# -ge 2 ] && [ -n "$2" ] || { echo "$1 needs a value" >&2; return 2; }
+        case "$1" in
+            --confirm) CLOUD[confirm]="$2"; shift 2; continue ;;
+            --ssh-from)
+                networks="$(cloud_py networks --ssh-from "$2")" || return 2
+                CLOUD_ARGS+=("$1" "$networks"); CLOUD[ssh_from]=1 ;;
+            --ssh-key)
+                [ -r "$2" ] || { echo "--ssh-key $2: no such file here." >&2; return 2; }
+                CLOUD[key]="$(head -n 1 "$2")"
+                cloud_key_valid "${CLOUD[key]}" || { echo "The first line of $2 is not an SSH public key. Give the .pub file, never the private key." >&2; return 2; } ;;
+            --version) CLOUD[version]="$2" ;;
+            --url) CLOUD[urls]="${CLOUD[urls]:+${CLOUD[urls]},}$2" ;;
+            --name) lead_host_name_valid "$2" || return; CLOUD_ARGS+=(--lead-name "$2") ;;
+            --volume-gb)
+                { [[ "$2" =~ ^[1-9][0-9]{1,4}$ ]] && [ "$2" -le 10240 ]; } \
+                    || { echo "--volume-gb $2: a whole number from 10 to 10240." >&2; return 2; }
+                CLOUD_ARGS+=("$1" "$2") ;;
+            --listen)
+                [[ "$2" =~ ^(tailscale|public)$ ]] \
+                    || { echo "--listen $2: tailscale, or public (the lead's port 8443 open to every address)." >&2; return 2; }
+                CLOUD_ARGS+=("$1" "$2") ;;
+            *) CLOUD_ARGS+=("$1" "$2") ;;
+        esac
+        CLOUD_GIVEN+=("$1" "$2"); shift 2
     done
-    [ -n "$name" ] || { echo "Usage: smoking-pi cloud plan NAME   (NAME: what to call the lead, such as office)" >&2; return 2; }
-    cloud_name_valid "$name" || return
-    [ "${#from[@]}" = 0 ] || networks="$(cloud_py networks "${from[@]}")" || return 2
-    if [ -z "$key" ] && ! cloud_state_has "$name" hcloud_ssh_key; then
-        key="$(cloud_public_key)"
-        cloud_key_valid "$key" || { echo "No SSH key of yours in ~/.ssh or in the SSH agent. Say which public key logs in to the server: --ssh-key FILE.pub" >&2; return 2; }
+    if [ -z "${CLOUD[name]:-}" ]; then
+        [ "$sub" != status ] || return 0
+        echo "Usage: smoking-pi cloud $sub NAME   (NAME: what to call the lead, such as office)" >&2; return 2
     fi
-    [ -z "$key" ] || args+=(--ssh-public-key "$key")
+    if [ -n "${CLOUD[confirm]:-}" ] && [ "${CLOUD[confirm]}" != "${CLOUD[name]}" ]; then
+        echo "--confirm ${CLOUD[confirm]} is not the name of this lead, ${CLOUD[name]}. Nothing was changed." >&2; return 2
+    fi
+    case "$sub" in apply|destroy) cloud_lock ;; esac
+}
+
+# cloud_read_lead plan|apply [ARGS]: what both check of the lead asked for, on
+# this machine and at the apt repository, before Hetzner is asked anything.
+cloud_read_lead() {
+    local sub="$1" name own ssh_from rc=0
+    cloud_read "$@" || return
+    name="${CLOUD[name]}"
+    CLOUD[mode]="${CLOUD[mode]:-$(cloud_chosen "$name" install mode)}" || return
+    if [ "$sub" = apply ] && [ -z "${CLOUD[mode]}" ]; then
+        echo "Say which lead this is: --init creates a fleet, --join makes it a standby lead of the one you have." >&2; return 2
+    fi
+    [ -z "${CLOUD[mode]}" ] || CLOUD_ARGS+=(--mode "${CLOUD[mode]}")
+    if [ -n "${CLOUD[urls]:-}" ]; then
+        CLOUD[urls]="$(ENV_FILE=/dev/null; fleet_urls_checked "${CLOUD[urls]}" --url)" || return 2
+        CLOUD_ARGS+=(--urls "${CLOUD[urls]}")
+    fi
+    if [ -z "${CLOUD[key]:-}" ]; then
+        CLOUD[key]="$(cloud_chosen "$name" settings ssh_public_key)" || return
+        CLOUD[key]="${CLOUD[key]:-$(cloud_public_key)}"
+        cloud_key_valid "${CLOUD[key]}" || { echo "No SSH key of yours in ~/.ssh or in the SSH agent. Say which public key logs in to the server: --ssh-key FILE.pub" >&2; return 2; }
+    fi
+    CLOUD_ARGS+=(--ssh-public-key "${CLOUD[key]}")
+    if [ "$sub" = apply ] && ! cloud_key_usable "${CLOUD[key]}"; then
+        echo "ssh on this machine cannot use the key '$(cut -c1-24 <<< "${CLOUD[key]}")... $(cut -d' ' -f3- <<< "${CLOUD[key]}")' without asking, and this command has to log in to the server with it. Add its private key to your SSH agent (ssh-add FILE), or give another key: --ssh-key FILE.pub. Nothing was changed." >&2
+        return 1
+    fi
     own="$(lead_host_own_version)"; own="${own/-rc./\~rc.}"
-    version="${version:-$own}"; version="${version/-rc./\~rc.}"
-    if [ -z "$version" ]; then
+    CLOUD[version]="${CLOUD[version]:-$(cloud_chosen "$name" install version)}" || return
+    CLOUD[version]="${CLOUD[version]/-rc./\~rc.}"
+    [ -z "${CLOUD[version]}" ] || CLOUD_ARGS+=(--version "${CLOUD[version]}")
+    CLOUD[version]="${CLOUD[version]:-$own}"
+    if [ -z "${CLOUD[version]}" ]; then
         echo "This checkout is not on a release, so say which one the server would install: --version X.Y.Z" >&2; return 2
     fi
-    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(~rc\.[0-9]+)?$ ]] || { echo "--version $version: X.Y.Z, a published release." >&2; return 2; }
-    args+=(--version-text "smoking-pi $version$([ "$version" != "$own" ] || echo ", the same as this command")")
-    cloud_find_tofu "$get" || return
-    cloud_ask_token || return
+    [[ "${CLOUD[version]}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(~rc\.[0-9]+)?$ ]] || { echo "--version ${CLOUD[version]}: X.Y.Z, a published release." >&2; return 2; }
+    CLOUD_ARGS+=(--version-text "smoking-pi ${CLOUD[version]}$([ "${CLOUD[version]}" != "$own" ] || echo ", the same as this command")")
+    cloud_find_tofu "${CLOUD[get]:-0}" || return
+    if [ "$sub" = plan ]; then cloud_ask_token "a read-only one is enough"
+    else cloud_ask_token "with read and write permission"
+    fi || return
 
-    lead_host_published "$version" || rc=$?
+    lead_host_published "${CLOUD[version]}" || rc=$?
     case "$rc" in
         0) ;;
         2) echo "The apt repository that the server installs from did not answer: $LEAD_HOST_APT" >&2; return 1 ;;
-        *) echo "smoking-pi $version is not in the apt repository that the server installs from: --version with a published release." >&2; return 1 ;;
+        *) echo "smoking-pi ${CLOUD[version]} is not in the apt repository that the server installs from: --version with a published release." >&2; return 1 ;;
     esac
-    if [ -z "$networks" ] && ! cloud_state_has "$name" hcloud_firewall; then
+    ssh_from="${CLOUD[ssh_from]:-$(cloud_chosen "$name" settings ssh_from)}" || return
+    if [ -z "$ssh_from" ]; then
         own="$(cloud_own_v4)"
         if ! ipv4_valid "$own" || ! v4_is_public "$own"; then
             echo "The public IPv4 address of this machine is not known, and SSH is never open to the whole Internet. Say where you connect from: --ssh-from ADDRESS" >&2
             return 1
         fi
-        networks="$own/32"
+        CLOUD_ARGS+=(--ssh-from "$own/32")
     fi
-    for network in $networks; do args+=(--ssh-from "$network"); done
-    cloud_py plan --name "$name" "${args[@]}" \
-        --apply "smoking-pi cloud apply $name$([ "${#given[@]}" = 0 ] || printf ' %q' "${given[@]}")"
+    CLOUD_ARGS+=(--installs "${CLOUD[version]}" --apply "$(cloud_this_apply)")
+}
+
+# `cloud apply` with what a person typed, for a message that repeats it.
+cloud_this_apply() {
+    printf 'smoking-pi cloud apply %s' "${CLOUD[name]}"
+    [ "${#CLOUD_GIVEN[@]}" = 0 ] || printf ' %q' "${CLOUD_GIVEN[@]}"
+    [ -z "${CLOUD[gone]:-}" ] || printf ' --server-gone'
+}
+
+cloud_plan() {
+    cloud_read_lead plan "$@" || return
+    cloud_py plan --name "${CLOUD[name]}" "${CLOUD_ARGS[@]}"
+}
+
+# The lead's server as this machine's state has it, into LEAD_HOST_SSH and
+# LEAD_HOST_DEVICE. Both are empty without a server, or without its address.
+cloud_server() {
+    local id="" found pinned="$CLOUD_DIR/${CLOUD[name]}/pinned"
+    found="$(cloud_py where --name "${CLOUD[name]}")" || return
+    read -r id LEAD_HOST_SSH LEAD_HOST_DEVICE <<< "$found"
+    [ -n "$LEAD_HOST_SSH" ] || return 0
+    LEAD_HOST_KNOWN="${CLOUD_DIR%/cloud}/known_hosts"
+    ( umask 077 && touch "$LEAD_HOST_KNOWN" ) || return 1
+    [ "$(cat "$pinned" 2>/dev/null)" != "$id" ] || return 0
+    # Another server than the last one this command logged in to, so another
+    # host key, and in public mode at the same address.
+    ssh-keygen -R "${LEAD_HOST_SSH#*@}" -f "$LEAD_HOST_KNOWN" >/dev/null 2>&1 || true
+    ( umask 077 && echo "$id" > "$pinned" )
+}
+
+# cloud_check_release WROTE: remember which release wrote the data on the volume,
+# and refuse to put the one of this run on a new server when it is older.
+cloud_check_release() {
+    cloud_py data-release --name "${CLOUD[name]}" --wrote "$1" --installs "${CLOUD[version]}" --apply "$(cloud_this_apply)"
+}
+
+# cloud_confirm name|shown: the lead's name, typed or in --confirm. For what
+# is only `shown`, a terminal is enough.
+cloud_confirm() {
+    local typed="${CLOUD[confirm]:-}"
+    if [ -z "$typed" ]; then
+        if [ ! -t 0 ]; then
+            echo "Nobody is here to confirm that. Run it on a terminal, or add --confirm ${CLOUD[name]}. Nothing was changed." >&2
+            return 2
+        fi
+        [ "$1" != shown ] || return 0
+        printf "Type the lead's name (%s) to go on: " "${CLOUD[name]}" >&2
+        IFS= read -r typed || true
+    fi
+    [ "$typed" = "${CLOUD[name]}" ] || { echo "That is not ${CLOUD[name]}. Nothing was changed." >&2; return 2; }
+}
+
+# cloud_propose COMMAND [ARGS]: a command of cloud_hetzner.py that shows what
+# it would do, and the same for cloud_carry_out, into CLOUD[proposed]. No other
+# run can read or write it there, as it could in a file.
+cloud_propose() {
+    { CLOUD[proposed]="$(cloud_py "$@" 3>&1 >&4)"; } 4>&1
+}
+
+# cloud_carry_out apply|destroy [ARGS]: what was just proposed. A person
+# confirms it, the lead is stopped and its volume unmounted when the server goes
+# or stops, and only then Hetzner is asked to change anything.
+cloud_carry_out() {
+    local proposed="${CLOUD[proposed]}" becomes confirm cost answers="" wrote="" server rc=0
+    # Its first line is for this shell (propose, in cloud_hetzner.py). What is
+    # not one of these is no permission to go on.
+    read -r becomes confirm cost <<< "$proposed"
+    case "$becomes $confirm" in
+        "goes name"|"stops name"|"stays name"|"stays shown"|"stays no") ;;
+        *) echo "What this would do could not be read. Nothing was changed." >&2; return 1 ;;
+    esac
+    cloud_server || return
+    if [ "$becomes" != stays ]; then
+        server="${LEAD_HOST_SSH:-The server}"
+        # Before the question: whoever answers it knows what comes first.
+        if [ -z "$LEAD_HOST_SSH" ]; then
+            echo "The address of the server is not in this machine's state." >&2
+        elif lead_ssh "sudo -n true" </dev/null; then
+            answers=1
+        fi
+        if [ -z "$answers" ] && [ -n "${CLOUD[gone]:-}" ]; then
+            echo "$server does not answer over SSH (above): this goes on without stopping its lead or unmounting the volume."
+        elif [ -z "$answers" ]; then
+            {
+                echo "$server does not answer over SSH (above), so its lead cannot be stopped and its volume unmounted first. Nothing was changed."
+                echo "The firewall lets SSH in only from $(cloud_chosen "${CLOUD[name]}" settings ssh_from). If this machine has another address now: smoking-pi cloud apply ${CLOUD[name]} --ssh-from ADDRESS"
+                echo "If the server is broken or gone, add --server-gone: this goes on without it, and what it has not written to the volume is lost."
+            } >&2
+            return 1
+        fi
+    fi
+    if [ "$becomes" = goes ]; then
+        # The newest release that ran on the data (data_release_record,
+        # cli/lib/core.sh), while there is a server to ask.
+        if [ -n "$answers" ]; then
+            # (tail: some login shells print a line first.)
+            wrote="$(lead_ssh "sudo -n cat /var/lib/smoking-pi-data/release" </dev/null 2>/dev/null | tail -n 1)" || wrote=""
+        fi
+        if [ "$1" = destroy ]; then cloud_py data-release --name "${CLOUD[name]}" --wrote "$wrote" || return
+        else cloud_check_release "$wrote" || { echo "Nothing was changed." >&2; return 1; }
+        fi
+    fi
+    [ "$confirm" != name ] || [ -z "$cost" ] \
+        || echo "Hetzner bills $cost for it, without VAT, until it is deleted, whether the lead is used or not."
+    [ "$confirm" = no ] || cloud_confirm "$confirm" || return
+    if [ -n "$answers" ]; then
+        # The question may have waited for hours.
+        cloud_py "$@" --check --name "${CLOUD[name]}" <<< "$proposed" || return
+        echo; echo "== Stopping the lead on $LEAD_HOST_SSH, and unmounting its volume"
+        if ! lead_host_release_script | lead_ssh "sudo -n bash -s"; then
+            echo "That failed, so nothing was changed at Hetzner. To start the lead again: ssh $LEAD_HOST_SSH sudo systemctl start docker smoking-pi" >&2
+            return 1
+        fi
+    fi
+    cloud_py "$@" --name "${CLOUD[name]}" <<< "$proposed" || rc=$?
+    [ "$rc" = 0 ] || [ -z "$answers" ] || cloud_py stopped --name "${CLOUD[name]}" >&2
+    return "$rc"
+}
+
+# Until the server lets this machine in, SMOKING_PI_CLOUD_WAIT seconds at most
+# (300). A new one takes about a minute.
+cloud_wait() {
+    local deadline=$((SECONDS + ${SMOKING_PI_CLOUD_WAIT:-300})) pins why
+    pins="$(wc -l < "$LEAD_HOST_KNOWN")"
+    echo; echo "== Waiting for $LEAD_HOST_SSH to take SSH"
+    until why="$(lead_ssh true </dev/null 2>&1)"; do
+        if [ "$SECONDS" -ge "$deadline" ] || [[ "$why" == *"Host key verification failed"* ]]; then
+            printf '%s\n' "$why" >&2
+            echo "The server is there, and Hetzner bills it, but this machine cannot log in to it. The firewall lets SSH in only from $(cloud_chosen "${CLOUD[name]}" settings ssh_from): with another address now, add --ssh-from ADDRESS. The same command again goes on from here." >&2
+            return 1
+        fi
+        sleep 5
+    done
+    lead_host_key_shown "$pins"
+    # The first boot installs packages, and this command would too.
+    lead_ssh "timeout 600 cloud-init status --wait" </dev/null >/dev/null 2>&1 \
+        || echo "The server's first boot reports a problem: ssh $LEAD_HOST_SSH cloud-init status --long. Going on."
+    lead_host_read || { lead_ssh_failed 255 "looking at the server"; return 1; }
+}
+
+cloud_apply() {
+    local js="" listen=tailscale public name urls url us=() rc=0 LEAD_HOST_IN_FLEET=""
+    # Shared with cloud_server and leadhost.sh, for this command only.
+    local LEAD_HOST_SSH="" LEAD_HOST_KNOWN="" LEAD_HOST_SUDO="" LEAD_HOST_AT="" LEAD_HOST_DEVICE=""
+    local -A LEAD_HOST=()
+    cloud_read_lead apply "$@" || return
+    # Piped in, a join string is checked before anything costs money. On a
+    # terminal it is asked for when it is needed: it lasts an hour.
+    if [ "${CLOUD[mode]}" = join ] && [[ " ${CLOUD_GIVEN[*]} " == *" --join "* ]] && [ ! -t 0 ]; then
+        js="$(fleet_lead_string_read "")"
+        fleet_lead_string_check "$js" || return
+    fi
+    cloud_propose plan --propose --name "${CLOUD[name]}" "${CLOUD_ARGS[@]}" || return
+    cloud_carry_out apply || return
+    cloud_server || return
+    cloud_wait || return
+    # Without an old server to ask, the volume says it only now.
+    if lead_host_needs_package && [ -n "${LEAD_HOST[data_release]:-}" ]; then
+        cloud_check_release "${LEAD_HOST[data_release]}" || return
+    fi
+
+    # The lead that is on the volume says what it is, whatever it was created as.
+    case "$(fleet_json_get "${LEAD_HOST[fleet]:-}" lead role)" in
+        active) CLOUD[mode]=init; LEAD_HOST_IN_FLEET=1 ;;
+        standby) CLOUD[mode]=join; LEAD_HOST_IN_FLEET=1 ;;
+        *) ! lead_host_returns || LEAD_HOST_IN_FLEET=1 ;;
+    esac
+    public="$(cloud_chosen "${CLOUD[name]}" settings public)" || return
+    [ "$public" != True ] || listen=public
+    name="$(cloud_chosen "${CLOUD[name]}" install name)" || return
+    urls="$(cloud_chosen "${CLOUD[name]}" install urls)" || return
+    set -- "$LEAD_HOST_SSH" --listen "$listen" "--${CLOUD[mode]}" --data-device "$LEAD_HOST_DEVICE" --version "${CLOUD[version]}"
+    [ -z "$name" ] || set -- "$@" --name "$name"
+    IFS=, read -ra us <<< "$urls"
+    for url in "${us[@]}"; do set -- "$@" --url "$url"; done
+    if [ "$listen" = tailscale ] && ! ipv4_valid "${LEAD_HOST[tailnet]:-}"; then
+        cloud_tailscale_next "$@"
+        return 4
+    fi
+
+    echo; echo "== Installing the lead on it: smoking-pi fleet lead install$(printf ' %q' "$@")"
+    if [ -n "$js" ]; then fleet_lead_install "$@" < <(printf '%s\n' "$js") || rc=$?
+    else fleet_lead_install "$@" || rc=$?
+    fi
+    js=""
+    # 3: the lead runs, and does not answer at its public address yet.
+    case "$rc" in 0|3) ;; *) return 1 ;; esac
+    # A volume that grew: its filesystem does not, by itself.
+    lead_ssh "sudo -n resize2fs '$LEAD_HOST_DEVICE'" </dev/null >/dev/null 2>&1 \
+        || echo "The volume's filesystem could not be checked for its size: ssh $LEAD_HOST_SSH sudo resize2fs $LEAD_HOST_DEVICE" >&2
+    ! lead_host_needs_package || LEAD_HOST[data_release]="${CLOUD[version]}"
+    cloud_py data-release --name "${CLOUD[name]}" --wrote "${LEAD_HOST[data_release]:-}"
+    cloud_py finished --name "${CLOUD[name]}"
+    echo
+    cloud_show "${CLOUD[name]}" || [ "$rc" != 0 ] || rc=1
+    LEAD_HOST_AT="${LEAD_HOST[tailnet]:-}"
+    echo "Grafana: $(lead_host_grafana "$listen")"
+    return "$rc"
+}
+
+# The server is there and is not in the tailnet. Arguments: what `fleet lead
+# install` takes.
+cloud_tailscale_next() {
+    cat <<NEXT
+
+The server runs, and it is not a lead yet: it is not in your tailnet, and this
+command does not install Tailscale. Two steps are left:
+  1. On the server (ssh $LEAD_HOST_SSH), put it in your tailnet:
+       curl -fsSL https://tailscale.com/install.sh | sh
+       sudo tailscale up
+     In Tailscale's admin console, turn off key expiry for it.$([ -z "$LEAD_HOST_IN_FLEET" ] || printf '\n     Its volume holds a lead whose probes look for it at %s:\n     remove the old machine there, and give this one its address.' "${LEAD_HOST[urls]}")
+  2. Here, the same command again: smoking-pi cloud apply ${CLOUD[name]}
+     It goes on with the install, which by hand is:
+       smoking-pi fleet lead install$(printf ' %q' "$@")
+NEXT
+}
+
+cloud_destroy() {
+    local LEAD_HOST_SSH="" LEAD_HOST_KNOWN="" LEAD_HOST_DEVICE=""
+    cloud_read destroy "$@" || return
+    cloud_find_tofu "${CLOUD[get]:-0}" || return
+    cloud_ask_token "with read and write permission" || return
+    cloud_propose plan-destroy --name "${CLOUD[name]}" "${CLOUD_ARGS[@]}" || return
+    cloud_carry_out destroy "${CLOUD_ARGS[@]}"
 }
 
 cloud_status() {
-    local name="" get=0 at port answered="" tried="22 $LEAD_HOST_PORTS"
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            --get-tofu) get=1; shift ;;
-            -h|--help) command_help cloud; return 0 ;;
-            -*) echo "unknown option $1" >&2; return 2 ;;
-            *) [ -z "$name" ] || { echo "one NAME only" >&2; return 2; }
-               name="$1"; shift ;;
-        esac
-    done
+    cloud_read status "$@" || return
     # The list asks for no token: this machine's states name the leads.
-    if [ -z "$name" ]; then
-        [ -z "${HCLOUD_TOKEN:-}" ] || cloud_ask_token || return
+    if [ -z "${CLOUD[name]:-}" ]; then
+        [ -z "${HCLOUD_TOKEN:-}" ] || cloud_ask_token "" || return
         cloud_py leads
         return
     fi
-    cloud_name_valid "$name" || return
     # Without a state there is nothing to compare, so no OpenTofu.
-    ! cloud_state_has "$name" || cloud_find_tofu "$get" || return
-    cloud_ask_token || return
-    at="$(cloud_py address --name "$name")" || return
+    ! cloud_has_state "${CLOUD[name]}" || cloud_find_tofu "${CLOUD[get]:-0}" || return
+    cloud_ask_token "a read-only one is enough" || return
+    cloud_show "${CLOUD[name]}"
+}
+
+# What lead $1 has at Hetzner, and which ports of it answer from here. Status
+# 1: something is not as it should be.
+cloud_show() {
+    local at port answered="" tried="22 $LEAD_HOST_PORTS"
+    at="$(cloud_py address --name "$1")" || return
     if [ -n "$at" ]; then
         # All at once: a port that a firewall drops takes three seconds.
         answered="$(for port in $tried; do ( ! tcp_open "$at" "$port" || echo "$port" ) & done; wait)"
     fi
     answered="$(sort -n <<< "$answered")"
     # shellcheck disable=SC2086
-    cloud_py status --name "$name" --tried $tried --answered $answered
+    cloud_py status --name "$1" --tried $tried --answered $answered
 }
 
 cmd_cloud() {
@@ -238,15 +551,20 @@ cmd_cloud() {
     # Shared with the functions above, for this command only.
     local CLOUD_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/smoking-pi/cloud"
     local CLOUD_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/smoking-pi/tofu"
-    local CLOUD_TOFU="" CLOUD_TOKEN=""
+    local CLOUD_TOFU="" CLOUD_TOKEN="" CLOUD_ARGS=() CLOUD_GIVEN=()
+    local -A CLOUD=()
     case "$sub" in
         plan) shift ;;
         status) shift; needs+=" timeout" ;;
-        apply|destroy)
-            echo "'smoking-pi cloud $sub' is not in this release. 'cloud plan' and 'cloud status' only look (docs/plan-lead-on-hetzner.md)." >&2
-            return 2 ;;
+        apply|destroy) shift; needs+=" timeout ssh ssh-keygen" ;;
         *) command_help cloud >&2; return 2 ;;
     esac
+    for arg in "$@"; do
+        case "$arg" in
+            -h|--help) command_help cloud; return 0 ;;
+            spfleet*|-*=spfleet*) lead_string_refused; return ;;
+        esac
+    done
     if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ]; then
         echo "Run it without sudo: it uses your own SSH key and keeps its states in your home." >&2
         return 2

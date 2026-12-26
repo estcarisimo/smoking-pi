@@ -39,10 +39,10 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP/bin" tofu
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           echo "TF_PLUGIN_CACHE_DIR=$RUNNER_TEMP/plugins" >> "$GITHUB_ENV"
-      - name: Install cloud-init, for its schema check
+      - name: Install cloud-init, for its schema check, and parallel, for bats
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq cloud-init
+          sudo apt-get install -y -qq cloud-init parallel
       - name: tofu fmt and ruff
         run: |
           tofu fmt -check -diff -recursive .
@@ -65,4 +65,4 @@ jobs:
           git -C "$RUNNER_TEMP/bats-core" fetch -q --depth 1 https://github.com/bats-core/bats-core 3bca150ec86275d6d9d5a4fd7d48ab8b6c6f3d87
           git -C "$RUNNER_TEMP/bats-core" checkout -q FETCH_HEAD
       - name: smoking-pi cloud against the same fake
-        run: '"$RUNNER_TEMP/bats-core/bin/bats" ../../../cli/tests/cloud.bats'
+        run: '"$RUNNER_TEMP/bats-core/bin/bats" --jobs 4 ../../../cli/tests/cloud.bats'

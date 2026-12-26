@@ -2,7 +2,7 @@
 # created again. The data is in ../keep, and this state knows only its ids.
 #
 # A destroy detaches the volume while the server still runs. Stop the stack
-# and unmount the volume first.
+# and unmount the volume first, as `smoking-pi cloud` does.
 
 locals {
   labels = {
@@ -65,6 +65,9 @@ resource "hcloud_server" "lead" {
   image       = "ubuntu-24.04"
   location    = var.location
   labels      = local.labels
+  # A larger type keeps this disk. The data is on the volume, and Hetzner gives
+  # no smaller type to a server whose disk grew.
+  keep_disk = true
   # Without a key here, Hetzner sets a root password and sends it by email.
   ssh_keys = [hcloud_ssh_key.operator.id]
   # In the request that creates the server, so it never runs without one.
