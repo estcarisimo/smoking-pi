@@ -232,6 +232,23 @@ class Ledger:
         return dict(self.db.execute("SELECT name, bucket_id FROM buckets WHERE source = ?",
                                     (self.source,)))
 
+    def copied(self, name: str, bucket_id: str, periods: list) -> list[tuple[Ledger, int, Row]]:
+        """The hours of the ``periods`` that were copied to this lead's bucket
+        and counted again on the lead that sent them, with its ledger."""
+        out = []
+        for source, in self.db.execute("SELECT source FROM buckets WHERE name = ? AND bucket_id"
+                                       " = ?", (name, bucket_id)).fetchall():
+            its = self._of(source)
+            out += [(its, hour, row) for hour, row in sorted(its.hours(name).items())
+                    if row.state == "done" and row.term and row.total
+                    and _both([(hour, hour + HOUR)], periods)]
+        return out
+
+    def _of(self, source: str) -> Ledger:
+        its = copy(self)
+        its.source = source
+        return its
+
     def sources(self, name: str, bucket_id: str) -> list[Source]:
         """What each lead that was copied from after it stopped leading said of
         the bucket, and what of that is in this lead's one."""
@@ -240,8 +257,7 @@ class Ledger:
             " WHERE term IS NOT NULL AND name = ? AND bucket_id = ?", (name, bucket_id)).fetchall()
         out = []
         for source, term, terms, lacks, joined in found:
-            its = copy(self)
-            its.source = source
+            its = self._of(source)
             rows = its.hours(name)
             undone = {hour for hour, _row in its.todo(name, term)}
             undone |= {hour for hour, row in rows.items() if row.state == "gone"}
@@ -495,6 +511,8 @@ class Copy:
         self.terms: list[dict] = []
         self.ledger = Ledger(paths.history_copy, self.entry["lead_id"])
         self.nodes = _nodes(paths, self.registry)
+        #: The hours of each bucket that this run copied or counted here.
+        self.seen: set[tuple[str, int]] = set()
 
     def _source(self, ref: str | None) -> dict:
         others = [e for e in self.leads if e["lead_id"] != self.me]
@@ -526,6 +544,7 @@ class Copy:
         except (Refusal, Later) as err:
             if self.term is None:
                 raise
+            self._lasts([first for first, _last in self.ledger.buckets().values() if first])
             return self._finish(self.ledger.buckets(), unread=str(err))
         self.say(f"{self.remote.name} lets this lead read its history: id {self.me}, key SHA-256 "
                  f"{self.remote.key()}.")
@@ -567,14 +586,7 @@ class Copy:
             if about.first_hour is not None:
                 first, last = _ts(about.first_hour), min(_ts(about.last_hour), newest)
                 spans[name] = (first, last) if first <= last else None
-        oldest = min((span[0] for span in spans.values() if span), default=now)
-        kept = self.store.cfg.retention_seconds
-        if kept and oldest < now - kept:
-            raise Refusal(
-                f"FLEET_STORE_RETENTION_DAYS={self.store.cfg.retention_days} on this Pi would "
-                f"delete part of what is copied: {self.remote.name} has points from "
-                f"{_minute(oldest)}. Set it to 0 (keep everything) with 'sudo smoking-pi config "
-                "set FLEET_STORE_RETENTION_DAYS 0', then run this again. Nothing was copied.")
+        self._lasts([span[0] for span in spans.values() if span])
         copied = {name: self.ledger.summary(name)["done"] for name in self.ledger.buckets()}
         need = sum(max(0, (span[1] - span[0]) // HOUR + 1 - copied.get(name, 0)) * HOUR_BYTES
                    for name, span in spans.items() if span and name.startswith("node-"))
@@ -585,7 +597,7 @@ class Copy:
                 f"free ({_size(RESERVE_BYTES)} stay free). Nothing was copied.")
         self.say(f"Copying from {self.remote.name}: up to {_size(need)}, with {_size(free)} free "
                  "here. A run that is stopped goes on from where it was.")
-        org = self.store.org_id()
+        org, kept = self.store.org_id(), self.store.cfg.retention_seconds
         found = {}
         for name, span in spans.items():
             bucket, _created = self.store.influx.ensure_bucket(org, name, kept)
@@ -596,6 +608,18 @@ class Copy:
                 (_ts(p.since), _ts(p.until) if p.until else None) for p in about.lacks], (
                     _ts(about.joined_at) if about.joined_at else None)
         self.ledger.listed(self.term, self.terms, found)
+
+    def _lasts(self, firsts: list[int]) -> None:
+        """Refuse when this Pi would delete what is copied, by the first hour
+        of each bucket."""
+        kept = self.store.cfg.retention_seconds
+        oldest = min(firsts, default=math.inf)
+        if kept and oldest < self.clock() - kept:
+            raise Refusal(
+                f"FLEET_STORE_RETENTION_DAYS={self.store.cfg.retention_days} on this Pi would "
+                f"delete part of what is copied: {self.remote.name} has points from "
+                f"{_minute(oldest)}. Set it to 0 (keep everything) with 'sudo smoking-pi config "
+                "set FLEET_STORE_RETENTION_DAYS 0', then run this again. Nothing was copied.")
 
     def _bucket(self, name: str) -> None:
         todo = self.ledger.todo(name, self.term)
@@ -616,6 +640,7 @@ class Copy:
                 raise Refusal(f"Stopped: less than {_size(RESERVE_BYTES)} are free on this Pi's "
                               "disk. What was copied stays, and another run goes on from here.")
             self._hour(name, hour, row or Row())
+            self.seen.add((name, hour))
 
     def _hour(self, name: str, hour: int, row: Row) -> None:
         theirs = self._patient(lambda: self.remote.count(name, hour))
@@ -680,15 +705,15 @@ class Copy:
     def _finish(self, listed: Collection[str], unread: str | None = None) -> bool:
         """``unread``: why the other lead was not read in this run."""
         there = self.remote.name
-        failed, gone = ([(name, hour, row.why) for name in self.ledger.buckets()
-                         for hour, row in sorted(self.ledger.hours(name).items())
-                         if row.state == state] for state in ("failed", "gone"))
         waiting: list[str] = []
         staying: list[str] = []
         if self.term is not None and self.role == "active":
             for node in self.registry.nodes():
                 if node["node_id"] != self.store.own_node_id:
                     self._settle(node, bucket_name(node["node_id"]) in listed, waiting, staying)
+        failed, gone = ([(name, hour, row.why) for name in self.ledger.buckets()
+                         for hour, row in sorted(self.ledger.hours(name).items())
+                         if row.state == state] for state in ("failed", "gone"))
         if failed:
             name, hour, why = failed[0]
             self.say(f"NOT COPIED: {len(failed)} hours, the first {self._named(name)} "
@@ -700,7 +725,7 @@ class Copy:
                      "leads, so run this again after the move: it copies what came since, and "
                      "counts these hours there once more.")
             return True
-        self.say(f"Done without {there}: every hour it held at the last run is here." if unread else
+        self.say(f"Done without {there}: every hour it held at the last run was copied." if unread else
                  f"Done: every hour {there} holds is here, read back value by value.")
         if gone:
             name, hour, _why = gone[0]
@@ -743,6 +768,7 @@ class Copy:
         gaps = gaps_of(row or {})
         if not gaps:
             return
+        self._count(name, row["bucket_id"], gaps)
         sources = self.ledger.sources(name, row["bucket_id"])
         if gone:  # no lead took anything of it after that
             until = node["state_at"]
@@ -760,6 +786,21 @@ class Copy:
                 more = f" and {len(its) - 1} more" if len(its) > 1 else ""
                 staying.append(f"{node['node_name']}: {_minute(its[0][0])} to "
                                f"{_minute(its[0][1])}{more} stays on record as missing: {text}.")
+
+    def _count(self, name: str, bucket_id: str, gaps: list) -> None:
+        """An hour of the periods to close that an earlier run copied, and of
+        which fewer values are here now, is failed: another run copies it."""
+        copied = [(ledger, hour, row) for ledger, hour, row in self.ledger.copied(
+            name, bucket_id, gaps)
+            if ledger.source != self.ledger.source or (name, hour) not in self.seen]
+        if copied:
+            self.say(f"{self._named(name)}: counting here the {len(copied)} hours that an earlier "
+                     "run copied")
+        for ledger, hour, row in copied:
+            here = self._patient(lambda: self.here.count(name, hour, folded=False))
+            if sum(here.values()) < row.total:
+                ledger.record(name, hour, row._replace(
+                    state="failed", term=None, why="it was copied, and is not here any more"))
 
     def _named(self, name: str) -> str:
         return _name(self.nodes, name)

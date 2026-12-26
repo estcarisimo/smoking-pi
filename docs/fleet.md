@@ -1087,7 +1087,8 @@ and it goes on from the hours it has.
 - **When it says `Done`** after the move, `fleet nodes` and `fleet status`
   no longer name the periods that are here. A probe that has not reported
   since the move is listed. Run the command again after its next report.
-  That run also works when the old lead is off or no longer shares.
+  That run also works when the old lead is off or no longer shares. It
+  counts here what was copied, and closes nothing that is gone.
 - **What stays on record**: a period goes only when its points are here and
   the lead that sent them counted them again after the move. The command
   prints each period that stays, with the reason:

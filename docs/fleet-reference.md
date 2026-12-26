@@ -652,7 +652,10 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
       until its first report to the next, and the `terms` of the two name
       each other. A probe that is silent around a move sends what it measured
       to the next lead.
-    - Every hour of it that this lead held is `done` and has its `term`.
+    - Every hour of it that this lead held is `done`, has its `term`, and is
+      still here. What an earlier run copied is counted here again, hour by
+      hour. An hour with fewer values than were copied becomes `failed`, and
+      another run copies it.
     - No stretch of more than an hour is without a point here. A probe
       measures at least once an hour.
 - **What stays on record**: the rest, and the command prints each reason. A
@@ -663,7 +666,7 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
   period off the record.
 - **What it does not notice**: a loss of less than an hour, between two
   points or right after the probe joined, and points that this lead loses
-  after it read them back.
+  after the record closed.
 - **The time before the probe joined** is on record as well, because a probe
   can send its lead what it measured before. It goes when the lead that the
   probe joined says `joined_at`: that lead was never sent anything older.
@@ -697,7 +700,8 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
   lead there, and stops.
 - **Without the other lead**: when every hour that it held is `done` and has
   its `term`, the active lead asks it once for news. If it does not answer
-  or does not share, the run closes from the ledger what it can.
+  or does not share, the run closes what it can by the same rule. It refuses
+  when `FLEET_STORE_RETENTION_DAYS` here would delete part of the copy.
 - **A probe's data deleted on the source during a run** stops the run. The
   next one goes on with the other buckets.
 - **Disk**: it counts 208 KiB for each hour of a probe, which is 1.7 GiB a

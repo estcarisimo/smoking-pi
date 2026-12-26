@@ -265,6 +265,67 @@ def test_a_probe_that_did_not_report_yet_is_said_and_closed_by_another_run(tmp_p
     assert any("--stop" in text for text in said) == (old == "shares")
 
 
+@pytest.mark.parametrize("shares", [False, True])
+@pytest.mark.parametrize("lost", [("everything", 0, math.inf), ("one hour", 12, 13)])
+def test_a_copy_that_is_not_here_any_more_does_not_close_the_record(tmp_path, lost, shares):
+    """This Pi's InfluxDB deleted it after it was copied, and the bucket is
+    still the same."""
+    home = FullHome(tmp_path)
+    home.measure(hours=30)
+    home.move(STANDBY_URL)
+    home.share(STANDBY_URL)
+    assert home.copier()[0].run() is True
+    measured, start = times(home, LEAD_URL), home.joined_at // HOUR * HOUR
+    drop(home, STANDBY_URL, start + lost[1] * HOUR, start + lost[2] * HOUR)
+    home.measure(hours=1)
+    home.report(STANDBY_URL)
+    share = home.leads[LEAD_URL].history_reader
+    if not shares:
+        home.leads[LEAD_URL].history_reader = None
+    copy, said = home.copier()
+    assert copy.run() is False
+    assert "not here any more" in said[-1]
+    assert_missing_on_record(home, STANDBY_URL, measured)
+    home.leads[LEAD_URL].history_reader = share
+    assert home.copier()[0].run() is True
+    assert measured <= times(home, STANDBY_URL)
+    assert home.view(STANDBY_URL)["history"] is None
+
+
+def test_what_is_lost_of_one_lead_s_copy_stays_on_record_after_the_copy_of_another(tmp_path):
+    home = FullHome(tmp_path)
+    home.join_lead(THIRD_URL, "Third")
+    home.measure(hours=10)
+    home.move(STANDBY_URL)
+    home.measure(hours=5)
+    home.move(THIRD_URL)
+
+    def copied_from(url) -> bool:
+        home.share(THIRD_URL, url)
+        return home.copier(to=THIRD_URL, ref=home.lead_id(url))[0].run()
+
+    assert copied_from(LEAD_URL) is True
+    drop(home, THIRD_URL, 0, home.joined_at + 5 * HOUR)
+    home.measure(hours=1)
+    assert copied_from(STANDBY_URL) is True
+    assert_missing_on_record(home, THIRD_URL, times(home, LEAD_URL))
+    assert copied_from(LEAD_URL) is True
+    assert home.view(THIRD_URL)["history"] is None
+
+
+def test_a_retention_that_will_delete_the_copy_is_refused_without_the_other_lead_too(tmp_path):
+    home = FullHome(tmp_path)
+    home.measure(hours=30)
+    home.move(STANDBY_URL)
+    home.share(STANDBY_URL)
+    assert home.copier()[0].run() is True
+    home.measure(hours=1)
+    home.leads[LEAD_URL].history_reader = None
+    assert "FLEET_STORE_RETENTION_DAYS=1 on this Pi would delete" in refused(
+        home, env={"FLEET_STORE_RETENTION_DAYS": "1"})
+    assert home.view(STANDBY_URL)["history"] is not None
+
+
 def test_a_run_without_the_other_lead_keeps_on_record_what_that_lead_got_since(tmp_path):
     home = FullHome(tmp_path)
     home.measure(hours=3)
