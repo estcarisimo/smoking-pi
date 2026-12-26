@@ -60,7 +60,7 @@ nav:
   - Several Pis:
       - Fleet: fleet.md
       - Install a dedicated lead over SSH: install-lead-over-ssh.md
-      - Plan a dedicated lead on Hetzner: plan-lead-on-hetzner.md
+      - Run a dedicated lead on Hetzner: lead-on-hetzner.md
       - A probe with no store: probe-no-store.md
       - Fleet reference: fleet-reference.md
   - Changelog: changelog.md

@@ -8,8 +8,9 @@ address of the host.
 In the examples, `admin@203.0.113.7` is the host, and `100.64.0.7` is its
 Tailscale address.
 
-If you do not have the server yet, see
-[Plan a dedicated lead on Hetzner](plan-lead-on-hetzner.md).
+If you do not have the server yet, `smoking-pi cloud apply` creates one at
+Hetzner and runs this command on it:
+[Run a dedicated lead on Hetzner](lead-on-hetzner.md).
 
 ## Before you start
 
@@ -187,6 +188,10 @@ To see how full the data device is, run `df -h /var/lib/smoking-pi-data` on
 the host. The doctor's `disk-free` check does not look at it.
 
 ### Replace the server
+
+These steps are for a server that you created yourself. For one that
+`smoking-pi cloud apply` created, see
+[Run a dedicated lead on Hetzner](lead-on-hetzner.md#replace-the-server).
 
 1. Shut the old server down, and detach the data device from it.
 2. Create the new server, and attach the data device.
