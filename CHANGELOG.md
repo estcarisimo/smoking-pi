@@ -19,7 +19,7 @@ version gets a matching GitHub release and git tag.
   recreate. Nothing said whether Access was in front of the name. Without it,
   Grafana was open to the Internet. The command now starts the connector only if
   the name asks for the team's login, and stops it if the login is gone once
-  Grafana is behind it. `smoking-pi tunnel check` repeats that at any time, from
+  Grafana is behind it, or if the command is interrupted before it knows. `smoking-pi tunnel check` repeats that at any time, from
   any computer. With `--ip` it also finds port 3000 or 8086 open on the public
   address. The tunnel's token comes from standard input or a prompt that does
   not show it. It is in no argument and not in `docker inspect`. This has not run
@@ -209,6 +209,10 @@ version gets a matching GitHub release and git tag.
   token, the value was in the arguments of `awk` for a moment, and `ps` shows
   those to every user. It is now in the environment of that process, which only
   its own user and root can read.
+- **`config set COMPOSE_PROFILES` read the list differently from Compose.** Compose
+  ignores spaces around a name and reads `*` as every profile. The command took
+  ` clickhouse` for an unknown name, so its checks on the list did not apply. It
+  now drops the spaces and refuses `*`.
 - **`smoking-pi links --lan auto` on a host that listens on its tailnet address
   only.** It stored the address of the default route, where no port listens, so
   every link in an alert was dead. It now stores the address that Grafana and

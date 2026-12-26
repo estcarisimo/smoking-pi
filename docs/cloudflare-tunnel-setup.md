@@ -55,6 +55,10 @@ sudo smoking-pi tunnel enable grafana.example.com --team TEAM < token-file
 The command refuses a token as an argument, because `ps` and the shell's history
 would keep it. It asks for the name without cookies, starts the connector, and
 asks again. If Grafana answers without a login, the command stops the connector.
+If you interrupt it, or the SSH session drops, it turns the connector off.
+
+To change the token, run the command again. If the new token does not connect,
+the connector starts again with the token it had.
 
 The token stays in the env file, beside the stack's other secrets. Whoever has
 it can run your tunnel. A `backup` holds it too, so turn the tunnel off on the
@@ -70,26 +74,31 @@ Run it on a computer outside the host's network, with the host's public address
 in `--ip`. On the host itself, `sudo smoking-pi tunnel check` needs no arguments
 and looks at the name only. Run the check again after every change at Cloudflare.
 
+One tunnel can serve many names. If any name that you check answers without a
+login, the command stops this host's connector, even if the connector was enabled
+for another name. All the names of the tunnel then stop working.
+
 | Asked | Right | Wrong |
 | --- | --- | --- |
 | `/api/health`, `/` and a `/d/` path of the name | A redirect to the login of `TEAM.cloudflareaccess.com` | Any answer from Grafana |
 | Ports 3000 and 8086 of `--ip` | No connection | A connection |
-| Port 8443 of `--ip`, with `--listen tailscale` | No connection | A connection |
-| Port 8443 of `--ip`, with `--listen public` | The fleet lead answers | It does not |
+| The fleet lead's port of `--ip`, with `--listen tailscale` | No connection | A connection |
+| The fleet lead's port of `--ip`, with `--listen public` | The fleet lead answers | It does not |
 
-Without `--listen`, the command shows whether port 8443 answers and does not
-judge it. The fleet's port never goes through the tunnel, because Cloudflare
+The fleet lead's port is 8443. If you changed `FLEET_LEAD_PORT` on the lead, add
+`--lead-port PORT`. Without `--listen`, the command shows whether the port answers
+and does not judge it. The fleet's port never goes through the tunnel, because Cloudflare
 would end the TLS that the lead and its probes
 [need between them](fleet-reference.md#nothing-in-front-of-the-lead).
 
 | Exit status | Meaning |
 | --- | --- |
 | 0 | Everything that was asked is right |
-| 1 | The name answers without a login. The connector was stopped, if it runs on this host |
+| 1 | The name answers without a login. The connector was stopped, if this host has one. If Docker did not remove it, the command says so |
 | 2 | The command was typed wrong, or cannot do that on this host |
 | 3 | A port is not as it should be |
-| 4 | The answer is neither your team's login nor an open Grafana. Nothing was stopped |
-| 5 | `enable` only: the connector did not connect, and was turned off |
+| 4 | An answer is not your team's login, and it does not say whether Grafana is open: a 403, a 5xx, another team's login, or no answer. Nothing was stopped |
+| 5 | `enable` only: the connector did not connect. It is off, or runs again with the token it had |
 
 The check cannot see these:
 

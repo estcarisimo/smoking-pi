@@ -409,6 +409,12 @@ compose_up() {
             esac
         done
     fi
+    # The connector publishes Grafana, so only the command that checks the
+    # name for a login first starts it by name (cli/lib/tunnel.sh).
+    if [[ " $* " == *" cloudflared "* ]] && [ -z "${TUNNEL_STARTS:-}" ] && ! profile_on tunnel; then
+        echo "cloudflared is started with $(cli_name) tunnel enable, which checks that the public name asks for a login. Nothing was started." >&2
+        return 2
+    fi
     # Containers Docker could not bind to the listen address before it
     # appeared (listen_unbound) are recreated first: starting them again,
     # which is all `compose up` would do, leaves them without ports.

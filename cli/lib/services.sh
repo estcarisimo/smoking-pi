@@ -36,8 +36,15 @@ edition_has_profile() {
         END { exit !found }' "$EDITION_DIR"/docker-compose*.yml
 }
 
+# A profile list as Compose reads it: spaces around an item do not count.
+profiles_clean() {
+    printf '%s' "$1" | awk 'BEGIN { RS = "," }
+        { gsub(/^[[:space:]]+|[[:space:]]+$/, "") } $0 != "" { printf "%s%s", sep, $0; sep = "," }'
+}
+
 profile_on() {
-    case ",$(env_get COMPOSE_PROFILES)," in *",$1,"*) return 0 ;; esac
+    # (To Compose, `*` is every profile.)
+    case ",$(profiles_clean "$(env_get COMPOSE_PROFILES)")," in *",$1,"*|*",*,"*) return 0 ;; esac
     return 1
 }
 
@@ -190,7 +197,8 @@ cmd_services() {
 profiles_from() {
     # $1 a profile list, $2 add|remove, $3 the profile: the new list, order
     # kept, no duplicates, no empty items.
-    local list="$1" op="$2" p="$3"
+    local list op="$2" p="$3"
+    list="$(profiles_clean "$1")"
     if [ "$op" = add ]; then
         case ",$list," in *",$p,"*) echo "$list" ;; *) echo "${list:+$list,}$p" ;; esac
     else

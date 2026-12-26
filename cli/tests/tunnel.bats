@@ -48,7 +48,7 @@ echo "curl \$*" >> "$CALLS"
 shift
 exec "$(command -v curl)" -q --noproxy '*' --cacert "$PWD/cert.pem" \
     --connect-to "grafana.example.com:443:127.0.0.1:\$(cat "$EDGE")" \
-    --connect-to "203.0.113.9:8443:127.0.0.1:\${LEAD_PORT:-1}" "\$@"
+    --connect-to "203.0.113.9:\${LEAD_AT:-8443}:127.0.0.1:\${LEAD_PORT:-1}" "\$@"
 STUB
     # tcp_open's: the last two arguments are the address and the port. One of
     # OPEN_PORTS is a server's here, and any other is port 1, where none listens.
@@ -58,8 +58,9 @@ while [ \$# -gt 2 ]; do shift; done
 case "\$1 \$OPEN_PORTS " in "203.0.113.9 "*" \$2 "*|"203.0.113.9 \$2 "*) port="$(port grafana)" ;; *) port=1 ;; esac
 exec "$(command -v timeout)" 3 bash -c 'exec 3<>"/dev/tcp/127.0.0.1/\$1"' _ "\$port"
 STUB
-    # UP_FAILS: the connector does not connect. OPENS: the name loses its login
-    # once the connector is up.
+    # UP_FAILS: the connector does not connect; a token here fails only that
+    # one. OPENS: the name loses its login once the connector is up. SIGNAL: what
+    # reaches the command, whose process is in the file `pid`, meanwhile.
     cat > bin/docker <<'STUB'
 #!/bin/sh
 echo "docker $*" >> "$CALLS"
@@ -68,8 +69,11 @@ case "$*" in
     *" up "*" cloudflared")
         touch "$CONNECTOR"
         [ -z "$OPENS" ] || echo "$OPENS" > "$EDGE"
-        [ -z "$UP_FAILS" ] || exit 1 ;;
+        [ -z "$SIGNAL" ] || kill -s "$SIGNAL" "$(cat "$BATS_TEST_TMPDIR/pid")"
+        [ "$UP_FAILS" != 1 ] || exit 1
+        [ -z "$UP_FAILS" ] || ! grep -q "=$UP_FAILS$" "$SMOKING_PI_ENV_FILE" || exit 1 ;;
     *" rm -sf cloudflared") [ -z "$RM_FAILS" ] || exit 1; rm -f "$CONNECTOR" ;;
+    *" ps -aq cloudflared") [ -z "$PS_FAILS" ] || exit 1; [ ! -e "$CONNECTOR" ] || echo 0123456789ab ;;
     *" logs "*" cloudflared") echo "ERR Unauthorized: Invalid tunnel secret" ;;
     *" ps --format "*" cloudflared") echo "Up 2 minutes (healthy)" ;;
 esac
@@ -182,7 +186,7 @@ setting() { sed -n "s/^$1=//p" "$SMOKING_PI_ENV_FILE"; }
 partial 1
 nothing 4
 other 4"
-    if grep -q '^docker' "$CALLS"; then false; fi
+    if grep -q '^docker compose .* up ' "$CALLS"; then false; fi
 }
 
 @test "a name that loses its login once the connector runs has the connector stopped" {
@@ -232,14 +236,104 @@ other 4"
     done
 }
 
-@test "check says it when Docker does not remove the connector" {
+@test "check stops the connector for an open name that it was not enabled for" {
+    # Another route of the same tunnel, with no Access application.
+    enable
+    sed -i 's/^CLOUDFLARE_TUNNEL_HOST=.*/CLOUDFLARE_TUNNEL_HOST=other.example.com/' "$SMOKING_PI_ENV_FILE"
+    edge grafana
+    run "$CLI" tunnel check grafana.example.com --team example
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"STOPPED"* ]]
+    [ ! -e "$CONNECTOR" ]
+    [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp ]
+}
+
+@test "check and disable find a connector that the profile does not name" {
+    local action
+    for action in check disable; do
+        edge access; enable
+        sed -i 's/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=influxdb/' "$SMOKING_PI_ENV_FILE"
+        run "$CLI" tunnel
+        [[ "$output" == *"STILL HERE"* ]]
+        edge grafana
+        run "$CLI" tunnel "$action"
+        [[ "$output" != *"no connector"* && "$output" != *"off already"* ]]
+        [ ! -e "$CONNECTOR" ]
+    done
+    # Docker does not say: not the same as none.
+    touch "$CONNECTOR"
+    PS_FAILS=1 run "$CLI" tunnel check
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Docker did not say"* ]]
+    [ ! -e "$CONNECTOR" ]
+}
+
+@test "a connector that Docker does not remove is never called stopped, and disable tries again" {
+    failed() {
+        [[ "$output" == *"Docker did NOT remove the connector"* ]]
+        [[ "$output" != *"STOPPED"* && "$output" != *"connector is off"* && "$output" != *"is off"* ]]
+        [ -e "$CONNECTOR" ]
+    }
     enable
     edge grafana
     RM_FAILS=1 run "$CLI" tunnel check
     [ "$status" -eq 1 ]
-    [[ "$output" == *"it may still run"* ]]
-    [[ "$output" != *"STOPPED"* ]]
+    failed
+    RM_FAILS=1 run "$CLI" tunnel disable
+    [ "$status" -eq 1 ]
+    failed
+    # No boot starts it meanwhile.
     [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp ]
+    run "$CLI" tunnel disable
+    [ "$status" -eq 0 ]
+    [ ! -e "$CONNECTOR" ]
+    edge access
+    RM_FAILS=1 UP_FAILS=1 run enable
+    [ "$status" -eq 5 ]
+    failed
+    RM_FAILS=1 OPENS="$(port grafana)" run enable
+    [ "$status" -eq 1 ]
+    failed
+}
+
+@test "an interrupted enable leaves no connector, no profile and the settings that were there" {
+    local signal want
+    while read -r signal want; do
+        SIGNAL="$signal" run bash -c 'echo $$ > "$BATS_TEST_TMPDIR/pid"; exec "$0" tunnel enable grafana.example.com --team example' "$CLI" <<< "$TOKEN"
+        [ "$status" -eq "$want" ]
+        [[ "$output" == *"The connector is off"* ]]
+        [ ! -e "$CONNECTOR" ]
+        [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp ]
+        [ -z "$(setting CLOUDFLARE_TUNNEL_TOKEN)" ]
+    done <<< "INT 130
+TERM 143
+HUP 129"
+    # Nothing can catch this one: the profile is off, so the next `up` removes
+    # the connector, and disable finds it.
+    SIGNAL=KILL run bash -c 'echo $$ > "$BATS_TEST_TMPDIR/pid"; exec "$0" tunnel enable grafana.example.com --team example' "$CLI" <<< "$TOKEN"
+    [ "$status" -eq 137 ]
+    [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp ]
+    [ -e "$CONNECTOR" ]
+    run "$CLI" tunnel disable
+    [ ! -e "$CONNECTOR" ]
+}
+
+@test "a new token that does not connect brings back the connector and the token of before" {
+    local first="$TOKEN"
+    enable
+    TOKEN="$(token fedcba9876543210fedcba9876543210)"
+    UP_FAILS="$TOKEN" run enable
+    [ "$status" -eq 5 ]
+    [[ "$output" == *"The connector runs as before, at https://grafana.example.com."* ]]
+    [ "$(setting CLOUDFLARE_TUNNEL_TOKEN)" = "$first" ]
+    [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp,tunnel ]
+    [ -e "$CONNECTOR" ]
+    # The old one does not connect either.
+    UP_FAILS=1 run enable
+    [ "$status" -eq 5 ]
+    [ "$(setting CLOUDFLARE_TUNNEL_TOKEN)" = "$first" ]
+    [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp ]
+    [ ! -e "$CONNECTOR" ]
 }
 
 @test "check stops nothing when the answer is neither a login nor an open Grafana" {
@@ -254,6 +348,9 @@ other 4"
     run "$CLI" tunnel check
     [ "$status" -eq 4 ]
     [[ "$output" == *"no answer"* ]]
+    # Only what was seen.
+    [[ "$output" == *"does not say whether Grafana is open"* ]]
+    [[ "$output" != *"not an open Grafana"* ]]
     [ -e "$CONNECTOR" ]
 }
 
@@ -272,7 +369,7 @@ other 4"
     edge grafana
     OPEN_PORTS=3000 run "$CLI" tunnel check grafana.example.com --team example --ip 203.0.113.9
     [ "$status" -eq 1 ]
-    [[ "$output" == *"This host runs no connector for https://grafana.example.com"* ]]
+    [[ "$output" == *"This host has no connector of 'tunnel enable'"* ]]
     if grep -q '^docker' "$CALLS"; then false; fi
     [ ! -e "$SMOKING_PI_ENV_FILE" ]
 }
@@ -296,6 +393,26 @@ other 4"
     [[ "$output" == *"8443: open."* ]]
 }
 
+@test "check looks at the port that the fleet lead has" {
+    check() { run "$CLI" tunnel check grafana.example.com --team example --ip 203.0.113.9 "$@"; }
+    export OPEN_PORTS=9443 LEAD_AT=9443 LEAD_PORT
+    LEAD_PORT="$(port lead)"
+    check --lead-port 9443 --listen tailscale
+    [ "$status" -eq 3 ]
+    check --lead-port 9443 --listen public
+    [ "$status" -eq 0 ]
+    # Only a lead's own setting counts: any other host has the default in it.
+    echo FLEET_LEAD_PORT=9443 >> "$SMOKING_PI_ENV_FILE"
+    check --listen public
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"  8443: THE FLEET LEAD DOES NOT ANSWER"* ]]
+    sed -i 's/^COMPOSE_PROFILES=.*/&,fleet-lead/' "$SMOKING_PI_ENV_FILE"
+    check --listen public
+    [ "$status" -eq 0 ]
+    check --listen tailscale
+    [ "$status" -eq 3 ]
+}
+
 @test "check does not take this host's own address for the outside" {
     run "$CLI" tunnel check grafana.example.com --team example --ip 192.0.2.10
     [ "$status" -eq 2 ]
@@ -308,7 +425,9 @@ other 4"
                 "grafana.example.com:3000 --team example" "grafana --team example" \
                 "grafana.example.com --team ex/ample" "grafana.example.com other.example.com --team example" \
                 "grafana.example.com --team example --ip nowhere" "grafana.example.com --team example --listen public" \
-                "grafana.example.com --team example --ip 203.0.113.9 --listen all" "grafana.example.com --teem example"; do
+                "grafana.example.com --team example --ip 203.0.113.9 --listen all" "grafana.example.com --teem example" \
+                "grafana.example.com --team example --lead-port 9443" \
+                "grafana.example.com --team example --ip 203.0.113.9 --lead-port 70000"; do
         # shellcheck disable=SC2086
         run "$CLI" tunnel check $args
         [ "$status" -eq 2 ]
@@ -340,13 +459,28 @@ other 4"
     run "$CLI" config set CLOUDFLARE_TUNNEL_TOKEN <<< "$TOKEN"
     [ "$status" -eq 2 ]
     [[ "$output" == *"tunnel enable"* ]]
-    run "$CLI" config set COMPOSE_PROFILES influxdb,tunnel
-    [ "$status" -eq 2 ]
+    # With a token that an earlier enable left. Compose ignores the spaces, and
+    # reads * as every profile.
+    enable
+    "$CLI" tunnel disable
+    local list
+    for list in influxdb,tunnel "influxdb, tunnel" $'influxdb,\ttunnel ,mcp' "*" "influxdb, *"; do
+        run "$CLI" config set COMPOSE_PROFILES "$list"
+        [ "$status" -eq 2 ]
+    done
+    run "$CLI" up cloudflared
+    [[ "$output" == *"tunnel enable"* ]]
+    if grep -q '^docker compose .* up -d cloudflared' "$CALLS"; then false; fi
+    # Spaces that name something else are only dropped.
+    run "$CLI" config set COMPOSE_PROFILES "influxdb, mcp, alerts" --no-apply
+    [ "$status" -eq 0 ]
+    [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp,alerts ]
+    run "$CLI" config set COMPOSE_PROFILES influxdb,mcp --no-apply
     run "$CLI" enable mcp tunnel
     [ "$status" -eq 2 ]
     edge grafana
     run "$CLI" enable tunnel
-    [ "$status" -eq 2 ]
+    [ "$status" -eq 1 ]
     [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp ]
     [ ! -e "$CONNECTOR" ]
 }

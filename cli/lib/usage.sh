@@ -352,17 +352,23 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      stdin), never as an argument. Starts only when HOSTNAME
                      already asks for the login of TEAM.cloudflareaccess.com,
                      and stops again if it does not once Grafana is behind it.
-                     HOSTNAME, TEAM and the token are remembered.
-  tunnel check [HOSTNAME --team TEAM] [--ip ADDRESS [--listen tailscale|public]]
+                     HOSTNAME, TEAM and the token are remembered. With a new
+                     token that does not connect, the connector that ran
+                     before runs again. Interrupted, it leaves the tunnel off.
+  tunnel check [HOSTNAME --team TEAM]
+        [--ip ADDRESS [--listen tailscale|public] [--lead-port PORT]]
                      The name as a stranger sees it: three requests without
                      cookies, and each has to get Access's login. An answer
-                     without one stops this host's connector. Runs on any
-                     computer. --ip: also the ports of that public address,
-                     from outside its network: 3000 and 8086 closed, and 8443
-                     as --listen says. Exits 1 when the name answers without a
-                     login, 3 when a port is not as it should be, 4 when the
-                     answer is neither ('enable' too, and 5 when the connector
-                     does not connect).
+                     without one stops this host's connector, whatever name
+                     it was enabled for: one tunnel can serve many. Runs on
+                     any computer. --ip: also the ports of that public
+                     address, from outside its network: 3000 and 8086 closed,
+                     and the fleet lead's as --listen says. --lead-port: that
+                     port, when it is not 8443 (on a lead, its own is known).
+                     Exits 1 when the name answers without a login, 3 when a
+                     port is not as it should be, 4 when an answer is not the
+                     login and does not say whether Grafana is open ('enable'
+                     too, and 5 when the connector does not connect).
   upgrade [--skip-doctor]
                      After a new package or checkout: pull the release's images
                      (or rebuild, from a clone), recreate what changed, refresh

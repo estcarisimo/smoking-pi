@@ -148,7 +148,8 @@ tunnel_stop() {
 # the request reaches a tunnel, so `enable` looks before the connector starts,
 # and again after.
 #
-# The functions below share the caller's TUNNEL: host, team, ip, listen.
+# The functions below share the caller's TUNNEL: host, team, ip, listen,
+# lead-port.
 
 # tunnel_access_read enable|check [ARGS]: what a person typed, else what the env
 # file has.
@@ -162,7 +163,7 @@ tunnel_access_read() {
     done
     while [ $# -gt 0 ]; do
         case "$sub $1" in
-            *" --team"|"check --ip"|"check --listen")
+            *" --team"|"check --ip"|"check --listen"|"check --lead-port")
                 [ $# -ge 2 ] && [ -n "$2" ] || { echo "$1 needs a value" >&2; return 2; }
                 TUNNEL[${1#--}]="$2"; shift 2 ;;
             *" -"*) echo "unknown option ${1%%=*}" >&2; return 2 ;;
@@ -186,7 +187,13 @@ tunnel_access_read() {
     [ -z "${TUNNEL[ip]:-}" ] || ipv4_valid "${TUNNEL[ip]}" || { echo "--ip takes an IPv4 address." >&2; return 2; }
     [[ "${TUNNEL[listen]:-public}" =~ ^(tailscale|public)$ ]] \
         || { echo "--listen takes tailscale or public, as 'fleet lead listen' does." >&2; return 2; }
-    [ -z "${TUNNEL[listen]:-}" ] || [ -n "${TUNNEL[ip]:-}" ] || { echo "--listen says what port 8443 of --ip ADDRESS should do: give both." >&2; return 2; }
+    [ -z "${TUNNEL[listen]:-}" ] || [ -n "${TUNNEL[ip]:-}" ] || { echo "--listen says what the fleet lead's port on --ip ADDRESS should do: give both." >&2; return 2; }
+    [ -z "${TUNNEL[lead-port]:-}" ] || [ -n "${TUNNEL[ip]:-}" ] || { echo "--lead-port is the fleet lead's port on --ip ADDRESS: give both." >&2; return 2; }
+    # This host's own, when it is a lead.
+    if [ -z "${TUNNEL[lead-port]:-}" ] && profile_on fleet-lead; then TUNNEL[lead-port]="$(env_get FLEET_LEAD_PORT)"; fi
+    TUNNEL[lead-port]="${TUNNEL[lead-port]:-8443}"
+    [[ "${TUNNEL[lead-port]}" =~ ^[1-9][0-9]{0,4}$ ]] && [ "${TUNNEL[lead-port]}" -le 65535 ] \
+        || { echo "--lead-port takes a port number, FLEET_LEAD_PORT on the lead." >&2; return 2; }
 }
 
 # One path of the name, asked with no cookies. Status 1: something answers it
@@ -224,24 +231,41 @@ tunnel_paths() {
     return "$rc"
 }
 
-# The connector removed, and its profile off, so that no later `up` or boot
-# starts it.
-tunnel_off() {
-    local rc=0
-    compose rm -sf cloudflared >/dev/null || rc=1
-    env_set COMPOSE_PROFILES "$(profiles_from "$(env_get COMPOSE_PROFILES)" remove tunnel)"
-    [ "$rc" = 0 ] || echo "Docker did not remove the connector, so it may still run. Stop it now: docker ps, then docker stop NAME" >&2
-    return "$rc"
+# Whether this host has the connector: yes, no, or unknown. Docker is asked,
+# because the profile says only what the next `up` does.
+tunnel_connector() {
+    local id
+    if [ ! -f "$ENV_FILE" ] || ! edition_has_profile tunnel; then echo no
+    elif ! id="$(compose ps -aq cloudflared 2>/dev/null)"; then echo unknown
+    elif [ -n "$id" ]; then echo yes
+    else echo no
+    fi
 }
 
-# After an answer without a login: this host's connector, if it serves the name.
-tunnel_stop_open() {
-    if profile_on tunnel && [ "$(env_get CLOUDFLARE_TUNNEL_HOST)" = "${TUNNEL[host]}" ]; then
-        tunnel_off || return
-        echo "The connector was STOPPED and turned off: https://${TUNNEL[host]} answered without a login. Once Access protects the whole name: $(cli_name) tunnel enable" >&2
-    else
-        echo "This host runs no connector for https://${TUNNEL[host]}, so nothing was stopped. On the host that does: sudo smoking-pi tunnel disable" >&2
+# The connector removed, and its profile off, so that no later `up` or boot
+# starts it. Status 1: it may still run, and `disable` tries again.
+tunnel_off() {
+    env_set COMPOSE_PROFILES "$(profiles_from "$(env_get COMPOSE_PROFILES)" remove tunnel)"
+    if ! compose rm -sf cloudflared >/dev/null; then
+        echo "Docker did NOT remove the connector, so Grafana may still be public. Try again: $(cli_name) tunnel disable. Or: docker ps, then docker stop NAME" >&2
+        return 1
     fi
+    if profile_on tunnel; then
+        echo "The connector was removed, but COMPOSE_PROFILES has *, every profile, so the next start brings it back. Name the profiles instead: $(cli_name) config set COMPOSE_PROFILES LIST" >&2
+        return 1
+    fi
+}
+
+# After an answer without a login: this host's connector, whatever name it was
+# enabled for, because one tunnel can have a route for many names.
+tunnel_stop_open() {
+    case "$(tunnel_connector)" in
+        no) echo "This host has no connector of 'tunnel enable', so nothing was stopped. On the host that does: sudo smoking-pi tunnel disable" >&2
+            return ;;
+        unknown) echo "Docker did not say whether this host has a connector, so it is turned off all the same." >&2 ;;
+    esac
+    tunnel_off || return
+    echo "This host's connector was STOPPED and turned off: https://${TUNNEL[host]} answered without a login, and the tunnel can serve that name. Once Access protects every name of the tunnel: $(cli_name) tunnel enable" >&2
 }
 
 # Whether standard input is a tunnel token: base64 of a JSON object with the
@@ -277,6 +301,60 @@ tunnel_token_read() {
     printf '%s' "$token"
 }
 
+# What `enable` found, for the ways it can fail: the three settings, and
+# whether the connector ran. Global, for the exit trap.
+declare -A TUNNEL_BEFORE=()
+
+tunnel_remember() {
+    local key
+    for key in CLOUDFLARE_TUNNEL_TOKEN CLOUDFLARE_TUNNEL_HOST CLOUDFLARE_ACCESS_TEAM; do
+        TUNNEL_BEFORE[$key]="$(env_get "$key")"
+    done
+    TUNNEL_BEFORE[ran]=no
+    if profile_on tunnel; then TUNNEL_BEFORE[ran]="$(tunnel_connector)"; fi
+}
+
+tunnel_settings() {
+    env_set CLOUDFLARE_TUNNEL_TOKEN "$1"
+    env_set CLOUDFLARE_TUNNEL_HOST "$2"
+    env_set CLOUDFLARE_ACCESS_TEAM "$3"
+}
+
+tunnel_settings_back() {
+    tunnel_settings "${TUNNEL_BEFORE[CLOUDFLARE_TUNNEL_TOKEN]}" "${TUNNEL_BEFORE[CLOUDFLARE_TUNNEL_HOST]}" "${TUNNEL_BEFORE[CLOUDFLARE_ACCESS_TEAM]}"
+}
+
+# The exit trap from the first change until the name has passed the second
+# look: Ctrl-C, a dropped SSH session, or an error in between.
+tunnel_interrupted() {
+    local rc=$?
+    trap - EXIT
+    trap '' INT TERM HUP PIPE
+    # (`|| true`: the terminal may be gone, and nothing below may stop here.)
+    echo "Interrupted before the name was checked: turning the connector off." >&2 || true
+    tunnel_settings_back || true
+    if tunnel_off; then echo "The connector is off, and its settings are as they were." >&2 || true; fi
+    exit "$rc"
+}
+
+tunnel_connect() {
+    # Recreated: Compose does not see that a secret changed.
+    TUNNEL_STARTS=1 compose up -d --force-recreate --wait --wait-timeout 60 cloudflared
+}
+
+# After a token that did not connect: the connector that ran before, with its
+# own token and name. Status 1: it is off.
+tunnel_back() {
+    local rc=0
+    echo "Starting the connector again with the token that it had." >&2
+    tunnel_connect || return 1
+    TUNNEL[host]="${TUNNEL_BEFORE[CLOUDFLARE_TUNNEL_HOST]}"
+    TUNNEL[team]="${TUNNEL_BEFORE[CLOUDFLARE_ACCESS_TEAM]}"
+    tunnel_paths || rc=$?
+    [ "$rc" = 0 ] || return 1
+    env_set COMPOSE_PROFILES "$(profiles_from "$(env_get COMPOSE_PROFILES)" add tunnel)"
+}
+
 tunnel_enable() {
     local rc=0 token
     local -A TUNNEL=()
@@ -290,31 +368,45 @@ tunnel_enable() {
     tunnel_paths || rc=$?
     if [ "$rc" != 0 ]; then
         [ "$rc" != 1 ] || tunnel_stop_open || true
-        echo "https://${TUNNEL[host]} is not behind the Access login of ${TUNNEL[team]}.cloudflareaccess.com, so the connector was not started. Create the Access application for the name first (docs/cloudflare-tunnel-setup.md), then run this again." >&2
+        echo "https://${TUNNEL[host]} did not answer with the Access login of ${TUNNEL[team]}.cloudflareaccess.com every time, so the connector was not started. Create the Access application for the name first (docs/cloudflare-tunnel-setup.md), then run this again." >&2
         return "$rc"
     fi
     token="$(tunnel_token_read)" || return
 
-    env_set CLOUDFLARE_TUNNEL_TOKEN "$token"
-    env_set CLOUDFLARE_TUNNEL_HOST "${TUNNEL[host]}"
-    env_set CLOUDFLARE_ACCESS_TEAM "${TUNNEL[team]}"
-    env_set COMPOSE_PROFILES "$(profiles_from "$(env_get COMPOSE_PROFILES)" add tunnel)"
+    tunnel_remember
+    trap tunnel_interrupted EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    trap 'exit 141' PIPE
+    # The profile is on only once the name has passed the second look: until
+    # then the next `up`, also the one at boot, removes the connector.
+    env_set COMPOSE_PROFILES "$(profiles_from "$(env_get COMPOSE_PROFILES)" remove tunnel)"
+    tunnel_settings "$token" "${TUNNEL[host]}" "${TUNNEL[team]}"
     echo "Starting the connector (at most a minute)."
-    # Recreated: Compose does not see that a secret changed.
-    if ! compose up -d --force-recreate --wait --wait-timeout 60 cloudflared; then
+    if ! tunnel_connect; then
         echo "The connector did not connect to Cloudflare. Its last lines:" >&2
         compose logs --no-log-prefix --tail 5 cloudflared >&2 || true
-        tunnel_off || true
-        echo "It was turned off again. An 'Unauthorized' above is a token that Cloudflare no longer takes; a timeout is a network that blocks outbound port 7844." >&2
+        echo "An 'Unauthorized' above is a token that Cloudflare no longer takes; a timeout is a network that blocks outbound port 7844." >&2
+        tunnel_settings_back
+        if [ "${TUNNEL_BEFORE[ran]}" = yes ] && [ "${TUNNEL_BEFORE[CLOUDFLARE_TUNNEL_TOKEN]}" != "$token" ] && tunnel_back; then
+            echo "The new token was not kept. The connector runs as before, at https://${TUNNEL[host]}." >&2
+        elif tunnel_off; then
+            echo "The connector is off, and its settings are as they were." >&2
+        fi
+        trap - EXIT INT TERM HUP PIPE
         return 5
     fi
     echo "Connected. The name again, now that Grafana is behind it:"
     tunnel_paths || rc=$?
     if [ "$rc" != 0 ]; then
-        tunnel_off || true
-        echo "https://${TUNNEL[host]} did not ask for the login every time, so the connector was STOPPED and turned off." >&2
+        echo "https://${TUNNEL[host]} did not ask for the login every time." >&2
+        if tunnel_off; then echo "The connector was STOPPED and turned off." >&2; fi
+        trap - EXIT INT TERM HUP PIPE
         return "$rc"
     fi
+    env_set COMPOSE_PROFILES "$(profiles_from "$(env_get COMPOSE_PROFILES)" add tunnel)"
+    trap - EXIT INT TERM HUP PIPE
     echo
     echo "Grafana is at https://${TUNNEL[host]}, for whoever your Access policy lets in. Look again after every change at Cloudflare: $(cli_name) tunnel check"
     [ "$(host_role)" = lead ] || echo "For links to it in alerts and answers: $(cli_name) config set GRAFANA_TUNNEL_URL https://${TUNNEL[host]}"
@@ -322,7 +414,7 @@ tunnel_enable() {
 
 tunnel_disable() {
     [ $# = 0 ] || { echo "tunnel disable takes no arguments" >&2; return 2; }
-    if ! profile_on tunnel; then echo "The tunnel to Grafana is off already."; return 0; fi
+    if ! profile_on tunnel && [ "$(tunnel_connector)" = no ]; then echo "The tunnel to Grafana is off already."; return 0; fi
     tunnel_off || return
     echo "The tunnel to Grafana is off. Its token is still in $ENV_FILE; to remove it: $(cli_name) config unset CLOUDFLARE_TUNNEL_TOKEN"
 }
@@ -330,7 +422,7 @@ tunnel_disable() {
 # The ports of --ip, which a connector does not need open. Status 3: one is not
 # as it should be.
 tunnel_ports() {
-    local ip="${TUNNEL[ip]}" port rc=0
+    local ip="${TUNNEL[ip]}" lead="${TUNNEL[lead-port]}" port rc=0
     echo "Ports of $ip, from this computer:"
     for port in 3000 8086; do
         if tcp_open "$ip" "$port"; then echo "  $port: OPEN, and it goes around the login"; rc=3
@@ -340,14 +432,14 @@ tunnel_ports() {
     case "${TUNNEL[listen]:-}" in
         public)
             # (-k: the fleet has its own authority, which this computer does not know.)
-            if [ "$(curl -q -sk -o /dev/null --max-time 15 -w '%{http_code}' "https://$ip:8443/fleet/root")" = 200 ]; then
-                echo "  8443: the fleet lead answers, as --listen public asks"
-            else echo "  8443: THE FLEET LEAD DOES NOT ANSWER, and --listen public asks for it"; rc=3
+            if [ "$(curl -q -sk -o /dev/null --max-time 15 -w '%{http_code}' "https://$ip:$lead/fleet/root")" = 200 ]; then
+                echo "  $lead: the fleet lead answers, as --listen public asks"
+            else echo "  $lead: THE FLEET LEAD DOES NOT ANSWER, and --listen public asks for it"; rc=3
             fi ;;
         *)
-            if ! tcp_open "$ip" 8443; then echo "  8443: does not answer"
-            elif [ -z "${TUNNEL[listen]:-}" ]; then echo "  8443: open. That is right for a fleet lead with --listen public, and for nothing else"
-            else echo "  8443: OPEN, and --listen tailscale asks for it closed"; rc=3
+            if ! tcp_open "$ip" "$lead"; then echo "  $lead: does not answer"
+            elif [ -z "${TUNNEL[listen]:-}" ]; then echo "  $lead: open. That is right for a fleet lead with --listen public, and for nothing else"
+            else echo "  $lead: OPEN, and --listen tailscale asks for it closed"; rc=3
             fi ;;
     esac
     return "$rc"
@@ -368,7 +460,7 @@ tunnel_check() {
     tunnel_paths || rc=$?
     case "$rc" in
         1) tunnel_stop_open || true ;;
-        4) echo "That is not the login of ${TUNNEL[team]}.cloudflareaccess.com, and not an open Grafana either: nothing was stopped." >&2 ;;
+        4) echo "Not every answer was the login of ${TUNNEL[team]}.cloudflareaccess.com. This does not say whether Grafana is open to others, and nothing was stopped." >&2 ;;
     esac
     if [ -n "${TUNNEL[ip]:-}" ]; then
         tunnel_ports || [ "$rc" != 0 ] || rc=3
@@ -382,6 +474,10 @@ tunnel_check() {
 tunnel_access_status() {
     local host
     host="$(env_get CLOUDFLARE_TUNNEL_HOST)"
+    if ! profile_on tunnel && [ "$(tunnel_connector)" = yes ]; then
+        echo "Grafana behind Cloudflare Access: turned off, but its connector is STILL HERE. Remove it: $(cli_name) tunnel disable"
+        return 0
+    fi
     [ -n "$host" ] || return 0
     if profile_on tunnel; then
         echo "Grafana behind Cloudflare Access: https://$host, connector $(compose ps --format '{{.Status}}' cloudflared 2>/dev/null | grep . || echo "not running"). Check it: $(cli_name) tunnel check"
