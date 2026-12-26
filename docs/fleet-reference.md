@@ -640,9 +640,10 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
 
 - **While the other lead still leads**, an hour that was copied can grow,
   because a probe's queue brings old points. Such an hour has no `term`.
-  Once that lead handed over, the next run counts the hour there again, and
-  here what was copied. Two equal counts set `term` (when that lead stopped
-  leading). Otherwise the hour is copied again.
+  Once that lead handed over, the next run counts the hour there again. The
+  hour gets its `term` (when that lead stopped leading) if that count did not
+  change and this lead still holds at least as many values of each
+  measurement. Otherwise the hour is copied again.
 - **When the record closes**: the active lead clears a time from a probe's
   `gaps` only when all of this holds (`still_missing` in
   `fleet/copyhistory.py`):
@@ -654,10 +655,10 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
       to the next lead.
     - Every hour of it that this lead held is `done`, has its `term`, and is
       still here. What an earlier run copied is counted here again, hour by
-      hour, from the first copied point (`since`) to the last (`until`): after
-      a move, this lead gets points of its own later in that hour. An hour
-      with another count than was copied becomes `failed`, and another run
-      copies it.
+      hour, and only from the first copied point (`since`) to the last
+      (`until`), because this lead gets points of its own later in the hour of
+      a move. An hour with fewer values than were copied becomes `failed`, and
+      another run copies it.
     - No stretch of more than an hour is without a point here. A probe
       measures at least once an hour.
 - **What stays on record**: the rest, and the command prints each reason. A
@@ -668,7 +669,12 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
   period off the record.
 - **What it does not notice**: a loss of less than an hour, between two
   points or right after the probe joined, and points that this lead loses
-  after the record closed.
+  after the record closed. It also does not notice a copied value that this
+  lead lost, when this lead got another one between the first and the last
+  copied point of that hour. An exporter that writes late does that, and so
+  does a role that moves back and forth within the hour. The run compares
+  numbers, and the number is the same. To tell such an hour from an intact
+  one, the ledger would need a digest of the copied values, and it keeps none.
 - **The time before the probe joined** is on record as well, because a probe
   can send its lead what it measured before. It goes when the lead that the
   probe joined says `joined_at`: that lead was never sent anything older.

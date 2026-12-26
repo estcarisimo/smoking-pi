@@ -298,34 +298,40 @@ def test_a_copy_that_is_not_here_any_more_does_not_close_the_record(
     assert home.view(STANDBY_URL)["history"] is None
 
 
-def test_a_loss_among_more_points_of_this_lead_s_own_does_not_close_the_record(tmp_path):
-    """The role went there and back within an hour: this lead has points of
-    its own between the copied ones."""
+@pytest.mark.parametrize("shares", [False, True])
+def test_a_point_that_only_this_lead_has_between_the_copied_ones_is_not_a_loss(tmp_path, shares):
+    """An exporter wrote it late, after the move."""
     home = FullHome(tmp_path)
     home.measure(hours=5)
     home.move(STANDBY_URL)
     home.share(STANDBY_URL)
     assert home.copier()[0].run() is True
-    lost = sorted(at for at in times(home, LEAD_URL) if 900 <= at % HOUR < 1800)[2]
-    drop(home, STANDBY_URL, lost, lost + 1)
-    home.fakes[STANDBY_URL].put(f"node-{NODE}", "".join(
-        f"latency,target=b loss=0 {lost + at}\n" for at in (-60, 60)), "s")
+    beside(home, "latency")
     home.measure(hours=1)
-    assert home.copier()[0].run() is False
-    assert_missing_on_record(home, STANDBY_URL, {lost})
-    assert home.copier()[0].run() is True
-    assert lost in times(home, STANDBY_URL) and home.view(STANDBY_URL)["history"] is None
+    home.report(STANDBY_URL)
+    if not shares:
+        home.leads[LEAD_URL].history_reader = None
+    copy, _ = home.copier()
+    assert copy.run() is True
+    assert copy.ledger.summary(f"node-{NODE}")["failed"] == 0
+    assert home.view(STANDBY_URL)["history"] is None
 
 
-def test_a_loss_is_noticed_when_the_other_lead_led_again_since(tmp_path):
-    """Its hours are then counted again on both leads."""
+@pytest.mark.parametrize("everything", [True, False])
+def test_a_loss_is_noticed_when_the_other_lead_led_again_since(tmp_path, everything):
+    """Its hours are then counted again on both leads, by measurement: more
+    values of another one do not hide the loss."""
     home = FullHome(tmp_path)
     home.clock.advance((18 * 60 - home.clock()) % HOUR)
     home.measure(hours=5)
     home.move(STANDBY_URL)
     home.share(STANDBY_URL)
     assert home.copier()[0].run() is True
-    drop(home, STANDBY_URL, 0, math.inf)
+    if everything:
+        drop(home, STANDBY_URL, 0, math.inf)
+    else:
+        at = beside(home, "cpe_latency")
+        drop(home, STANDBY_URL, at, at + 1)
     home.measure(hours=1)
     for url in (LEAD_URL, STANDBY_URL):
         home.move(url)
@@ -789,6 +795,15 @@ def drop(home, url, since, until) -> None:
     points = home.fakes[url].points[f"node-{NODE}"]
     for key in [k for k in points if since <= k[3] // 10**9 < until]:
         del points[key]
+
+
+def beside(home, measurement) -> int:
+    """This lead gets two values of the ``measurement`` a minute before and
+    after a copied point in the middle of its hour. Returns that point's time."""
+    at = sorted(at for at in times(home, LEAD_URL) if 900 <= at % HOUR < 1800)[2]
+    home.fakes[STANDBY_URL].put(f"node-{NODE}", "".join(
+        f"{measurement},target=b loss=0 {at + by}\n" for by in (-60, 60)), "s")
+    return at
 
 
 def assert_missing_on_record(home, url, measured) -> None:
