@@ -450,6 +450,8 @@ class FakeHetzner:
     def delete(self, kind: str, resource: Resource) -> None:
         if resource["protection"]["delete"]:
             raise ApiError(423, "protected")
+        if resource.get("locked"):
+            raise ApiError(423, "locked")
         if kind == "volumes" and resource["server"] is not None:
             raise ApiError(423, "locked")
         del self.resources[kind][resource["id"]]
@@ -465,6 +467,8 @@ class FakeHetzner:
                     del self.resources["primary_ips"][address["id"]]
 
     def act(self, resource: Resource, command: str, body: Resource) -> None:
+        if resource.get("locked"):
+            raise ApiError(423, "locked")
         match command:
             case "change_protection":
                 resource["protection"]["delete"] = body["delete"]

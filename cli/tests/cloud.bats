@@ -39,13 +39,16 @@ setup() {
     # before something kills it; or the signal that it gets in the middle of
     # one, once Hetzner was asked for the volume; or `detach`, Ctrl-C while
     # Hetzner detaches it: the answer waits until OpenTofu knows that it has to
-    # stop. Each plan that is applied is kept.
+    # stop. `protect` and `lock` are what somebody does to the server in the
+    # console once the lead is stopped. Each plan that is applied is kept.
     cat > tofu <<STUB
 #!/bin/sh
 echo "tofu \$*" >> "$CALLS"
 [ -z "\$OLD_TOFU" ] || { echo "{\"terraform_version\": \"\$OLD_TOFU\"}"; exit; }
 case "\$*" in *" apply -json "*) for plan; do :; done; cp "\$plan" "$BATS_TEST_TMPDIR/plan.\$\$" ;; esac
 case "\$TOFU_CUT:\$*" in
+    protect:*/host\ apply*) "$BATS_TEST_TMPDIR/bin/console" POST servers /actions/change_protection '{"delete": true}' ;;
+    lock:*/host\ apply*) "$BATS_TEST_TMPDIR/bin/console" PUT servers "" '{"locked": true}' ;;
     detach:*/host\ apply*)
         trap : INT
         touch "$BATS_TEST_TMPDIR/hold"
@@ -77,6 +80,8 @@ if [ "\$1" = -G ]; then
 fi
 for last; do SIM_ADDR="\$cmd"; cmd="\$last"; done; SIM_ADDR="\${SIM_ADDR#*@}"
 echo "ssh \$cmd" >> "$LOG"
+# SIM_DRIFT: what somebody does in the console between the plan and the answer.
+[ "\$cmd" != "sudo -n true" ] || [ -z "\$SIM_DRIFT" ] || eval "$BATS_TEST_TMPDIR/bin/console \$SIM_DRIFT"
 world="\$(TOKEN="$TOKEN" "$REAL_PYTHON" "$BATS_TEST_TMPDIR/world.py" "\$SIM_ADDR")"
 read -r server volume <<WORLD
 \$world
@@ -119,9 +124,30 @@ for server in every("servers"):
             volumes = [v["id"] for v in every("volumes") if v["server"] == server["id"]]
             print(server["id"], *(volumes or ["none"]))
 PY
+    # console METHOD KIND [ACTION [JSON]]: what a person does in Hetzner's
+    # console to the only resource of a kind.
+    cat > console <<STUB
+#!$REAL_PYTHON
+import json, os, sys, urllib.request
+
+def call(method, path, body=b"{}"):
+    request = urllib.request.Request(
+        f"{os.environ['HCLOUD_ENDPOINT']}/{path}", body, method=method,
+        headers={"Authorization": "Bearer $TOKEN"})
+    return json.loads(urllib.request.urlopen(request).read() or b"{}")
+
+method, kind, action, body = (*sys.argv[1:], "", "{}")[:4]
+(only,) = call("GET", kind)[kind]
+call(method, f"{kind}/{only['id']}{action}", body.encode())
+STUB
+    # PY_FAILS: the last arguments of a run that is killed. GARBLED: what comes
+    # in place of a proposal.
     cat > python3 <<STUB
 #!/bin/sh
 echo "python3 \$*" >> "$CALLS"
+[ -z "\$PY_FAILS" ] || case "\$* " in *" \$PY_FAILS ") exit 137 ;; esac
+[ -z "\$GARBLED" ] || case "\$*" in *" plan-destroy "*|*" --propose "*)
+    "$REAL_PYTHON" "\$@" 3>/dev/null; echo "\$GARBLED" >&3; exit ;; esac
 exec "$REAL_PYTHON" "\$@"
 STUB
     cat > curl <<'STUB'
@@ -148,7 +174,7 @@ STUB
 [ "$1" = -u ] && [ -n "$SIM_UID" ] && { echo "$SIM_UID"; exit; }
 PATH="${PATH#*:}" exec id "$@"
 STUB
-    chmod +x tofu python3 curl timeout id ssh
+    chmod +x tofu python3 curl timeout id ssh console
     PATH="$BATS_TEST_TMPDIR/bin:$PATH"
     cd "$BATS_TEST_TMPDIR"
 }
@@ -176,24 +202,9 @@ hetzner() {
     export HCLOUD_ENDPOINT
 }
 
-# console METHOD KIND [ACTION [JSON]]: what a person does in Hetzner's console
-# to the only resource of a kind.
-console() {
-    TOKEN="$TOKEN" "$REAL_PYTHON" - "$@" <<'PY'
-import json, os, sys, urllib.request
-
-def call(method, path, body=b"{}"):
-    request = urllib.request.Request(
-        f"{os.environ['HCLOUD_ENDPOINT']}/{path}", body, method=method,
-        headers={"Authorization": f"Bearer {os.environ['TOKEN']}"})
-    return json.loads(urllib.request.urlopen(request).read() or b"{}")
-
-method, kind, action, body = (*sys.argv[1:], "", "{}")[:4]
-(only,) = call("GET", kind)[kind]
-call(method, f"{kind}/{only['id']}{action}", body.encode())
-PY
-    : > "$LOG"
-}
+# console METHOD KIND [ACTION [JSON]]: bin/console, before the part of a test
+# that looks at the log.
+console() { "$BATS_TEST_TMPDIR/bin/console" "$@"; : > "$LOG"; }
 
 # create_lead NAME [public]: a lead with the defaults, as `cloud apply` makes
 # one, with a key of its own.
@@ -802,10 +813,33 @@ POST volumes/N/actions/change_protection" ] || { happened; false; }
     export SIM_TAILNET=100.64.0.7
     cloud apply office
     exits 0
+    says "version  smoking-pi 9.9.9, the same as this command"
     says "Grafana: http://100.64.0.7:3000/"
     if happened | grep -v '^ssh'; then false; fi
     happened_in_order "ssh sudo -n smoking-pi install --role lead --listen tailscale --yes" \
         "ssh sudo -n smoking-pi fleet init --yes --url 'https://100.64.0.7:8443'"
+}
+
+@test "cloud apply --version: kept until the lead is installed, and the plan says what will be" {
+    hetzner
+    cloud apply office --init --version 9.9.8 --confirm office
+    exits 4
+    export SIM_TAILNET=100.64.0.7
+    SIM_CUT=mount cloud apply office
+    exits 1
+    says "version  smoking-pi 9.9.8"
+    cloud plan office
+    says "version  smoking-pi 9.9.8"
+    cut_again
+    cloud apply office
+    exits 0
+    [ "$(host_file package)" = 9.9.8 ]
+    # That lead is there. The next server gets the release of this command.
+    cloud plan office
+    says "version  not read or changed here."
+    cloud apply office --replace --confirm office
+    exits 0
+    [ "$(host_file package)" = 9.9.9 ]
 }
 
 @test "cloud apply: nothing is created without the lead's name, and --yes is no answer" {
@@ -904,15 +938,37 @@ POST volumes/N/actions/change_protection" ] || { happened; false; }
     cloud apply office --volume-gb 10 --confirm office
     exits 1
     says "The lead's volume has 20 GB, and Hetzner does not shrink one."
-    # This machine's address changed. A firewall rule costs nothing, so nobody
-    # is asked.
+}
+
+@test "cloud apply: a firewall rule alone needs no name, but somebody who sees it" {
+    hetzner
+    command -v script >/dev/null || skip "no script(1) for a pty"
+    create_lead office
+    export SIM_TAILNET=100.64.0.7
+    # This machine's address changed.
     export OWN_V4=198.51.100.7
     cloud apply office
     exits 1
     says "The firewall lets SSH in only from 203.0.113.9/32"
     cloud apply office --ssh-from 198.51.100.7
+    exits 2
+    says "host     update   firewall"
+    says "Nobody is here to confirm that."
+    if happened | grep .; then false; fi
+    HCLOUD_TOKEN="$TOKEN" SHELL=/bin/bash run script -qefc "'$CLI' cloud apply office --ssh-from 198.51.100.7" /dev/null < /dev/null
     exits 0
+    says "host     update   firewall"
+    says_not "Type the lead's name"
     says "22 from 198.51.100.7/32"
+    cloud apply office --ssh-from 198.51.100.8 --confirm office
+    says "host     update   firewall"
+    happened | grep -qx 'POST firewalls/N/actions/set_rules'
+    # Anything else does need it, whether it costs money or not.
+    console POST volumes /actions/detach
+    OWN_V4=198.51.100.8 cloud apply office
+    exits 2
+    says "host     create   volume attachment"
+    if happened | grep .; then false; fi
 }
 
 @test "cloud apply: the name confirms what this run showed, whatever another run proposed since" {
@@ -965,10 +1021,11 @@ POST volumes/N/actions/change_protection" ] || { happened; false; }
     "$REAL_PYTHON" - > forged <<PY
 import json
 
-forged = json.load(open("deletes"))
+header, forged = open("deletes").read().split("\\n")
+forged = json.loads(forged)
 forged |= json.load(open("$STATES/office/lead.json")) | {"command": "apply", "replace": False, "options": ["-destroy"]}
 forged["settings"] |= {"delete_data": True, "protect": False, "protect_volume": False}
-print(json.dumps(forged))
+print(header, json.dumps(forged), sep="\\n")
 PY
     run internals apply < forged
     exits 0
@@ -1032,6 +1089,34 @@ PY
     cloud apply office --replace --confirm office
     exits 0
     [ "$(happened | grep -cx 'POST servers')" -eq 2 ]
+}
+
+@test "cloud apply --replace: when the new server is broken too, there is a way to replace it" {
+    hetzner
+    create_lead office
+    export SIM_TAILNET=100.64.0.7
+    TOFU_CUT=host cloud apply office --replace --confirm office
+    exits 137
+    SIM_DOWN=1 cloud apply office --replace --confirm office
+    exits 1
+    says "does not replace it again. If that one is broken, delete it (smoking-pi cloud destroy office) and create another (smoking-pi cloud apply office). The volume stays."
+    : > "$LOG"
+    SIM_DOWN=1 cloud destroy office --server-gone --confirm office
+    exits 0
+    cloud apply office --confirm office
+    exits 0
+    says "is back, with its data."
+    happened_in_order "DELETE servers/N" "POST servers"
+    # What Hetzner refuses to change takes a new server, in this state too.
+    TOFU_CUT=host cloud apply office --replace --confirm office
+    exits 137
+    : > "$LOG"
+    cloud apply office --replace --type cax11 --confirm office
+    exits 0
+    says "The new server is a new machine (cx23 is amd64, and cax11 is arm64)."
+    says_not "does not replace it again"
+    happened_in_order "ssh sudo -n bash -s" "DELETE servers/N" "POST servers"
+    if grep 'change_type\|DELETE /v1/volumes' "$LOG"; then false; fi
 }
 
 @test "cloud apply --replace: a server that does not answer, or does not let go of the volume, stays" {
@@ -1106,17 +1191,117 @@ PY
     if grep 'DELETE /v1/volumes' "$LOG"; then false; fi
 }
 
+@test "cloud destroy --with-data: a server that does not answer, or does not let go of the volume, stays too" {
+    hetzner
+    create_lead office
+    # This machine has another address now, and the firewall drops its SSH.
+    OWN_V4=198.51.100.7 cloud destroy office --with-data --confirm office
+    exits 1
+    says "does not answer over SSH (above), so its lead cannot be stopped and its volume unmounted first. Nothing was changed."
+    says "add --server-gone"
+    touch "$SIMS/101/busy"
+    local gone
+    for gone in "" --server-gone; do
+        # shellcheck disable=SC2086
+        cloud destroy office --with-data $gone --confirm office
+        exits 1
+        says "/var/lib/docker/volumes is in use there, and could not be unmounted."
+        says "To start the lead again: ssh smokingpi@203.0.113.104 sudo systemctl start docker smoking-pi"
+    done
+    if happened | grep -v '^ssh'; then false; fi
+    SIM_DOWN=1 cloud destroy office --with-data --server-gone --confirm office
+    exits 0
+    says "bills nothing"
+}
+
+@test "cloud: when this machine cannot read what it would do, or what was chosen, it changes nothing" {
+    hetzner
+    create_lead office public
+    export OPEN_PORTS="22 8443"
+    PY_FAILS=stops SIM_DOWN=1 cloud destroy office --confirm office
+    exits 1
+    PY_FAILS=confirm cloud destroy office
+    exits 2
+    local line
+    for line in " " "{" yes no "yes no" "yes shown" "maybe name" "no perhaps"; do
+        GARBLED="$line" cloud destroy office --confirm office
+        exits 1
+        says "What this would do could not be read. Nothing was changed."
+    done
+    PY_FAILS="settings ssh_from" OWN_V4=198.51.100.7 cloud apply office --confirm office
+    exits 137
+    PY_FAILS="settings ssh_public_key" cloud apply office --confirm office
+    exits 137
+    if happened | grep .; then false; fi
+    # A public lead stays one.
+    PY_FAILS="settings public" cloud apply office
+    exits 137
+    if happened | grep 'listen tailscale'; then false; fi
+}
+
+@test "cloud: what Hetzner would refuse is said before the lead is stopped" {
+    hetzner
+    create_lead office
+    export SIM_TAILNET=100.64.0.7
+    local command
+    console POST servers /actions/change_protection '{"delete": true}'
+    for command in destroy "destroy --with-data" "apply --replace"; do
+        # shellcheck disable=SC2086
+        cloud $command office --confirm office
+        exits 1
+        says "The server is protected in Hetzner's console, and Hetzner would refuse to delete it."
+    done
+    console PUT servers "" '{"protection": {"delete": false}, "locked": true}'
+    for command in destroy "apply --type cx33"; do
+        # shellcheck disable=SC2086
+        cloud $command office --confirm office
+        exits 1
+        says "Hetzner has the server locked"
+    done
+    console PUT servers "" '{"locked": false}'
+    # What changed while the question waited.
+    for command in "apply --type cx33" "apply --replace"; do
+        console PUT firewalls "" '{"labels": {"managed-by": "smoking-pi", "lead": "office"}}'
+        # shellcheck disable=SC2086
+        SIM_DRIFT="PUT firewalls '' '{\"labels\": {}}'" cloud $command office --confirm office
+        exits 1
+        says "this would now update firewall, and nobody confirmed that."
+    done
+    if happened | grep -v '^PUT firewalls/N$'; then false; fi
+}
+
+@test "cloud: a change that fails once the lead is stopped says how to start it again" {
+    hetzner
+    create_lead office
+    export SIM_TAILNET=100.64.0.7
+    TOFU_CUT=lock cloud apply office --type cx33 --confirm office
+    exits 1
+    says "locked"
+    says "The lead is stopped, and its volume is unmounted. To start it again: ssh smokingpi@203.0.113.104 sudo systemctl start docker smoking-pi"
+    # OpenTofu powers it off to change its type, and leaves it so when that fails.
+    says "If the server is off, turn it on in Hetzner's console: the lead starts with it."
+    console PUT servers "" '{"locked": false}'
+    TOFU_CUT=protect cloud destroy office --confirm office
+    exits 1
+    says "protected"
+    says "The lead is stopped, and its volume is on no server. The data stays on it. To bring the lead back: smoking-pi cloud apply office"
+    console POST servers /actions/change_protection '{"delete": false}'
+    cloud apply office --type cx23 --confirm office
+    exits 0
+    says "is back, with its data."
+}
+
 @test "cloud destroy that stopped half-way: the next run stops the lead again before its server goes" {
     hetzner
     create_lead office
     export SIM_TAILNET=100.64.0.7
-    # Ctrl-C, and then a server that somebody protected in the console.
+    # Ctrl-C, and then a server that somebody protected in the meantime.
     TOFU_CUT=detach cloud destroy office --confirm office
     exits 1
     says "Stopped."
     if grep '^DELETE /v1/servers' "$LOG"; then false; fi
-    console POST servers /actions/change_protection '{"delete": true}'
-    cloud destroy office --confirm office
+    : > "$LOG"
+    TOFU_CUT=protect cloud destroy office --confirm office
     exits 1
     says "protected"
     happened_in_order "ssh sudo -n bash -s" "DELETE servers/N"
@@ -1198,6 +1383,25 @@ PY
     cloud destroy office --confirm office
     exits 1
     says 'This Hetzner project has no lead "office"'
+}
+
+@test "cloud destroy --with-data cut before the volume went: it is unprotected, status says so, and apply protects it again" {
+    hetzner
+    create_lead office
+    export SIM_TAILNET=100.64.0.7
+    TOFU_CUT=keep cloud destroy office --with-data --confirm office
+    exits 137
+    [ "$(happened | tail -n 1)" = "POST volumes/N/actions/change_protection" ]
+    cloud destroy office
+    exits 0
+    cloud status office
+    exits 1
+    says "The volume is not as asked for."
+    : > "$LOG"
+    cloud apply office --confirm office
+    exits 0
+    says "It is as the modules of this release ask for."
+    happened_in_order "POST volumes/N/actions/change_protection" "POST servers"
 }
 
 @test "the volume is deleted by one command only: no other asks OpenTofu for less than its protection" {

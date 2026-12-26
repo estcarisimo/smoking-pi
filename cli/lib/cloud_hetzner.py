@@ -54,6 +54,8 @@ WORDS = {tofu_type: word for tofu_type, _, word in RESOURCES}
 COLLECTIONS = {kind: word for _, kind, word in RESOURCES if kind}
 #: What the keep module calls what it keeps.
 KEPT = {"volume": "hcloud_volume.data", "IPv4": "hcloud_primary_ip.lead"}
+#: A change of these alone costs nothing, deletes no data and stops no lead.
+FREE = {"firewall", "SSH key"}
 DEFAULTS = {
     "location": "nbg1",
     "server_type": "cx23",
@@ -239,10 +241,10 @@ class Lead:
         self.name = args.name
         self.home = args.dir / args.name
         self.state = State(self.home)
-        #: What a person chose: `settings` for the modules, `install` for the
-        #: server, and `replacing`, a server that an unfinished run replaces.
-        chosen = self.home / "lead.json"
-        self.chosen = json.loads(chosen.read_text()) if chosen.exists() else {}
+        #: What a person chose: `settings` for the modules, and `install` for the
+        #: server. And two servers: `installed`, where the install finished, and
+        #: `replacing`, the one that an unfinished run replaces.
+        self.chosen = State.read(self.home / "lead.json")
         self.tofu = Tofu(args.tofu, args.modules, self.home)
         if self.state and not self.chosen:
             raise Refused(
@@ -250,10 +252,10 @@ class Lead:
                 " directory from the machine that created the lead."
             )
 
-    def choose(self, chosen: dict) -> None:
+    def choose(self, **chosen: object) -> None:
         self.home.mkdir(parents=True, exist_ok=True)
         part = self.home / "lead.json.part"
-        part.write_text(json.dumps(chosen, indent=2) + "\n")
+        part.write_text(json.dumps(self.chosen | chosen, indent=2) + "\n")
         part.replace(self.home / "lead.json")
 
     def settings(self) -> dict:
@@ -338,6 +340,24 @@ class Tofu:
         }
         return {word: actions[t] for t, word in WORDS.items() if t in actions}
 
+    def check(
+        self,
+        module: str,
+        settings: dict,
+        confirmed: dict[str, str],
+        *options: str,
+        **how: bool | str,
+    ) -> None:
+        """Plan again, and refuse what a person did not confirm."""
+        changes = self.plan(module, settings, *options, **how)
+        if other := dict(changes.items() - confirmed.items()):
+            what = ", ".join(f"{action} {word}" for word, action in other.items())
+            raise Refused(
+                f"What Hetzner has is not what it was a moment ago: this would now"
+                f" {what}, and nobody confirmed that. It was not done. Run this"
+                " again to see what it would do."
+            )
+
     def apply(
         self,
         module: str,
@@ -346,24 +366,18 @@ class Tofu:
         *options: str,
         protect: bool = True,
     ) -> None:
-        """Make the changes that a person confirmed, and refuse any other."""
+        """Make the changes that a person confirmed, and no other."""
         saved = self.home / module / "plan"
         try:
-            changes = self.plan(
+            self.check(
                 module,
                 settings,
+                confirmed,
                 f"-out={saved}",
                 *options,
                 protect=protect,
                 lock="-lock-timeout=60s",
             )
-            if other := dict(changes.items() - confirmed.items()):
-                what = ", ".join(f"{action} {word}" for word, action in other.items())
-                raise Refused(
-                    f"What Hetzner has is not what it was a moment ago: this would now"
-                    f" {what}, and nobody confirmed that. It was not done. Run this"
-                    " again to see what it would do."
-                )
             # With nothing to change, too: it may have been cut before the
             # module's outputs.
             self._make(module, saved)
@@ -642,6 +656,20 @@ def refuse_strangers(lead: Lead, found: dict[str, list[dict]]) -> None:
         )
 
 
+def refuse_untouchable(server: dict, change: str) -> None:
+    """What Hetzner would refuse, before the lead is stopped for it."""
+    if change in ("replace", "delete") and server["protection"]["delete"]:
+        raise Refused(
+            "The server is protected in Hetzner's console, and Hetzner would refuse to"
+            " delete it. Turn that off there first. Nothing was changed."
+        )
+    if server["locked"]:
+        raise Refused(
+            "Hetzner has the server locked, as it does while it works on one. Run this"
+            " again in some minutes. Nothing was changed."
+        )
+
+
 def lock(args: argparse.Namespace) -> int:
     """Take a lead's lock on --fd, a file that cloud.sh keeps open until it ends."""
     try:
@@ -655,14 +683,28 @@ def lock(args: argparse.Namespace) -> int:
     return 0
 
 
-def propose(args: argparse.Namespace, command: str, **what: object) -> None:
-    """Give cloud.sh what was just shown, on file descriptor 3."""
+def propose(
+    args: argparse.Namespace,
+    command: str,
+    stops: bool,
+    confirm: str,
+    cost: str = "",
+    **what: object,
+) -> None:
+    """Give cloud.sh what was just shown, on file descriptor 3.
+
+    The first line is for cloud.sh, which needs no other program to read it:
+    whether the lead is stopped, how a person confirms this (by `name`, by having
+    it `shown`, or `no`), and the cost. The second is for `command`.
+    """
     with os.fdopen(3, "w") as out:
+        print("yes" if stops else "no", confirm, cost, file=out)
         json.dump({"lead": args.name, "command": command} | what, out)
 
 
 def read_proposal(args: argparse.Namespace, command: str) -> dict:
     """What cloud.sh got from this run's proposal and a person confirmed."""
+    sys.stdin.readline()
     proposed = json.load(sys.stdin)
     if (proposed["lead"], proposed["command"]) != (args.name, command):
         raise Refused(
@@ -680,7 +722,12 @@ def plan(args: argparse.Namespace) -> int:
     """What `cloud apply` would do; with --propose, for `apply` to do it."""
     api, lead = Hetzner(), Lead(args)
     settings = choose(args, lead)
-    given = {"mode": args.mode, "urls": args.urls, "name": args.lead_name}
+    given = {
+        "mode": args.mode,
+        "urls": args.urls,
+        "name": args.lead_name,
+        "version": args.version,
+    }
     install = lead.chosen.get("install", {}) | {k: v for k, v in given.items() if v}
     location, public = settings["location"], settings["public"]
 
@@ -711,17 +758,20 @@ def plan(args: argparse.Namespace) -> int:
     current = next(iter(found.get("servers", ())), None)
     other_type = bool(current) and current["server_type"]["name"] != server.name
     replacing, why = lead.chosen.get("replacing"), ""
-    if current and args.replace:
+    if other_type:
+        why = obstacle(current, server)
+    if current and args.replace and not why:
         # The same command again, after a run that was cut: once is enough.
         if replacing in (None, current["id"]):
             why = "--replace asks for it"
         else:
             print(
                 "The run before this one replaced the server and did not finish. This"
-                " one goes on with the new server, and does not replace it again."
+                " one goes on with the new server, and does not replace it again. If"
+                f" that one is broken, delete it (smoking-pi cloud destroy {args.name})"
+                f" and create another (smoking-pi cloud apply {args.name}). The volume"
+                " stays."
             )
-    elif other_type:
-        why = obstacle(current, server)
     if why:
         replacing = current["id"]
     ids = lead.state.kept()
@@ -754,8 +804,11 @@ def plan(args: argparse.Namespace) -> int:
     for ports in opened or ["nothing"]:
         print(f"  open     {ports} (listen: {listen(settings)})")
     print("  SSH key  " + " ".join([key[0], f"...{key[1][-12:]}", *key[2:]]))
-    upgrade = "not read or changed here. On the server: sudo smoking-pi upgrade"
-    print(f"  version  {args.version_text if new_server else upgrade}")
+    if new_server or lead.chosen.get("installed") != str(current["id"]):
+        version = args.version_text
+    else:
+        version = "not read or changed here. On the server: sudo smoking-pi upgrade"
+    print(f"  version  {version}")
 
     if any(changes.values()):
         print("OpenTofu would, in the lead's two states:")
@@ -766,12 +819,14 @@ def plan(args: argparse.Namespace) -> int:
     else:
         print("OpenTofu would change nothing. What exists at Hetzner is as asked for.")
     attachment = changes["host"].get("volume attachment")
-    stops = (
+    # Without a server at Hetzner there is nothing to stop.
+    stops = bool(current) and (
         server_change in ("replace", "delete")
         or (server_change == "update" and other_type)
         or attachment in ("replace", "delete")
     )
     if stops:
+        refuse_untouchable(current, server_change)
         print("The lead is stopped and its volume unmounted first, over SSH.")
     if server_change == "replace":
         print(
@@ -792,18 +847,18 @@ def plan(args: argparse.Namespace) -> int:
 
     if args.propose:
         total = sum((row[3] for row in rows), Decimal(0))
-        billed = any({"server", "IPv4", "volume"} & set(c) for c in changes.values())
+        things = {*changes["keep"], *changes["host"]}
         propose(
             args,
             "apply",
+            stops,
+            "name" if stops or things - FREE else "shown" if things else "no",
+            prices.show(total),
             settings=settings,
             install=install,
             replacing=replacing,
             replace=bool(why),
             changes=changes,
-            cost=prices.show(total),
-            confirm="yes" if billed else "no",
-            stops="yes" if stops else "no",
         )
     elif any(changes.values()):
         print(f"Nothing was created or changed. To do it: {args.apply}", end="")
@@ -817,15 +872,20 @@ def plan(args: argparse.Namespace) -> int:
 
 
 def apply(args: argparse.Namespace) -> int:
-    """Do what plan --propose showed, once a person said yes. It has no way to
-    delete what keep holds."""
+    """Do what plan --propose showed, once a person said yes, or with --check see
+    whether it is still that. It has no way to delete what keep holds."""
     lead, proposed = Lead(args), read_proposal(args, "apply")
     settings, changes = proposed["settings"], proposed["changes"]
+    options = replace_option(proposed["replace"])
+    if args.check:
+        ids = lead.state.kept()
+        lead.tofu.check("keep", settings, changes["keep"])
+        lead.tofu.check("host", settings | ids, changes["host"], *options)
+        return 0
     # Before the first request: a run that is cut goes on from this.
-    lead.choose({k: proposed[k] for k in ("settings", "install", "replacing")})
+    lead.choose(**{k: proposed[k] for k in ("settings", "install", "replacing")})
     lead.tofu.apply("keep", settings, changes["keep"])
     settings |= State(lead.home).kept()
-    options = replace_option(proposed["replace"])
     lead.tofu.apply("host", settings, changes["host"], *options)
     return 0
 
@@ -853,8 +913,12 @@ def plan_destroy(args: argparse.Namespace) -> int:
     print(f'Lead "{args.name}" on Hetzner (prices read now from Hetzner, without VAT)')
     print_costs(prices, costs(prices, found))
     goes = [*changes["host"], *changes["keep"]]
-    if changes["host"].get("server") and not settings["public"]:
-        goes.append("server's IPv4")
+    stops = "server" in changes["host"]
+    if stops:
+        for server in found["servers"]:
+            refuse_untouchable(server, "delete")
+        if not settings["public"]:
+            goes.append("server's IPv4")
     if goes:
         print(f"This deletes: {', '.join(goes)}.")
     else:
@@ -876,22 +940,28 @@ def plan_destroy(args: argparse.Namespace) -> int:
     propose(
         args,
         destroy_command(args),
+        stops,
+        "name" if goes else "no",
         changes=changes,
-        confirm="yes" if goes else "no",
-        stops="yes" if changes["host"].get("server") else "no",
     )
     return 0
 
 
 def destroy(args: argparse.Namespace) -> int:
-    """Do what plan-destroy showed, once a person said yes. Only --with-data on
-    this command, and not the proposal, deletes what keep holds."""
+    """Do what plan-destroy showed, once a person said yes, or with --check see
+    whether it is still that. Only --with-data on this command, and not the
+    proposal, deletes what keep holds."""
     lead = Lead(args)
     changes = read_proposal(args, destroy_command(args))["changes"]
-    settings = lead.settings() | lead.state.kept()
+    keep, settings = changes["keep"], lead.settings() | lead.state.kept()
+    if args.check:
+        lead.tofu.check("host", settings, changes["host"], "-destroy")
+        if args.with_data:
+            lead.tofu.check("keep", settings, keep, "-destroy", protect=False)
+        return 0
     if lead.state.modules["host"]:
         lead.tofu.apply("host", settings, changes["host"], "-destroy")
-    if args.with_data and (keep := changes["keep"]):
+    if args.with_data and keep:
         # The provider does not lift Hetzner's own protection in a destroy.
         lead.tofu.apply(
             "keep",
@@ -929,10 +999,44 @@ def where(args: argparse.Namespace) -> int:
     return 0
 
 
+def stopped(args: argparse.Namespace) -> int:
+    """What to do about a lead that was stopped for a change that then failed."""
+    state = Lead(args).state
+    server = state.get("hcloud_server")
+    if server and state.get("hcloud_volume_attachment"):
+        print(
+            "The lead is stopped, and its volume is unmounted. To start it again: ssh"
+            f" {SSH_USER}@{server['ipv4_address']} sudo systemctl start docker"
+            " smoking-pi\nIf the server is off, turn it on in Hetzner's console: the"
+            " lead starts with it."
+        )
+    elif state.get("hcloud_volume"):
+        print(
+            "The lead is stopped, and its volume is on no server. The data stays on it."
+            f" To bring the lead back: smoking-pi cloud apply {args.name}"
+        )
+    return 0
+
+
 def finished(args: argparse.Namespace) -> int:
-    """The lead is on its server: another --replace is for another time."""
+    """The lead is on its server: another --replace, and a --version that was
+    given, are for another time."""
     lead = Lead(args)
-    lead.choose(lead.chosen | {"replacing": None})
+    lead.choose(
+        install={k: v for k, v in lead.chosen["install"].items() if k != "version"},
+        installed=lead.state.get("hcloud_server")["id"],
+        replacing=None,
+    )
+    return 0
+
+
+def chosen(args: argparse.Namespace) -> int:
+    """What a person chose before, by its keys in lead.json."""
+    value = Lead(args).chosen
+    for key in args.keys:
+        value = (value or {}).get(key)
+    if value is not None:
+        print(",".join(value) if isinstance(value, list) else value)
     return 0
 
 
@@ -1098,7 +1202,9 @@ COMMANDS = {
     "plan-destroy": plan_destroy,
     "destroy": destroy,
     "where": where,
+    "stopped": stopped,
     "finished": finished,
+    "chosen": chosen,
     "status": status,
     "address": address,
     "leads": leads,
@@ -1124,9 +1230,12 @@ def main() -> int:
     parser.add_argument("--urls")
     parser.add_argument("--lead-name")
     parser.add_argument("--replace", action="store_true")
+    parser.add_argument("--version")
     parser.add_argument("--version-text")
     parser.add_argument("--apply")
     parser.add_argument("--propose", action="store_true")
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--keys", nargs="+")
     parser.add_argument("--fd", type=int)
     parser.add_argument("--with-data", action="store_true")
     parser.add_argument("--tried", nargs="*", default=[])

@@ -156,8 +156,7 @@ Give `cloud apply` the option that changes, for example
 shows first what it would do.
 
 - **Your address.** After your own address changes, SSH to the server stops.
-  Run `smoking-pi cloud apply office --ssh-from ADDRESS`. A firewall rule costs
-  nothing, so the command asks for no confirmation.
+  Run `smoking-pi cloud apply office --ssh-from ADDRESS`.
 - **The volume.** `--volume-gb` makes it larger while the lead runs. Hetzner
   does not make a volume smaller, or move it to another location.
 - **The type.** Hetzner stops the server to change its type, and keeps its
@@ -169,8 +168,15 @@ shows first what it would do.
   documentation.
 - **`--listen`.** The command refuses to change it on a lead that exists,
   because the probes look for the lead at its address.
-- **The release.** `--version` matters only for a new server. To change the
-  release of a lead that runs, [upgrade on the server](upgrades.md).
+- **The release.** `--version` is for a lead that is not installed yet, and the
+  command remembers it until the install is done. To change the release of a
+  lead that runs, [upgrade on the server](upgrades.md).
+
+The command always shows what it would change. It asks for the lead's name
+before it changes anything but the firewall or the SSH key, and before anything
+that stops the lead. A change of the firewall or the SSH key alone costs nothing
+and deletes no data, so on a terminal the command shows it and goes on. Without
+a terminal, every change at Hetzner needs `--confirm office`.
 
 ## Replace the server
 
@@ -186,6 +192,10 @@ The lead keeps its fleet, history, settings and passwords. It does not keep
 If the server does not answer over SSH, the command stops there and changes
 nothing. When the server is broken or gone, add `--server-gone`. What it had
 not yet written to the volume is lost.
+
+After a cut, the same command goes on with the new server and does not replace
+it a second time. If the new server is broken too, delete it with `smoking-pi
+cloud destroy office`, and create another with `smoking-pi cloud apply office`.
 
 With `--listen public`, the new server has the same address. In a tailnet it is
 a new machine, and the command ends with exit status 4 again. In Tailscale's
@@ -203,8 +213,8 @@ the firewall and the SSH key. It keeps the volume and, for `--listen public`,
 the IPv4 address, and says what they cost each month. `smoking-pi cloud apply
 office` creates a new server with the same choices, and the same lead is back.
 
-If the server does not answer over SSH, the command changes nothing. When the
-server is broken or gone, add `--server-gone`.
+If the server does not answer over SSH, the command changes nothing. That is so
+with `--with-data` too. When the server is broken or gone, add `--server-gone`.
 
 To delete the data too:
 
@@ -221,14 +231,22 @@ or make sure that a [standby lead](fleet.md#a-second-lead) has taken over.
 No other command deletes the volume. In every other run OpenTofu refuses a plan
 that would delete it, and Hetzner's own delete protection is on. `destroy
 --with-data` turns both off, after you type the name and after the server is
-gone. Hetzner's console can still delete a volume, once someone turns the
-protection off there.
+gone. If that run is cut before it deletes the volume, the volume stays without
+its protection: `cloud status office` says so, and the next `cloud apply office`
+turns it on again. Hetzner's console can still delete a volume, once someone
+turns the protection off there.
 
 ## When it refuses
 
 - **Another run is at work on the lead.** For each lead, your machine runs one
   `cloud apply` or `cloud destroy` at a time. A run that waits for you to type
   the name counts. Answer it or stop it, and run yours again.
+- **The volume is in use on the server.** The lead could not let go of it, so
+  the server stays. If you cannot find what uses it, power the server off in
+  Hetzner's console, and add `--server-gone`.
+- **Hetzner protects or locks the server.** The command sees that before it
+  stops the lead. Turn the protection off in Hetzner's console, or wait until
+  Hetzner is done with the server.
 - **SSH would be open to the whole Internet.** `--ssh-from` takes networks of
   /16 or smaller. If the command cannot find this machine's address, it asks
   for `--ssh-from` instead of opening the port to everyone.
@@ -244,7 +262,8 @@ protection off there.
 
 Run the same command again. It looks at what exists before each step, creates
 nothing twice, and goes on. After Ctrl-C the command waits until OpenTofu ends
-the request it is in, so that it can write down what it created.
+the request it is in, so that it can write down what it created. If the lead was
+stopped by then, the command says how to start it again.
 
 What a stopped run created costs money until you delete it. `cloud status`
 shows it, and `cloud destroy` deletes it. A server that was created a moment ago
