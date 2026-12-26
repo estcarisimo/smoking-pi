@@ -1271,6 +1271,8 @@ def test_a_probe_that_joins_again_after_a_whole_copy_lacks_nothing(tmp_path, bot
     reports(home, STANDBY_URL, comes_back(home, STANDBY_URL), hours=3)
     assert home.view(STANDBY_URL)["history"] == (
         {"starts": iso(min(times(home, LEAD_URL))), "missing": []} if both else None)
+    assert gaps(home, STANDBY_URL) == (
+        [[home.joined_at - 30 * 86400, min(times(home, LEAD_URL))]] if both else [])
 
 
 # -- the command's outputs ------------------------------------------------------------
