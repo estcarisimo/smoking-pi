@@ -284,19 +284,41 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      still the invoking user's).
   cloud plan NAME [--type TYPE] [--location LOCATION] [--volume-gb N]
           [--listen tailscale|public] [--ssh-from ADDRESS...] [--ssh-key FILE.pub]
-          [--version V] [--get-tofu]
-                     On your own machine, without sudo: what a dedicated lead
-                     on Hetzner Cloud would create, and what it costs. Reads
-                     the prices and the stock from Hetzner now, and runs
-                     OpenTofu's plan. Creates nothing. The project's API token
-                     comes from HCLOUD_TOKEN, or is asked for unseen; a
-                     read-only one is enough. By default a cx23 in nbg1 with a
-                     10 GB volume, SSH open to this machine's public address
-                     only, and nothing else (--listen public opens the lead's
-                     port 8443 too). Of a lead that exists, what each option
-                     would change. --get-tofu: when this machine has no
-                     OpenTofu 1.12 or later, download one for this command, its
-                     SHA-256 checked. docs/plan-lead-on-hetzner.md
+          [--version V] [--init | --join] [--url URL...] [--name NAME]
+          [--replace] [--get-tofu]
+                     On your own machine, without sudo: what 'cloud apply' would
+                     create or change, and what the lead costs. Reads the prices
+                     and the stock from Hetzner now, and runs OpenTofu's plan.
+                     Changes nothing. The project's API token comes from
+                     HCLOUD_TOKEN, or is asked for unseen; a read-only one is
+                     enough here. By default a cx23 in nbg1 with a 10 GB
+                     volume, SSH open to this machine's public address only,
+                     and nothing else (--listen public opens the lead's port
+                     8443 too). Of a lead that exists, what each option would
+                     change. --get-tofu: when this machine has no OpenTofu 1.12
+                     or later, download one for this command, its SHA-256
+                     checked. docs/lead-on-hetzner.md
+  cloud apply NAME [the options of 'cloud plan'] [--server-gone] [--confirm NAME]
+                     A dedicated lead on a new server at Hetzner, or the changes
+                     to one that exists: the plan, the lead's name typed as the
+                     answer to its cost (--confirm NAME from a script; --yes
+                     answers nothing here), the server, then 'fleet lead
+                     install' on it. --init creates a fleet, --join makes it a
+                     standby lead; --url and --name are that command's. What
+                     was chosen is remembered: the same command, or only
+                     'cloud apply NAME', goes on after a cut and creates nothing
+                     twice. --replace: a new server on the same volume. Before
+                     a server goes or stops, its lead is stopped and its volume
+                     unmounted over SSH; --server-gone goes on when it does not
+                     answer. Exits 3 when the lead runs and its public address
+                     does not answer from here, and 4 when the server still has
+                     to join your tailnet (it says how).
+  cloud destroy NAME [--with-data] [--server-gone] [--confirm NAME] [--get-tofu]
+                     Deletes the server, its firewall and its SSH key. Keeps the
+                     volume and, with --listen public, the IPv4, says what they
+                     cost, and 'cloud apply NAME' brings the lead back on them.
+                     --with-data deletes those too, for good. Asks for the
+                     lead's name.
   cloud status [NAME] [--get-tofu]
                      What a lead on Hetzner has now and what it costs, its
                      firewall, the ports that answer from here, and whether it

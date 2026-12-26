@@ -4,8 +4,8 @@ It keeps the resources in memory, on a loopback port, and answers the calls
 that provider 1.72.0 makes for these modules. It follows Hetzner's documented
 rules where a test depends on one: names and SSH keys are unique in a
 project, a server names keys that exist, a protected resource is not deleted,
-an address made with the server goes away with it, and a deleted server lets
-go of its volume. It proves nothing about the real API.
+an address made with the server goes away with it, a deleted server lets go of
+its volume, and a volume does not shrink. It proves nothing about the real API.
 
 test_modules.py uses it as an object. cli/tests/cloud.bats runs this file, and
 reads the address to call from its output and every request from --log.
@@ -13,8 +13,10 @@ reads the address to call from its output and every request from --log.
 
 import argparse
 import copy
+import itertools
 import json
 import threading
+import time
 from dataclasses import dataclass
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -179,6 +181,7 @@ class FakeHetzner:
         log: Path | None = None,
         sold_out: tuple[str, ...] = (),
         max_per_page: int = 50,
+        hold_detach: Path | None = None,
     ) -> None:
         self.token = token
         self.max_per_page = max_per_page
@@ -191,7 +194,15 @@ class FakeHetzner:
             for kind in ("volumes", "primary_ips", "ssh_keys", "firewalls", "servers")
         }
         self.requests: list[Request] = []
-        self._last_id = 100
+        # Each kind has its own, because OpenTofu creates several at once, in no
+        # order that a test could know.
+        self._ids = {
+            "volumes": itertools.count(101),
+            "primary_ips": itertools.count(102),
+            "ssh_keys": itertools.count(301),
+            "firewalls": itertools.count(401),
+            "servers": itertools.count(501),
+        }
         self._lock = threading.Lock()
 
         api = self
@@ -219,6 +230,9 @@ class FakeHetzner:
                 except ApiError as exc:
                     status = exc.status
                     answer = {"error": {"code": exc.code, "message": exc.code}}
+                if hold_detach and url.path.endswith("/actions/detach"):
+                    while hold_detach.exists():
+                        time.sleep(0.05)
                 payload = b"" if answer is None else json.dumps(answer).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -307,16 +321,15 @@ class FakeHetzner:
             raise ApiError(404, "not_found") from None
 
     def add(self, kind: str, name: str, labels: Resource, **fields: Any) -> Resource:
-        self._last_id += 1
         resource = {
-            "id": self._last_id,
+            "id": next(self._ids[kind]),
             "name": name,
             "labels": labels,
             "created": CREATED,
             "protection": {"delete": False, "rebuild": False},
             **fields,
         }
-        self.resources[kind][self._last_id] = resource
+        self.resources[kind][resource["id"]] = resource
         return resource
 
     def add_address(self, name: str, labels: Resource, auto_delete: bool) -> Resource:
@@ -403,11 +416,7 @@ class FakeHetzner:
                 ],
             },
             private_net=[],
-            server_type=next(
-                t
-                for t in self.catalog["server_types"]
-                if body["server_type"] in (t["name"], str(t["id"]))
-            ),
+            server_type=self.server_type(body["server_type"]),
             location=LOCATION,
             image=IMAGE,
             iso=None,
@@ -425,9 +434,32 @@ class FakeHetzner:
         address["assignee_id"] = server["id"]
         return server
 
+    def server_type(self, ref: str) -> Resource:
+        return next(
+            t
+            for t in self.catalog["server_types"]
+            if str(ref) in (t["name"], str(t["id"]))
+        )
+
+    def change_type(self, server: Resource, body: Resource) -> None:
+        old, new = server["server_type"], self.server_type(body["server_type"])
+        if server["status"] != "off":
+            raise ApiError(422, "server_not_stopped")
+        if (
+            any(old[same] != new[same] for same in ("architecture", "storage_type"))
+            or new["disk"] < server["primary_disk_size"]
+        ):
+            raise ApiError(422, "invalid_server_type")
+        server["server_type"] = new
+        if body["upgrade_disk"]:
+            server["primary_disk_size"] = new["disk"]
+        server["status"] = "running"
+
     def delete(self, kind: str, resource: Resource) -> None:
         if resource["protection"]["delete"]:
             raise ApiError(423, "protected")
+        if resource.get("locked"):
+            raise ApiError(423, "locked")
         if kind == "volumes" and resource["server"] is not None:
             raise ApiError(423, "locked")
         del self.resources[kind][resource["id"]]
@@ -443,6 +475,8 @@ class FakeHetzner:
                     del self.resources["primary_ips"][address["id"]]
 
     def act(self, resource: Resource, command: str, body: Resource) -> None:
+        if resource.get("locked"):
+            raise ApiError(423, "locked")
         match command:
             case "change_protection":
                 resource["protection"]["delete"] = body["delete"]
@@ -452,6 +486,22 @@ class FakeHetzner:
                 resource["server"] = None
             case "set_rules":
                 resource["rules"] = body["rules"]
+            case "apply_to_resources":
+                for to in body["apply_to"]:
+                    server = self.find("servers", to["server"]["id"])
+                    server["public_net"]["firewalls"].append(
+                        {"id": resource["id"], "status": "applied"}
+                    )
+            case "poweroff":
+                resource["status"] = "off"
+            case "poweron":
+                resource["status"] = "running"
+            case "change_type":
+                self.change_type(resource, body)
+            case "resize":
+                if body["size"] < resource["size"]:
+                    raise ApiError(422, "unprocessable_entity")
+                resource["size"] = body["size"]
             case _:
                 raise ApiError(404, "not_found")
 
@@ -462,9 +512,16 @@ def main() -> None:
     parser.add_argument("--log", type=Path, required=True)
     parser.add_argument("--sold-out", action="append", default=[], metavar="TYPE")
     parser.add_argument("--max-per-page", type=int, default=50)
+    parser.add_argument(
+        "--hold-detach", type=Path, metavar="FILE", help="answer once FILE is gone"
+    )
     args = parser.parse_args()
     with FakeHetzner(
-        args.token, args.log, tuple(args.sold_out), args.max_per_page
+        args.token,
+        args.log,
+        tuple(args.sold_out),
+        args.max_per_page,
+        args.hold_detach,
     ) as fake:
         print(fake.endpoint, flush=True)
         threading.Event().wait()

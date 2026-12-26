@@ -12,6 +12,7 @@ name: Package hosts
 # SSH, with this package and with images built from this tree. Then it does it
 # again with a data device, a loop device here, and takes everything but that
 # device away: the lead that the next run brings back must be the same one.
+# Last, `smoking-pi cloud` does the same through a fake of Hetzner's API.
 #
 # The caller builds the package and uploads it as `smoking-pi-deb`.
 #
@@ -180,7 +181,7 @@ jobs:
           }
           # The containers die as they do with their server: no clean stop.
           new_server() {
-            sudo docker ps -q | xargs -r sudo docker kill > /dev/null
+            { sudo docker ps -q || true; } | xargs -r sudo docker kill > /dev/null
             sudo systemctl disable -q --now smoking-pi docker.socket docker containerd
             drop_mounts
             # shellcheck disable=SC2046
@@ -351,6 +352,54 @@ jobs:
           no_docker "with the disk mounted by hand after that"
           put_back
           [ -z "$started" ] || { echo "Docker started$started"; exit 1; }
+      # The real install, stop and unmount of `smoking-pi cloud`. Its tests
+      # (cloud-modules.yml) simulate those, and have no package or images here.
+      - name: smoking-pi cloud makes this runner a lead, lets it go, and brings it back on another server
+        timeout-minutes: 15
+        run: |
+          . "$RUNNER_TEMP/device.sh"
+          new_server
+          sudo losetup -d "$DISK"
+          # What Hetzner would have made of the server: the volume, the public
+          # address on its uplink, and the user that cloud-init creates. The
+          # fake gives the first volume the id 101, and the address the id 102.
+          truncate -s 2G "$RUNNER_TEMP/volume.img"
+          DISK=$(sudo losetup -f --show "$RUNNER_TEMP/volume.img")
+          sudo mkdir -p /dev/disk/by-id
+          sudo ln -s "$DISK" /dev/disk/by-id/scsi-0HC_Volume_101
+          sudo ip addr add 203.0.113.102/32 dev lo
+          sudo ip route add 1.1.1.1/32 via "$(ip -4 route show default | awk '{ print $3; exit }')" src 203.0.113.102
+          sudo useradd -m -s /bin/bash smokingpi
+          echo 'smokingpi ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/smokingpi > /dev/null
+          sudo install -d -m 0700 -o smokingpi -g smokingpi /home/smokingpi/.ssh
+          sudo install -m 0600 -o smokingpi -g smokingpi ~/.ssh/id_ed25519.pub /home/smokingpi/.ssh/authorized_keys
+          HCLOUD_TOKEN=$(printf 'x%.0s' {1..64})
+          nohup python3 shared/cloud/hetzner/tests/fake_hetzner.py --token "$HCLOUD_TOKEN" --log requests > endpoint 2> fake.log &
+          for _ in $(seq 50); do [ -s endpoint ] && break; sleep 0.2; done
+          HCLOUD_ENDPOINT=$(cat endpoint)
+          export HCLOUD_TOKEN HCLOUD_ENDPOINT
+          apply() { ./cli/smoking-pi cloud apply office --version "$DEB_VERSION" --get-tofu --confirm office "$@"; }
+
+          apply --init --listen public --ssh-from 192.0.2.1
+          # Grafana and InfluxDB are on the loopback now, and the lead's port too.
+          HOST_ADDR=127.0.0.1
+          now=$(date +%s)
+          influx 'write?org=smokeping&bucket=smokeping&precision=s' "$(for i in 1 2 3 4 5; do echo "kept,host=ci value=$i $((now - i * 60))"; done)"
+          same_lead | tee "$RUNNER_TEMP/lead"
+          [ "$(grep -c ',ci' "$RUNNER_TEMP/lead")" = 5 ]
+
+          ./cli/smoking-pi cloud destroy office --get-tofu --confirm office
+          if sudo findmnt -S "$DISK" || systemctl is-active docker; then exit 1; fi
+          # Unmounted, not cut off: its journal has nothing to replay.
+          if sudo dumpe2fs -h "$DISK" | grep needs_recovery; then exit 1; fi
+
+          new_server
+          apply | tee back.log
+          grep -F 'is back, with its data' back.log
+          same_lead | diff "$RUNNER_TEMP/lead" -
+          [ "$(grep -cx 'POST /v1/volumes' requests)" = 1 ]
+          [ "$(grep -cx 'POST /v1/servers' requests)" = 2 ]
+          if grep 'DELETE /v1/volumes' requests; then exit 1; fi
       - name: What went wrong
         if: failure()
         run: |
