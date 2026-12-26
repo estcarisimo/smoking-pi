@@ -76,6 +76,24 @@ check_edition() {
     [ "$status" -eq 0 ]
 }
 
+@test "pro and standard: no generated secret starts with a dash (influx setup reads one as an option)" {
+    # The random bytes whose base64 is all '+', so every '-' there can be.
+    cat > "$BATS_TEST_TMPDIR/bin/openssl" <<'SH'
+#!/bin/sh
+[ "$2" = -base64 ] || { printf '%064d\n' 0; exit 0; }
+for _ in $(seq "$3"); do printf '\373\357\276'; done | head -c "$3" | base64
+SH
+    chmod +x "$BATS_TEST_TMPDIR/bin/openssl"
+    local edition
+    for edition in pro standard; do
+        run bash "$SCRIPT" --edition "$edition" --target-dir "$REPO/editions/$edition" --env-file "$BATS_TEST_TMPDIR/e"
+        [ "$status" -eq 0 ]
+        run grep -cE '^[A-Z_]+=-' "$BATS_TEST_TMPDIR/e"
+        [ "$output" = 0 ]
+        grep -qxE 'POSTGRES_PASSWORD=_-{31}' "$BATS_TEST_TMPDIR/e"
+    done
+}
+
 @test "the zone comes from /etc/localtime on a host without /etc/timezone or timedatectl (Ubuntu 26.04)" {
     ln -s ../usr/share/zoneinfo/America/Chicago "$SMOKING_PI_HOST_ETC/localtime"
     run bash "$SCRIPT" --edition pro --target-dir "$REPO/editions/pro" --env-file "$BATS_TEST_TMPDIR/e"

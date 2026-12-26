@@ -250,6 +250,20 @@ version gets a matching GitHub release and git tag.
   SSH agent has the key for a cloud lead, what the OpenClaw automations are,
   and whether one that could not be removed is still there. None of these
   takes a writer that was cut short for the answer any more.
+- **One Pro install in 64 no longer ends with an InfluxDB that never starts.**
+  The install generates InfluxDB's admin password, and the password could
+  start with `-`. The InfluxDB image passes it to `influx setup` as an
+  argument, which took it for an option and failed with `unknown command
+  "smokeping" for "setup"`. The container then restarted without end, and
+  the install still finished. No measurement was stored, and a second run of
+  the install kept the same password. A generated password or token no
+  longer starts with `-`. An install that already works is not affected. A
+  new one that shows that error in `smoking-pi logs influxdb` starts over
+  with `sudo smoking-pi purge --config`, which also deletes its targets, and
+  then `sudo smoking-pi install`. The CI job that installs a dedicated lead
+  over SSH failed now and then for this reason. It also failed when its test
+  cut the SSH connection at a moment between two connections, and it now cuts
+  the next one.
 
 ## [2.71.1] — 2026-12-22
 
