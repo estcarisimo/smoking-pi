@@ -17,8 +17,10 @@ NC='\033[0m' # No Color
 # Function to generate secure passwords
 generate_password() {
     local length=${1:-32}
-    # Use URL-safe base64 to avoid problematic characters (/, +)
-    openssl rand -base64 $length | tr -d '=' | tr '/' '_' | tr '+' '-' | head -c $length
+    # Use URL-safe base64 to avoid problematic characters (/, +). Never a
+    # leading '-': InfluxDB's first start gives its password to `influx setup`
+    # as an argument, and there it reads as an option.
+    openssl rand -base64 $length | tr -d '=' | tr '/' '_' | tr '+' '-' | head -c $length | sed '1s/^-/_/'
 }
 
 # Function to generate hex keys

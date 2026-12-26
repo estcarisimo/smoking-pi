@@ -65,10 +65,11 @@ if [ -z "$ACTIVE_TOKEN" ]; then
     echo "⚠️  No active token found, attempting to create one..."
     
     # First, setup influx CLI config
+    # (--password=: after a space, one that starts with - reads as an option.)
     docker exec "$INFLUXDB" influx setup \
         --force \
         --username admin \
-        --password "${DOCKER_INFLUXDB_INIT_PASSWORD}" \
+        --password="${DOCKER_INFLUXDB_INIT_PASSWORD}" \
         --org "${INFLUX_ORG}" \
         --bucket "${INFLUX_BUCKET}" \
         --token "${INFLUX_TOKEN}" 2>/dev/null || true

@@ -3880,6 +3880,26 @@ STUB
     [ "$status" -eq 0 ]
 }
 
+@test "sync-influx-token.sh: sets up InfluxDB with an admin password that starts with a dash" {
+    cp "$REPO/editions/pro/sync-influx-token.sh" "$STUB_HOME/editions/pro/"
+    mkdir -p "$BATS_TEST_TMPDIR/tokbin"
+    # As the real influx: `--password -x` fails, and no token works before the setup.
+    cat > "$BATS_TEST_TMPDIR/tokbin/docker" <<'STUB'
+#!/bin/sh
+case "$*" in
+    *"ps -q --status running influxdb"*) echo influx1 ;;
+    *"org list"*) [ -e "$BATS_TEST_TMPDIR/is-set-up" ] ;;
+    *"influx setup"*"--password=-dash "*) touch "$BATS_TEST_TMPDIR/is-set-up" ;;
+    *"influx setup"*) exit 1 ;;
+esac
+STUB
+    chmod +x "$BATS_TEST_TMPDIR/tokbin/docker"
+    printf 'INFLUX_TOKEN=TOKEN\nDOCKER_INFLUXDB_INIT_PASSWORD=-dash\n' > "$SMOKING_PI_ENV_FILE"
+    PATH="$BATS_TEST_TMPDIR/tokbin:$PATH" run "$STUB_HOME/editions/pro/sync-influx-token.sh"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Created the .env token in InfluxDB"* ]]
+}
+
 @test "restart: a failing token check or an InfluxDB that never answers warns, and the restart still succeeds" {
     printf '#!/bin/sh\necho SYNC >> "%s"\nexit 1\n' "$DOCKER_LOG" > "$STUB_HOME/editions/pro/sync-influx-token.sh"
     chmod +x "$STUB_HOME/editions/pro/sync-influx-token.sh"

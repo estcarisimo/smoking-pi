@@ -268,8 +268,13 @@ jobs:
           lead --data-device "$DISK" > cut.log 2>&1 &
           run=$!
           for _ in $(seq 1200); do mountpoint -q /etc/smoking-pi && break; sleep 0.1; done
-          pkill -f '^ssh -T -o BatchMode=yes'
+          # Between two of its calls there is no connection to cut: the next one, then.
+          cut=""
+          while [ -z "$cut" ] && kill -0 "$run"; do
+            if pkill -f '^ssh -T -o BatchMode=yes'; then cut=yes; fi
+          done
           if wait "$run"; then cat cut.log; echo "it was not cut"; exit 1; fi
+          [ -n "$cut" ] || { cat cut.log; echo "it failed before any cut"; exit 1; }
           tail -n 5 cut.log
           lead --data-device "$DISK"
           now=$(date +%s)
