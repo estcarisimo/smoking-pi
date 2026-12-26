@@ -2,11 +2,6 @@
 # smoking-pi dns: `dns`, the DNS observer.
 # Sourced by cli/smoking-pi, never run on its own.
 
-profiles_without() {
-    # COMPOSE_PROFILES with $1 removed.
-    env_get COMPOSE_PROFILES | tr ',' '\n' | { grep -vx "$1" || true; } | paste -sd, -
-}
-
 dns_status() {
     # The observer's own verdict (status.py). When the container is not
     # running there is no verdict to ask for; say so, and that it matters.
@@ -15,7 +10,7 @@ dns_status() {
         return
     fi
     echo "state:          down (the dns-observer container is not running)"
-    case ",$(env_get COMPOSE_PROFILES)," in
+    case ",$(profiles)," in
         *,dns,*) echo "fix:            smoking-pi up; then smoking-pi logs dns-observer" ;;
         *) echo "fix:            not enabled: smoking-pi dns enable" ;;
     esac
@@ -27,7 +22,7 @@ dns_test() {
     # in 15 minutes. Exit 1 when a check failed.
     if [ -z "$(compose ps -q --status running dns-observer 2>/dev/null)" ]; then
         echo "FAIL  the dns-observer container is not running" >&2
-        case ",$(env_get COMPOSE_PROFILES)," in
+        case ",$(profiles)," in
             *,dns,*) echo "      fix: smoking-pi up; then smoking-pi logs dns-observer" >&2 ;;
             *) echo "      fix: smoking-pi dns enable" >&2 ;;
         esac
@@ -170,7 +165,7 @@ cmd_dns() {
             read -r -p "The router no longer points here. Disable? [y/N] " a
             case "$a" in y|Y|yes) ;; *) echo "Nothing changed."; return 1 ;; esac
         fi
-        env_set COMPOSE_PROFILES "$(profiles_without dns)"
+        env_set COMPOSE_PROFILES "$(profiles_from "$(profiles)" remove dns)"
         compose stop dns-observer >/dev/null 2>&1 || true
         remove_disabled
         echo "DNS observer disabled. Its query log stays in its volumes until 'smoking-pi purge'."
@@ -190,7 +185,7 @@ cmd_dns() {
         env_set DNS_ADMIN_PASSWORD "$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')"
         echo "Generated DNS_ADMIN_PASSWORD (smoking-pi passwords --show-secrets shows it)."
     fi
-    env_set COMPOSE_PROFILES "$(profiles_with dns)"
+    env_set COMPOSE_PROFILES "$(profiles_from "$(profiles)" add dns)"
     compose up -d dns-observer
     local i up=0
     for i in $(seq 1 30); do

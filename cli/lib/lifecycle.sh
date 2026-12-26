@@ -69,7 +69,7 @@ RETIRED_IMAGES="ai-insights"
 
 retire_profiles() {
     local before next p
-    before="$(env_get COMPOSE_PROFILES)"; next="$before"
+    before="$(profiles)"; next="$before"
     for p in $RETIRED_PROFILES; do
         next="$(profiles_from "$next" remove "$p")"
     done
@@ -462,8 +462,10 @@ cmd_backup() {
     mkdir -p "$dir/volumes"
     dir="$(cd "$dir" && pwd)"
     echo "Backing up project $proj to $dir"
+    # format=2: whole only with `complete=1`, which is written last. A backup
+    # of a release before that has neither.
     {
-        echo "edition=$SMOKING_PI_EDITION"; echo "project=$proj"
+        echo "format=2"; echo "edition=$SMOKING_PI_EDITION"; echo "project=$proj"
         echo "version=$(installed_version)"
         echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"; echo "online=$online"
     } > "$dir/manifest"
@@ -499,10 +501,12 @@ cmd_backup() {
     while read -r key name; do
         [ -n "$key" ] || continue
         docker run --rm -v "$name:/from:ro" -v "$dir/volumes:/to" alpine:3.20 \
-            tar czf "/to/$key.tgz" -C /from .
+            tar czf "/to/$key.tgz.part" -C /from .
+        mv "$dir/volumes/$key.tgz.part" "$dir/volumes/$key.tgz"
         echo "volume=$key=$name" >> "$dir/manifest"
         echo "  volumes/$key.tgz ($(du -h "$dir/volumes/$key.tgz" | cut -f1)) from $name"
     done <<< "$pairs"
+    echo "complete=1" >> "$dir/manifest"
     if [ "$online" = 0 ]; then
         trap - EXIT
         if ! compose up -d; then
@@ -527,12 +531,24 @@ cmd_restore() {
     done
     [ -n "$dir" ] && [ -f "$dir/manifest" ] || { echo "usage: smoking-pi restore DIR (a directory written by 'smoking-pi backup')" >&2; exit 2; }
     dir="$(cd "$dir" && pwd)"
+    if grep -qx 'format=2' "$dir/manifest" && ! grep -qx 'complete=1' "$dir/manifest"; then
+        echo "The restore stopped, and nothing was changed: the backup is not whole, because it was cut before its end. Use another one." >&2
+        exit 1
+    fi
     local new_env=0
     if [ "$force" = 1 ] || [ ! -f "$ENV_FILE" ]; then new_env=1; fi
     if [ "$new_env" = 1 ] && [ ! -f "$dir/env" ]; then
         echo "The restore stopped, and nothing was changed: the backup has no env file ($dir/env), which holds the passwords of its databases." >&2
         exit 1
     fi
+    # Each one read to its end, because restoring one empties its volume first.
+    local tarball
+    for tarball in "$dir"/volumes/*.tgz; do
+        if [ -e "$tarball" ] && ! tar tzf "$tarball" >/dev/null; then
+            echo "The restore stopped, and nothing was changed: $tarball is damaged or cut. Use another backup." >&2
+            exit 1
+        fi
+    done
     local b_edition; b_edition="$(sed -n 's/^edition=//p' "$dir/manifest")"
     # A fresh card (packaged, nothing installed, no edition recorded) is
     # restored as the edition it was backed up from, and records it the way

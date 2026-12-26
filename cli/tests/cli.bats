@@ -979,6 +979,44 @@ stub_installed_skill() {
     [ -f "$BATS_TEST_TMPDIR/cut/config/targets.yaml" ]
 }
 
+@test "a backup that was cut is refused before anything changes; a whole one, and one of an older release, are restored" {
+    local before case
+    before="$(cat "$SMOKING_PI_ENV_FILE")"
+    # Real tarballs, which the stub does not write.
+    sed -i 's|touch "$host/$out" ;;|tar czf "$host/$out" -T /dev/null ;;|' "$BATS_TEST_TMPDIR/bin/docker"
+    run "$CLI" backup "$BATS_TEST_TMPDIR/bk"
+    [ "$status" -eq 0 ]
+    [ "$(tail -1 "$BATS_TEST_TMPDIR/bk/manifest")" = complete=1 ]
+    [ -z "$(find "$BATS_TEST_TMPDIR/bk" -name '*.part')" ]
+    run "$CLI" restore "$BATS_TEST_TMPDIR/bk" --force --yes
+    [ "$status" -eq 0 ]
+    # A release before the mark, whole.
+    sed -i '/^format=/d; /^complete=/d' "$BATS_TEST_TMPDIR/bk/manifest"
+    run "$CLI" restore "$BATS_TEST_TMPDIR/bk" --force --yes
+    [ "$status" -eq 0 ]
+    refused() {
+        : > "$DOCKER_LOG"
+        run "$CLI" restore "$BATS_TEST_TMPDIR/$1" --yes $2
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"nothing was changed: "*"$3"* ]]
+        [ ! -s "$DOCKER_LOG" ]
+    }
+    # With a tarball that ends early.
+    head -c 20 "$BATS_TEST_TMPDIR/bk/volumes/postgres-data.tgz" > "$BATS_TEST_TMPDIR/short"
+    mv "$BATS_TEST_TMPDIR/short" "$BATS_TEST_TMPDIR/bk/volumes/postgres-data.tgz"
+    refused bk --force "postgres-data.tgz is damaged or cut"
+    [ "$(cat "$SMOKING_PI_ENV_FILE")" = "$before" ]
+    # Cut at the second volume, then on a host with no env file.
+    fail_docker_on 'pro_grafana-data:/from'
+    run "$CLI" backup "$BATS_TEST_TMPDIR/cut"
+    [ "$status" -ne 0 ]
+    [ "$(ls "$BATS_TEST_TMPDIR/cut/volumes")" = postgres-data.tgz ]
+    refused cut --force "not whole"
+    rm "$SMOKING_PI_ENV_FILE"
+    refused cut "" "not whole"
+    [ ! -e "$SMOKING_PI_ENV_FILE" ]
+}
+
 @test "backup --online never stops the stack and says so in the manifest" {
     run "$CLI" backup "$BATS_TEST_TMPDIR/bk" --online
     [ "$status" -eq 0 ]
@@ -1001,7 +1039,7 @@ stub_installed_skill() {
     mkdir -p "$BATS_TEST_TMPDIR/bk/volumes"
     printf 'edition=basic\nproject=basic\nonline=0\n' > "$BATS_TEST_TMPDIR/bk/manifest"
     printf 'COMPOSE_PROFILES=\nFROM=backup\n' > "$BATS_TEST_TMPDIR/bk/env"
-    touch "$BATS_TEST_TMPDIR/bk/volumes/smokeping-config.tgz"
+    tarball "$BATS_TEST_TMPDIR/bk/volumes/smokeping-config.tgz"
     export SMOKING_PI_PACKAGED=1
     # Installed Pro (an env file, no recorded edition): a Basic backup is refused.
     run "$CLI" restore "$BATS_TEST_TMPDIR/bk" --yes --no-start
@@ -1029,13 +1067,18 @@ stub_installed_skill() {
     [ "$(cat "$BATS_TEST_TMPDIR/edition")" = pro ]
 }
 
+tarball() {
+    local f
+    for f in "$@"; do tar czf "$f" -T /dev/null; done
+}
+
 make_backup_dir() {
     # A backup taken under another project name, with a fixed-name volume
     # and a key this stack does not mount (clickhouse-data).
     mkdir -p "$BATS_TEST_TMPDIR/bk/volumes"
     printf 'edition=pro\nproject=other\nonline=%s\nvolume=postgres-data=other_postgres-data\nvolume=smokeping-config=smokeping-other-config\n' "${1:-0}" > "$BATS_TEST_TMPDIR/bk/manifest"
     printf 'COMPOSE_PROFILES=influxdb\nFROM=backup\n' > "$BATS_TEST_TMPDIR/bk/env"
-    touch "$BATS_TEST_TMPDIR/bk/volumes/postgres-data.tgz" "$BATS_TEST_TMPDIR/bk/volumes/smokeping-config.tgz" "$BATS_TEST_TMPDIR/bk/volumes/clickhouse-data.tgz"
+    tarball "$BATS_TEST_TMPDIR/bk/volumes/postgres-data.tgz" "$BATS_TEST_TMPDIR/bk/volumes/smokeping-config.tgz" "$BATS_TEST_TMPDIR/bk/volumes/clickhouse-data.tgz"
 }
 
 @test "restore resolves each key to the name THIS stack mounts (fixed name too), skips keys it does not mount, and asks first" {
@@ -10957,7 +11000,7 @@ probe_set() {
     : > "$DOCKER_LOG"
     probe_set
     make_backup_dir
-    touch "$BATS_TEST_TMPDIR/bk/volumes/grafana-data.tgz"
+    tarball "$BATS_TEST_TMPDIR/bk/volumes/grafana-data.tgz"
     fail_docker_on "volume inspect pro_grafana-data"
     run bash -c "echo pro | '$CLI' restore '$BATS_TEST_TMPDIR/bk'"
     [ "$status" -eq 0 ]

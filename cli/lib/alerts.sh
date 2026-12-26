@@ -12,13 +12,6 @@ openclaw_config_token() {
     python3 -c 'import json,sys; print(((json.load(open(sys.argv[1])).get("gateway") or {}).get("auth") or {}).get("token") or "")' "$f" 2>/dev/null || true
 }
 
-profiles_with() {
-    # COMPOSE_PROFILES with $1 added once.
-    local current
-    current="$(env_get COMPOSE_PROFILES)"
-    case ",$current," in *",$1,"*) echo "$current" ;; *) echo "${current:+$current,}$1" ;; esac
-}
-
 alerter_preflight_line() {
     # The alerter checks delivery once at start and logs one line: INFO when
     # it looks usable, ERROR otherwise (notifier.preflight). Only lines since
@@ -489,7 +482,7 @@ cmd_alerts() {
     [ -z "$digest_tz" ] || alerts_set_zone "$digest_tz"
     [ -z "$week_day" ] || alerts_set_weekly "$week_day" "$week_at"
     [ -z "$quiet" ] || alerts_set_quiet "$quiet"
-    env_set COMPOSE_PROFILES "$(profiles_with alerts)"
+    env_set COMPOSE_PROFILES "$(profiles_from "$(profiles)" add alerts)"
     # The mcp-server delivers get_chart through the same OpenClaw keys.
     local services="alerter"
     has_service mcp-server && services="alerter mcp-server"

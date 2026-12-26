@@ -253,7 +253,7 @@ role_to_lead() {
         echo "Go back first: $cli role all; leave the fleet it sends to if it is to lead its own ($cli fleet leave); then $cli role lead." >&2
         return 1
     fi
-    p="$(env_get COMPOSE_PROFILES)"
+    p="$(profiles)"
     case ",$p," in
         *,clickhouse,*)
             echo "A dedicated lead keeps its fleet's data in InfluxDB and shows it in Grafana's Fleet views; this host runs ClickHouse, which has no fleet store (docs/fleet-reference.md). Nothing was changed." >&2
@@ -566,7 +566,7 @@ role_resume_writers() {
 role_no_store_refused() {
     local cli p verdict
     cli="$(cli_name)"
-    p="$(env_get COMPOSE_PROFILES)"
+    p="$(profiles)"
     case ",$p," in
         *,fleet-lead,*)
             echo "This host leads a fleet (the active lead or a standby): a lead keeps the fleet's store, so it cannot keep none. Nothing was changed." >&2
@@ -606,7 +606,7 @@ role_store_off() {
     local wait="$1" cli p next
     cli="$(cli_name)"
     role_flush_measured "$wait" no_store || return 1
-    p="$(env_get COMPOSE_PROFILES)"
+    p="$(profiles)"
     next="$(profiles_from "$p" remove alerts)"
     env_set MEASUREMENT_SINK spool
     if [ "$next" = "$p" ]; then
@@ -640,9 +640,9 @@ role_store_on() {
     echo "MEASUREMENT_SINK=influxdb"
     # Back as it was before no store: alerts, if no store turned them off.
     if [ "$(env_get "$ROLE_ALERTS_KEY")" = true ]; then
-        p="$(env_get COMPOSE_PROFILES)"
+        p="$(profiles)"
         env_set COMPOSE_PROFILES "$(profiles_from "$p" add alerts)"
-        echo "Turned on again (no store had turned them off): alerts. COMPOSE_PROFILES=$(env_get COMPOSE_PROFILES)"
+        echo "Turned on again (no store had turned them off): alerts. COMPOSE_PROFILES=$(profiles)"
     fi
     env_set "$ROLE_ALERTS_KEY" ""
     return 0
@@ -693,7 +693,7 @@ role_to_probe() {
         echo "To measure here again: $cli role all." >&2
         return 1
     fi
-    p="$(env_get COMPOSE_PROFILES)"
+    p="$(profiles)"
     # A lead, active or standby, shows its fleet: in Grafana, which the
     # light probe removes. Checked first: a lead may well be enrolled too.
     case ",$p," in

@@ -583,7 +583,7 @@ cmd_install() {
             # defaults to `off` -- which is worse to leave unsaid, not
             # better: the container stays up and healthy while nothing is
             # ever delivered. So install_followups asks below, or lists them.
-            sed -i "s/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=$database,$profiles/" "$ENV_FILE"
+            env_set COMPOSE_PROFILES "$(profiles_clean "$database,$profiles")"
             compose up -d || install_failed "starting the optional services failed"
         fi
     else

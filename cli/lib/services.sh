@@ -42,9 +42,10 @@ edition_has_profile() {
     grep -Fqx -e "$1" <(profiles_defined "$EDITION_DIR"/docker-compose*.yml)
 }
 
-# A profile list as Compose reads it: spaces around an item do not count.
+# The names in $1, a COMPOSE_PROFILES as a person may write it: no quotes, no
+# spaces around a name, no empty names.
 profiles_clean() {
-    printf '%s' "$1" | awk 'BEGIN { RS = "," }
+    printf '%s' "$1" | tr -d "\"'" | awk 'BEGIN { RS = "," }
         { gsub(/^[[:space:]]+|[[:space:]]+$/, "") } $0 != "" { printf "%s%s", sep, $0; sep = "," }'
 }
 
@@ -53,12 +54,12 @@ profiles_clean() {
 # and has to be named itself.
 profiles_expanded() {
     local list
-    list="$(profiles_clean "$1")"; shift
+    list="$1"; shift
     { profiles_defined "$@" | grep -vx tunnel || true; tr ',' '\n' <<<"$list" | grep -vFx '*' || true; } | sort -u | paste -sd, -
 }
 
 profile_on() {
-    case ",$(profiles_clean "$(env_get COMPOSE_PROFILES)")," in *",$1,"*) return 0 ;; esac
+    case ",$(profiles)," in *",$1,"*) return 0 ;; esac
     return 1
 }
 
@@ -92,7 +93,7 @@ cmd_services() {
         "") services_list; return 0 ;;
     esac
     local name changed=() next
-    next="$(env_get COMPOSE_PROFILES)"
+    next="$(profiles)"
     # No backend profile in the list is an env file something else broke:
     # applying it would remove InfluxDB or ClickHouse with everything else
     # the list leaves out. Fixed by hand, not compounded here.
@@ -212,7 +213,7 @@ profiles_from() {
     # $1 a profile list, $2 add|remove, $3 the profile: the new list, order
     # kept, no duplicates, no empty items.
     local list op="$2" p="$3"
-    list="$(profiles_clean "$1")"
+    list="$1"
     if [ "$op" = add ]; then
         case ",$list," in *",$p,"*) echo "$list" ;; *) echo "${list:+$list,}$p" ;; esac
     else

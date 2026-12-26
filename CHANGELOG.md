@@ -224,14 +224,20 @@ version gets a matching GitHub release and git tag.
   first.
 - **`config set COMPOSE_PROFILES` read the list differently from Compose.** Compose
   ignores spaces around a name. The command took ` clickhouse` for an unknown
-  name, so its checks on the list did not apply. It now drops the spaces.
-  A list with `*`, which the command stores in quotes, reached Compose with the
-  quotes and turned every optional service off. They are now removed.
+  name, so its checks on the list did not apply. Quotes were worse. A list
+  written by hand in double quotes reached Compose with them, and every optional
+  service went off. Every command now reads the list in one place, without spaces
+  and quotes, and gives Compose that same list.
 - **`smoking-pi backup` could leave the stack stopped with a backup of no use.**
   If the stack did not start again, the command ended before it copied the env
   file and the configuration, and did not say that the stack was down. A restore
   needs that env file. The command now copies both before it stops anything, and
   says that the stack is down.
+- **`smoking-pi restore` could empty a volume for a damaged tarball.** It found
+  out while it read the tarball, with the volume empty already. It now reads
+  every tarball to its end before it changes anything. It also refuses a backup
+  that was cut, which `backup` now marks as whole only at its end. Backups of
+  earlier releases have no mark, and are still accepted.
 - **`smoking-pi links --lan auto` on a host that listens on its tailnet address
   only.** It stored the address of the default route, where no port listens, so
   every link in an alert was dead. It now stores the address that Grafana and

@@ -24,9 +24,9 @@ need_edition() {
 }
 
 profiles() {
-    # COMPOSE_PROFILES is written into the env file by setup.sh; honor it.
-    # `config set` quotes a list with `*`.
-    env_value COMPOSE_PROFILES
+    # This host's list, as Compose gets it. Everything that reads the setting
+    # reads it here, so that no command and Compose disagree about a service.
+    profiles_clean "$(env_value COMPOSE_PROFILES)"
 }
 
 # Where this host's measurements go (MEASUREMENT_SINK): spool only on a
@@ -186,7 +186,7 @@ compose_exec() {
             && [ -f "$EDITION_DIR/docker-compose.role-probe-no-store.yml" ]; then
         extra+=(-f docker-compose.role-probe-no-store.yml)
     fi
-    if [[ ",$(profiles_clean "$p")," == *",*,"* ]]; then
+    if [[ ",$p," == *",*,"* ]]; then
         local file files=()
         for file in "${extra[@]:2}"; do [ "$file" = -f ] || files+=("$EDITION_DIR/$file"); done
         p="$(profiles_expanded "$p" "${files[@]}")"

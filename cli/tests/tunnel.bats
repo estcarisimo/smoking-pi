@@ -88,6 +88,9 @@ case "$*" in
     # The whole stack: the connector too, with its profile.
     *" up "*) case ",$COMPOSE_PROFILES," in *,tunnel,*|*\**) touch "$CONNECTOR" ;; esac ;;
     "volume ls "*) [ -z "$VOLUMES" ] || echo pro_influxdb-data ;;
+    *":/to alpine"*" tar czf /to/"*)
+        all="$*"; to="${all%%:/to alpine*}"; name="${all##* /to/}"
+        tar czf "${to##* }/${name%% *}" -T /dev/null ;;
     *" config "*) echo '{"name":"pro","volumes":{"influxdb-data":{"name":"pro_influxdb-data"}},"services":{"influxdb":{"volumes":[{"type":"volume","source":"influxdb-data"}]}}}' ;;
     "ps -aq "*project=pro*service=cloudflared) [ -z "$PS_FAILS" ] || exit 1; [ ! -e "$CONNECTOR" ] || echo 0123456789ab ;;
     *" logs "*" cloudflared") echo "ERR Unauthorized: Invalid tunnel secret" ;;
@@ -324,7 +327,7 @@ other 4"
         rm -rf b; mkdir -p b/volumes
         printf 'edition=pro\nproject=pro\nonline=0\n' > b/manifest
         printf "COMPOSE_PROFILES='%s'\nCLOUDFLARE_TUNNEL_TOKEN=%s\nCLOUDFLARE_TUNNEL_HOST=grafana.example.com\nCLOUDFLARE_ACCESS_TEAM=example\nCLOUDFLARE_TUNNEL_CHECKED_ON=x\n" "$list" "$TOKEN" > b/env
-        : > b/volumes/influxdb-data.tgz
+        tar czf b/volumes/influxdb-data.tgz -T /dev/null
         run "$CLI" restore b --force --yes
         [ "$status" -eq 0 ]
         [[ "$output" == *"The tunnel to Grafana is turned off"*"tunnel enable"* ]]
@@ -345,6 +348,67 @@ other 4"
 # The profiles that the stub of `docker compose` was given last.
 handed() { grep '^COMPOSE_PROFILES=' "$DOCKER_ENV" | tail -1 | cut -d= -f2; }
 
+@test "the CLI and Compose read every list alike, and no way to write it starts the connector" {
+    local value on
+    while IFS='|' read -r on value; do
+        # (A tab, which this table could not show.)
+        printf 'COMPOSE_PROFILES=%b\nCLOUDFLARE_TUNNEL_TOKEN=%s\n' "$value" "$TOKEN" > "$SMOKING_PI_ENV_FILE"
+        echo "$value"
+        : > "$DOCKER_ENV"
+        "$CLI" logs
+        case ",$(handed)," in *,tunnel,*) [ "$on" = yes ] ;; *) [ "$on" = no ] ;; esac
+        [[ "$(handed)" != *[\"\'[:space:]]* ]]
+        run "$CLI" enable
+        case "$on" in
+            yes) grep -qE '^ *tunnel +on ' <<< "$output" ;;
+            *) grep -qE '^ *tunnel +off ' <<< "$output" ;;
+        esac
+        run "$CLI" up
+        [ "$status" -eq 0 ]
+        [ ! -e "$CONNECTOR" ]
+        [ "$on" = no ] || [[ "$output" == *"has not checked"* ]]
+        run "$CLI" enable
+        grep -qE '^ *tunnel +off ' <<< "$output"
+    done <<'TABLE'
+yes|"influxdb,tunnel"
+yes|"tunnel,influxdb"
+yes|influxdb,"tunnel"
+yes|'influxdb,tunnel'\x20
+yes|influxdb,tunnel
+yes|influxdb, tunnel
+yes|influxdb,\ttunnel\t,mcp
+yes|influxdb,'tunnel',"mcp"
+yes|"influxdb,'tunnel'"
+yes|" tunnel ",influxdb
+yes|*,tunnel
+yes|"*,tunnel"
+yes|influxdb\nCOMPOSE_PROFILES=influxdb,tunnel
+no|influxdb,tunnel\nCOMPOSE_PROFILES=influxdb
+no|*
+no|'*'
+no|"influxdb, *"
+no|influxdb,tunnels
+no|influxdb,Tunnel
+no|influxdb
+no|
+no|""
+TABLE
+    # The two others that write the list.
+    printf 'COMPOSE_PROFILES=influxdb\nCLOUDFLARE_TUNNEL_TOKEN=%s\n' "$TOKEN" > "$SMOKING_PI_ENV_FILE"
+    for value in '"influxdb,tunnel"' "influxdb,'tunnel'" 'influxdb,"tunnel"'; do
+        run "$CLI" config set COMPOSE_PROFILES "$value"
+        [ "$status" -eq 2 ]
+        rm -rf b; mkdir -p b/volumes
+        printf 'edition=pro\nproject=pro\nonline=0\n' > b/manifest
+        printf 'COMPOSE_PROFILES=%s\nCLOUDFLARE_TUNNEL_TOKEN=%s\n' "$value" "$TOKEN" > b/env
+        tar czf b/volumes/influxdb-data.tgz -T /dev/null
+        run "$CLI" restore b --force --yes
+        [ "$status" -eq 0 ]
+        [ ! -e "$CONNECTOR" ]
+        [ "$(setting COMPOSE_PROFILES)" = influxdb ]
+    done
+}
+
 @test "a list with * runs as before, and is never the tunnel" {
     local list args
     for list in "*" "influxdb, *"; do
@@ -357,14 +421,12 @@ handed() { grep '^COMPOSE_PROFILES=' "$DOCKER_ENV" | tail -1 | cut -d= -f2; }
             run "$CLI" $args
             set +f
             echo "$args: $output"
-            # What the stub's tar does not write.
-            [ "$args" != "backup b" ] || : > b/volumes/influxdb-data.tgz
             [ "$status" -eq 0 ]
             [[ "$output" != *"unnel to Grafana"* ]]
             [ "$(handed)" = alerts,clickhouse,dns,fleet,fleet-lead,inference,influxdb,mcp,pathmeter ] || { handed; false; }
             [ ! -e "$CONNECTOR" ]
         done
-        [ "$(setting COMPOSE_PROFILES)" = "'alerts,*'" ]
+        [ "$(setting COMPOSE_PROFILES)" = "alerts,*" ]
     done
     # A light probe's overlay has a profile of its own for what it leaves out.
     echo SMOKING_PI_ROLE=probe >> "$SMOKING_PI_ENV_FILE"
@@ -373,12 +435,12 @@ handed() { grep '^COMPOSE_PROFILES=' "$DOCKER_ENV" | tail -1 | cut -d= -f2; }
     # With the tunnel's name beside it, after its check.
     printf 'COMPOSE_PROFILES=*\n' > "$SMOKING_PI_ENV_FILE"
     enable
-    [ "$(setting COMPOSE_PROFILES)" = "'*,tunnel'" ]
+    [ "$(setting COMPOSE_PROFILES)" = "*,tunnel" ]
     run "$CLI" up
     [[ ",$(handed)," == *,tunnel,* ]]
     run "$CLI" tunnel disable
     [ "$status" -eq 0 ]
-    [ "$(setting COMPOSE_PROFILES)" = "'*'" ]
+    [ "$(setting COMPOSE_PROFILES)" = "*" ]
     run "$CLI" up
     [ ! -e "$CONNECTOR" ]
 }
@@ -387,7 +449,7 @@ handed() { grep '^COMPOSE_PROFILES=' "$DOCKER_ENV" | tail -1 | cut -d= -f2; }
     rm -rf b; mkdir -p b/volumes
     printf 'edition=pro\nproject=pro\nonline=0\n' > b/manifest
     printf 'COMPOSE_PROFILES=influxdb,tunnel\nCLOUDFLARE_TUNNEL_TOKEN=%s\n' "$TOKEN" > b/env
-    : > b/volumes/influxdb-data.tgz
+    tar czf b/volumes/influxdb-data.tgz -T /dev/null
     enable
     RM_FAILS=1 run "$CLI" restore b --force --yes
     [ "$status" -eq 1 ]
@@ -406,7 +468,7 @@ handed() { grep '^COMPOSE_PROFILES=' "$DOCKER_ENV" | tail -1 | cut -d= -f2; }
 @test "restore says that a backup has no env file" {
     rm -rf b; mkdir -p b/volumes
     printf 'edition=pro\nproject=pro\nonline=0\n' > b/manifest
-    : > b/volumes/influxdb-data.tgz
+    tar czf b/volumes/influxdb-data.tgz -T /dev/null
     run "$CLI" restore b --force --yes
     [ "$status" -eq 1 ]
     [[ "$output" == *"nothing was changed: the backup has no env file"* ]]

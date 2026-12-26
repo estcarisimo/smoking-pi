@@ -16,7 +16,7 @@ env_get() {
 # either reader and is refused by the caller.
 env_quote() {
     case "$1" in
-        *[!A-Za-z0-9_.,:/@%+=~-]*) printf "'%s'" "$1" ;;
+        *[!A-Za-z0-9_.,:/@%+=~*-]*) printf "'%s'" "$1" ;;
         *) printf '%s' "$1" ;;
     esac
 }
@@ -51,9 +51,10 @@ env_written() {
     if grep -q "^$k=" "$ENV_FILE" 2>/dev/null; then
         # awk, not sed: the value is substituted literally, so a `&` or a
         # `/` in it cannot turn into a regex replacement. In its environment,
-        # not its arguments, which `ps` shows to every user.
+        # not its arguments, which `ps` shows to every user. One line stays:
+        # every reader takes the last, so a second one would hide this value.
         SETTING="$v" awk -v k="$k" \
-            'index($0, k "=") == 1 && !done { print k "=" ENVIRON["SETTING"]; done = 1; next } { print }' \
+            'index($0, k "=") == 1 { if (!done++) print k "=" ENVIRON["SETTING"]; next } { print }' \
             "$ENV_FILE"
     elif [ -f "$ENV_FILE" ]; then
         # Not `|| true`: swallowing a read error here would write a file

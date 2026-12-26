@@ -289,7 +289,7 @@ tunnel_profile_off() {
     local list
     [ -z "$(env_get CLOUDFLARE_TUNNEL_CHECKED_ON)" ] || env_set CLOUDFLARE_TUNNEL_CHECKED_ON "" || return
     profile_on tunnel || return 0
-    list="$(profiles_from "$(env_get COMPOSE_PROFILES)" remove tunnel)" && env_set COMPOSE_PROFILES "$list"
+    list="$(profiles_from "$(profiles)" remove tunnel)" && env_set COMPOSE_PROFILES "$list"
 }
 
 # The connector removed, and its profile off, so that no later `up` or boot
@@ -432,7 +432,7 @@ tunnel_keep() {
         return 1
     fi
     here="$(tunnel_machine)" && env_set CLOUDFLARE_TUNNEL_CHECKED_ON "$here" \
-        && env_set COMPOSE_PROFILES "$(profiles_from "$(env_get COMPOSE_PROFILES)" add tunnel)"
+        && env_set COMPOSE_PROFILES "$(profiles_from "$(profiles)" add tunnel)"
 }
 
 # After a connector that did not connect: the one that ran before, with the
