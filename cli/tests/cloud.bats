@@ -467,7 +467,7 @@ Nothing was created or changed. To do it: smoking-pi cloud apply office --init
     exits 0
     [ "$output" = "Lead \"office\" on Hetzner (prices read now from Hetzner, without VAT)
   server   cx23, 2 vCPU, 4 GB, amd64  running, nbg1        EUR 5.49/month
-  IPv4     203.0.113.104              released by destroy  EUR 0.50/month
+  IPv4     203.0.113.102              released by destroy  EUR 0.50/month
   volume   10 GB                      kept by destroy      EUR 0.57/month
   total                                                    EUR 6.56/month
   open     22 from 203.0.113.9/32
@@ -520,8 +520,7 @@ It is as the modules of this release ask for." ] || { echo "$output"; false; }
     cloud status office
     exits 1
     says "EUR 6.56/month"
-    # (OpenTofu creates the key and the firewall at once, so either id is 102.)
-    [[ "$output" =~ "This machine has no state for: volume office-data (id 101), SSH key office-operator (id "10[23]"), firewall office-lead (id "10[23]"), server office (id 105)." ]]
+    says "This machine has no state for: volume office-data (id 101), SSH key office-operator (id 301), firewall office-lead (id 401), server office (id 501)."
     cloud status
     exits 0
     [ "$output" = "  office           no state on this machine, EUR 6.56/month" ] || { echo "$output"; false; }
@@ -573,12 +572,12 @@ Set HCLOUD_TOKEN to look for leads in its Hetzner project too." ] || { echo "$ou
     rm -rf "$STATES/second"
     run "$CLI" cloud status < /dev/null
     exits 0
-    [ "$output" = "  office           cx23 in nbg1, 203.0.113.104
+    [ "$output" = "  office           cx23 in nbg1, 203.0.113.102
 Set HCLOUD_TOKEN to look for leads in its Hetzner project too." ] || { echo "$output"; false; }
     not_asked
     cloud status
     exits 0
-    [ "$output" = "  office           cx23 in nbg1, 203.0.113.104, EUR 6.56/month
+    [ "$output" = "  office           cx23 in nbg1, 203.0.113.102, EUR 6.56/month
   second           no state on this machine, EUR 6.56/month" ] || { echo "$output"; false; }
     only_read
 }
@@ -719,7 +718,8 @@ Set HCLOUD_TOKEN to look for leads in its Hetzner project too." ] || { echo "$ou
     says "the lead answers at https://203.0.113.102:8443"
     says "It is as the modules of this release ask for."
     says "Grafana: ssh -L 3000:localhost:3000 smokingpi@203.0.113.102, then http://localhost:3000/"
-    happened_in_order "POST volumes" "POST primary_ips" "POST servers" "POST volumes/N/actions/attach" \
+    happened_in_order "POST primary_ips" "POST servers"
+    happened_in_order "POST volumes" "POST servers" "POST volumes/N/actions/attach" \
         "ssh sudo -n bash -s -- '/dev/disk/by-id/scsi-0HC_Volume_101'" \
         "ssh sudo -n smoking-pi install --role lead --listen public --yes" \
         "ssh sudo -n smoking-pi fleet init --yes --url 'https://203.0.113.102:8443' --name 'Home'"
@@ -807,7 +807,7 @@ POST volumes/N/actions/change_protection" ] || { happened; false; }
     says "The server runs, and it is not a lead yet"
     says "sudo tailscale up"
     says "smoking-pi cloud apply office"
-    says "smoking-pi fleet lead install smokingpi@203.0.113.104 --listen tailscale --init --data-device /dev/disk/by-id/scsi-0HC_Volume_101 --version 9.9.9"
+    says "smoking-pi fleet lead install smokingpi@203.0.113.102 --listen tailscale --init --data-device /dev/disk/by-id/scsi-0HC_Volume_101 --version 9.9.9"
     if happened | grep '^ssh'; then false; fi
     : > "$LOG"
     export SIM_TAILNET=100.64.0.7
@@ -1206,7 +1206,7 @@ PY
         cloud destroy office --with-data $gone --confirm office
         exits 1
         says "/var/lib/docker/volumes is in use there, and could not be unmounted."
-        says "To start the lead again: ssh smokingpi@203.0.113.104 sudo systemctl start docker smoking-pi"
+        says "To start the lead again: ssh smokingpi@203.0.113.102 sudo systemctl start docker smoking-pi"
     done
     if happened | grep -v '^ssh'; then false; fi
     SIM_DOWN=1 cloud destroy office --with-data --server-gone --confirm office
@@ -1277,7 +1277,7 @@ PY
     TOFU_CUT=lock cloud apply office --type cx33 --confirm office
     exits 1
     says "locked"
-    says "The lead is stopped, and its volume is unmounted. To start it again: ssh smokingpi@203.0.113.104 sudo systemctl start docker smoking-pi"
+    says "The lead is stopped, and its volume is unmounted. To start it again: ssh smokingpi@203.0.113.102 sudo systemctl start docker smoking-pi"
     # OpenTofu powers it off to change its type, and leaves it so when that fails.
     says "If the server is off, turn it on in Hetzner's console: the lead starts with it."
     console PUT servers "" '{"locked": false}'

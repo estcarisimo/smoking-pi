@@ -13,6 +13,7 @@ reads the address to call from its output and every request from --log.
 
 import argparse
 import copy
+import itertools
 import json
 import threading
 import time
@@ -193,7 +194,15 @@ class FakeHetzner:
             for kind in ("volumes", "primary_ips", "ssh_keys", "firewalls", "servers")
         }
         self.requests: list[Request] = []
-        self._last_id = 100
+        # Each kind has its own, because OpenTofu creates several at once, in no
+        # order that a test could know.
+        self._ids = {
+            "volumes": itertools.count(101),
+            "primary_ips": itertools.count(102),
+            "ssh_keys": itertools.count(301),
+            "firewalls": itertools.count(401),
+            "servers": itertools.count(501),
+        }
         self._lock = threading.Lock()
 
         api = self
@@ -312,16 +321,15 @@ class FakeHetzner:
             raise ApiError(404, "not_found") from None
 
     def add(self, kind: str, name: str, labels: Resource, **fields: Any) -> Resource:
-        self._last_id += 1
         resource = {
-            "id": self._last_id,
+            "id": next(self._ids[kind]),
             "name": name,
             "labels": labels,
             "created": CREATED,
             "protection": {"delete": False, "rebuild": False},
             **fields,
         }
-        self.resources[kind][self._last_id] = resource
+        self.resources[kind][resource["id"]] = resource
         return resource
 
     def add_address(self, name: str, labels: Resource, auto_delete: bool) -> Resource:
