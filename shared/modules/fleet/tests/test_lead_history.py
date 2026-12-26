@@ -258,6 +258,14 @@ def on_active(home, url, command, name):
     return home.start_lead(url)
 
 
+def relist(home, active: str) -> None:
+    """`smoking-pi fleet lead standby` for the first lead, on the active one.
+    With its next registry copy the first lead has the fleet's list."""
+    on_active(home, active, admin.lead_standby, home.lead_id(LEAD_URL))
+    assert copy_registry(home.leads[LEAD_URL], (LEAD_URL,)) == "ok"
+    home.clock.advance(service.LEADS_FRESH_SECONDS)
+
+
 def test_a_lead_removed_after_the_move_reads_nothing_of_the_old_lead(three):
     assert BUCKET in {b.name for b in ask_old(three, THIRD_URL).buckets}
     on_active(three, STANDBY_URL, admin.lead_remove, "Third")
@@ -285,14 +293,84 @@ def test_the_old_lead_follows_the_role_to_a_lead_it_never_knew(three):
 
 
 def test_no_active_lead_to_ask_is_no_history(three):
-    """The lead that has the role is lost. Then the third one takes it."""
+    """The lead that has the role is lost. Then the third one takes it, which
+    nobody else can say to the first one."""
     lost = three.leads.pop(STANDBY_URL)
     assert refusal(lambda: ask_old(three, THIRD_URL)) == "leads_unconfirmed"
     # What was learned holds for a while: nobody is asked every time.
     three.leads[STANDBY_URL] = lost
     assert refusal(lambda: ask_old(three, THIRD_URL)) == "leads_unconfirmed"
     replaced(three)
+    assert refusal(lambda: ask_old(three, THIRD_URL)) == "leads_unconfirmed"
+    relist(three, THIRD_URL)
     assert BUCKET in {b.name for b in ask_old(three, THIRD_URL).buckets}
+
+
+def lying(home, url: str, epoch: int = 1000) -> None:
+    """The lead at ``url`` runs other code: it says that it leads, by a list
+    far ahead that names only itself and the lead that it wants to read."""
+    route, me = ("POST", protocol.LEAD_STATE_PATH), home.lead_id(url)
+    honest = home.leads[url].routes[route]
+
+    def lie(environ):
+        status, said = honest(environ)
+        leads = [replace(e, role="active" if e.lead_id == me else "retired")
+                 for e in said.leads if e.lead_id in (me, home.lead_id(LEAD_URL))]
+        return status, replace(
+            said, role="active", serving=True, leads=tuple(leads), active_since_epoch=epoch,
+            lead_endpoints=replace(said.lead_endpoints, lead_id=me, epoch=epoch))
+
+    home.leads[url].routes[route] = lie
+
+
+@pytest.mark.parametrize("epoch", [1000, 1])
+@pytest.mark.parametrize("answers", [True, False])
+def test_a_removed_lead_that_lies_about_itself_reads_nothing(three, answers, epoch):
+    on_active(three, STANDBY_URL, admin.lead_remove, "Third")
+    lying(three, THIRD_URL, epoch)
+    if not answers:
+        del three.leads[STANDBY_URL]
+    three.clock.advance(service.LEADS_FRESH_SECONDS)
+    asked = len(three.fakes[LEAD_URL].queries)
+    for bucket in (None, BUCKET):
+        assert refusal(lambda: ask_old(three, THIRD_URL, bucket)) == (
+            "unauthenticated" if answers else "leads_unconfirmed")
+    assert len(three.fakes[LEAD_URL].queries) == asked
+    # It can keep the active lead from reading, until the first one has the
+    # list without it.
+    if answers:
+        assert refusal(lambda: ask_old(three, STANDBY_URL)) == "leads_unconfirmed"
+        relist(three, STANDBY_URL)
+        assert ask_old(three, STANDBY_URL).role == "retired"
+        assert refusal(lambda: ask_old(three, THIRD_URL)) == "unauthenticated"
+
+
+@pytest.mark.parametrize("third_answers", [True, False])
+def test_a_replaced_lead_that_lies_about_itself_reads_nothing(three, third_answers):
+    """The first lead handed the role to it, and knows the one that took it since."""
+    three.leads[STANDBY_URL] = replaced(three)
+    lying(three, STANDBY_URL)
+    if not third_answers:
+        del three.leads[THIRD_URL]
+    assert refusal(lambda: ask_old(three, STANDBY_URL)) == "leads_unconfirmed"
+
+
+def test_a_lead_that_handed_the_role_on_and_denies_it_reads_nothing(three):
+    """To a lead that the first one never heard of. The third one has."""
+    three.join_lead(FOURTH_URL, "Fourth", to=STANDBY_URL)
+    assert copy_registry(three.leads[THIRD_URL], (THIRD_URL,)) == "ok"
+    three.move(FOURTH_URL)
+    on_active(three, FOURTH_URL, admin.lead_remove, three.lead_id(STANDBY_URL))
+    lying(three, STANDBY_URL)
+    assert copy_registry(three.leads[THIRD_URL], (THIRD_URL,)) == "ok"
+    assert not three.leads[THIRD_URL].lead.serving
+    assert refusal(lambda: ask_old(three, STANDBY_URL)) == "leads_unconfirmed"
+
+
+def test_a_lead_that_a_probe_told_of_a_newer_one_reads_nothing(three):
+    """It does not serve, and does not know yet which lead does."""
+    three.leads[STANDBY_URL].lead.superseded = {"at": "", "epoch": 9, "lead_id": None}
+    assert refusal(lambda: ask_old(three, STANDBY_URL)) == "leads_unconfirmed"
 
 
 def replaced(home, by=THIRD_URL) -> object:
@@ -306,60 +384,64 @@ def replaced(home, by=THIRD_URL) -> object:
     return lost
 
 
-def test_a_removed_lead_that_still_believes_it_leads_vouches_for_nobody(three):
-    three.leads[STANDBY_URL] = replaced(three)
-    assert three.leads[STANDBY_URL].lead.serving
+@pytest.mark.parametrize("ahead", [0, 9])
+def test_a_removed_lead_that_still_believes_it_leads_reads_nothing(three, ahead):
+    three.join_lead(FOURTH_URL, "Fourth", to=STANDBY_URL)
+    ghost = three.leads[STANDBY_URL] = replaced(three)
+    # A probe can push up the epoch of its list.
+    ghost.lead.endpoints = replace(ghost.endpoints, epoch=ghost.endpoints.epoch + ahead)
+    assert ghost.lead.serving
     for bucket in (None, BUCKET):
-        assert refusal(lambda: ask_old(three, STANDBY_URL, bucket)) == "unauthenticated"
+        assert refusal(lambda: ask_old(three, STANDBY_URL, bucket)) == "leads_unconfirmed"
+    # The lead that replaced it is on its list too, and reads.
     assert ask_old(three, THIRD_URL).role == "retired"
-    # Nor when the lead that replaced it does not answer: it may have.
+    # Two leads serve: whether that one removed this standby is not known.
+    assert refusal(lambda: ask_old(three, FOURTH_URL)) == "leads_unconfirmed"
+    # The lead that replaced it does not answer: it may have.
     third = three.leads.pop(THIRD_URL)
     three.clock.advance(service.LEADS_FRESH_SECONDS)
     assert refusal(lambda: ask_old(three, STANDBY_URL)) == "leads_unconfirmed"
     three.leads[THIRD_URL] = third
-    # Nor for its own history: it learns that it was removed.
-    three.leads[STANDBY_URL].shares_history = True
-    for url in (LEAD_URL, THIRD_URL):
-        assert refusal(lambda: ask(three, STANDBY_URL, url)) == "leads_unconfirmed"
-
-
-def test_two_leads_that_serve_and_no_telling_which_is_the_fleets(three):
-    """The replaced lead's list has since the higher epoch."""
-    ghost = three.leads[STANDBY_URL] = replaced(three)
-    ghost.lead.endpoints = replace(ghost.lead.endpoints, epoch=ghost.lead.endpoints.epoch + 9)
-    for url in (STANDBY_URL, THIRD_URL):
-        assert refusal(lambda: ask_old(three, url)) == "leads_unconfirmed"
+    # Asked for its own history, it learns that it was removed.
+    ghost.shares_history = True
+    assert refusal(lambda: ask(three, STANDBY_URL, LEAD_URL)) == "leads_unconfirmed"
 
 
 def test_a_lead_on_the_list_that_is_off_may_have_taken_the_role(three):
     del three.leads[THIRD_URL]
     assert refusal(lambda: ask_old(three, STANDBY_URL)) == "leads_unconfirmed"
+    # The active lead removes it. That is its word about itself.
     on_active(three, STANDBY_URL, admin.lead_remove, "Third")
     three.clock.advance(service.LEADS_FRESH_SECONDS)
+    assert refusal(lambda: ask_old(three, STANDBY_URL)) == "leads_unconfirmed"
+    relist(three, STANDBY_URL)
     assert ask_old(three, STANDBY_URL).role == "retired"
 
 
-@pytest.mark.parametrize("standby_first", [False, True])
-def test_a_lead_that_the_old_one_never_heard_of_takes_the_role(three, standby_first):
+def test_a_lead_that_the_old_one_never_heard_of_takes_the_role(three):
     """It joined after the move, and the lead in between is lost. Nobody whom
-    the old lead knows can name it, unless that one was a standby meanwhile."""
-    if standby_first:
-        on_active(three, STANDBY_URL, admin.lead_standby, three.lead_id(LEAD_URL))
+    the old lead can ask names it, until the lost one is back."""
     three.join_lead(FOURTH_URL, "Fourth", to=STANDBY_URL)
-    if standby_first:
-        assert copy_registry(three.leads[LEAD_URL], (LEAD_URL,)) == "ok"
     lost = replaced(three, by=FOURTH_URL)
+    assert refusal(lambda: ask_old(three, FOURTH_URL)) == "leads_unconfirmed"
+    three.leads[STANDBY_URL] = lost
+    three.clock.advance(service.LEADS_FRESH_SECONDS)
+    assert ask_old(three, FOURTH_URL).role == "retired"
+    # The lost one names the lead that replaced it, against itself.
+    assert refusal(lambda: ask_old(three, STANDBY_URL)) == "leads_unconfirmed"
+
+
+def test_an_old_lead_that_is_a_standby_hears_of_every_lead(three):
+    relist(three, STANDBY_URL)
+    three.join_lead(FOURTH_URL, "Fourth", to=STANDBY_URL)
+    assert copy_registry(three.leads[LEAD_URL], (LEAD_URL,)) == "ok"
+    replaced(three, by=FOURTH_URL)
     del three.leads[THIRD_URL]
     on_active(three, FOURTH_URL, admin.lead_remove, "Third")
-    if standby_first:
-        assert ask_old(three, FOURTH_URL).role == "retired"
-    else:
-        assert refusal(lambda: ask_old(three, FOURTH_URL)) == "leads_unconfirmed"
-        # The lost lead comes back: its list, however old, names the new one.
-        three.leads[STANDBY_URL] = lost
-        three.clock.advance(service.LEADS_FRESH_SECONDS)
-        assert ask_old(three, FOURTH_URL).role == "retired"
-        assert refusal(lambda: ask_old(three, STANDBY_URL)) == "unauthenticated"
+    assert refusal(lambda: ask_old(three, FOURTH_URL)) == "leads_unconfirmed"
+    # Its next registry copy comes from the lead that took the role.
+    assert copy_registry(three.leads[LEAD_URL], (LEAD_URL,)) == "ok"
+    assert ask_old(three, FOURTH_URL).role == "retired"
 
 
 def test_a_lead_that_was_replaced_answers_once_it_stepped_down(three):

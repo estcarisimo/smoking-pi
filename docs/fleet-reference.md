@@ -553,29 +553,46 @@ registry copy that a standby always takes holds none.
 - **Who may read**: a lead on the fleet's current list, whatever its role,
   with its lead client certificate. A probe's certificate gets
   `unauthenticated`.
-- **How it knows that list**: a lead that was replaced while it was off goes
-  on believing that it leads, so no lead is taken at its word alone, its own
-  included. The lead asked for its history asks every lead that it knows of
-  who leads (`POST /fleet/lead/state`), and every lead that an answer names,
-  at most every 30 s. It goes by the list of the lead that serves with the
-  highest epoch. A lead removed after a move therefore reads nothing, and one
-  that joined after it reads.
+- **How it knows that list**: a removed lead keeps its key and may run other
+  code, so what the caller says never speaks for it. The lead that is asked
+  starts from what it knew before: itself while it serves, or the lead that
+  it handed the role to. It asks that lead who leads
+  (`POST /fleet/lead/state`) and follows the role from one lead to the next.
+  The list is that of the lead that serves. When the role went to the caller
+  itself, it is the list by which it went there. An answer counts for 30 s.
+- **Every other lead on that list has to answer**, and none may say that the
+  role went on, because a lead can take the role without the one that had
+  it. A lead removed after a move therefore reads nothing, and one that
+  joined after it reads.
 - **When it cannot tell**, it answers `leads_unconfirmed` and nothing else.
-  Its log says why:
-    - A lead on that list does not answer. It may have taken the role since.
-      Start it, or upgrade it if it runs an older release. If it is gone, take
-      it off the list with `smoking-pi fleet lead remove LEAD` on the active
-      lead.
-    - Two leads serve, and it is not clear which one took the role last.
-    - Another lead says that this one was removed from the fleet.
-    - This one was replaced and has not stepped down yet.
+  Its log says why, and what to do depends on it:
+
+    | Why | What to do |
+    | --- | --- |
+    | A lead does not answer, and it comes back | Start it. Upgrade it if it runs an older release. |
+    | A lead does not answer and is gone, or a removed lead says that it leads | On the active lead, `smoking-pi fleet lead remove LEAD` for that lead, then `smoking-pi fleet lead standby OLD` for the one that is asked. |
+    | The lead that had the role is lost, and another took it with `--old-lead-gone` | The same two commands, on the lead that took the role. |
+    | A lead that was replaced still serves | Turn it off, or let it step down (it asks once a minute). |
+    | The one that is asked was replaced and has not stepped down yet | Nothing: it asks once a minute. |
+
+- **`fleet lead standby OLD`** gives the old lead the fleet's list. It takes
+  it from the active lead within 10 minutes, and again every 10 minutes from
+  then on. Do it after each move, while the lead that took the role still
+  has it. The old lead then hears of every lead that joins or is removed.
 - **A lead that the old one never heard of** cannot be confirmed: it joined
   after the move, and then took the role with `--old-lead-gone`. Nobody whom
-  the old lead can reach names it. A lead that is a standby hears of every
-  lead that joins, within 10 minutes. So after each move, make the old lead a
-  standby again with `smoking-pi fleet lead standby LEAD`. If it is too late
-  for that, start the lost lead once, because its list names the new one. If
-  that lead is gone for good, no lead can read the old one's history.
+  the old lead can ask names it, and the old lead does not ask it for a
+  registry copy either. Start the lost lead once, because its list names the
+  new one. If that lead is gone for good, no lead can read the old one's
+  history. An old lead that was made a standby in time, and is on, hears of
+  the new one.
+- **What this does not stop**: two attacks by a removed lead that runs other
+  code, both only until the old lead is a standby with a current list. One is
+  by the lead that the old one handed the role to, when the old one never
+  heard of the lead that replaced it. In the other, any lead still on the old
+  one's list poses as the active lead while that one is off, and the old lead
+  takes its registry copy from it. Turn `FLEET_LEAD_SHARE_HISTORY` off once
+  the history is copied.
 - **Which leads answer**: one that leads or led, also once it is a standby
   again. One that never led has nothing to share and answers
   `not_current_lead`.

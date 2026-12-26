@@ -24,6 +24,7 @@ import datetime as dt
 import http.client
 import json
 import logging
+import math
 import re
 import secrets
 import socket
@@ -250,8 +251,9 @@ class LeadService:
         self.history = History(store) if store is not None else None
         self._history_logged: dict[tuple[str, str], float] = {}
         self.transport: Transport = HttpsTransport(timeout=stepdown.TIMEOUT_SECONDS)
-        #: (when, the fleet's leads, or None and why)
-        self._leads: tuple[float, list[dict] | None, str] | None = None
+        #: What the other leads said of who leads (stepdown.leads_now), since when.
+        self._leads_said: dict[tuple, Any] = {}
+        self._leads_asked_at = -math.inf
         self._leads_lock = threading.Lock()
         #: The loss episodes of those probes (fleet/episodes.py), set by the
         #: worker that reads them; None answers nothing about them.
@@ -936,7 +938,8 @@ class LeadService:
         if not self.shares_history:
             raise Refused("history_not_shared", f"history asked by lead {lead_id}: "
                           "FLEET_LEAD_SHARE_HISTORY is off", _version=version)
-        self._listed(cert, lead_id, ("active", "standby", "retired"), self._fleet_leads(version))
+        self._listed(cert, lead_id, ("active", "standby", "retired"),
+                     self._fleet_leads(lead_id, version))
         if self.store is None or not self.store.ready():
             raise Refused("unavailable", "history: this lead's InfluxDB is not available",
                           retry_after=STORE_RETRY_AFTER["influx"], _version=version)
@@ -948,28 +951,25 @@ class LeadService:
             self._history_log(lead_id, req.bucket)
         return req, version, buckets
 
-    def _fleet_leads(self, version: int) -> list[dict]:
-        """The fleet's leads, to decide who may read its history
-        (stepdown.leads_now): a lead removed since this one last heard of the
-        fleet reads nothing here, and one that joined since reads it."""
+    def _fleet_leads(self, caller: str, version: int) -> list[dict]:
+        """The fleet's leads, to decide whether ``caller`` may read this one's
+        history (stepdown.leads_now): a lead removed since this one last heard
+        of the fleet reads nothing here, and one that joined since reads it."""
         if self.lead.role == "active" and not self.lead.serving:
             raise Refused("leads_unconfirmed", "history: another lead has the role, and this one "
                           "has not stepped down yet", retry_after=LEADS_FRESH_SECONDS,
                           _version=version)
         with self._leads_lock:
-            if (self._leads is None
-                    or self.monotonic() - self._leads[0] >= LEADS_FRESH_SECONDS):
-                leads, why = None, ""
-                try:
-                    leads = stepdown.leads_now(self.paths, self.lead, self.ca, self.transport)
-                except stepdown.LeadsUnknown as err:
-                    why = err.args[0]
-                self._leads = self.monotonic(), leads, why
-            _when, leads, why = self._leads
-        if leads is None:
-            raise Refused("leads_unconfirmed", f"history: {why}",
-                          retry_after=LEADS_FRESH_SECONDS, _version=version)
-        return leads
+            if self.monotonic() - self._leads_asked_at >= LEADS_FRESH_SECONDS:
+                self._leads_said, self._leads_asked_at = {}, self.monotonic()
+            try:
+                return stepdown.leads_now(self.paths, self.lead, self.ca, self.transport, caller,
+                                          self._leads_said)
+            except stepdown.LeadsUnknown as err:
+                why = err.args[0]
+        raise Refused("leads_unconfirmed", f"history asked by lead {caller}, which cannot be "
+                      f"confirmed: {why} (docs/fleet-reference.md, \"The history another lead "
+                      "reads\")", retry_after=LEADS_FRESH_SECONDS, _version=version)
 
     def _history_log(self, lead_id: str, bucket: str) -> None:
         now, key = self.monotonic(), (lead_id, bucket)
