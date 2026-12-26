@@ -18,6 +18,7 @@ from test_standby import STANDBY_URL, Wsgi
 from fleet import admin, copyhistory, directory, protocol, stepdown
 from fleet.admin import Refusal
 from fleet.copyhistory import Row, Source, Term
+from fleet.history import TooLarge
 from fleet.influx import InfluxRefused
 from fleet.transport import TransportError
 
@@ -179,21 +180,21 @@ def test_an_hour_that_does_not_arrive_keeps_the_record_open(home, nth):
     assert_all_here(home)
 
 
-@pytest.mark.parametrize("what", ["refused", "refused after it took them", "lost", "not sent"])
+@pytest.mark.parametrize("what", ["refused", "refused after it took them", "lost", "one not sent"])
 def test_this_leads_own_points_do_not_stand_for_those_that_did_not_arrive(tmp_path, what):
-    """In the hour of the move the old lead has one point, this one ten."""
+    """In the hour of the move the old lead has two points, this one more."""
     home = FullHome(tmp_path)
     home.measure(hours=30)
     home.clock.advance(HOUR - home.clock() % HOUR + 60)
-    home.measure()
+    home.measure(hours=0.05, every=180)
     hour = int(home.clock()) // HOUR * HOUR
     home.move(STANDBY_URL)
     home.clock.advance(120)
-    home.measure(hours=0.75, every=300)
+    home.measure(hours=0.7, every=300)
     home.report(STANDBY_URL)
     home.share()
     name = f"node-{NODE}"
-    assert home.counts(LEAD_URL, name)[hour] == 1 < home.counts(STANDBY_URL, name)[hour]
+    assert home.counts(LEAD_URL, name)[hour] == 2 < home.counts(STANDBY_URL, name)[hour]
 
     copy, said = home.copier()
     write, points = copy.writer.write_packed, copy.remote.points
@@ -208,9 +209,10 @@ def test_this_leads_own_points_do_not_stand_for_those_that_did_not_arrive(tmp_pa
         if what != "lost":
             raise InfluxRefused(500)
 
-    if what == "not sent":  # deleted there since it was counted
+    if what == "one not sent":  # deleted there since it was counted
         copy.remote.points = lambda bucket, at: (
-            gzip.compress(b"") if (bucket, at) == (name, hour) else points(bucket, at))
+            points(bucket, at) if (bucket, at) != (name, hour) else
+            gzip.compress(gzip.decompress(points(bucket, at)).splitlines(True)[0]))
     else:
         copy.writer.write_packed = write_but_one
     assert copy.run() is False
@@ -222,6 +224,17 @@ def test_this_leads_own_points_do_not_stand_for_those_that_did_not_arrive(tmp_pa
     copy, _ = home.copier()
     assert copy.run() is True
     assert home.view(STANDBY_URL)["history"] is None
+
+
+def test_an_hour_too_dense_to_read_back_is_not_done(home):
+    def too_large(*_args):
+        raise TooLarge()
+
+    copy, said = home.copier()
+    copy.here.points = too_large
+    assert copy.run() is False
+    assert "this lead holds over 32 MiB of it" in said[-1]
+    assert home.view(STANDBY_URL)["history"] is not None
 
 
 def test_a_probe_that_did_not_report_yet_is_said_and_closed_by_another_run(tmp_path):
