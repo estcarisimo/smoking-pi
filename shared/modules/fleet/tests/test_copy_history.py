@@ -12,22 +12,26 @@ from types import SimpleNamespace
 import pytest
 from leadkit import LEAD_URL, NODE, NODE2
 from movekit import HOUR, NODE3, THIRD_URL, FullHome, iso
+from test_lead_history import relist
 from test_standby import STANDBY_URL, Wsgi
 
 from fleet import admin, copyhistory, directory, protocol, stepdown
 from fleet.admin import Refusal
 from fleet.copyhistory import Row, Source, Term
+from fleet.influx import InfluxRefused
 from fleet.transport import TransportError
 
 BUCKETS = [f"node-{NODE}", f"node-{NODE2}", f"node-{NODE3}", "fleet"]
 
 
 def moved(tmp_path, **kw) -> FullHome:
-    """30 hours on the first lead, the move, 3 hours on the new one."""
+    """30 hours on the first lead, the move, 3 hours on the new one. No point
+    came to both."""
     home = FullHome(tmp_path, **kw)
     home.measure(hours=30)
     home.moved_at = home.clock()
     home.move(STANDBY_URL)
+    home.clock.advance(60)
     home.measure(hours=3)
     home.report(STANDBY_URL)
     home.share()
@@ -173,6 +177,51 @@ def test_an_hour_that_does_not_arrive_keeps_the_record_open(home, nth):
     assert home.fakes[LEAD_URL].read == [(f"node-{NODE}", lost)]
     assert home.view(STANDBY_URL)["history"] is None
     assert_all_here(home)
+
+
+@pytest.mark.parametrize("what", ["refused", "refused after it took them", "lost", "not sent"])
+def test_this_leads_own_points_do_not_stand_for_those_that_did_not_arrive(tmp_path, what):
+    """In the hour of the move the old lead has one point, this one ten."""
+    home = FullHome(tmp_path)
+    home.measure(hours=30)
+    home.clock.advance(HOUR - home.clock() % HOUR + 60)
+    home.measure()
+    hour = int(home.clock()) // HOUR * HOUR
+    home.move(STANDBY_URL)
+    home.clock.advance(120)
+    home.measure(hours=0.75, every=300)
+    home.report(STANDBY_URL)
+    home.share()
+    name = f"node-{NODE}"
+    assert home.counts(LEAD_URL, name)[hour] == 1 < home.counts(STANDBY_URL, name)[hour]
+
+    copy, said = home.copier()
+    write, points = copy.writer.write_packed, copy.remote.points
+
+    def write_but_one(org, bucket, body):
+        [first, *_] = gzip.decompress(body).splitlines()
+        if bucket != name or int(first.rsplit(b" ", 1)[1]) // 10**9 // HOUR * HOUR != hour:
+            write(org, bucket, body)
+            return
+        if what == "refused after it took them":
+            write(org, bucket, body)
+        if what != "lost":
+            raise InfluxRefused(500)
+
+    if what == "not sent":  # deleted there since it was counted
+        copy.remote.points = lambda bucket, at: (
+            gzip.compress(b"") if (bucket, at) == (name, hour) else points(bucket, at))
+    else:
+        copy.writer.write_packed = write_but_one
+    assert copy.run() is False
+    assert "NOT COPIED: 1 hours, the first Kitchen Pi" in said[-1]
+    assert copy.ledger.hours(name)[hour].state == "failed"
+    assert home.view(STANDBY_URL)["history"] is not None
+    if what != "refused after it took them":
+        assert_missing_on_record(home, STANDBY_URL, times(home, LEAD_URL))
+    copy, _ = home.copier()
+    assert copy.run() is True
+    assert home.view(STANDBY_URL)["history"] is None
 
 
 def test_a_probe_that_did_not_report_yet_is_said_and_closed_by_another_run(tmp_path):
@@ -369,7 +418,7 @@ def test_a_lead_that_restarts_is_waited_for_and_one_that_is_gone_is_not(home):
     slept.clear()
     copy, _ = home.copier(sleep=slept.append,
                           transport=Flaky(40, 10**6, **{LEAD_URL: home.leads[LEAD_URL]}))
-    with pytest.raises(Refusal, match="does not answer .refused., for 15 minutes"):
+    with pytest.raises(Refusal, match="after 15 minutes: .* does not answer .refused."):
         copy.run()
 
 
@@ -499,11 +548,21 @@ def test_a_record_has_as_many_periods_as_another_lead_takes():
     assert all(any(a <= since and until <= b for a, b, _why in left) for since, until in gone)
 
 
-def test_a_line_that_ends_in_a_number_is_not_a_time():
-    hour = 1_800_000_000 // HOUR * HOUR
-    lines = f'm text="a\n 7\nb {hour - 1}000000000\n" {hour + 90}000000000\nm v=1 {hour + 60}5\n'
-    lines += f"m v=1 {hour + 60}500000000\n"
-    assert copyhistory._edges(hour, gzip.compress(lines.encode())) == (hour + 60, hour + 90)
+def test_the_values_of_an_hour_whatever_lines_they_are_on():
+    series, odd = r"odd\,\ name,k\=ey=a\b\,\=\ c", 'm,t="x"'
+    text = r'''text="two
+lines 7
+b, c=1 5
+\" end\\"'''
+    joined = f"{series} {text},\"n=1i,x\\ y=2.5e-07 100\n{odd} v=t 7\n{odd} v=t 8\n"
+    split = f'{odd} v=t 8\n{series} "n=1i 100\n{series} x\\ y=2.5e-07 100\n' \
+            f"{odd} v=t 7\n{series} {text} 100\n"
+    assert {(s.decode(), f.decode(), at) for s, f, at in copyhistory._values(
+        gzip.compress(joined.encode()))} == {
+            (series, text, 100), (series, '"n=1i', 100), (series, r"x\ y=2.5e-07", 100),
+            (odd, "v=t", 7), (odd, "v=t", 8)}
+    assert sorted(copyhistory._values(gzip.compress(joined.encode()))) == sorted(
+        copyhistory._values(gzip.compress(split.encode())))
 
 
 def gaps(home, url) -> list:
@@ -793,7 +852,9 @@ def test_a_standby_copies_from_a_lead_that_retired_before(tmp_path):
 
 def test_only_the_active_lead_changes_what_it_has_on_record(tmp_path):
     """The first lead led twice. It copies from the second one, which led in
-    between, while a third one leads, and again when it leads."""
+    between, while a third one leads, and again when it leads. The second one
+    hears only from the first that the third has the role, which counts for
+    nothing."""
     home = FullHome(tmp_path)
     home.join_lead(THIRD_URL, "Third")
     for url in (STANDBY_URL, LEAD_URL, THIRD_URL):
@@ -802,6 +863,11 @@ def test_only_the_active_lead_changes_what_it_has_on_record(tmp_path):
     home.measure(hours=5)
     home.share(STANDBY_URL)
     lacked = gaps(home, LEAD_URL)
+    copy, _ = home.copier(to=LEAD_URL, ref=home.lead_id(STANDBY_URL))
+    with pytest.raises(Refusal, match="cannot tell whether this Pi is one of"):
+        copy.run()
+    relist(home, THIRD_URL, old=STANDBY_URL)
+    home.share(STANDBY_URL)
     copy, _ = home.copier(to=LEAD_URL, ref=home.lead_id(STANDBY_URL))
     assert copy.run() is True and gaps(home, LEAD_URL) == lacked != []
     home.move(LEAD_URL)
@@ -836,9 +902,10 @@ def test_a_host_that_joined_after_the_move_copies_from_the_old_lead(tmp_path):
 def test_an_old_lead_that_cannot_ask_the_others_says_what_to_run(home):
     del home.leads[STANDBY_URL]
     copy, said = home.copier()
-    with pytest.raises(Refusal, match="for 15 minutes"):
+    with pytest.raises(Refusal, match="after 15 minutes"):
         copy.run()
-    assert "does not answer" in said[0] and "fleet lead remove LEAD" in said[0]
+    assert "fleet lead remove LEAD" in said[0]
+    assert f"fleet lead standby {home.lead_id(LEAD_URL)[:8]}." in said[0]
 
 
 # -- the command's outputs ------------------------------------------------------------

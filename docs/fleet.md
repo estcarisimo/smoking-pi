@@ -1054,7 +1054,7 @@ Cabin: 8760 hours, 2026-01-31 05:00 to 2027-01-31 05:00
 Cabin: 65 of 8760 hours, about 134 min left
 ```
 
-It copies one hour at a time and counts each hour on both leads. A year of
+It copies one hour at a time and reads each hour back on this lead. A year of
 a probe can take hours, so run it in a session that stays open, such as
 `tmux`. You can stop it, or lose the connection, at any point. Run it again
 and it goes on from the hours it has.
@@ -1098,10 +1098,23 @@ and it goes on from the hours it has.
   and run it again, that data comes back.
 - **Do it before `fleet lead remove`** of the old lead. The command asks
   only a lead that is still in the fleet's list of leads.
-- **The old lead asks the fleet's other leads** whether this Pi is one of
-  them. When one of them does not answer, the command waits and says so.
-  Start that lead. If it is gone for good, run
-  `sudo smoking-pi fleet lead remove LEAD` on the active lead.
+- **The old lead checks with the fleet's other leads** that this Pi is one
+  of them, starting from the lead that it handed the role to. When one of
+  them does not answer, the command waits and says so. Start that lead. If
+  it is gone for good, or if it was lost and this Pi took the role without
+  it, run these two on the active lead. The old lead takes the fleet's list
+  from it within 10 minutes, while the command waits:
+
+    ```bash
+    sudo smoking-pi fleet lead remove LOST
+    sudo smoking-pi fleet lead standby Home    # the old lead
+    ```
+
+- **Make the old lead a standby after each move**, with the second of these
+  commands. It then hears of every lead that joins or is removed. An old
+  lead that never heard of the lead that took the role cannot be read
+  ([the reference](fleet-reference.md#the-history-another-lead-reads) says
+  what helps then).
 - **`--from LEAD`** names the lead to copy from. Without it, that is the
   active lead, or the lead this one took the role from.
 

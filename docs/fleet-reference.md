@@ -572,6 +572,7 @@ registry copy that a standby always takes holds none.
     | A lead does not answer, and it comes back | Start it. Upgrade it if it runs an older release. |
     | A lead does not answer and is gone, or a removed lead says that it leads | On the active lead, `smoking-pi fleet lead remove LEAD` for that lead, then `smoking-pi fleet lead standby OLD` for the one that is asked. |
     | The lead that had the role is lost, and another took it with `--old-lead-gone` | The same two commands, on the lead that took the role. |
+    | The lead that asks took the role from this one and handed it on | On the active lead, `smoking-pi fleet lead standby OLD`. |
     | A lead that was replaced still serves | Turn it off, or let it step down (it asks once a minute). |
     | The one that is asked was replaced and has not stepped down yet | Nothing: it asks once a minute. |
 
@@ -623,11 +624,16 @@ registry copy that a standby always takes holds none.
 one-off container of the `fleet-lead` service. The lead service keeps
 running. The guide has [the steps](fleet.md#bringing-the-history-over).
 
-- **One hour**: the other lead counts it and sends its points, this lead
-  writes them and counts its own. The hour is done when this lead holds at
-  least as many values of every measurement, the rule of
-  [the probe's reconciliation](#verifying-the-leads-copy). After three
-  tries it is `failed`. A point written twice is one point.
+- **One hour**: the other lead counts it and sends its points. This lead
+  writes them, reads the hour back and compares it value by value (series,
+  field, value and time). The hour is done when InfluxDB here took every
+  point, every value that was sent is read back, and there are at least as
+  many as the other lead counted. After three tries it is `failed`. A point
+  written twice is one point.
+- **The hour of a move** is why it does not count what it holds. This lead
+  then has points of that hour that came to it directly. They can outnumber
+  the other lead's, so a count here would say that the hour is complete
+  without one point copied.
 - **The ledger** is `lead/history-copy.db` in the lead's state volume, and
   holds no secret:
 
@@ -668,7 +674,7 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
   period off the record.
 - **What it does not notice**: a loss of less than an hour, between two
   points or right after the probe joined, and points that this lead loses
-  after it counted them.
+  after it read them back.
 - **The time before the probe joined** is on record as well, because a probe
   can send its lead what it measured before. It goes when the lead that the
   probe joined says `joined_at`: that lead was never sent anything older.
@@ -698,8 +704,10 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
 - **What it costs**: on a desktop, with both leads on one InfluxDB 2.9.1,
   an hour of 23,400 values took 0.92 s from start to end
   (median of 24, from 0.70 to 1.34 s), with the pause that keeps the other
-  lead at half of its time. A year at that rate takes about 2.2 hours. It
-  was not measured on a Pi.
+  lead at half of its time. This lead then counted the hour. To read it back
+  and compare it takes 0.11 s longer (medians of 10), which with the pause
+  should add half an hour to the 2.2 hours that a year takes at that rate.
+  Neither was measured on a Pi.
 
 ## Taking the role without the old lead
 

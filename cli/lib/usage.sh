@@ -233,8 +233,8 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      On a standby (before the move) or on the lead that took
                      the role (after it): copy here the history another lead
                      holds of the fleet, one hour at a time, each hour
-                     counted on both. Stop it and run it again at any time:
-                     it goes on from there. The other lead must share its
+                     read back here. Stop it and run it again at any time: it
+                     goes on from there. The other lead must share its
                      history first ('config set FLEET_LEAD_SHARE_HISTORY
                      true' on it). Deletes nothing on either. --status: hours
                      done, pending, failed and gone.

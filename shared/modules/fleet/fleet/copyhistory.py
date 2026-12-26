@@ -7,8 +7,9 @@
 took the role (after it).
 
 One hour of one bucket at a time: the other lead counts it and sends its
-points (fleet/history.py), this one writes them and counts its own. The hour
-is done when this lead holds at least as many values of every measurement.
+points (fleet/history.py), this one writes them and reads them back. The hour
+is done when every value is here. A count here would not say that: in the hour
+in which the role moved, this lead also has points of its own.
 
 * **Resumable.** The ledger (:class:`Ledger`) records each hour once
   InfluxDB here has it, so a run stopped anywhere goes on from there. A point
@@ -19,8 +20,8 @@ is done when this lead holds at least as many values of every measurement.
   grew.
 * **The record closes on evidence.** A period this lead lacks (``gaps``,
   fleet/store.py) goes only where a lead that was copied from says that it
-  led then, and points of that time are here, counted on both leads after
-  that one stopped leading. A count of zero is no evidence. The rest stays,
+  led then, and its points of that time are here, by a count of that lead
+  after it stopped leading. A count of zero is no evidence. The rest stays,
   and the command says why (:func:`still_missing`).
 * **Nothing is deleted**, and nothing is changed on the other lead.
 """
@@ -30,7 +31,6 @@ from __future__ import annotations
 import argparse
 import fcntl
 import gzip
-import io
 import json
 import math
 import re
@@ -45,7 +45,7 @@ from typing import Any, Callable, Collection, Iterator, NamedTuple
 
 from . import pki, protocol, reconcile, roster, settings, statefile
 from .admin import Refusal, _loaded, _roster_match
-from .history import AWAY_SECONDS, UNKNOWN_BUCKET, History, Later
+from .history import AWAY_SECONDS, UNKNOWN_BUCKET, History, Later, TooLarge
 from .influx import Influx, InfluxError, InfluxUnreachable, http_sender
 from .layout import LeadPaths, lead_paths
 from .lead import make_store
@@ -73,7 +73,12 @@ SILENCE_SECONDS = HOUR
 #: The most periods a probe's record keeps (another lead takes 256 of them:
 #: protocol.HistoryBucket.lacks).
 MAX_PERIODS = 200
-_AT = re.compile(rb" (\d+)$")
+#: A line of the points fleet/history.py sends: the series, its fields and the
+#: time. A quoted text can hold anything, also line ends.
+_FIELD = rb'(?:[^,= \\\n]|\\.)+=(?:"(?:[^"\\]|\\.)*"|[^," \n]+)'
+_FIELDS = re.compile(_FIELD, re.DOTALL)
+_POINT = re.compile(rb"((?:[^ \\\n]|\\.)+) (" + _FIELD + rb"(?:," + _FIELD + rb")*) (\d+)\n",
+                    re.DOTALL)
 
 
 def _minute(ts: int) -> str:
@@ -285,10 +290,11 @@ class Remote:
             return b""
         if error.code == "leads_unconfirmed":
             raise Later(
-                f"{self.name} cannot tell whether this Pi is one of the fleet's leads. A lead on "
-                f"the fleet's list does not answer {self.name}, or two of them say that they "
-                "lead (why, on it: smoking-pi logs fleet-lead). Start that lead, or run on the "
-                "active one: sudo smoking-pi fleet lead remove LEAD",
+                f"{self.name} cannot tell whether this Pi is one of the fleet's leads (why, on it: "
+                "smoking-pi logs fleet-lead). If a lead is off, start it. If it is gone, run on "
+                "the active lead: sudo smoking-pi fleet lead remove LEAD. Then, also there: sudo "
+                f"smoking-pi fleet lead standby {self.entry['lead_id'][:8]}. {self.name} takes "
+                "the fleet's list from it within 10 minutes",
                 error.retry_after or AWAY_SECONDS)
         if UNKNOWN_BUCKET in (error.reasons or ()):
             raise Refusal(f"Stopped: a probe's data was deleted on {self.name} during this run. "
@@ -345,13 +351,14 @@ def _terms(terms: list[dict]) -> list[Term]:
                  t.get("took_from"), t.get("handed_to")) for t in terms]
 
 
-def _edges(hour: int, body: bytes) -> tuple[int | None, int | None]:
-    """The seconds of the first and the last point of an hour's gzip line
-    protocol. A line that is part of a text has no time of that hour."""
-    with gzip.open(io.BytesIO(body)) as lines:
-        times = [at for line in lines if (found := _AT.search(line))
-                 and hour <= (at := int(found[1]) // 10**9) < hour + HOUR]
-    return (min(times), max(times)) if times else (None, None)
+def _values(body: bytes) -> Iterator[tuple[bytes, bytes, int]]:
+    """Every value of an hour of points: its series, its field with the value,
+    and its time in nanoseconds. Two leads that hold the same points can put
+    their fields on different lines (seed.to_line_protocol)."""
+    for point in _POINT.finditer(gzip.decompress(body)):
+        series, fields, at = point.groups()
+        for field in _FIELDS.findall(fields):
+            yield series, field, int(at)
 
 
 def _both(one: list, other: list) -> list[tuple[float, float]]:
@@ -593,14 +600,20 @@ class Copy:
                 why = "it is over 32 MiB, the most one answer holds"
                 break
             why = self._patient(lambda: self._write(name, body))
-            mine = self._patient(lambda: self.here.count(name, hour, folded=False))
-            if reconcile.complete(theirs, mine):
-                since, until = _edges(hour, body)
-                self.ledger.record(name, hour, now._replace(since=since, until=until))
+            sent = set(_values(body))
+            try:
+                here = sent.intersection(_values(self._patient(
+                    lambda: self.here.points(name, hour))))
+            except TooLarge:
+                why = "this lead holds over 32 MiB of it, the most that is read back"
+                break
+            if why is None and len(here) == len(sent) >= total:
+                times = [at // 10**9 for _series, _field, at in sent]
+                self.ledger.record(name, hour, now._replace(since=min(times), until=max(times)))
                 return
         self.ledger.record(name, hour, now._replace(
             state="failed", term=None,
-            why=why or f"{total} values there, {sum(mine.values())} here"))
+            why=why or f"{total} values there, {len(here)} of them here"))
 
     def _write(self, name: str, body: bytes) -> str | None:
         """None, or why InfluxDB here did not take every point."""
@@ -623,7 +636,7 @@ class Copy:
                 if not waited and later.retry_after >= AWAY_SECONDS:
                     self.say(f"Waiting: {later.why}.")
                 if waited >= PATIENCE_SECONDS:
-                    raise Refusal(f"Stopped: {later.why}, for {waited // 60} minutes. What was "
+                    raise Refusal(f"Stopped after {waited // 60} minutes: {later.why}. What was "
                                   "copied stays, and another run goes on from here.") from None
                 self.sleep(later.retry_after)
                 waited += later.retry_after
@@ -648,11 +661,11 @@ class Copy:
                      f"{there}'s data.")
             return False
         if self.term is None:
-            self.say(f"Done for now: every hour {there} held is here, counted. {there} still "
+            self.say(f"Done for now: every hour {there} held is here, read back. {there} still "
                      "leads, so run this again after the move: it copies what came since, and "
                      "counts these hours there once more.")
             return True
-        self.say(f"Done: every hour {there} holds is here, counted hour by hour.")
+        self.say(f"Done: every hour {there} holds is here, read back value by value.")
         if gone:
             name, hour, _why = gone[0]
             self.say(f"DELETED on {there}: {len(gone)} hours, the first {self._named(name)} "

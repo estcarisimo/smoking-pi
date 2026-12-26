@@ -258,11 +258,11 @@ def on_active(home, url, command, name):
     return home.start_lead(url)
 
 
-def relist(home, active: str) -> None:
-    """`smoking-pi fleet lead standby` for the first lead, on the active one.
-    With its next registry copy the first lead has the fleet's list."""
-    on_active(home, active, admin.lead_standby, home.lead_id(LEAD_URL))
-    assert copy_registry(home.leads[LEAD_URL], (LEAD_URL,)) == "ok"
+def relist(home, active: str, old: str = LEAD_URL) -> None:
+    """`smoking-pi fleet lead standby` for a lead that handed the role over, on
+    the active one. With its next registry copy it has the fleet's list."""
+    on_active(home, active, admin.lead_standby, home.lead_id(old))
+    assert copy_registry(home.leads[old], (old,)) == "ok"
     home.clock.advance(service.LEADS_FRESH_SECONDS)
 
 
