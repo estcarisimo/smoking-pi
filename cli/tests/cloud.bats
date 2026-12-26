@@ -742,6 +742,7 @@ Set HCLOUD_TOKEN to look for leads in its Hetzner project too." ] || { echo "$ou
     says "Hetzner bills EUR 6.56/month for it, without VAT, until it is deleted, whether the lead is used or not."
     says "$(ssh-keygen -l -f "$SIMS"/hostkey-*.pub | cut -d' ' -f2)"
     says "the lead answers at https://203.0.113.102:8443"
+    says "This lead sends no alerts: a dedicated lead runs no alerter."
     says "It is as the modules of this release ask for."
     says "Grafana: ssh -L 3000:localhost:3000 smokingpi@203.0.113.102, then http://localhost:3000/"
     happened_in_order "POST primary_ips" "POST servers"

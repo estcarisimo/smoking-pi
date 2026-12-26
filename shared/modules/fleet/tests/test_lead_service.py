@@ -10,6 +10,7 @@ import threading
 import pytest
 
 from fleet import admin, pki, protocol, registry
+from fleet.lead import lead_facts
 from leadkit import (INSTANCE, INSTANCE2, LEAD_URL, NODE, NODE2, Clock, call, csr_pem,
                      enroll, enroll_body, heartbeat_body, make_lead, new_join, rebuild)
 
@@ -305,6 +306,31 @@ def test_a_heartbeat_says_whether_this_lead_alerts_for_a_storeless_probe(tmp_pat
                                   epoch=dedicated.endpoints.epoch),
                    cert_pem=leaf_of(again))
     assert protocol.HeartbeatResponse.from_wire(out).lead_alerts is False
+
+
+@pytest.mark.parametrize("role, alerts", [("all", True), ("lead", False)])
+def test_the_status_names_the_probes_with_no_store_and_whether_this_lead_alerts(
+        tmp_path, monkeypatch, role, alerts):
+    monkeypatch.setenv("COMPOSE_PROFILES", "influxdb,alerts,fleet-lead")
+    monkeypatch.setenv("SMOKING_PI_ROLE", role)
+    paths, service = make_lead(tmp_path)
+    for node_id, instance, name, caps in (
+            (NODE, INSTANCE, "Cabin", ["influxdb", "replication", "alerts_by_lead"]),
+            (NODE2, INSTANCE2, "Attic", ["influxdb", "replication", "seed"])):
+        _key, resp = enroll(service, paths, node_id=node_id, instance=instance, name=name)
+        status, _out = call(service, "POST", "/fleet/heartbeat",
+                            heartbeat_body(node_id=node_id, instance=instance, node_name=name,
+                                           epoch=service.endpoints.epoch, capabilities=caps),
+                            cert_pem=leaf_of(resp))
+        assert status == 200
+
+    def facts():
+        return lead_facts(paths, service.ca, service.registry, None, service.lead)
+
+    assert facts()["probes_with_no_store"] == ["Cabin"]
+    assert facts()["alerts_for_probes"] is alerts
+    admin.revoke(paths, NODE[:8])
+    assert facts()["probes_with_no_store"] == []
 
 
 def test_two_installations_with_one_node_id_are_duplicate_node(enrolled):

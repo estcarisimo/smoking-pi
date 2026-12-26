@@ -35,7 +35,7 @@ from .directory import Directory
 from .layout import LeadPaths, lead_paths
 from .protocol import valid_uuid
 from .registry import (REGISTRY_PROBLEMS, Registry, RegistryError, RegistryMissing,
-                       RegistryUnreadable)
+                       RegistryUnreadable, keeps_history)
 
 log = logging.getLogger("fleet")
 
@@ -154,6 +154,11 @@ def lead_facts(paths: LeadPaths, ca: pki.CA | None, registry: Registry | None,
                     1 for n in nodes
                     if (n.get("lead_epoch") or 0) == lead_state.endpoints.epoch
                     and roster.reported_lead(n) not in (None, lead_state.lead_id))
+                if lead_state.serving:
+                    # Only this lead can alert for them (settings.lead_alerts).
+                    out["alerts_for_probes"] = settings.lead_alerts()
+                    out["probes_with_no_store"] = sorted(
+                        n["node_name"] for n in nodes if keeps_history(n) is False)
             except Exception:  # a locked registry must not stop the status
                 out["nodes_ahead"] = out["nodes_other_list"] = None
             if lead_state.role == "active":

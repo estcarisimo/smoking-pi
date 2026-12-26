@@ -254,6 +254,11 @@ if "lead" in role:
         if isinstance(facts.get("history_reader"), dict) else None,
         # The store nodes replicate to (fleet/store.py facts; no secret).
         "store": facts.get("store") if isinstance(facts.get("store"), dict) else None,
+        # Whether this lead's alerter alerts for the probes with no store,
+        # and those probes, by name (fleet/lead.py; absent from an older lead).
+        "alerts_for_probes": facts.get("alerts_for_probes"),
+        "probes_with_no_store": facts.get("probes_with_no_store")
+        if isinstance(facts.get("probes_with_no_store"), list) else None,
         # When the lead service wrote these facts (every minute, fleet/lead.py
         # housekeeping): a standby's list changes only at its registry copy,
         # so a status read just after a copy may still show the one before.
@@ -283,6 +288,8 @@ if "lead" in role:
     roles[role] += (" (its own measurements are in the Fleet views)" if mode == "node"
                     else " (its own measurements stay out of the Fleet views)")
 _lead_now = out.get("lead") or {}
+_not_active = bool(_lead_now.get("role") not in (None, "active") or _lead_now.get("superseded")
+                   or _lead_now.get("removed"))
 if (role == "lead" and agent_state == "off" and out["lead_mode"] == "node"
         and _lead_now.get("role") == "active" and not _lead_now.get("superseded")
         and not _lead_now.get("removed")):
@@ -291,6 +298,17 @@ if (role == "lead" and agent_state == "off" and out["lead_mode"] == "node"
     # the role. (Whether an agent that is off is enrolled is not known here.)
     enrolled_text = (f"no, or its agent is off: its own measurements would not follow the "
                      f"lead role to another Pi ('{cli} fleet join --self' does both)")
+elif role == "lead" and agent_state == "off" and e["FLEET_HOST_ROLE"] == "lead":
+    enrolled_text = "not needed (this host measures nothing)"
+elif role == "lead" and agent_state == "off" and _not_active and out["lead_mode"] == "dedicated":
+    enrolled_text = ("not needed (FLEET_LEAD_MODE=dedicated: this host's own measurements stay out "
+                     "of the fleet)")
+elif role == "lead" and agent_state == "off" and _not_active:
+    # Not the lead any more, or not yet: like any probe's, its measurements
+    # get to the lead through its agent alone.
+    enrolled_text = (f"no, or its agent is off: this host is not the fleet's active lead, so its "
+                     f"own measurements reach that lead only through its agent (sudo {cli} enable "
+                     "fleet, then look at this line again)")
 elif role == "lead" and agent_state == "off":
     enrolled_text = "not needed (this host is the lead)"
 elif agent_state == "off":
@@ -765,6 +783,15 @@ if lead is not None:
                 print(f"  credential: this lead holds InfluxDB's operator token: whoever takes "
                       f"it over administers InfluxDB. Give it its own: sudo {cli} fleet lead "
                       "credential")
+            if lead["probes_with_no_store"] and lead["alerts_for_probes"] is False:
+                print("  NO ALERTS:  nothing alerts for "
+                      + ", ".join(map(str, lead["probes_with_no_store"]))
+                      + ": a probe with no store runs no alerter, and "
+                      + ("this dedicated lead runs none either. To have alerts, give the probe "
+                         f"its store again: on it, {cli} role probe --store"
+                         if e["FLEET_HOST_ROLE"] == "lead" else
+                         f"alerts are off on this lead: {cli} enable alerts")
+                      + " (docs/probe-no-store.md, \"Who alerts\")")
             # The node directory the Fleet views read (docs/fleet.md, "Seeing the fleet").
             directory = store.get("directory") or {}
             for gone in directory.get("no_new_data") or []:
