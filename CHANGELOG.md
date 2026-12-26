@@ -224,6 +224,15 @@ version gets a matching GitHub release and git tag.
   so that answer is a warning and the build stays green. The scope and
   `mode=max` are unchanged, and the next run writes the index again. The
   release workflow does not use this cache.
+- **Six answers of the `smoking-pi` command no longer depend on timing.**
+  Bash writes a text to a pipe line by line. A reader such as `grep -q` leaves
+  at its match, and when more was still to be written, the writer failed. The
+  command took that for the answer. On a busy machine, `smoking-pi url` left
+  out the `.local` name in about 1 of 200 calls, and a test failed in CI for
+  it. The same shape decided whether the ports answer on the LAN, whether the
+  SSH agent has the key for a cloud lead, what the OpenClaw automations are,
+  and whether one that could not be removed is still there. None of these
+  reads a pipe that closes early any more.
 
 ## [2.71.1] — 2026-12-22
 

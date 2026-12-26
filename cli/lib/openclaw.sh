@@ -638,7 +638,7 @@ for j in jobs:
 
 # Field $2 (1-based) of role $1's line in $OC_JOBS.
 openclaw_job_field() {
-    printf '%s\n' "$OC_JOBS" | awk -F'\t' -v r="$1" -v f="$2" '$1 == r { print $f; exit }'
+    awk -F'\t' -v r="$1" -v f="$2" '$1 == r { print $f; exit }' <<< "$OC_JOBS"
 }
 
 # Create or update one job: $1 role, $2 name, $3 cron, $4 zone, $5 prompt,
@@ -711,7 +711,7 @@ openclaw_rm_job() {
     for entry in "${failed[@]}"; do
         id="${entry%%$'\t'*}"
         if [ "$jobs" != $'\t__unreadable__' ] \
-            && ! printf '%s\n' "$jobs" | awk -F'\t' '{ print $2 }' | grep -Fqx -- "$id"; then
+            && ! grep -Fqx -- "$id" <(awk -F'\t' '{ print $2 }' <<< "$jobs"); then
             echo "  $2: removed ($3)."
         else
             echo "  WARNING: '$2' ($id) could not be removed. OpenClaw said:" >&2
@@ -891,7 +891,7 @@ openclaw_automations_report() {
             weekly) name="$OPENCLAW_WEEKLY_NAME" ;;
             builtin) name="OpenClaw's own Heartbeat (main)" ;;
         esac
-        line="$(printf '%s\n' "$OC_JOBS" | awk -F'\t' -v r="$role" '$1 == r { print; exit }')"
+        line="$(awk -F'\t' -v r="$role" '$1 == r { print; exit }' <<< "$OC_JOBS")"
         if [ -z "$line" ]; then
             case "$role" in
                 builtin) ;;

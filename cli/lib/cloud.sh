@@ -156,13 +156,14 @@ cloud_name_valid() {
 # here needs: an agent has it, or a file that ssh tries by itself does, with no
 # passphrase.
 cloud_key_usable() {
-    local want config agent file
+    local want config agent file keys
     want="$(cut -d' ' -f1,2 <<< "$1")"
     config="$(ssh -G -- smokingpi@192.0.2.1 2>/dev/null)" || config=""
     # (A password manager's agent may be named in ~/.ssh/config only.)
     agent="$(sed -n 's/^identityagent //p' <<< "$config")"
     case "$agent" in ""|none|SSH_AUTH_SOCK) agent="${SSH_AUTH_SOCK:-}" ;; esac
-    if SSH_AUTH_SOCK="${agent/#\~/$HOME}" ssh-add -L 2>/dev/null | cut -d' ' -f1,2 | grep -qxF -- "$want"; then return 0; fi
+    keys="$(SSH_AUTH_SOCK="${agent/#\~/$HOME}" ssh-add -L 2>/dev/null | cut -d' ' -f1,2)" || keys=""
+    if grep -qxF -- "$want" <<< "$keys"; then return 0; fi
     while read -r file; do
         [ "$(ssh-keygen -y -P '' -f "${file/#\~/$HOME}" 2>/dev/null </dev/null | cut -d' ' -f1,2)" != "$want" ] || return 0
     done <<< "$(sed -n 's/^identityfile //p' <<< "$config")"
