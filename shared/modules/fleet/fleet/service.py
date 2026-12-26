@@ -24,7 +24,6 @@ import datetime as dt
 import http.client
 import json
 import logging
-import math
 import re
 import secrets
 import socket
@@ -38,12 +37,11 @@ from urllib.parse import parse_qs
 
 from cryptography import x509
 
-from . import differences, pki, protocol, reconcile, roster, settings, stepdown
+from . import differences, pki, protocol, reconcile, roster, settings
 from . import registry as registry_mod
 from .history import UNKNOWN_BUCKET, History, Later, TooLarge
 from .registry import Registry
 from .store import Store
-from .transport import HttpsTransport, Transport
 
 log = logging.getLogger("fleet.lead")
 
@@ -86,8 +84,6 @@ STORE_PASSED_HEADERS = ("Content-Type", "Retry-After", "X-Platform-Error-Code",
 STORE_LOG_EVERY = 60
 #: What a lead reads of the history is logged once per this long per bucket.
 HISTORY_LOG_EVERY = 3600
-#: How long a lead goes by what the fleet's leads told it of each other.
-LEADS_FRESH_SECONDS = 30
 _PRECISIONS = ("ns", "us", "ms", "s")
 _AUTH = re.compile(r"Token [A-Za-z0-9_=+/.-]{16,256}", re.ASCII)
 _QUERY_KEYS = {"bucket", "org", "orgID", "precision"}
@@ -246,15 +242,10 @@ class LeadService:
         #: for the probes that keep no store (settings.lead_alerts). Read
         #: from the environment once: a change of it recreates the container.
         self.lead_alerts = settings.lead_alerts(env)
-        #: Whether another lead may read the history this one holds.
-        self.shares_history = settings.shares_history(env)
+        #: The one lead that may read the history this one holds, if any.
+        self.history_reader = settings.history_reader(env)
         self.history = History(store) if store is not None else None
         self._history_logged: dict[tuple[str, str], float] = {}
-        self.transport: Transport = HttpsTransport(timeout=stepdown.TIMEOUT_SECONDS)
-        #: What the other leads said of who leads (stepdown.leads_now), since when.
-        self._leads_said: dict[tuple, Any] = {}
-        self._leads_asked_at = -math.inf
-        self._leads_lock = threading.Lock()
         #: The loss episodes of those probes (fleet/episodes.py), set by the
         #: worker that reads them; None answers nothing about them.
         self.episodes: Any = None
@@ -753,7 +744,25 @@ class LeadService:
         verified, naming a lead of this roster in one of ``roles``, issued by
         that entry's intermediate, unexpired; Refused otherwise."""
         cert, lead_id = self._lead_cert(environ)
-        return str(lead_id), self._listed(cert, lead_id, roles, self.lead.roster)
+        if lead_id and lead_id in self.lead.removed_ids and not any(
+                e["lead_id"] == lead_id for e in self.lead.roster):
+            # Taken out by `fleet lead remove`: said so, so that it marks
+            # itself removed (roster.mark_removed) and takes no role.
+            raise Refused("lead_removed", f"lead {lead_id} was removed from this roster")
+        entry = next((e for e in self.lead.roster if lead_id and e["lead_id"] == lead_id
+                      and e["role"] in roles and e.get("intermediate_pem")), None)
+        if entry is None:
+            raise Refused("unauthenticated", f"lead route for a lead that is not one of "
+                          f"{'/'.join(roles)} in this roster")
+        try:
+            inter = pki.load_cert(entry["intermediate_pem"])
+        except ValueError:
+            raise Refused("unauthenticated", "the roster's intermediate is unreadable") from None
+        if (not pki.verify_issued_by(cert, inter)
+                or pki.not_after(cert).timestamp() <= self.clock()):
+            raise Refused("unauthenticated", f"lead {lead_id}: certificate not issued by its "
+                          "intermediate, or expired")
+        return str(lead_id), entry
 
     @staticmethod
     def _lead_cert(environ: dict) -> tuple[x509.Certificate, str | None]:
@@ -767,29 +776,6 @@ class LeadService:
         except ValueError:
             raise Refused("unauthenticated", "client certificate unreadable") from None
         return cert, pki.lead_id_of(cert)
-
-    def _listed(self, cert: x509.Certificate, lead_id: str | None, roles: tuple[str, ...],
-                leads: list[dict]) -> dict:
-        """The entry of ``leads`` that ``cert`` is for (_lead_client)."""
-        if lead_id and lead_id in self.lead.removed_ids and not any(
-                e["lead_id"] == lead_id for e in leads):
-            # Taken out by `fleet lead remove`: said so, so that it marks
-            # itself removed (roster.mark_removed) and takes no role.
-            raise Refused("lead_removed", f"lead {lead_id} was removed from this roster")
-        entry = next((e for e in leads if lead_id and e["lead_id"] == lead_id
-                      and e["role"] in roles and e.get("intermediate_pem")), None)
-        if entry is None:
-            raise Refused("unauthenticated", f"lead route for a lead that is not one of "
-                          f"{'/'.join(roles)} in this roster")
-        try:
-            inter = pki.load_cert(entry["intermediate_pem"])
-        except ValueError:
-            raise Refused("unauthenticated", "the roster's intermediate is unreadable") from None
-        if (not pki.verify_issued_by(cert, inter)
-                or pki.not_after(cert).timestamp() <= self.clock()):
-            raise Refused("unauthenticated", f"lead {lead_id}: certificate not issued by its "
-                          "intermediate, or expired")
-        return entry
 
     def _snapshot_body(self, extra: dict | None = None, reg: dict | None = None) -> dict:
         body = {
@@ -923,23 +909,24 @@ class LeadService:
 
     def _history_request(self, environ: dict, cls: type):
         """A request for this lead's history, the caller's right to it, and
-        the bucket asked about: read only, for a lead of this fleet, and
-        only while this lead's operator shares it."""
+        the bucket asked about. One lead may read: the one that this lead's
+        operator named (settings.HistoryReader). The role of this lead, its
+        roster and what any lead says do not count."""
         req, version = self._request(environ, cls)
         cert, lead_id = self._lead_cert(environ)
         if lead_id != req.lead_id:
             raise Refused("unauthenticated", "history: the certificate names another lead, or "
                           "none", _version=version)
+        why = ("no lead was named" if self.history_reader is None else self.history_reader.refusal(
+            lead_id, pki.public_key_sha256(cert.public_key()), self.clock()))
+        if why is not None:
+            raise Refused("history_not_shared", f"history asked by lead {lead_id}: {why}",
+                          _version=version)
         # A lead that handed over keeps its records and its buckets when it is
         # made a standby again.
         if self.lead.role != "active" and not self.registry.retired():
             raise Refused("not_current_lead", "history asked of a lead that never led",
                           lead_endpoints=self.endpoints, _version=version)
-        if not self.shares_history:
-            raise Refused("history_not_shared", f"history asked by lead {lead_id}: "
-                          "FLEET_LEAD_SHARE_HISTORY is off", _version=version)
-        self._listed(cert, lead_id, ("active", "standby", "retired"),
-                     self._fleet_leads(lead_id, version))
         if self.store is None or not self.store.ready():
             raise Refused("unavailable", "history: this lead's InfluxDB is not available",
                           retry_after=STORE_RETRY_AFTER["influx"], _version=version)
@@ -950,26 +937,6 @@ class LeadService:
                               reasons=(UNKNOWN_BUCKET,), _version=version)
             self._history_log(lead_id, req.bucket)
         return req, version, buckets
-
-    def _fleet_leads(self, caller: str, version: int) -> list[dict]:
-        """The fleet's leads, to decide whether ``caller`` may read this one's
-        history (stepdown.leads_now): a lead removed since this one last heard
-        of the fleet reads nothing here, and one that joined since reads it."""
-        if self.lead.role == "active" and not self.lead.serving:
-            raise Refused("leads_unconfirmed", "history: another lead has the role, and this one "
-                          "has not stepped down yet", retry_after=LEADS_FRESH_SECONDS,
-                          _version=version)
-        with self._leads_lock:
-            if self.monotonic() - self._leads_asked_at >= LEADS_FRESH_SECONDS:
-                self._leads_said, self._leads_asked_at = {}, self.monotonic()
-            try:
-                return stepdown.leads_now(self.paths, self.lead, self.ca, self.transport, caller,
-                                          self._leads_said)
-            except stepdown.LeadsUnknown as err:
-                why = err.args[0]
-        raise Refused("leads_unconfirmed", f"history asked by lead {caller}, which cannot be "
-                      f"confirmed: {why} (docs/fleet-reference.md, \"The history another lead "
-                      "reads\")", retry_after=LEADS_FRESH_SECONDS, _version=version)
 
     def _history_log(self, lead_id: str, bucket: str) -> None:
         now, key = self.monotonic(), (lead_id, bucket)

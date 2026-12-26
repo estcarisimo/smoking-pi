@@ -6881,6 +6881,97 @@ TWO_LEADS_JOINED='{"joined": true, "fleet_id": "0b1e2f3a-0000-4000-8000-00000000
     if compose_calls | grep -q -- '--confirm\|up -d'; then false; fi
 }
 
+# What `fleet.admin share-history` answers with --with: the reader now, the new one.
+share_out() {
+    local id=1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a key
+    key="$(printf 'ab%.0s' {1..32})"
+    printf '{"reader": %s, "new": {"lead_id": "%s", "name": %s, "described": "%s", "role": %s, "removed": %s, "replaces": %s, "key_sha256": "%s", "until": "2027-01-08T10:00:00Z", "value": "%s:%s,2027-01-01T10:00:00Z"}}\\n' \
+        "${READER:-null}" "$id" "${NAME:-null}" "${DESCRIBED:-lead 1d2c3b4a}" "${ROLE:-null}" "${REMOVED:-false}" "${REPLACES:-null}" "$key" "$id" "$key"
+}
+
+@test "fleet lead share-history --with shows the lead, its id and its key, asks, and writes the setting" {
+    cp "$REPO/editions/pro/.env.template" "$STUB_HOME/editions/pro/"
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_SERVICES='grafana\nfleet-lead\n'
+    local id=1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a key; key="$(printf 'ab%.0s' {1..32})"
+    STUB_FLEET_ADMIN_OUT="$(NAME='"Attic"' DESCRIBED='Attic at https://192.0.2.20:8443' ROLE='"active"' REPLACES='"Shed at https://192.0.2.30:8443"' share_out)"
+    export STUB_FLEET_ADMIN_OUT
+    run bash -c "'$CLI' fleet lead share-history --with $id:$key < /dev/null"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Attic at https://192.0.2.20:8443"*"$id"*"$key"* ]]
+    [[ "$output" == *"this ends it for Shed at https://192.0.2.30:8443"* ]]
+    if grep -q '^FLEET_LEAD_SHARE_HISTORY=' "$SMOKING_PI_ENV_FILE"; then false; fi
+    if compose_calls | grep -q ' up '; then false; fi
+    run "$CLI" fleet lead share-history --with "$id:$key" --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"until 2027-01-08T10:00:00Z"*"copy-history"*"share-history --stop"* ]]
+    compose_calls | grep -q "fleet.admin share-history --with $id:$key"
+    grep -qx "FLEET_LEAD_SHARE_HISTORY=$id:$key,2027-01-01T10:00:00Z" "$SMOKING_PI_ENV_FILE"
+    compose_calls | grep -q 'up -d fleet-lead'
+}
+
+@test "fleet lead share-history --with says when the lead is unknown here, or was removed" {
+    local with; with="1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a:$(printf 'ab%.0s' {1..32})"
+    STUB_FLEET_ADMIN_OUT="$(share_out)"; export STUB_FLEET_ADMIN_OUT
+    run "$CLI" fleet lead share-history --with "$with" --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"is not on this one's list of leads"* ]]
+    [[ "$output" != *"WARNING"* ]]
+    STUB_FLEET_ADMIN_OUT="$(REMOVED=true share_out)"
+    run "$CLI" fleet lead share-history --with "$with" --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"WARNING: that lead was removed from the fleet"* ]]
+}
+
+@test "fleet lead share-history writes nothing it was refused, or that names nobody" {
+    cp "$REPO/editions/pro/.env.template" "$STUB_HOME/editions/pro/"
+    export STUB_FLEET_ADMIN_RC=1 STUB_FLEET_ADMIN_OUT=''
+    run "$CLI" fleet lead share-history --with Attic --yes
+    [ "$status" -eq 1 ]
+    export STUB_FLEET_ADMIN_RC=0 STUB_FLEET_ADMIN_OUT='{"reader": null, "new": {"lead_id": "x", "value": "true"}}\n'
+    run "$CLI" fleet lead share-history --with Attic --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"takes LEAD_ID:KEY_SHA256,SINCE"*"nothing changed"* ]]
+    if grep -q '^FLEET_LEAD_SHARE_HISTORY=' "$SMOKING_PI_ENV_FILE"; then false; fi
+    for bad in "--with" "--with x --stop" "Attic"; do
+        # shellcheck disable=SC2086  # the words are the test
+        run "$CLI" fleet lead share-history $bad
+        [ "$status" -eq 2 ]
+    done
+}
+
+@test "fleet lead share-history alone says who may read, and --stop ends it" {
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\n' > "$SMOKING_PI_ENV_FILE"
+    export STUB_SERVICES='grafana\nfleet-lead\n' STUB_FLEET_ADMIN_OUT='{"reader": null}\n'
+    run "$CLI" fleet lead share-history
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"No lead may read"*"copy-history"* ]]
+    run "$CLI" fleet lead share-history --stop
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"nothing to stop"* ]]
+    if compose_calls | grep -q ' up '; then false; fi
+    echo "FLEET_LEAD_SHARE_HISTORY=x" >> "$SMOKING_PI_ENV_FILE"
+    export STUB_FLEET_ADMIN_OUT='{"reader": {"lead_id": "L", "key_sha256": "K", "said": "Attic may read it since A, until B"}}\n'
+    run "$CLI" fleet lead share-history
+    [[ "$output" == *"Attic may read it since A, until B"*"L"*"K"* ]]
+    STUB_FLEET_LEAD='{"state": "serving", "lead": {"role": "retired", "epoch": 2, "history_reader": {"said": "Attic may read it since A, until B"}}}' run "$CLI" fleet status
+    [[ "$output" == *"shared:     its history: Attic may read it since A, until B"* ]]
+    run "$CLI" fleet lead share-history --stop
+    [ "$status" -eq 0 ]
+    grep -qx 'FLEET_LEAD_SHARE_HISTORY=' "$SMOKING_PI_ENV_FILE"
+    compose_calls | grep -q 'up -d fleet-lead'
+}
+
+@test "config set leaves who may read a lead's history to its command" {
+    cp "$REPO/editions/pro/.env.template" "$STUB_HOME/editions/pro/"
+    for sub in "set FLEET_LEAD_SHARE_HISTORY true" "unset FLEET_LEAD_SHARE_HISTORY"; do
+        # shellcheck disable=SC2086  # the words are the test
+        run "$CLI" config $sub
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"fleet lead share-history"* ]]
+    done
+}
+
 @test "fleet lead commands that rewrite the lead's state never do it under a service that did not stop" {
     export STUB_FLEET_LEAD_ID=abc123 STUB_LEAD_STOP_RC=1
     export STUB_FLEET_ADMIN_OUT='{"lead_id": "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a", "name": "Home", "urls": ["https://192.0.2.10:8443"]}\n'

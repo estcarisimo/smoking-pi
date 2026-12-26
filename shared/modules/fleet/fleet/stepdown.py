@@ -33,13 +33,11 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from typing import NamedTuple
 
 from . import pki, protocol, roster
 from .layout import LeadPaths
 from .registry import Registry
-from .transport import (BadAnswer, HttpsTransport, LeadError, Tls, Transport, TransportError,
-                        call)
+from .transport import HttpsTransport, Tls, Transport, TransportError
 
 log = logging.getLogger("fleet")
 
@@ -69,93 +67,6 @@ def _request(state: roster.LeadState, stepped_down: bool = False, revoked: tuple
         protocol=protocol.PROTOCOL_MAX, protocol_min=protocol.PROTOCOL_MIN,
         lead_id=state.lead_id, held_epoch=state.endpoints.epoch, stepped_down=stepped_down,
         revoked=revoked, registry=registry, published_epoch=published)
-
-
-class LeadsUnknown(Exception):
-    """Which leads the fleet has cannot be told; the text says why."""
-
-
-class _Word(NamedTuple):
-    """What a lead says of itself and of the fleet's leads."""
-
-    serving: bool
-    epoch: int
-    leads: list[dict]
-
-    @property
-    def leader(self) -> dict:
-        return next((e for e in self.leads if e["role"] == "active"), {"lead_id": None})
-
-
-def _word(paths: LeadPaths, state: roster.LeadState, transport: Transport,
-          entry: dict) -> _Word | str:
-    """The word of another lead, or why there is none."""
-    tls = Tls(root=paths.root_cert, chain=paths.lead_client, key=paths.lead_client,
-              pins=(entry["intermediate_sha256"],))
-    for url in entry["urls"]:
-        try:
-            said = call(transport, url, "POST", protocol.LEAD_STATE_PATH, _request(state),
-                        protocol.LeadStateResponse, tls)
-        except LeadError as err:
-            if err.code == "lead_removed":
-                return f"lead {entry['lead_id']} says that this one was removed from the fleet"
-        except (TransportError, BadAnswer):
-            pass
-        else:
-            return _Word(said.serving and said.lead_endpoints.lead_id == said.lead_id,
-                         said.lead_endpoints.epoch, [protocol.encode(e) for e in said.leads])
-    return f"no answer from lead {entry['lead_id']}"
-
-
-def leads_now(paths: LeadPaths, state: roster.LeadState, ca: pki.CA, transport: Transport,
-              caller: str, words: dict[tuple, _Word | str]) -> list[dict]:
-    """The fleet's leads, for a lead to decide whether the lead ``caller`` may
-    read what it holds. ``words``: what was said to it lately, kept by the one
-    that calls this. Raises LeadsUnknown.
-
-    A removed lead keeps its key, and may run any code. So what the caller
-    says never speaks for it, and neither does a lead that only the caller
-    names. This one starts from the lead that had the role as far as it knew
-    before: itself, or the one that it handed the role to. That lead says that
-    it serves, or which one it handed the role to, and so on. The list is that
-    of the one that serves. When the role went to the caller, it is the list
-    by which it went there.
-
-    A lead can take the role without the one that had it. So every other lead
-    on the list has to answer, and none may say that the role went on."""
-    def ask(entry: dict) -> _Word:
-        key = entry["lead_id"], entry["intermediate_sha256"], *entry["urls"]
-        if key not in words:
-            pki.ensure_lead_client(paths, ca, state.lead_id)
-            words[key] = _word(paths, state, transport, entry)
-        if isinstance(words[key], str):
-            raise LeadsUnknown(words[key])
-        return words[key]
-
-    held, leader = _Word(state.serving, state.endpoints.epoch, state.roster), state.lead_id
-    passed = set()
-    while not held.serving and leader != caller:
-        passed.add(leader)
-        leader = held.leader["lead_id"]
-        if leader is None or leader in passed:
-            raise LeadsUnknown("the leads that this one knows do not say which one has the role")
-        if leader != caller:
-            held = ask(held.leader)
-    others = {e["lead_id"]: e for e in held.leads}
-    if leader == caller:
-        said = ask(held.leader)
-        if not said.serving:
-            raise LeadsUnknown(f"lead {caller} says that it does not serve")
-        # It may name the lead that took the role from it.
-        others = {e["lead_id"]: e for e in said.leads} | others
-    for lead_id, entry in others.items():
-        if lead_id in (state.lead_id, leader, caller):
-            continue
-        word = ask(entry)
-        if word.serving or (word.epoch > held.epoch and word.leader["lead_id"] != leader):
-            raise LeadsUnknown(f"by the word of lead {lead_id}, the lead that has the role is not "
-                               f"{leader}")
-    return held.leads
 
 
 #: How many nodes of each kind the record of a step-down lists (term_list);

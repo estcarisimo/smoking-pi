@@ -63,19 +63,18 @@ version gets a matching GitHub release and git tag.
   or `all`, and works without `--role`. On a host with a public address,
   `--role lead` without `--listen` is refused. An install without the two
   flags runs the same commands as before.
-- **A lead can let the fleet's other leads read its history.** When the
-  lead role moves, the new lead has no way to get what a probe with no
-  store measured before the move. The old lead holds the only copy, so
-  replacing its disk or its Pi loses it. A lead with
-  `FLEET_LEAD_SHARE_HISTORY=true` now answers a lead of the same fleet with
-  one hour of one bucket at a time: each probe's bucket, those of probes
-  that left or were revoked, and the `fleet` bucket. It first follows the lead
-  role from the lead that it handed it to, and never goes by what the caller
-  says of itself. So a lead removed since the move reads nothing. When one of
-  the leads does not answer, nobody reads until it does, or until the active
-  lead runs `fleet lead standby` for the old one. The setting is off by
-  default, and nothing is written or deleted on the lead that answers. The
-  command that copies with it comes next. See [The history another lead
+- **A lead can let another one read its history.** When the lead role moves,
+  the new lead has no way to get what a probe with no store measured before
+  the move. The old lead holds the only copy, so replacing its disk or its Pi
+  loses it. `smoking-pi fleet lead share-history --with LEAD_ID:KEY_SHA256`
+  on the old lead now lets the lead with that id and that key read one hour
+  of one bucket at a time: each probe's bucket, those of probes that left or
+  were revoked, and the `fleet` bucket. A lead that was removed from the
+  fleet cannot pass for the one that was named, because it does not have its
+  key, and nothing that a lead says of itself or of another counts. It ends
+  after 7 days, or with `--stop`. Nobody may read until a lead is named, and
+  nothing is written or deleted on the lead that answers. The command that
+  copies with it comes next. See [The history another lead
   reads](fleet-reference.md#the-history-another-lead-reads).
 - **Only the lead's port on a public address.** One setting,
   `SMOKING_PI_LISTEN_ADDRESS`, placed every published port. A lead that

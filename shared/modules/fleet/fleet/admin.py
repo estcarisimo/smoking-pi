@@ -40,7 +40,7 @@ from .directory import DATA_TEXT as _DATA_TEXT
 from .directory import history_text, holes_text, verified_through
 from .influx import InfluxError
 from .layout import LeadPaths, lead_paths
-from .lead import make_store, open_state, read_fleet
+from .lead import make_store, open_state, read_fleet, reader_facts
 from .promote import plan as promote_plan
 from .registry import (LEAD_PICKUP_SECONDS, LEAD_TOKEN_TTL_DEFAULT, TOKEN_TTL_DEFAULT,
                        TOKEN_TTL_MAX, Registry, RegistryRetired, keeps_history)
@@ -901,6 +901,10 @@ def restore_root_key(paths: LeadPaths, offered: bytes) -> str:
 # ---------------------------------------------------------------------------
 
 
+ROSTER_UNUSABLE = ("This lead's fleet.json has an unusable lead roster; nothing is changed "
+                   "(docs/fleet.md).")
+
+
 def _serving_roster(fleet: dict, need_roster: bool = False) -> list[dict]:
     """The roster of a lead that publishes; Refusal on any other.
 
@@ -911,8 +915,7 @@ def _serving_roster(fleet: dict, need_roster: bool = False) -> list[dict]:
     try:
         leads = roster.roster_of(fleet)
     except roster.RosterError:
-        raise Refusal("This lead's fleet.json has an unusable lead roster; nothing is "
-                      "changed (docs/fleet.md).") from None
+        raise Refusal(ROSTER_UNUSABLE) from None
     if leads is None and not fleet.get("superseded"):
         if need_roster:
             raise Refusal("This lead has no lead roster yet: it was made by an older "
@@ -1108,6 +1111,41 @@ def lead_standby(paths: LeadPaths, ref: str, confirm: str | None) -> dict:
                           "change: nothing was changed.") from None
         raise Refusal("The roster changed; nothing was changed. Run it again.") from None
     return dict(about, standby=True)
+
+
+def share_history(paths: LeadPaths, ref: str | None, now: float) -> dict:
+    """Who may read the history this lead holds: ``reader``, None for nobody.
+    With ``ref`` (LEAD_ID:KEY_SHA256, as `fleet lead copy-history` prints it
+    on the lead that wants to read), also ``new``: that lead, with the
+    ``value`` the command writes to FLEET_LEAD_SHARE_HISTORY. What this
+    lead's list says of it is for the person to read, and decides nothing."""
+    fleet, _ca, _registry = _loaded(paths)
+    try:
+        leads = roster.roster_of(fleet) or []
+    except roster.RosterError:
+        raise Refusal(ROSTER_UNUSABLE) from None
+    reader = settings.history_reader()
+    out = {"reader": None if reader is None else reader_facts(reader, leads, now)}
+    if ref is None:
+        return out
+    if not has_led(fleet) and lead_self(paths)["role"] != "active":
+        raise Refusal("This lead never had the role: it holds no history to share. Run this on "
+                      "the lead that led ('smoking-pi fleet lead list').")
+    value = f"{ref},{pki.rfc3339(dt.datetime.fromtimestamp(now, dt.timezone.utc))}"
+    named = settings.history_reader({"FLEET_LEAD_SHARE_HISTORY": value})
+    if named is None:
+        raise Refusal("A name is not enough to say who may read: it takes the lead's id and the "
+                      "SHA-256 of its key, as LEAD_ID:KEY_SHA256. On the lead that wants to "
+                      "read, 'smoking-pi fleet lead copy-history' prints both, in the command "
+                      "to run here.")
+    if named.lead_id == fleet.get("lead_id"):
+        raise Refusal("That is this lead. Name the one that wants to read its history.")
+    removed = {r.get("lead_id") for r in fleet.get("removed_leads") or [] if isinstance(r, dict)}
+    now_reads = out["reader"]
+    replaces = (now_reads["described"] if now_reads and not now_reads["ended"]
+                and now_reads["lead_id"] != named.lead_id else None)
+    return dict(out, new=dict(reader_facts(named, leads, now), value=value, replaces=replaces,
+                              removed=named.lead_id in removed))
 
 
 #: What roster.lead_label shows for a lead without a name: never a name, so
@@ -1427,6 +1465,8 @@ def _parser() -> argparse.ArgumentParser:
     ls = sub.add_parser("lead-standby")
     ls.add_argument("ref")
     ls.add_argument("--confirm")
+    sh = sub.add_parser("share-history")
+    sh.add_argument("--with", dest="ref")
     ln = sub.add_parser("lead-name")
     ln.add_argument("new_name")
     ln.add_argument("--ref")
@@ -1491,6 +1531,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(lead_remove(paths, args.ref, args.confirm)))
         elif args.command == "lead-standby":
             print(json.dumps(lead_standby(paths, args.ref, args.confirm)))
+        elif args.command == "share-history":
+            print(json.dumps(share_history(paths, args.ref, time.time())))
         elif args.command == "lead-name":
             print(json.dumps(lead_name(paths, args.ref, args.new_name, args.apply)))
         elif args.command == "lead-addresses":
