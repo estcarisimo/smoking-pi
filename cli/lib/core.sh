@@ -25,7 +25,8 @@ need_edition() {
 
 profiles() {
     # COMPOSE_PROFILES is written into the env file by setup.sh; honor it.
-    [ -f "$ENV_FILE" ] && sed -n 's/^COMPOSE_PROFILES=//p' "$ENV_FILE" | tail -1 || true
+    # `config set` quotes a list with `*`.
+    env_value COMPOSE_PROFILES
 }
 
 # Where this host's measurements go (MEASUREMENT_SINK): spool only on a

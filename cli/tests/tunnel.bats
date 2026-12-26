@@ -350,7 +350,7 @@ handed() { grep '^COMPOSE_PROFILES=' "$DOCKER_ENV" | tail -1 | cut -d= -f2; }
     for list in "*" "influxdb, *"; do
         rm -rf b
         printf 'COMPOSE_PROFILES=%s\n' "$list" > "$SMOKING_PI_ENV_FILE"
-        for args in up restart "upgrade --skip-doctor" "backup b" "restore b --force --yes" "config set COMPOSE_PROFILES *"; do
+        for args in up restart "upgrade --skip-doctor" "backup b" "restore b --force --yes" "config set COMPOSE_PROFILES alerts,*"; do
             : > "$DOCKER_ENV"
             set -f
             # shellcheck disable=SC2086
@@ -364,7 +364,7 @@ handed() { grep '^COMPOSE_PROFILES=' "$DOCKER_ENV" | tail -1 | cut -d= -f2; }
             [ "$(handed)" = alerts,clickhouse,dns,fleet,fleet-lead,inference,influxdb,mcp,pathmeter ] || { handed; false; }
             [ ! -e "$CONNECTOR" ]
         done
-        [ "$(setting COMPOSE_PROFILES)" = "*" ]
+        [ "$(setting COMPOSE_PROFILES)" = "'alerts,*'" ]
     done
     # A light probe's overlay has a profile of its own for what it leaves out.
     echo SMOKING_PI_ROLE=probe >> "$SMOKING_PI_ENV_FILE"
@@ -373,12 +373,12 @@ handed() { grep '^COMPOSE_PROFILES=' "$DOCKER_ENV" | tail -1 | cut -d= -f2; }
     # With the tunnel's name beside it, after its check.
     printf 'COMPOSE_PROFILES=*\n' > "$SMOKING_PI_ENV_FILE"
     enable
-    [ "$(setting COMPOSE_PROFILES)" = "*,tunnel" ]
+    [ "$(setting COMPOSE_PROFILES)" = "'*,tunnel'" ]
     run "$CLI" up
     [[ ",$(handed)," == *,tunnel,* ]]
     run "$CLI" tunnel disable
     [ "$status" -eq 0 ]
-    [ "$(setting COMPOSE_PROFILES)" = "*" ]
+    [ "$(setting COMPOSE_PROFILES)" = "'*'" ]
     run "$CLI" up
     [ ! -e "$CONNECTOR" ]
 }

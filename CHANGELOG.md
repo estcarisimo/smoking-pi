@@ -225,6 +225,8 @@ version gets a matching GitHub release and git tag.
 - **`config set COMPOSE_PROFILES` read the list differently from Compose.** Compose
   ignores spaces around a name. The command took ` clickhouse` for an unknown
   name, so its checks on the list did not apply. It now drops the spaces.
+  A list with `*`, which the command stores in quotes, reached Compose with the
+  quotes and turned every optional service off. They are now removed.
 - **`smoking-pi backup` could leave the stack stopped with a backup of no use.**
   If the stack did not start again, the command ended before it copied the env
   file and the configuration, and did not say that the stack was down. A restore
