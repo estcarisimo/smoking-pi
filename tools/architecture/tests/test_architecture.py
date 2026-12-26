@@ -1,4 +1,4 @@
-"""The diagram cannot drift from the Compose files, the exporters the SmokePing
+"""The diagrams cannot drift from the Compose files, the exporters the SmokePing
 container starts, or its own committed drawings."""
 
 from __future__ import annotations
@@ -7,8 +7,10 @@ import importlib.util
 import json
 import re
 import sys
+from itertools import combinations, pairwise
 from pathlib import Path
 
+import pytest
 import yaml
 
 HERE = Path(__file__).resolve().parent
@@ -99,3 +101,57 @@ def test_committed_drawings_are_current():
         assert path.read_text() == text, (
             f"{path.relative_to(ROOT)} is stale: run python tools/architecture/architecture.py")
     json.loads(arch.EXCALIDRAW_OUT.read_text())
+
+
+# -- the deployment drawings -------------------------------------------------------
+
+
+def excluded_by(role: str) -> set[str]:
+    """The services that a role's Compose file leaves out of the host."""
+    path = ROOT / f"editions/pro/docker-compose.role-{role}.yml"
+    services = yaml.load(path.read_text(), Loader=ComposeLoader)["services"]
+    return {name for name, svc in services.items() if "profiles" in svc}
+
+
+def services_in(frame) -> dict[str, str]:
+    """service -> the kind of its box, for the boxes inside one machine of PLANES."""
+    return {s: n.kind for n in arch.PLANES.nodes for s in n.services
+            if frame.y < n.y < frame.y + frame.h}
+
+
+def test_the_planes_match_what_each_role_runs():
+    probe, lead = (services_in(f) for f in arch.PLANES.frames)
+    assert set(probe) | set(lead) <= set(compose_services())
+    assert not set(lead) & excluded_by("lead")
+    left_out = {s for s, kind in probe.items() if kind == "optional"}
+    assert left_out == set(probe) & excluded_by("probe")
+
+
+def overlap(a, b) -> bool:
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def box(n) -> tuple:
+    return n.x, n.y, n.x + n.w, n.y + n.h
+
+
+def pill(d, e) -> tuple:
+    x, y = arch.label_point(e, arch.route(e, d.nodes))
+    w = arch.pill_width(e.label)
+    return x - w / 2, y - 11, x + w / 2, y + 11
+
+
+@pytest.mark.parametrize("d", arch.DRAWINGS, ids=lambda d: d.out.stem)
+def test_no_arrow_crosses_a_box_and_no_label_covers_one(d):
+    for a, b in combinations(d.nodes, 2):
+        assert not overlap(box(a), box(b)), (a.id, b.id)
+    for e in d.edges:
+        for (x1, y1), (x2, y2) in pairwise(arch.route(e, d.nodes)):
+            run = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+            for n in d.nodes:
+                assert not overlap(run, box(n)), f"{e.src} to {e.dst} crosses {n.id}"
+    pills = [pill(d, e) for e in d.edges if e.label]
+    for p in pills:
+        assert not any(overlap(p, box(n)) for n in d.nodes), p
+    for a, b in combinations(pills, 2):
+        assert not overlap(a, b), (a, b)

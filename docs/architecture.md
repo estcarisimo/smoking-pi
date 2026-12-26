@@ -3,6 +3,10 @@
 This is the Pro edition. Basic runs only SmokePing and mdns. Standard adds
 web-admin, config-manager and PostgreSQL.
 
+The drawing is the usual install, with everything on one machine.
+[Deployment modes](deployment-modes.md) draws the other ones, where one machine
+measures and another stores and shows.
+
 ![Smoking Pi architecture: containers, what each reads and writes](img/architecture.svg)
 
 Solid boxes always run. Dashed boxes run only when the
@@ -70,3 +74,7 @@ python3 tools/architecture/architecture.py
 
 Its tests fail when a Compose service or an exporter is missing from the
 drawing, or when the committed drawings are older than the spec.
+
+The same command writes the two drawings of
+[Deployment modes](deployment-modes.md), as SVG only. Their tests also fail when
+an arrow crosses a box or a label covers one.

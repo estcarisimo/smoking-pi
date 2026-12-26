@@ -15,6 +15,7 @@ nav:
   - Home: index.md
   - Getting started: getting-started.md
   - Architecture: architecture.md
+  - Deployment modes: deployment-modes.md
   - Measuring:
       - Measurement frequency: measurement-frequency.md
       - Measurement budget: measurement-budget.md

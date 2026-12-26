@@ -30,6 +30,7 @@ that is measuring in about 20 minutes.
 | Upgrade, back up or restore | [Upgrading](upgrades.md), [Packaging](packaging.md) |
 | Find out why a graph is empty | [Instrumentation doctor](doctor.md) |
 | See how the pieces fit | [Architecture](architecture.md) |
+| Choose what runs on which machine | [Deployment modes](deployment-modes.md) |
 
 ## Three editions
 

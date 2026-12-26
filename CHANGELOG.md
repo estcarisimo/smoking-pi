@@ -11,6 +11,18 @@ version gets a matching GitHub release and git tag.
 
 ### Added
 
+- **One page for the ways to split Smoking Pi over several machines.** The
+  architecture page draws everything on one Pi. The roles, the leads on rented
+  servers and Cloudflare Access each had a guide of their own, and nothing
+  compared them. An operator could choose a probe with no store and a dedicated
+  lead without knowing that nobody then sends alerts. [Deployment
+  modes](deployment-modes.md) has two new drawings. One shows which part
+  measures, stores, shows and controls. The other shows the three places where
+  the lead can run. The page compares who listens where, what each failure
+  costs, and what has not run on real hosts yet.
+  `tools/architecture/architecture.py` writes both drawings, and the
+  architecture drawing does not change.
+
 - **Grafana at a name of yours, behind a Cloudflare Access login, with one
   command.** `smoking-pi tunnel enable HOSTNAME --team TEAM` runs `cloudflared`
   as a service of the Pro stack. It publishes no port, and it is off by default.
