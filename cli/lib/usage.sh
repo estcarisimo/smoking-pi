@@ -39,10 +39,11 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      go to docker compose (its own help: docker compose up --help).
   enable | disable [NAME...]
                      The optional services (Pro): mcp, alerts, inference,
-                     pathmeter, fleet, fleet-lead, dns. No NAME: which are on. Records them in
+                     pathmeter, fleet, fleet-lead, tunnel, dns. No NAME: which are on. Records them in
                      COMPOSE_PROFILES and starts or removes them -- the one
                      way to change that list, so a later 'up' or 'down'
-                     keeps what you chose. dns hands over to 'dns enable'.
+                     keeps what you chose. dns hands over to 'dns enable',
+                     and tunnel to 'tunnel enable'.
   role [all | lead [--stop-measuring] | probe [--lead-grafana URL] [--no-store [--without-alerts] | --store] [--wait S]]
                      What this installation is for (Pro, docs/fleet.md, "A
                      dedicated lead", "A light probe"). No argument: the role now. all (the
@@ -344,6 +345,24 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      for the web pages, no account needed. Anyone with a URL
                      reaches that page and its login, and the URLs change on
                      every start. For assistants use 'connect --tailscale'.
+  tunnel enable [HOSTNAME --team TEAM] | disable
+                     Grafana at a name of yours, behind Cloudflare Access (Pro,
+                     docs/cloudflare-tunnel-setup.md): starts a connector that
+                     opens no port. Asks for the tunnel's token (hidden, or on
+                     stdin), never as an argument. Starts only when HOSTNAME
+                     already asks for the login of TEAM.cloudflareaccess.com,
+                     and stops again if it does not once Grafana is behind it.
+                     HOSTNAME, TEAM and the token are remembered.
+  tunnel check [HOSTNAME --team TEAM] [--ip ADDRESS [--listen tailscale|public]]
+                     The name as a stranger sees it: three requests without
+                     cookies, and each has to get Access's login. An answer
+                     without one stops this host's connector. Runs on any
+                     computer. --ip: also the ports of that public address,
+                     from outside its network: 3000 and 8086 closed, and 8443
+                     as --listen says. Exits 1 when the name answers without a
+                     login, 3 when a port is not as it should be, 4 when the
+                     answer is neither ('enable' too, and 5 when the connector
+                     does not connect).
   upgrade [--skip-doctor]
                      After a new package or checkout: pull the release's images
                      (or rebuild, from a clone), recreate what changed, refresh

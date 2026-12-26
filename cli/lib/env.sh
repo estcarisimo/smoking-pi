@@ -35,9 +35,10 @@ env_set() {
     tmp="$(mktemp "$(dirname "$ENV_FILE")/.env.XXXXXX")"
     if grep -q "^$k=" "$ENV_FILE" 2>/dev/null; then
         # awk, not sed: the value is substituted literally, so a `&` or a
-        # `/` in it cannot turn into a regex replacement.
-        awk -v k="$k" -v v="$v" \
-            'index($0, k "=") == 1 && !done { print k "=" v; done = 1; next } { print }' \
+        # `/` in it cannot turn into a regex replacement. In its environment,
+        # not its arguments, which `ps` shows to every user.
+        SETTING="$v" awk -v k="$k" \
+            'index($0, k "=") == 1 && !done { print k "=" ENVIRON["SETTING"]; done = 1; next } { print }' \
             "$ENV_FILE" > "$tmp"
     elif [ -f "$ENV_FILE" ]; then
         # Not `|| true`: swallowing a read error here would write a file

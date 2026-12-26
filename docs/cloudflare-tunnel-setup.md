@@ -12,7 +12,109 @@ manages. For a quick look without an account, use
     of every hostname before you share it
     ([Security policy](https://github.com/estcarisimo/smoking-pi/blob/main/SECURITY.md#what-this-project-assumes-about-your-deployment)).
 
-## 1. Create the tunnel
+## Grafana on Pro, with one command
+
+`smoking-pi tunnel enable` starts the connector, `cloudflared`, as a service of
+the stack. It opens connections to Cloudflare on outbound port 7844 and
+publishes no port. It works on a lead at home, on a rented server, and on a
+single Pi. The connector starts only when the name already asks for Access's
+login.
+
+!!! note "Not yet run against Cloudflare"
+    These commands have run against local servers that answer as Cloudflare
+    does. They have not run against a real Access application or tunnel.
+
+### 1. Protect the name, then point it at Grafana
+
+Do this at Cloudflare, in this order. The menu names may differ.
+
+1. In Zero Trust, choose a team name. It is `TEAM` in
+   `TEAM.cloudflareaccess.com`.
+2. Under **Access**, create a self-hosted application for
+   `grafana.example.com`. Leave the path empty, so that it covers the whole
+   name. Add a policy that allows only your own email addresses.
+3. Create a tunnel of the **Cloudflared** type. Cloudflare shows an install
+   command. Do not run it. Copy its last word, the long string that starts with
+   `eyJ`. That is the tunnel's token.
+4. Add a route to the tunnel for the public hostname `grafana.example.com`,
+   with the service `http://grafana:3000`.
+
+### 2. Start the connector
+
+```bash
+sudo smoking-pi tunnel enable grafana.example.com --team TEAM
+```
+
+Paste the token when the command asks for it. It is not shown. From a script,
+send it on standard input:
+
+```bash
+sudo smoking-pi tunnel enable grafana.example.com --team TEAM < token-file
+```
+
+The command refuses a token as an argument, because `ps` and the shell's history
+would keep it. It asks for the name without cookies, starts the connector, and
+asks again. If Grafana answers without a login, the command stops the connector.
+
+The token stays in the env file, beside the stack's other secrets. Whoever has
+it can run your tunnel. A `backup` holds it too, so turn the tunnel off on the
+old host before you restore a backup on a new one.
+
+### 3. Check it from outside
+
+```bash
+smoking-pi tunnel check grafana.example.com --team TEAM --ip 203.0.113.9
+```
+
+Run it on a computer outside the host's network, with the host's public address
+in `--ip`. On the host itself, `sudo smoking-pi tunnel check` needs no arguments
+and looks at the name only. Run the check again after every change at Cloudflare.
+
+| Asked | Right | Wrong |
+| --- | --- | --- |
+| `/api/health`, `/` and a `/d/` path of the name | A redirect to the login of `TEAM.cloudflareaccess.com` | Any answer from Grafana |
+| Ports 3000 and 8086 of `--ip` | No connection | A connection |
+| Port 8443 of `--ip`, with `--listen tailscale` | No connection | A connection |
+| Port 8443 of `--ip`, with `--listen public` | The fleet lead answers | It does not |
+
+Without `--listen`, the command shows whether port 8443 answers and does not
+judge it. The fleet's port never goes through the tunnel, because Cloudflare
+would end the TLS that the lead and its probes
+[need between them](fleet-reference.md#nothing-in-front-of-the-lead).
+
+| Exit status | Meaning |
+| --- | --- |
+| 0 | Everything that was asked is right |
+| 1 | The name answers without a login. The connector was stopped, if it runs on this host |
+| 2 | The command was typed wrong, or cannot do that on this host |
+| 3 | A port is not as it should be |
+| 4 | The answer is neither your team's login nor an open Grafana. Nothing was stopped |
+| 5 | `enable` only: the connector did not connect, and was turned off |
+
+The check cannot see these:
+
+- an Access exception on another path, such as a **Bypass** policy or a second
+  application for part of the name
+- who your policy lets in
+- ports on an IPv6 address
+
+A route at Cloudflare can name any service on the stack's network, not only
+Grafana. Whoever can edit the tunnel in your Cloudflare account can publish
+InfluxDB too, so protect that account with a second factor.
+
+### 4. Turn it off
+
+```bash
+sudo smoking-pi tunnel disable
+sudo smoking-pi config unset CLOUDFLARE_TUNNEL_TOKEN   # and forget the token
+```
+
+## Other pages and editions, by hand
+
+Basic and Standard have no `tunnel enable`, and on Pro it publishes only
+Grafana. For the other pages, run the connector yourself.
+
+### 1. Create the tunnel
 
 In the [Zero Trust dashboard](https://one.dash.cloudflare.com/), go to
 **Networks** > **Tunnels** and select **Create a tunnel**. Choose
@@ -20,7 +122,7 @@ In the [Zero Trust dashboard](https://one.dash.cloudflare.com/), go to
 install command that ends in `--token`. Copy the token: the long string that
 starts with `ey`.
 
-## 2. Start the connector on the Pi
+### 2. Start the connector on the Pi
 
 The connector is `shared/cloudflare-tunnel/docker-compose.yml`: one
 `cloudflared` container named `smokeping-tunnel`, on a Docker network also
@@ -56,7 +158,7 @@ sudo docker network connect pro_default smokeping-tunnel
 real name if your project is named differently. Attach again whenever the
 connector's container is recreated.
 
-## 3. Add the public hostnames
+### 3. Add the public hostnames
 
 In the tunnel's **Public Hostname** tab, add one hostname per page. The
 service is the address as the connector sees it on the stack's network:
@@ -74,7 +176,7 @@ Then add an Access application for each hostname under **Access** >
 **Applications** > **Self-hosted**, with a policy that allows only your own
 email addresses.
 
-## 4. Put the addresses in alerts and answers
+## Put the addresses in alerts and answers
 
 Links in alerts and assistant answers can use the tunnel. With one hostname
 per page:
@@ -96,6 +198,15 @@ Do not give an assistant a tunnel address. `sudo smoking-pi connect
 
 ## When it does not work
 
+- `tunnel enable` exits 4: the name does not ask for your team's login yet. The
+  application, the route or its DNS record is missing, or the DNS record is too
+  new for this network.
+- `tunnel enable` exits 5: read the connector's last lines, which the command
+  prints. `Unauthorized` means that Cloudflare no longer takes the token. A
+  timeout means that the network blocks outbound port 7844.
+
+The rest is about a connector that you run by hand.
+
 - The connector exits or never connects: read `docker logs smokeping-tunnel`.
   An invalid token means the token was cut short; copy it again. The Pi
   needs outbound HTTPS (port 443).
@@ -107,6 +218,6 @@ Do not give an assistant a tunnel address. `sudo smoking-pi connect
   `sudo docker network disconnect pro_default smokeping-tunnel`, then `down`
   again, and attach it after the next `up`.
 
-To stop the tunnel, run `sudo docker compose down` in the same directory.
+To stop that tunnel, run `sudo docker compose down` in the same directory.
 [Cloudflare's tunnel documentation](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/)
 covers everything else: routing, Access policies and logs.

@@ -11,6 +11,19 @@ version gets a matching GitHub release and git tag.
 
 ### Added
 
+- **Grafana at a name of yours, behind a Cloudflare Access login, with one
+  command.** `smoking-pi tunnel enable HOSTNAME --team TEAM` runs `cloudflared`
+  as a service of the Pro stack. It publishes no port, and it is off by default.
+  Until now an operator edited an env file by hand, started a second Compose
+  project, and attached its container to the stack's network again after every
+  recreate. Nothing said whether Access was in front of the name. Without it,
+  Grafana was open to the Internet. The command now starts the connector only if
+  the name asks for the team's login, and stops it if the login is gone once
+  Grafana is behind it. `smoking-pi tunnel check` repeats that at any time, from
+  any computer. With `--ip` it also finds port 3000 or 8086 open on the public
+  address. The tunnel's token comes from standard input or a prompt that does
+  not show it. It is in no argument and not in `docker inspect`. This has not run
+  against a real Cloudflare account (docs/cloudflare-tunnel-setup.md).
 - **A dedicated lead on Hetzner with one command.** `smoking-pi cloud apply
   NAME` creates the volume, the firewall and the server, waits for SSH, and
   installs the lead on it. Until now an operator created the server by hand,
@@ -191,6 +204,11 @@ version gets a matching GitHub release and git tag.
 
 ### Fixed
 
+- **Other users of the host could see a secret while the command wrote it.**
+  When `smoking-pi` replaced a value in the env file, such as an alert bot's
+  token, the value was in the arguments of `awk` for a moment, and `ps` shows
+  those to every user. It is now in the environment of that process, which only
+  its own user and root can read.
 - **`smoking-pi links --lan auto` on a host that listens on its tailnet address
   only.** It stored the address of the default route, where no port listens, so
   every link in an alert was dead. It now stores the address that Grafana and

@@ -10877,7 +10877,7 @@ probe_set() {
 @test "role: the services up refuses on a light probe are exactly those its overlay leaves out" {
     want="$(awk '/^  [a-z-]+:$/ { s = $1; sub(":", "", s) } /profiles: !override \[role-probe-excluded\]/ { print s }' "$REPO/editions/pro/docker-compose.role-probe.yml" | sort | paste -sd' ' -)"
     got="$(bash -c ". '$REPO/cli/lib/role.sh'; echo \"\$ROLE_PROBE_EXCLUDED_SERVICES\"" | tr ' ' '\n' | sort | paste -sd' ' -)"
-    [ "$want" = "grafana inference mcp-server" ]
+    [ "$want" = "cloudflared grafana inference mcp-server" ]
     [ "$want" = "$got" ]
     # ...and the profiles it turns off are those services' profiles.
     for name in $(bash -c ". '$REPO/cli/lib/role.sh'; echo \"\$ROLE_PROBE_EXCLUDED_PROFILES\""); do

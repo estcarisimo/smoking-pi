@@ -1024,6 +1024,33 @@ services:
       - ${SMOKING_PI_OUTPUT_DIR:-./config-manager/output}:/smokeping-config:ro
       - /etc/localtime:/etc/localtime:ro
 
+  # Grafana at a name of yours, behind Cloudflare Access (opt-in:
+  # `smoking-pi tunnel enable`, docs/cloudflare-tunnel-setup.md). It opens
+  # connections to Cloudflare and publishes no port. Which service answers at
+  # the name is set at Cloudflare: http://grafana:3000. The fleet lead's port
+  # does not go through it: Cloudflare would end the nodes' TLS.
+  cloudflared:
+    # The pin of shared/cloudflare-tunnel and cli/lib/tunnel.sh.
+    image: cloudflare/cloudflared:2026.5.0
+    command: ["tunnel", "--no-autoupdate", "run"]
+    restart: unless-stopped
+    logging: *default-logging
+    profiles: [tunnel]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    # (No read_only: Compose copies this secret into the container.)
+    secrets: [cloudflare-tunnel-token]
+    environment:
+      - TUNNEL_TOKEN_FILE=/run/secrets/cloudflare-tunnel-token
+      - TUNNEL_METRICS=127.0.0.1:20241
+    healthcheck:
+      # Whether it is connected to Cloudflare.
+      test: ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:20241", "ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
   clickhouse:
     image: clickhouse/clickhouse-server:24.1-alpine
     container_name: smokeping-pro-clickhouse
@@ -1049,6 +1076,12 @@ services:
     logging: *default-logging
     profiles:
       - clickhouse
+
+# From the env file into a file of the container, so `docker inspect` does not
+# show it as it shows a container's environment.
+secrets:
+  cloudflare-tunnel-token:
+    environment: CLOUDFLARE_TUNNEL_TOKEN
 
 volumes:
   smokeping-data:

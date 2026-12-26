@@ -151,7 +151,7 @@ jobs:
           # docs/packaging.md "Packaged mode": docker-compose.packaged.yml must
           # remove every bind mount of shared/modules and keep every other
           # volume -- with every profile on, so the gated services count too.
-          COMPOSE_PROFILES=influxdb,mcp,alerts,dns,inference,pathmeter,fleet,fleet-lead,clickhouse python3 ../../packaging/check-packaged-override.py .
+          COMPOSE_PROFILES=influxdb,mcp,alerts,dns,inference,pathmeter,fleet,fleet-lead,tunnel,clickhouse python3 ../../packaging/check-packaged-override.py .
           if [ "${{ matrix.edition }}" = pro ]; then
             # The ClickHouse overlay re-adds its init mount; packaged last wins.
             COMPOSE_PROFILES=clickhouse docker compose -f docker-compose.yml -f docker-compose.clickhouse.yml -f docker-compose.packaged.yml config \
@@ -206,16 +206,38 @@ jobs:
         if: matrix.edition == 'pro'
         working-directory: editions/pro
         run: COMPOSE_PROFILES=influxdb,fleet,fleet-lead docker compose config -q
+      - name: Without its profile, the tunnel to Grafana changes nothing (pro only)
+        if: matrix.edition == 'pro'
+        working-directory: editions/pro
+        run: |
+          # docs/cloudflare-tunnel-setup.md: the stack without the profile is,
+          # byte for byte, the one of a compose file with no cloudflared in it.
+          python3 -c '
+          import re
+          text = open("docker-compose.yml").read()
+          text, services = re.subn(r"\n  cloudflared:\n(?:(?:    .*)?\n)*", "\n", text)
+          text, secrets = re.subn(r"\nsecrets:\n(?:  .*\n)+", "\n", text)
+          assert (services, secrets) == (1, 1) and "cloudflared:" not in text
+          open("/tmp/no-tunnel.yml", "w").write(text)'
+          for on in influxdb influxdb,mcp,alerts,dns,inference,pathmeter,fleet,fleet-lead,clickhouse; do
+            diff <(COMPOSE_PROFILES=$on docker compose --project-directory . -f /tmp/no-tunnel.yml config) \
+                 <(COMPOSE_PROFILES=$on docker compose config) || { echo "the tunnel changes the stack without its profile"; exit 1; }
+          done
+          # With it: no port, and no token in what Compose renders.
+          on=$(CLOUDFLARE_TUNNEL_TOKEN=not-a-token COMPOSE_PROFILES=influxdb,tunnel docker compose config --format json)
+          echo "$on" | jq -e '.services.cloudflared | has("ports") or has("network_mode") | not' >/dev/null || { echo "cloudflared is reachable from outside"; exit 1; }
+          if grep -q not-a-token <<< "$on"; then echo "the token is rendered"; exit 1; fi
       - name: Validate the dedicated lead role (pro only)
         if: matrix.edition == 'pro'
         working-directory: editions/pro
         run: |
-          # Whatever COMPOSE_PROFILES says, a lead runs exactly these four:
-          # every measuring service is left out (docker-compose.role-lead.yml).
-          got=$(COMPOSE_PROFILES=influxdb,mcp,alerts,dns,inference,pathmeter,fleet,fleet-lead docker compose \
+          # Whatever COMPOSE_PROFILES says, a lead runs exactly these four and,
+          # when it is turned on, the tunnel to its Grafana: every measuring
+          # service is left out (docker-compose.role-lead.yml).
+          got=$(COMPOSE_PROFILES=influxdb,mcp,alerts,dns,inference,pathmeter,fleet,fleet-lead,tunnel docker compose \
                 -f docker-compose.yml -f docker-compose.role-lead.yml -f docker-compose.fleet-lead.yml \
                 config --services | sort | paste -sd' ' -)
-          [ "$got" = "fleet-lead grafana influxdb mdns" ] || { echo "a lead runs: $got"; exit 1; }
+          [ "$got" = "cloudflared fleet-lead grafana influxdb mdns" ] || { echo "a lead runs: $got"; exit 1; }
           # The role `all` (the default) renders without the file: nothing changes.
           [ "$(docker compose config --services | sort | paste -sd' ' -)" != "$got" ]
       - name: Validate the light probe role (pro only)
@@ -223,14 +245,14 @@ jobs:
         working-directory: editions/pro
         run: |
           # Whatever COMPOSE_PROFILES says, a light probe runs everything but
-          # these three: Grafana, the MCP server and inference
-          # (docker-compose.role-probe.yml).
-          all=influxdb,mcp,alerts,dns,inference,pathmeter,fleet
+          # these four: Grafana and the tunnel to it, the MCP server and
+          # inference (docker-compose.role-probe.yml).
+          all=influxdb,mcp,alerts,dns,inference,pathmeter,fleet,tunnel
           base=$(COMPOSE_PROFILES=$all docker compose config --services | sort)
           probe=$(COMPOSE_PROFILES=$all docker compose -f docker-compose.yml -f docker-compose.role-probe.yml \
                   config --services | sort)
           gone=$(comm -23 <(echo "$base") <(echo "$probe") | paste -sd' ' -)
-          [ "$gone" = "grafana inference mcp-server" ] || { echo "a light probe removes: $gone"; exit 1; }
+          [ "$gone" = "cloudflared grafana inference mcp-server" ] || { echo "a light probe removes: $gone"; exit 1; }
           [ -z "$(comm -13 <(echo "$base") <(echo "$probe"))" ] || { echo "a light probe adds a service"; exit 1; }
           # Every kept service renders as on the role `all`, but for the
           # alerter's and the web admin's three link settings. (The role
@@ -274,7 +296,7 @@ jobs:
           # (`smoking-pi fleet lead listen`). Every published port as
           # "service host_ip:published", over the base file and each overlay a
           # host can use, with every profile on.
-          ALL=influxdb,mcp,alerts,dns,inference,pathmeter,fleet,fleet-lead,clickhouse
+          ALL=influxdb,mcp,alerts,dns,inference,pathmeter,fleet,fleet-lead,tunnel,clickhouse
           ports() {
             COMPOSE_PROFILES=$ALL \
               docker compose "$@" config --format json | python3 -c '
@@ -409,6 +431,10 @@ jobs:
       # The real-daemon proof is the deploy on the reference Pi.
       - name: Run the suite
         run: bats cli/tests/cli.bats
+      # Grafana behind Cloudflare Access, against local servers that answer as
+      # Cloudflare and as an open Grafana do.
+      - name: Run the tunnel suite
+        run: bats cli/tests/tunnel.bats
       # show-passwords.sh withholds every secret unless asked; that rule is
       # only real if it is tested.
       - name: Run the show-passwords suite

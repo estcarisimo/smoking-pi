@@ -1,0 +1,384 @@
+#!/usr/bin/env bats
+# `smoking-pi tunnel enable | disable | check`: Grafana behind Cloudflare
+# Access, against local HTTPS servers that answer as Cloudflare and as an open
+# Grafana do (fake_edge.py), and a fake docker. Nothing here reaches
+# Cloudflare: the fake curl sends every request to one of those servers.
+#   bats cli/tests/tunnel.bats
+#
+# As in cli.bats, "this never happens" is `if cmd; then false; fi`.
+
+setup() {
+    REPO="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
+    CLI="$REPO/cli/smoking-pi"
+    cd "$BATS_TEST_TMPDIR"
+    export HOME="$PWD/home" SMOKING_PI_HOME="$REPO" SMOKING_PI_DEFAULTS=/dev/null
+    export SMOKING_PI_ENV_FILE="$PWD/env" SMOKING_PI_HOST_DATA="$PWD/none"
+    export CALLS="$PWD/calls" DOCKER_ENV="$PWD/docker-env" EDGE="$PWD/edge" CONNECTOR="$PWD/connector"
+    export REQUESTS="$PWD/requests"
+    unset SMOKING_PI_PACKAGED SMOKING_PI_EDITION SMOKING_PI_CONFIG_DIR SMOKING_PI_OUTPUT_DIR
+    export SMOKING_PI_VERSION=9.9.9
+    mkdir "$HOME" bin
+    : > "$CALLS"; : > "$DOCKER_ENV"; : > "$REQUESTS"
+    # An env file of before this command: without its three keys.
+    printf 'COMPOSE_PROFILES=influxdb,mcp\nGF_SECURITY_ADMIN_PASSWORD=x\n' > "$SMOKING_PI_ENV_FILE"
+    chmod 600 "$SMOKING_PI_ENV_FILE"
+
+    ACCOUNT=0123456789abcdef0123456789abcdef
+    TOKEN="$(token "$ACCOUNT")"
+
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
+        -keyout key.pem -out cert.pem -subj /CN=grafana.example.com \
+        -addext subjectAltName=DNS:grafana.example.com 2>/dev/null
+    python3 "$REPO/cli/tests/fake_edge.py" cert.pem key.pem ports "$REQUESTS" 3>&- &
+    FAKE_PID=$!
+    for _ in $(seq 200); do [ ! -f ports ] || break; sleep 0.05; done
+    [ -f ports ]
+    edge access
+
+    # Every program the command runs, with its arguments, which `ps` shows.
+    local real name
+    for name in awk cat chmod cut dirname flock grep head mktemp mv paste python3 sed sort tail tr; do
+        real="$(command -v "$name")"
+        printf '#!/bin/sh\nprintf "%%s\\n" "%s $*" >> "$CALLS"\nexec "%s" "$@"\n' "$name" "$real" > "bin/$name"
+    done
+    cat > bin/curl <<STUB
+#!/bin/sh
+echo "curl \$*" >> "$CALLS"
+[ "\$1" = -q ] || exit 97
+shift
+exec "$(command -v curl)" -q --noproxy '*' --cacert "$PWD/cert.pem" \
+    --connect-to "grafana.example.com:443:127.0.0.1:\$(cat "$EDGE")" \
+    --connect-to "203.0.113.9:8443:127.0.0.1:\${LEAD_PORT:-1}" "\$@"
+STUB
+    # tcp_open's: the last two arguments are the address and the port. One of
+    # OPEN_PORTS is a server's here, and any other is port 1, where none listens.
+    cat > bin/timeout <<STUB
+#!/bin/sh
+while [ \$# -gt 2 ]; do shift; done
+case "\$1 \$OPEN_PORTS " in "203.0.113.9 "*" \$2 "*|"203.0.113.9 \$2 "*) port="$(port grafana)" ;; *) port=1 ;; esac
+exec "$(command -v timeout)" 3 bash -c 'exec 3<>"/dev/tcp/127.0.0.1/\$1"' _ "\$port"
+STUB
+    # UP_FAILS: the connector does not connect. OPENS: the name loses its login
+    # once the connector is up.
+    cat > bin/docker <<'STUB'
+#!/bin/sh
+echo "docker $*" >> "$CALLS"
+env >> "$DOCKER_ENV"
+case "$*" in
+    *" up "*" cloudflared")
+        touch "$CONNECTOR"
+        [ -z "$OPENS" ] || echo "$OPENS" > "$EDGE"
+        [ -z "$UP_FAILS" ] || exit 1 ;;
+    *" rm -sf cloudflared") [ -z "$RM_FAILS" ] || exit 1; rm -f "$CONNECTOR" ;;
+    *" logs "*" cloudflared") echo "ERR Unauthorized: Invalid tunnel secret" ;;
+    *" ps --format "*" cloudflared") echo "Up 2 minutes (healthy)" ;;
+esac
+STUB
+    printf '#!/bin/sh\necho "2: eth0    inet 192.0.2.10/24 brd 192.0.2.255"\n' > bin/ip
+    chmod +x bin/*
+    PATH="$PWD/bin:$PATH"
+}
+
+teardown() {
+    [ -z "${FAKE_PID:-}" ] || kill "$FAKE_PID" 2>/dev/null || true
+}
+
+# A tunnel token as Cloudflare makes one, for account $1.
+token() {
+    python3 -c '
+import base64, json, sys
+secret = base64.b64encode(b"not a real secret, 32 bytes long").decode()
+print(base64.b64encode(json.dumps({"a": sys.argv[1], "t": "11111111-2222-4333-8444-555555555555", "s": secret}).encode()).decode())' "$1"
+}
+
+port() { awk -v n="$1" '$1 == n { print $2 }' "$BATS_TEST_TMPDIR/ports"; }
+
+# Which server answers at the public name.
+edge() { port "$1" > "$EDGE"; }
+
+enable() { "$CLI" tunnel enable grafana.example.com --team example <<< "$TOKEN"; }
+
+setting() { sed -n "s/^$1=//p" "$SMOKING_PI_ENV_FILE"; }
+
+@test "enable starts the connector when the name asks for Access's login, and remembers all it needs" {
+    run enable
+    [ "$status" -eq 0 ]
+    [ -e "$CONNECTOR" ]
+    [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp,tunnel ]
+    [ "$(setting CLOUDFLARE_TUNNEL_TOKEN)" = "$TOKEN" ]
+    [ "$(setting CLOUDFLARE_TUNNEL_HOST)" = grafana.example.com ]
+    [ "$(setting CLOUDFLARE_ACCESS_TEAM)" = example ]
+    [ "$(stat -c %a "$SMOKING_PI_ENV_FILE")" = 600 ]
+    # Asked before the connector starts, and after.
+    [ "$(cat "$REQUESTS")" = "$(for _ in 1 2; do printf 'access %s -\n' /api/health / /d/access-check; done)" ]
+    # Only the connector is started: no other service is named or recreated.
+    [ "$(grep -c '^docker compose .* up ' "$CALLS")" -eq 1 ]
+    grep -q ' up -d --force-recreate --wait --wait-timeout 60 cloudflared$' "$CALLS"
+    [[ "$output" == *"config set GRAFANA_TUNNEL_URL https://grafana.example.com"* ]]
+}
+
+@test "the token is in no program's arguments, in nothing docker is given, and in no output" {
+    run enable
+    [ "$status" -eq 0 ]
+    printf '%s\n' "$output" > said
+    # A second token over the first one: the other way env_set writes.
+    local first="$TOKEN"
+    TOKEN="$(token fedcba9876543210fedcba9876543210)"
+    run enable
+    [ "$status" -eq 0 ]
+    [ "$(setting CLOUDFLARE_TUNNEL_TOKEN)" = "$TOKEN" ]
+    printf '%s\n' "$output" >> said
+    "$CLI" tunnel >> said
+    "$CLI" config list >> said
+    "$CLI" config get CLOUDFLARE_TUNNEL_TOKEN >> said
+    # (The shims do record arguments, and docker its environment.)
+    grep -q '^awk -v k=CLOUDFLARE_TUNNEL_TOKEN' "$CALLS"
+    grep -q '^COMPOSE_PROFILES=influxdb,mcp,tunnel' "$DOCKER_ENV"
+    # (Not with grep: its shim would record the token.)
+    local seen
+    seen="$(cat "$CALLS" "$DOCKER_ENV" "$REQUESTS" said)"
+    [[ "$seen" != *"$first"* && "$seen" != *"$TOKEN"* ]]
+}
+
+@test "on a terminal the token is asked for and not shown, and Enter keeps the one that is set" {
+    run bash -c "printf '%s\n' '$TOKEN' | SHELL=/bin/bash '$(command -v script)' -qec '$CLI tunnel enable grafana.example.com --team example' /dev/null"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Tunnel token (it is not shown): "* ]]
+    [ "$(setting CLOUDFLARE_TUNNEL_TOKEN)" = "$TOKEN" ]
+    run bash -c "printf '\n' | SHELL=/bin/bash '$(command -v script)' -qec '$CLI tunnel enable' /dev/null"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Enter keeps the one that is set"* ]]
+    [ "$(setting CLOUDFLARE_TUNNEL_TOKEN)" = "$TOKEN" ]
+}
+
+@test "what is not a tunnel token is refused, not repeated, and changes nothing" {
+    local before wrong
+    before="$(cat "$SMOKING_PI_ENV_FILE")"
+    for wrong in "" hunter2-hunter2 "${TOKEN:0:60}" "cloudflared service install $TOKEN" \
+                 "$(printf '{"a": "x"}' | base64)" "$(token not-an-account)"; do
+        run "$CLI" tunnel enable grafana.example.com --team example <<< "$wrong"
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"Nothing was changed."* ]]
+        [ -z "$wrong" ] || [[ "$output" != *"$wrong"* ]]
+        [ "$(cat "$SMOKING_PI_ENV_FILE")" = "$before" ]
+        [ ! -e "$CONNECTOR" ]
+    done
+    run "$CLI" tunnel enable grafana.example.com --team example "$TOKEN"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"Not as an argument"* && "$output" != *"$TOKEN"* ]]
+}
+
+@test "enable starts nothing at a name that Access does not protect" {
+    local before kind want
+    before="$(cat "$SMOKING_PI_ENV_FILE")"
+    while read -r kind want; do
+        edge "$kind"
+        run enable
+        [ "$status" -eq "$want" ]
+        [[ "$output" == *"the connector was not started"* ]]
+        [ ! -e "$CONNECTOR" ]
+        [ "$(cat "$SMOKING_PI_ENV_FILE")" = "$before" ]
+    done <<< "grafana 1
+partial 1
+nothing 4
+other 4"
+    if grep -q '^docker' "$CALLS"; then false; fi
+}
+
+@test "a name that loses its login once the connector runs has the connector stopped" {
+    OPENS="$(port grafana)" run enable
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"https://grafana.example.com/api/health: 200, WITHOUT A LOGIN"* ]]
+    [[ "$output" == *"STOPPED"* ]]
+    [ ! -e "$CONNECTOR" ]
+    [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp ]
+}
+
+@test "a connector that does not connect is turned off, with its last lines" {
+    UP_FAILS=1 run enable
+    [ "$status" -eq 5 ]
+    [[ "$output" == *"Invalid tunnel secret"* ]]
+    [ ! -e "$CONNECTOR" ]
+    [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp ]
+}
+
+@test "check passes on a name behind Access, sends no cookie, and says what it does not see" {
+    enable
+    # What a person's own curl would add.
+    printf 'cookie = "CF_Authorization=x"\nlocation\n' > "$HOME/.curlrc"
+    : > "$REQUESTS"
+    run "$CLI" tunnel check
+    [ "$status" -eq 0 ]
+    [ "$(grep -c 'the login of example.cloudflareaccess.com' <<< "$output")" -eq 3 ]
+    [[ "$output" == *"Ports 3000 and 8086 were not looked at"* ]]
+    [[ "$output" == *"Not seen by this check: an Access exception on another path"* ]]
+    if grep -v ' -$' "$REQUESTS"; then false; fi
+    [ -e "$CONNECTOR" ]
+}
+
+@test "check stops the connector of a name that answers without a login, for good" {
+    enable
+    local kind
+    for kind in grafana partial; do
+        edge access; enable
+        edge "$kind"
+        run "$CLI" tunnel check
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"WITHOUT A LOGIN"* ]]
+        [[ "$output" == *"STOPPED"* ]]
+        [ ! -e "$CONNECTOR" ]
+        # No later `up` starts it.
+        [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp ]
+    done
+}
+
+@test "check says it when Docker does not remove the connector" {
+    enable
+    edge grafana
+    RM_FAILS=1 run "$CLI" tunnel check
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"it may still run"* ]]
+    [[ "$output" != *"STOPPED"* ]]
+    [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp ]
+}
+
+@test "check stops nothing when the answer is neither a login nor an open Grafana" {
+    enable
+    edge nothing
+    run "$CLI" tunnel check
+    [ "$status" -eq 4 ]
+    [[ "$output" == *"nothing was stopped"* ]]
+    [ -e "$CONNECTOR" ]
+    # Nobody listens there.
+    echo 1 > "$EDGE"
+    run "$CLI" tunnel check
+    [ "$status" -eq 4 ]
+    [[ "$output" == *"no answer"* ]]
+    [ -e "$CONNECTOR" ]
+}
+
+@test "check runs on a computer with no Smoking Pi, and reports the ports of --ip" {
+    rm "$SMOKING_PI_ENV_FILE"
+    run "$CLI" tunnel check grafana.example.com --team example --ip 203.0.113.9
+    [ "$status" -eq 0 ]
+    [ "$(grep -c 'does not answer' <<< "$output")" -eq 3 ]
+    local port
+    for port in 3000 8086; do
+        OPEN_PORTS="$port" run "$CLI" tunnel check grafana.example.com --team example --ip 203.0.113.9
+        [ "$status" -eq 3 ]
+        [[ "$output" == *"  $port: OPEN"* ]]
+    done
+    # An open name is the worse of the two, and there is no connector to stop.
+    edge grafana
+    OPEN_PORTS=3000 run "$CLI" tunnel check grafana.example.com --team example --ip 203.0.113.9
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"This host runs no connector for https://grafana.example.com"* ]]
+    if grep -q '^docker' "$CALLS"; then false; fi
+    [ ! -e "$SMOKING_PI_ENV_FILE" ]
+}
+
+@test "check judges 8443 by --listen, as the fleet lead was told to listen" {
+    check() { run "$CLI" tunnel check grafana.example.com --team example --ip 203.0.113.9 "$@"; }
+    check --listen tailscale
+    [ "$status" -eq 0 ]
+    check --listen public
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"THE FLEET LEAD DOES NOT ANSWER"* ]]
+    export OPEN_PORTS=8443
+    LEAD_PORT="$(port lead)"
+    export LEAD_PORT
+    check --listen public
+    [ "$status" -eq 0 ]
+    check --listen tailscale
+    [ "$status" -eq 3 ]
+    check
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"8443: open."* ]]
+}
+
+@test "check does not take this host's own address for the outside" {
+    run "$CLI" tunnel check grafana.example.com --team example --ip 192.0.2.10
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"Run this on another computer"* ]]
+}
+
+@test "names and options that are wrong ask nobody anything" {
+    local args
+    for args in "" "grafana.example.com" "--team example" "192.0.2.1 --team example" \
+                "grafana.example.com:3000 --team example" "grafana --team example" \
+                "grafana.example.com --team ex/ample" "grafana.example.com other.example.com --team example" \
+                "grafana.example.com --team example --ip nowhere" "grafana.example.com --team example --listen public" \
+                "grafana.example.com --team example --ip 203.0.113.9 --listen all" "grafana.example.com --teem example"; do
+        # shellcheck disable=SC2086
+        run "$CLI" tunnel check $args
+        [ "$status" -eq 2 ]
+    done
+    # As a person may paste them.
+    run "$CLI" tunnel check https://Grafana.Example.com/ --team https://example.cloudflareaccess.com/
+    [ "$status" -eq 0 ]
+    [ "$(wc -l < "$REQUESTS")" -eq 3 ]
+}
+
+@test "disable removes the connector and keeps the token until it is unset" {
+    enable
+    run "$CLI" config unset CLOUDFLARE_TUNNEL_TOKEN
+    [ "$status" -eq 2 ]
+    run "$CLI" disable tunnel
+    [ "$status" -eq 0 ]
+    [ ! -e "$CONNECTOR" ]
+    [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp ]
+    [ "$(setting CLOUDFLARE_TUNNEL_TOKEN)" = "$TOKEN" ]
+    run "$CLI" tunnel disable
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"off already"* ]]
+    run "$CLI" config unset CLOUDFLARE_TUNNEL_TOKEN
+    [ "$status" -eq 0 ]
+    [ -z "$(setting CLOUDFLARE_TUNNEL_TOKEN)" ]
+}
+
+@test "nothing turns the connector on without the check" {
+    run "$CLI" config set CLOUDFLARE_TUNNEL_TOKEN <<< "$TOKEN"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"tunnel enable"* ]]
+    run "$CLI" config set COMPOSE_PROFILES influxdb,tunnel
+    [ "$status" -eq 2 ]
+    run "$CLI" enable mcp tunnel
+    [ "$status" -eq 2 ]
+    edge grafana
+    run "$CLI" enable tunnel
+    [ "$status" -eq 2 ]
+    [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp ]
+    [ ! -e "$CONNECTOR" ]
+}
+
+@test "a light probe has no Grafana to publish, and a dedicated lead has" {
+    echo SMOKING_PI_ROLE=probe >> "$SMOKING_PI_ENV_FILE"
+    run enable
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"light probe"* ]]
+    printf 'COMPOSE_PROFILES=influxdb,fleet-lead\nSMOKING_PI_ROLE=lead\n' > "$SMOKING_PI_ENV_FILE"
+    run enable
+    [ "$status" -eq 0 ]
+    # Nothing there reads the setting for links.
+    [[ "$output" != *GRAFANA_TUNNEL_URL* ]]
+}
+
+@test "the status names the tunnel to Grafana" {
+    run "$CLI" tunnel
+    [[ "$output" != *"Cloudflare Access"* ]]
+    enable
+    run "$CLI" tunnel
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"https://grafana.example.com, connector Up 2 minutes (healthy)"* ]]
+    "$CLI" tunnel disable
+    run "$CLI" tunnel
+    [[ "$output" == *"off (https://grafana.example.com)"* ]]
+}
+
+@test "the three places that name cloudflared's image name the same one" {
+    local pins
+    pins="$(grep -rhoE 'cloudflare/cloudflared:[0-9][0-9.]*' "$REPO/editions/pro/docker-compose.yml" \
+        "$REPO/shared/cloudflare-tunnel/docker-compose.yml" "$REPO/cli/lib/tunnel.sh")"
+    [ "$(wc -l <<< "$pins")" -eq 3 ]
+    [ "$(sort -u <<< "$pins" | wc -l)" -eq 1 ]
+}

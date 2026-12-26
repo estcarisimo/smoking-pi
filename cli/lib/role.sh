@@ -34,8 +34,8 @@ ROLE_LEAD_EXCLUDED_SERVICES="smokeping netmeter pathmeter inference dns-observer
 # A light probe's: the profiles and the services docker-compose.role-probe.yml
 # leaves out, the same way. Grafana has no profile (it always runs), so it is
 # only in the services. Kept equal to the overlay by a test.
-ROLE_PROBE_EXCLUDED_PROFILES="mcp inference"
-ROLE_PROBE_EXCLUDED_SERVICES="grafana mcp-server inference"
+ROLE_PROBE_EXCLUDED_PROFILES="mcp inference tunnel"
+ROLE_PROBE_EXCLUDED_SERVICES="grafana mcp-server inference cloudflared"
 # A light probe with no store leaves these out as well
 # (docker-compose.role-probe-no-store.yml). Kept equal to it by a test.
 ROLE_NO_STORE_EXCLUDED_PROFILES="alerts"

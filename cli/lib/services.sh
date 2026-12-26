@@ -19,6 +19,7 @@ inference  EXPERIMENTAL congestion and degradation detectors (docs/inference.md)
 pathmeter  EXPERIMENTAL traceroute to every destination, hourly (docs/path.md)
 fleet      Fleet node agent: this host reports to a lead (docs/fleet.md)
 fleet-lead Fleet lead: other hosts report here (docs/fleet.md)
+tunnel     Cloudflare Tunnel to Grafana, behind a login (docs/cloudflare-tunnel-setup.md; same as 'smoking-pi tunnel enable')
 dns        DNS observer on port 53 (docs/dns-observer.md; same as 'smoking-pi dns enable')
 PROFILES
 }
@@ -114,6 +115,15 @@ cmd_services() {
                 return 2
             fi
             cmd_dns "$action"
+            return
+        fi
+        # What it publishes is checked from outside before and after it starts.
+        if [ "$name" = tunnel ]; then
+            if [ $# -gt 1 ]; then
+                echo "tunnel is enabled and disabled on its own: $(cli_name) $action tunnel" >&2
+                return 2
+            fi
+            cmd_tunnel "$action"
             return
         fi
         if [ "$action" = enable ]; then

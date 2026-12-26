@@ -112,6 +112,8 @@ compose file, and `packaging/image-context.sh` says so to both CI's
 development overlays**: anything mounted from `shared/modules` must also be
 baked into the image, and `docker-compose.packaged.yml` must drop it —
 `packaging/check-packaged-override.py` (run in CI) enforces both halves.
+`clickhouse` and `cloudflared` (profile `tunnel`) are third-party images
+pinned in the compose file, not among the thirteen that the release publishes.
 
 **Never make real network, database or Docker calls in tests.** Every suite
 mocks them; `web-admin` fails a test if the Docker SDK is importable. New env
