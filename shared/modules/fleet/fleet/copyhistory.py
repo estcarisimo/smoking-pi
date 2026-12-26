@@ -23,6 +23,13 @@ in which the role moved, this lead also has points of its own.
   led then, and its points of that time are here, by a count of that lead
   after it stopped leading. A count of zero is no evidence. The rest stays,
   and the command says why (:func:`still_missing`).
+* **This Pi's own measurements are in its own InfluxDB**, but for the time it
+  kept no store (``role probe --no-store``) and what it lost since. The other
+  lead has a bucket of them from when it led. Each hour of that bucket is
+  compared, and only the values that are not here are written, to the bucket
+  this Pi measures into (``INFLUX_BUCKET``), which its own views read. A
+  detection it withdrew (:data:`CORRECTED`) does not come back: those are
+  copied only for an hour of which nothing is here.
 * **Nothing is deleted**, and nothing is changed on the other lead.
 """
 
@@ -35,6 +42,7 @@ import gzip
 import json
 import math
 import re
+import shlex
 import shutil
 import sqlite3
 import sys
@@ -75,9 +83,16 @@ SILENCE_SECONDS = HOUR
 #: The most periods a probe's record keeps (another lead takes 256 of them:
 #: protocol.HistoryBucket.lacks).
 MAX_PERIODS = 200
+#: What the inference service writes and corrects again by deleting it
+#: (inference/store.py GUARD). InfluxDB replicates no deletion, so another
+#: lead can still hold a period that this Pi withdrew.
+CORRECTED = frozenset({"persistent_congestion", "loss_degradation", "shared_degradation",
+                       "shared_congestion", "shared_segment"})
 #: A line of the points fleet/history.py sends: the series, its fields and the
 #: time. A quoted text can hold anything, also line ends.
-_FIELD = rb'(?:[^,= \\\n]|\\.)+=(?:"(?:[^"\\]|\\.)*"|[^," \n]+)'
+_NAME = rb"(?:[^,= \\\n]|\\.)+="
+_FIELD_NAME = re.compile(_NAME, re.DOTALL)
+_FIELD = _NAME + rb'(?:"(?:[^"\\]|\\.)*"|[^," \n]+)'
 _FIELDS = re.compile(_FIELD, re.DOTALL)
 _POINT = re.compile(rb"((?:[^ \\\n]|\\.)+) (" + _FIELD + rb"(?:," + _FIELD + rb")*) (\d+)\n",
                     re.DOTALL)
@@ -390,6 +405,16 @@ def _values(body: bytes) -> Iterator[tuple[bytes, bytes, int]]:
             yield series, field, int(at)
 
 
+def _slot(value: tuple[bytes, bytes, int]) -> tuple[bytes, bytes, int]:
+    """Where InfluxDB keeps a value: one written to the same place replaces it."""
+    series, field, at = value
+    return series, _FIELD_NAME.match(field)[0], at
+
+
+def _packed(values: list[tuple[bytes, bytes, int]]) -> bytes:
+    return gzip.compress(b"".join(b"%b %b %d\n" % value for value in values))
+
+
 def _both(one: list, other: list) -> list[tuple[float, float]]:
     """Where a period of ``one`` and a period of ``other`` overlap."""
     return [(max(a, c), min(b, d)) for a, b in one for c, d in other if max(a, c) < min(b, d)]
@@ -513,6 +538,8 @@ class Copy:
         self.nodes = _nodes(paths, self.registry)
         #: The hours of each bucket that this run copied or counted here.
         self.seen: set[tuple[str, int]] = set()
+        #: The hours of this Pi's own measurements that this run completed.
+        self.completed = 0
 
     def _source(self, ref: str | None) -> dict:
         others = [e for e in self.leads if e["lead_id"] != self.me]
@@ -526,6 +553,15 @@ class Copy:
                           "role from one on its list. Name it: smoking-pi fleet lead copy-history "
                           "--from LEAD ('smoking-pi fleet lead list').")
         return found
+
+    @property
+    def own(self) -> str | None:
+        """The bucket another lead keeps this Pi's own measurements in."""
+        return bucket_name(self.store.own_node_id) if self.store.own_node_id else None
+
+    def _here(self, name: str) -> str:
+        """The bucket of this Pi that has what the other lead has in ``name``."""
+        return self.store.cfg.local_bucket if name == self.own else name
 
     # -- the run --------------------------------------------------------------------
 
@@ -544,22 +580,23 @@ class Copy:
         except (Refusal, Later) as err:
             if self.term is None:
                 raise
-            self._lasts([first for first, _last in self.ledger.buckets().values() if first])
+            self._lasts([first for name, (first, _last) in self.ledger.buckets().items()
+                         if first and name != self.own])
             return self._finish(self.ledger.buckets(), unread=str(err))
         self.say(f"{self.remote.name} lets this lead read its history: id {self.me}, key SHA-256 "
                  f"{self.remote.key()}.")
         self.terms = [protocol.encode(t) for t in listing.terms]
         self.term = (None if listing.role != "retired" else
                      (self.terms[-1] if self.terms else {}).get("until", "retired"))
-        own = bucket_name(self.store.own_node_id) if self.store.own_node_id else None
-        plan = {b.name: b for b in listing.buckets if b.name != own}
+        # This Pi's own first: they can be nowhere else (docs/probe-no-store.md).
+        plan = {b.name: b for b in sorted(listing.buckets, key=lambda b: b.name != self.own)}
         for name in plan:
             plan[name] = self._patient(lambda: self.remote.buckets(name)).buckets[0]
         self._fits(plan)
-        if own is not None and any(b.name == own for b in listing.buckets):
-            self.say("Not copied: this Pi's own measurements, which are in its own InfluxDB.")
         for name in plan:
             self._bucket(name)
+            if name == self.own:
+                self._own_said()
         return self._finish(plan.keys())
 
     def _confirmed(self) -> str | None:
@@ -569,7 +606,7 @@ class Copy:
             return None
         org = self.store.org_id()
         for name, bucket_id in self.ledger.bucket_ids().items():
-            bucket = self.store.influx.find_bucket(org, name)
+            bucket = self.store.influx.find_bucket(org, self._here(name))
             if bucket is None or bucket.id != bucket_id:
                 return None
         return self.ledger.confirmed()
@@ -586,10 +623,12 @@ class Copy:
             if about.first_hour is not None:
                 first, last = _ts(about.first_hour), min(_ts(about.last_hour), newest)
                 spans[name] = (first, last) if first <= last else None
-        self._lasts([span[0] for span in spans.values() if span])
+        # Of its own, this Pi has nearly all, and no FLEET_STORE_RETENTION_DAYS.
+        self._lasts([span[0] for name, span in spans.items() if span and name != self.own])
         copied = {name: self.ledger.summary(name)["done"] for name in self.ledger.buckets()}
         need = sum(max(0, (span[1] - span[0]) // HOUR + 1 - copied.get(name, 0)) * HOUR_BYTES
-                   for name, span in spans.items() if span and name.startswith("node-"))
+                   for name, span in spans.items()
+                   if span and name.startswith("node-") and name != self.own)
         free = shutil.disk_usage(self.paths.root).free
         if free < need + RESERVE_BYTES:
             raise Refusal(
@@ -600,8 +639,9 @@ class Copy:
         org, kept = self.store.org_id(), self.store.cfg.retention_seconds
         found = {}
         for name, span in spans.items():
-            bucket, _created = self.store.influx.ensure_bucket(org, name, kept)
-            if bucket.retention_seconds != kept:
+            wanted = 0 if name == self.own else kept
+            bucket, _created = self.store.influx.ensure_bucket(org, self._here(name), wanted)
+            if name != self.own and bucket.retention_seconds != kept:
                 self.store.influx.set_retention(bucket.id, kept)
             about = plan[name]
             found[name] = bucket.id, span, [
@@ -626,8 +666,9 @@ class Copy:
         what = self._named(name)
         if not todo:
             return
-        self.say(f"{what}: {len(todo)} hours, {_minute(todo[0][0])} to "
-                 f"{_minute(todo[-1][0] + HOUR)}")
+        if name != self.own:
+            self.say(f"{what}: {len(todo)} hours, {_minute(todo[0][0])} to "
+                     f"{_minute(todo[-1][0] + HOUR)}")
         began = said = self.clock()
         for i, (hour, row) in enumerate(todo):
             now = self.clock()
@@ -649,8 +690,18 @@ class Copy:
         # here either.
         now = row._replace(state="gone" if total < row.total else "done", term=self.term,
                            total=max(total, row.total), why=None)
-        if total == 0 or (row.state == "done" and total == row.total and reconcile.complete(
-                theirs, self._held(name, row))):
+        own, skip = name == self.own, frozenset()
+        if own and total:
+            mine = self._patient(lambda: self.here.count(self._here(name), hour))
+            skip = CORRECTED if mine else skip
+            # Equal, not enough: this Pi can have later points of the hour,
+            # and they would hide the ones it lacks.
+            whole = all(theirs.get(m, 0) == mine.get(m, 0)
+                        for m in (theirs.keys() | mine.keys()) - skip)
+        else:
+            whole = row.state == "done" and total == row.total and reconcile.complete(
+                theirs, self._held(name, row))
+        if total == 0 or whole:
             self.ledger.record(name, hour, now)
             return
         for _ in range(TRIES):
@@ -658,21 +709,43 @@ class Copy:
             if not body:
                 why = "it is over 32 MiB, the most one answer holds"
                 break
-            why = self._patient(lambda: self._write(name, body))
-            sent = set(_values(body))
+            sent, missing = set(_values(body)), []
             try:
-                here = sent.intersection(_values(self._patient(
-                    lambda: self.here.points(name, hour))))
+                if own:  # a point this Pi has stays as it is
+                    missing = self._lacking(name, hour, sent, skip)
+                    body = _packed(missing)
+                why = None if own and not missing else self._patient(
+                    lambda: self._write(self._here(name), body))
+                lacking = self._lacking(name, hour, sent, skip)
             except TooLarge:
                 why = "this lead holds over 32 MiB of it, the most that is read back"
                 break
-            if why is None and len(here) == len(sent) >= total:
+            if why is None and not lacking and len(sent) >= total:
                 times = [at // 10**9 for _series, _field, at in sent]
                 self.ledger.record(name, hour, now._replace(since=min(times), until=max(times)))
+                self.completed += bool(missing)
                 return
         self.ledger.record(name, hour, now._replace(
             state="failed", term=None,
-            why=why or f"{total} values there, {len(here)} of them here"))
+            why=why or f"{total} values there, {len(sent) - len(lacking)} of them here"))
+
+    def _lacking(self, name: str, hour: int, sent: set, skip: frozenset[str]) -> list:
+        """The values that were ``sent`` and are not here, but for the
+        measurements to ``skip``. For this Pi's own bucket, a value is here
+        when any value is in its place."""
+        key = _slot if name == self.own else lambda value: value
+        here = {key(value) for value in _values(self._patient(
+            lambda: self.here.points(self._here(name), hour)))}
+        return [value for value in sent if key(value) not in here
+                and value[0].split(b",", 1)[0].decode() not in skip]
+
+    def _own_said(self) -> None:
+        about = self.ledger.summary(self.own)
+        if self.completed:
+            self.say(f"This Pi's own measurements: {self.completed} hours that its own InfluxDB did "
+                     f"not have whole are here now, copied from {self.remote.name}.")
+        elif not about["failed"] and not about["gone"]:
+            self.say("Not copied: this Pi's own measurements, which are in its own InfluxDB.")
 
     def _held(self, name: str, row: Row) -> dict[str, int]:
         """The values here from the hour's first copied point to its last. In
@@ -728,6 +801,12 @@ class Copy:
                      f"{_minute(hour)}: {why}. Another run tries them again. Keep "
                      f"{there}'s data.")
             return False
+        if self.own is not None and unread and self.own not in self.ledger.buckets():
+            # The runs before this one were of a release that did not look.
+            self.say(f"NOT COMPARED: this Pi's own measurements. {there} can hold hours of them "
+                     "that this Pi lacks, from a time when it kept no store. Keep "
+                     f"{there}'s disk, and run this again when it answers. {unread}")
+            return False
         if self.term is None:
             self.say(f"Done for now: every hour {there} held is here, read back. {there} still "
                      "leads, so run this again after the move: it copies what came since, and "
@@ -748,6 +827,10 @@ class Copy:
             return True
         for text in staying:
             self.say(text)
+        for lead in self._own_elsewhere():
+            self.say(f"{lead} led this fleet too, and can hold hours of this Pi's own measurements "
+                     "that are not here. Keep its disk until this says Done: smoking-pi fleet lead "
+                     f"copy-history --from {shlex.quote(lead)}")
         if staying and unread:
             self.say(f"If {there} led again since that run, it can hold more. {unread}")
         if waiting:
@@ -758,6 +841,15 @@ class Copy:
             self.say(f"{there} does not need to share its history any more. On it: sudo smoking-pi "
                      "fleet lead share-history --stop")
         return True
+
+    def _own_elsewhere(self) -> list[str]:
+        """The other retired leads whose copy of this Pi's own measurements
+        was not compared. For a probe, its record says it (WHY ``led``)."""
+        if self.own is None:
+            return []
+        return [roster.lead_label(e) for e in self.leads
+                if e["role"] == "retired" and e["lead_id"] not in (self.me, self.ledger.source)
+                and self.own not in self.ledger._of(e["lead_id"]).buckets()]
 
     def _settle(self, node: dict, listed: bool, waiting: list[str], staying: list[str]) -> None:
         """What this lead has on record of a probe goes by what is here now."""

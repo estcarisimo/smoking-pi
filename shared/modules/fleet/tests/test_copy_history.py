@@ -2,12 +2,15 @@
 real leads, a probe with no store, one that keeps its own, and a revoked one
 (tests/movekit.py). Every hour is compared with the lead it came from."""
 
+import ast
 import gzip
 import json
 import math
 import re
 import shutil
+import sqlite3
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -421,11 +424,209 @@ def test_hours_copied_to_a_bucket_that_was_deleted_are_copied_again(home):
     assert_all_here(home)
 
 
-def test_this_pis_own_measurements_are_not_copied(home):
+# -- this Pi's own measurements ---------------------------------------------------------
+
+OWN, LOCAL = f"node-{NODE2}", "smokeping"
+NOT_COPIED = "Not copied: this Pi's own measurements, which are in its own InfluxDB."
+
+
+def measured_here(home, lacks=lambda hour: False, url=STANDBY_URL) -> dict:
+    """The lead at ``url`` is Attic: its own InfluxDB has what Attic measured,
+    but for the hours that it ``lacks``. Returns what the old lead has of it."""
+    there = home.fakes[LEAD_URL].points[OWN]
+    home.fakes[url].points[LOCAL] = {k: v for k, v in there.items() if not lacks(hour_of(k))}
+    return there
+
+
+def hour_of(slot) -> int:
+    return slot[3] // 10**9 // HOUR * HOUR
+
+
+def no_store(home) -> list[int]:
+    """20 hours in the middle, in which this Pi kept no store."""
+    return sorted(home.counts(LEAD_URL, OWN))[10:30]
+
+
+def test_a_lead_that_always_kept_its_store_gets_nothing_of_its_own(home):
+    measured_here(home)
+    held = dict(home.fakes[STANDBY_URL].points[LOCAL])
     copy, said = home.copier(own_node_id=NODE2)
     assert copy.run() is True
-    assert f"node-{NODE2}" not in home.fakes[STANDBY_URL].points
-    assert any("this Pi's own measurements" in text for text in said)
+    assert said[2] == NOT_COPIED and not any("Attic" in text for text in said)
+    assert home.fakes[STANDBY_URL].points[LOCAL] == held
+    assert OWN not in home.fakes[STANDBY_URL].points
+    # Its hours were counted, and no point of them was sent.
+    assert not any(name == OWN for name, _hour in home.fakes[LEAD_URL].read)
+    assert said[-1].endswith("fleet lead share-history --stop")
+
+
+def test_the_hours_a_lead_kept_no_store_come_to_its_own_bucket(home):
+    """The first and the last of them are here in part: the store went and
+    came back within an hour."""
+    empty = no_store(home)
+    there = measured_here(home, lambda hour: hour in empty)
+    here = home.fakes[STANDBY_URL].points[LOCAL]
+    for edge in (empty[0], empty[-1]):
+        slot = min(k for k in there if hour_of(k) == edge and k[0] == "latency")
+        here[slot] = there[slot]
+    measuring_since = ("latency", (("target", "a"),), "loss", int(home.clock()) * 10**9)
+    here[measuring_since] = ("double", "0")
+    copy, said = home.copier(own_node_id=NODE2)
+    assert copy.run() is True
+    assert home.fakes[STANDBY_URL].points[LOCAL] == {**there, measuring_since: ("double", "0")}
+    assert {h for name, h in home.fakes[LEAD_URL].read if name == OWN} == set(empty)
+    assert any("20 hours that its own InfluxDB did not have whole are here now" in text
+               for text in said)
+    assert NOT_COPIED not in said
+    assert OWN not in home.fakes[STANDBY_URL].points
+
+
+def test_this_pis_own_points_count_for_none_that_it_lacks(home):
+    """In one hour it has as many points as the old lead, and others."""
+    hour = no_store(home)[0]
+    there = measured_here(home, lambda h: h == hour)
+    here = home.fakes[STANDBY_URL].points[LOCAL]
+    late = {(m, t, f, at + 10**9): v for (m, t, f, at), v in there.items()
+            if hour_of((m, t, f, at)) == hour}
+    here.update(late)
+    here.update({(m, t, f, at + 1): v for (m, t, f, at), v in late.items()})
+    copy, _ = home.copier(own_node_id=NODE2)
+    assert copy.run() is True
+    assert there.items() <= home.fakes[STANDBY_URL].points[LOCAL].items()
+    assert late.items() <= home.fakes[STANDBY_URL].points[LOCAL].items()
+
+
+def test_a_value_this_pi_has_is_never_written_over(home):
+    hour = no_store(home)[0]
+    there = measured_here(home)
+    here = home.fakes[STANDBY_URL].points[LOCAL]
+    first, second, *_ = sorted(k for k in there if hour_of(k) == hour and k[0] == "latency")
+    here[first] = ("double", "0.5")
+    del here[second]
+    copy, _ = home.copier(own_node_id=NODE2)
+    assert copy.run() is True
+    assert home.fakes[STANDBY_URL].points[LOCAL] == {**there, first: ("double", "0.5")}
+
+
+def test_a_detection_this_pi_withdrew_does_not_come_back(home):
+    """InfluxDB replicates no deletion: the old lead still holds it."""
+    old, empty = home.fakes[LEAD_URL], no_store(home)
+    kept = sorted(home.counts(LEAD_URL, OWN))[3]
+    for hour in (kept, empty[5]):
+        old.put(OWN, f"persistent_congestion,target=a end=5 {hour + 60}\n", "s")
+    there = measured_here(home, lambda hour: hour in empty)
+    withdrawn = next(k for k in there if k[0] == "persistent_congestion" and hour_of(k) == kept)
+    here = home.fakes[STANDBY_URL].points[LOCAL]
+    del here[withdrawn]
+    copy, _ = home.copier(own_node_id=NODE2)
+    assert copy.run() is True
+    assert home.fakes[STANDBY_URL].points[LOCAL] == {k: v for k, v in there.items()
+                                                     if k != withdrawn}
+
+
+def test_what_the_inference_service_deletes_is_what_does_not_come_back():
+    source = (Path(copyhistory.__file__).parents[2] / "inference" / "store.py").read_text()
+    names = {t.id: ast.literal_eval(node.value) for node in ast.parse(source).body
+             if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+             for t in node.targets}
+    guard = next(node.value for node in ast.parse(source).body
+                 if isinstance(node, ast.Assign) and node.targets[0].id == "GUARD")
+    assert copyhistory.CORRECTED == {names[key.id] for key in guard.keys}
+
+
+def test_a_second_run_reads_none_of_this_pis_own_hours_again(home):
+    empty = no_store(home)
+    there = measured_here(home, lambda hour: hour in empty)
+    home.copier(own_node_id=NODE2)[0].run()
+    home.fakes[LEAD_URL].read.clear()
+    asked = len(home.fakes[LEAD_URL].queries)
+    copy, said = home.copier(own_node_id=NODE2)
+    assert copy.run() is True
+    assert home.fakes[LEAD_URL].read == []
+    assert len(home.fakes[LEAD_URL].queries) - asked < 20  # each bucket's first and last point
+    assert NOT_COPIED in said and home.fakes[STANDBY_URL].points[LOCAL] == there
+
+
+@pytest.mark.parametrize("where", ["count", "points", "write", "record"])
+def test_a_copy_of_its_own_hours_killed_anywhere_goes_on_from_there(home, where):
+    empty = no_store(home)
+    there = measured_here(home, lambda hour: hour in empty)
+    copy, _ = home.copier(own_node_id=NODE2)
+    target, name = {"count": (copy.remote, "count"), "points": (copy.remote, "points"),
+                    "write": (copy.writer, "write_packed"),
+                    "record": (copy.ledger, "record")}[where]
+    step, calls = getattr(target, name), []
+
+    def killed(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 15:
+            raise Killed()
+        return step(*args, **kwargs)
+
+    setattr(target, name, killed)
+    with pytest.raises(Killed):
+        copy.run()
+    done = {(OWN, h) for h, row in copy.ledger.hours(OWN).items() if row.state == "done"}
+    assert done
+    home.fakes[LEAD_URL].read.clear()
+    again, _ = home.copier(own_node_id=NODE2)
+    assert again.run() is True
+    assert not done & set(home.fakes[LEAD_URL].read)
+    assert home.fakes[STANDBY_URL].points[LOCAL] == there
+
+
+def test_an_own_hour_that_does_not_arrive_is_not_done(home):
+    empty = no_store(home)
+    measured_here(home, lambda hour: hour in empty)
+    copy, said = home.copier(own_node_id=NODE2)
+    cut(copy, empty[4], LOCAL)
+    assert copy.run() is False
+    assert said[-1].startswith("NOT COPIED: 1 hours, the first Attic")
+    assert said[-1].endswith("data.") and "Keep " in said[-1]
+    assert not any(text.startswith(("Done", "Not copied")) for text in said)
+    again, said = home.copier(own_node_id=NODE2)
+    assert again.run() is True
+    assert home.fakes[STANDBY_URL].points[LOCAL] == home.fakes[LEAD_URL].points[OWN]
+
+
+def test_a_run_without_the_old_lead_does_not_say_done_for_own_hours_it_never_compared(home):
+    """What the runs of an earlier release left: everything but its own."""
+    home.copier()[0].run()
+    with sqlite3.connect(home.paths[STANDBY_URL].history_copy) as db:
+        for table in ("hours", "buckets"):
+            db.execute(f"DELETE FROM {table} WHERE name = ?", (OWN,))
+    measured_here(home, lambda hour: hour in no_store(home))
+    copy, said = home.copier(own_node_id=NODE2, transport=Wsgi())
+    assert copy.run() is False
+    assert said[-1].startswith("NOT COMPARED: this Pi's own measurements.")
+    assert not any(text.startswith("Done") for text in said)
+    assert home.copier(own_node_id=NODE2)[0].run() is True
+    copy, said = home.copier(own_node_id=NODE2, transport=Wsgi())
+    assert copy.run() is True and any(text.startswith("Done without") for text in said)
+
+
+def test_its_own_bucket_keeps_its_retention_and_is_not_counted_in_the_size(home):
+    measured_here(home)
+    env = {"FLEET_STORE_RETENTION_DAYS": "100"}
+    size = [next(text for text in said if text.startswith("Copying from"))
+            for copy, said in (home.copier(env=env), home.copier(env=env, own_node_id=NODE2))
+            if copy.run()]
+    assert len(size) == 2 and size[0] != size[1]
+    new = home.fakes[STANDBY_URL]
+    assert new.bucket_named(LOCAL)[1]["retention"] == 0 < new.bucket_named(OWN)[1]["retention"]
+
+
+def test_another_old_lead_that_can_have_own_hours_is_named(three):
+    fakes = three.fakes
+    fakes[THIRD_URL].points[LOCAL] = {}
+    copy, said = three.copier(THIRD_URL, three.lead_id(STANDBY_URL), own_node_id=NODE2)
+    assert copy.run() is True
+    first = next(text for text in said if "led this fleet too" in text)
+    assert f"--from 'lead {three.lead_id(LEAD_URL)[:8]}'" in first
+    copy, said = three.copier(THIRD_URL, three.lead_id(LEAD_URL), own_node_id=NODE2)
+    assert copy.run() is True
+    assert not any("led this fleet too" in text for text in said)
+    assert fakes[LEAD_URL].points[OWN].items() <= fakes[THIRD_URL].points[LOCAL].items()
 
 
 # -- refusals -------------------------------------------------------------------------

@@ -623,6 +623,15 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
   then has points of that hour that came to it directly. They can outnumber
   the other lead's, so a count here would say that the hour is complete
   without one point copied.
+- **This lead's own bucket on the other lead** is compared with
+  `INFLUX_BUCKET` here, where this Pi measures. An hour with the same count of
+  each measurement on both is done. Any other hour is read from both, and only
+  the values with no value here in their place (series, field and time) are
+  written. The hour is done when none is missing. The five measurements that
+  the inference service corrects by deleting (`CORRECTED` in
+  `fleet/copyhistory.py`) are left out of an hour that has any point here,
+  because InfluxDB does not replicate a deletion. The bucket keeps its
+  retention.
 - **The ledger** is `lead/history-copy.db` in the lead's state volume, and
   holds no secret:
 
