@@ -25,11 +25,16 @@ in which the role moved, this lead also has points of its own.
   and the command says why (:func:`still_missing`).
 * **This Pi's own measurements are in its own InfluxDB**, but for the time it
   kept no store (``role probe --no-store``) and what it lost since. The other
-  lead has a bucket of them from when it led. Each hour of that bucket is
-  compared, and only the values that are not here are written, to the bucket
-  this Pi measures into (``INFLUX_BUCKET``), which its own views read. A
-  detection it withdrew (:data:`CORRECTED`) does not come back: those are
-  copied only for an hour of which nothing is here.
+  lead has a bucket of them from when it led. The active lead reads each hour
+  of that bucket and of the one it measures into (``INFLUX_BUCKET``), and
+  writes there the values that it lacks. Such an hour is done when each value
+  the other lead sent has one here in its place: the same series, field and
+  time. Counts do not say that. Two things can differ in an hour that is done:
+  a value that this Pi had is kept, whatever the other lead has there, and a
+  detection it withdrew (:data:`CORRECTED`) does not come back, since those are
+  copied only for an hour of which nothing is here. A standby leaves its own
+  hours for when it leads: what it writes to that bucket goes to the active
+  lead through its queue, and weeks of them would fill it.
 * **Nothing is deleted**, and nothing is changed on the other lead.
 """
 
@@ -85,7 +90,10 @@ SILENCE_SECONDS = HOUR
 MAX_PERIODS = 200
 #: What the inference service writes and corrects again by deleting it
 #: (inference/store.py GUARD). InfluxDB replicates no deletion, so another
-#: lead can still hold a period that this Pi withdrew.
+#: lead can still hold a period that this Pi withdrew. The same goes for what
+#: inference/inject.py injects on a staging Pi and its cleanup deletes: raw loss
+#: points and episode traces, which are not told from measured ones here. A
+#: staging Pi that leads later and copies gets them back.
 CORRECTED = frozenset({"persistent_congestion", "loss_degradation", "shared_degradation",
                        "shared_congestion", "shared_segment"})
 #: A line of the points fleet/history.py sends: the series, its fields and the
@@ -169,16 +177,21 @@ class Ledger:
                 " ('done', 'failed', 'gone')),"
                 " total INTEGER NOT NULL, term TEXT, since INTEGER, until INTEGER, why TEXT,"
                 " PRIMARY KEY (source, name, hour)) WITHOUT ROWID")
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS own (source TEXT NOT NULL, name TEXT NOT NULL,"
+                " at REAL NOT NULL, last INTEGER, PRIMARY KEY (source, name))")
 
     def listed(self, term: str | None, terms: list[dict],
-               found: dict[str, tuple[str, tuple[int, int] | None, list, int | None]]) -> None:
+               found: dict[str, tuple[str, tuple[int, int] | None, list, int | None]],
+               left: Collection[str] = ()) -> None:
         """What the other lead says of itself (``term``: when it stopped
         leading, None while it leads), and of each bucket: its id here, the
         hours the other lead holds of it (None: none), the periods it lacks
         and when the probe joined there (:attr:`Source.joined`). Hours copied
         to a bucket that is gone from here since are to be copied again. Hours
         it held at an earlier run, holds no more, and did not count since it
-        stopped leading are ``gone``."""
+        stopped leading are ``gone``. ``left``: the buckets this run leaves as
+        they are."""
         known = self.buckets()
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO sources VALUES (?, ?, ?)",
@@ -193,7 +206,7 @@ class Ledger:
                     " SET bucket_id = excluded.bucket_id, lacks = excluded.lacks,"
                     " joined = excluded.joined",
                     (self.source, name, bucket_id, json.dumps(lacks), joined))
-            for name in known.keys() | found.keys():
+            for name in (known.keys() | found.keys()) - set(left):
                 self._span(name, known.get(name, (None, None)),
                            found[name][1] if name in found else None, term)
 
@@ -242,6 +255,32 @@ class Ledger:
         [term] = self.db.execute("SELECT MAX(term) FROM sources WHERE source = ?",
                                  (self.source,)).fetchone()
         return None if any(self.todo(name, term) for name in self.buckets()) else term
+
+    def compared(self, name: str, at: float) -> None:
+        """This Pi's own bucket ``name`` was looked for on the other lead at
+        this time, after that lead stopped leading, and each hour it held was
+        compared up to its last one (``last``; None: it held none)."""
+        last = self.buckets().get(name, (None, None))[1]
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO own VALUES (?, ?, ?, ?)",
+                            (self.source, name, at, last))
+
+    def compared_at(self, name: str, bucket_id: str | None) -> float | None:
+        """When :meth:`compared` said so, if every hour is in the bucket here
+        that has this id, or was deleted there. Else None."""
+        found = self.db.execute("SELECT at, last FROM own WHERE source = ? AND name = ?",
+                                (self.source, name)).fetchone()
+        if found is None or found[1] is not None and (
+                self.bucket_ids().get(name) != bucket_id
+                or any(row is None or row.state == "failed" for _h, row in self.todo(name, None))):
+            return None
+        return found[0]
+
+    def led(self) -> dict[str, float]:
+        """The leads that those copied from say they took the role from or
+        handed it to, and when that was last."""
+        return _led([t for text, in self.db.execute("SELECT terms FROM sources")
+                     for t in _terms(json.loads(text))])
 
     def bucket_ids(self) -> dict[str, str]:
         return dict(self.db.execute("SELECT name, bucket_id FROM buckets WHERE source = ?",
@@ -395,6 +434,15 @@ def _terms(terms: list[dict]) -> list[Term]:
                  t.get("took_from"), t.get("handed_to")) for t in terms]
 
 
+def _led(terms: list[Term]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for term in terms:
+        for lead, at in ((term.took_from, term.since), (term.handed_to, term.until)):
+            if lead is not None:
+                out[lead] = max(at, out.get(lead, -math.inf))
+    return out
+
+
 def _values(body: bytes) -> Iterator[tuple[bytes, bytes, int]]:
     """Every value of an hour of points: its series, its field with the value,
     and its time in nanoseconds. Two leads that hold the same points can put
@@ -540,6 +588,9 @@ class Copy:
         self.seen: set[tuple[str, int]] = set()
         #: The hours of this Pi's own measurements that this run completed.
         self.completed = 0
+        #: The other lead has this Pi's own measurements, and this Pi does not
+        #: lead: the run that copies them is one from after it does.
+        self.own_waits = False
 
     def _source(self, ref: str | None) -> dict:
         others = [e for e in self.leads if e["lead_id"] != self.me]
@@ -590,6 +641,8 @@ class Copy:
                      (self.terms[-1] if self.terms else {}).get("until", "retired"))
         # This Pi's own first: they can be nowhere else (docs/probe-no-store.md).
         plan = {b.name: b for b in sorted(listing.buckets, key=lambda b: b.name != self.own)}
+        if self.role != "active":
+            self.own_waits = plan.pop(self.own, None) is not None
         for name in plan:
             plan[name] = self._patient(lambda: self.remote.buckets(name)).buckets[0]
         self._fits(plan)
@@ -597,6 +650,8 @@ class Copy:
             self._bucket(name)
             if name == self.own:
                 self._own_said()
+        if self.own is not None and self.role == "active" and self.term is not None:
+            self.ledger.compared(self.own, self.clock())
         return self._finish(plan.keys())
 
     def _confirmed(self) -> str | None:
@@ -647,7 +702,8 @@ class Copy:
             found[name] = bucket.id, span, [
                 (_ts(p.since), _ts(p.until) if p.until else None) for p in about.lacks], (
                     _ts(about.joined_at) if about.joined_at else None)
-        self.ledger.listed(self.term, self.terms, found)
+        self.ledger.listed(self.term, self.terms, found,
+                           left=() if self.role == "active" else (self.own,))
 
     def _lasts(self, firsts: list[int]) -> None:
         """Refuse when this Pi would delete what is copied, by the first hour
@@ -690,20 +746,13 @@ class Copy:
         # here either.
         now = row._replace(state="gone" if total < row.total else "done", term=self.term,
                            total=max(total, row.total), why=None)
-        own, skip = name == self.own, frozenset()
-        if own and total:
-            mine = self._patient(lambda: self.here.count(self._here(name), hour))
-            skip = CORRECTED if mine else skip
-            # Equal, not enough: this Pi can have later points of the hour,
-            # and they would hide the ones it lacks.
-            whole = all(theirs.get(m, 0) == mine.get(m, 0)
-                        for m in (theirs.keys() | mine.keys()) - skip)
-        else:
-            whole = row.state == "done" and total == row.total and reconcile.complete(
-                theirs, self._held(name, row))
-        if total == 0 or whole:
+        own = name == self.own
+        if total == 0 or not own and row.state == "done" and total == row.total and (
+                reconcile.complete(theirs, self._held(name, row))):
             self.ledger.record(name, hour, now)
             return
+        skip = CORRECTED if own and self._patient(
+            lambda: self.here.count(self._here(name), hour)) else frozenset()
         for _ in range(TRIES):
             body = self._patient(lambda: self.remote.points(name, hour))
             if not body:
@@ -711,12 +760,13 @@ class Copy:
                 break
             sent, missing = set(_values(body)), []
             try:
-                if own:  # a point this Pi has stays as it is
+                if own:  # a value this Pi has stays as it is
                     missing = self._lacking(name, hour, sent, skip)
                     body = _packed(missing)
-                why = None if own and not missing else self._patient(
-                    lambda: self._write(self._here(name), body))
-                lacking = self._lacking(name, hour, sent, skip)
+                why, lacking = None, []
+                if missing or not own:
+                    why = self._patient(lambda: self._write(self._here(name), body))
+                    lacking = self._lacking(name, hour, sent, skip)
             except TooLarge:
                 why = "this lead holds over 32 MiB of it, the most that is read back"
                 break
@@ -793,6 +843,7 @@ class Copy:
                 if node["node_id"] != self.store.own_node_id:
                     self._settle(node, bucket_name(node["node_id"]) in listed, waiting, staying)
         failed, gone = ([(name, hour, row.why) for name in self.ledger.buckets()
+                         if name != self.own or self.role == "active"
                          for hour, row in sorted(self.ledger.hours(name).items())
                          if row.state == state] for state in ("failed", "gone"))
         if failed:
@@ -801,19 +852,28 @@ class Copy:
                      f"{_minute(hour)}: {why}. Another run tries them again. Keep "
                      f"{there}'s data.")
             return False
-        if self.own is not None and unread and self.own not in self.ledger.buckets():
-            # The runs before this one were of a release that did not look.
+        if self.own is not None and unread and not self._compared(self.entry["lead_id"]):
             self.say(f"NOT COMPARED: this Pi's own measurements. {there} can hold hours of them "
-                     "that this Pi lacks, from a time when it kept no store. Keep "
-                     f"{there}'s disk, and run this again when it answers. {unread}")
+                     "that this Pi lacks, from a time when it kept no store, and no run since it "
+                     f"led last looked. Keep {there}'s disk, and run this again when it answers. "
+                     f"{unread}")
             return False
+        waits, others = [], ""
+        if self.own_waits:
+            others = " of the other probes"
+            waits = [f"This Pi's own measurements wait until this Pi leads: {there} has a copy of "
+                     "them, and nothing of it was compared or written now. Keep that lead's data "
+                     "until a run after the move says Done."]
         if self.term is None:
-            self.say(f"Done for now: every hour {there} held is here, read back. {there} still "
+            self.say(f"Done for now: every hour {there} held{others} is here, read back. {there} still "
                      "leads, so run this again after the move: it copies what came since, and "
                      "counts these hours there once more.")
+            for text in waits:
+                self.say(text)
             return True
         self.say(f"Done without {there}: every hour it held at the last run was copied." if unread else
-                 f"Done: every hour {there} holds is here, read back value by value.")
+                 f"Done{' for now' if waits else ''}: every hour {there} holds{others} is here, read "
+                 "back value by value.")
         if gone:
             name, hour, _why = gone[0]
             self.say(f"DELETED on {there}: {len(gone)} hours, the first {self._named(name)} "
@@ -821,6 +881,8 @@ class Copy:
                      "be counted once more after the move (its FLEET_STORE_RETENTION_DAYS, or "
                      "fleet delete-data).")
         if self.role != "active":
+            for text in waits:
+                self.say(text)
             self.say(f"{there} does not lead any more: what came since is on the lead that does. "
                      "When this Pi has the lead role, run this once more. It then records whose "
                      "history is here.")
@@ -830,7 +892,8 @@ class Copy:
         for lead in self._own_elsewhere():
             self.say(f"{lead} led this fleet too, and can hold hours of this Pi's own measurements "
                      "that are not here. Keep its disk until this says Done: smoking-pi fleet lead "
-                     f"copy-history --from {shlex.quote(lead)}")
+                     f"copy-history --from {shlex.quote(lead)}. If its disk is gone, so are they: "
+                     f"smoking-pi fleet lead remove {shlex.quote(lead)} takes it off the list")
         if staying and unread:
             self.say(f"If {there} led again since that run, it can hold more. {unread}")
         if waiting:
@@ -842,14 +905,31 @@ class Copy:
                      "fleet lead share-history --stop")
         return True
 
+    def _led(self) -> dict[str, float]:
+        """The leads known to have led, and when they took or handed over the
+        role last, as far as this lead and those it copied from saw it."""
+        mine = _led(_terms(roster.terms_of(self.fleet)))
+        its = self.ledger.led()
+        return {lead: max(mine.get(lead, -math.inf), its.get(lead, -math.inf))
+                for lead in mine.keys() | its.keys()}
+
+    def _compared(self, lead_id: str) -> bool:
+        """Whether that lead's copy of this Pi's own measurements was looked
+        for since it led last."""
+        at = self.ledger._of(lead_id).compared_at(self.own, self.store.local_bucket_id())
+        return at is not None and at >= self._led().get(lead_id, -math.inf)
+
     def _own_elsewhere(self) -> list[str]:
-        """The other retired leads whose copy of this Pi's own measurements
-        was not compared. For a probe, its record says it (WHY ``led``)."""
+        """The other leads that led, and whose copy of this Pi's own
+        measurements was not compared since. For a probe, its record says it
+        (WHY ``led``)."""
         if self.own is None:
             return []
+        led = self._led()
         return [roster.lead_label(e) for e in self.leads
-                if e["role"] == "retired" and e["lead_id"] not in (self.me, self.ledger.source)
-                and self.own not in self.ledger._of(e["lead_id"]).buckets()]
+                if e["lead_id"] not in (self.me, self.ledger.source)
+                and (e["role"] == "retired" or e["lead_id"] in led)
+                and not self._compared(e["lead_id"])]
 
     def _settle(self, node: dict, listed: bool, waiting: list[str], staying: list[str]) -> None:
         """What this lead has on record of a probe goes by what is here now."""

@@ -455,8 +455,9 @@ def test_a_lead_that_always_kept_its_store_gets_nothing_of_its_own(home):
     assert said[2] == NOT_COPIED and not any("Attic" in text for text in said)
     assert home.fakes[STANDBY_URL].points[LOCAL] == held
     assert OWN not in home.fakes[STANDBY_URL].points
-    # Its hours were counted, and no point of them was sent.
-    assert not any(name == OWN for name, _hour in home.fakes[LEAD_URL].read)
+    # A count does not say which points are here: each hour was read.
+    assert {h for name, h in home.fakes[LEAD_URL].read if name == OWN} == \
+        set(home.counts(LEAD_URL, OWN))
     assert said[-1].endswith("fleet lead share-history --stop")
 
 
@@ -474,22 +475,24 @@ def test_the_hours_a_lead_kept_no_store_come_to_its_own_bucket(home):
     copy, said = home.copier(own_node_id=NODE2)
     assert copy.run() is True
     assert home.fakes[STANDBY_URL].points[LOCAL] == {**there, measuring_since: ("double", "0")}
-    assert {h for name, h in home.fakes[LEAD_URL].read if name == OWN} == set(empty)
     assert any("20 hours that its own InfluxDB did not have whole are here now" in text
                for text in said)
     assert NOT_COPIED not in said
     assert OWN not in home.fakes[STANDBY_URL].points
 
 
-def test_this_pis_own_points_count_for_none_that_it_lacks(home):
-    """In one hour it has as many points as the old lead, and others."""
+@pytest.mark.parametrize("more", [False, True])
+def test_this_pis_own_points_count_for_none_that_it_lacks(home, more):
+    """In one hour it has as many values as the old lead, or more, and none of
+    them is one of its."""
     hour = no_store(home)[0]
     there = measured_here(home, lambda h: h == hour)
     here = home.fakes[STANDBY_URL].points[LOCAL]
     late = {(m, t, f, at + 10**9): v for (m, t, f, at), v in there.items()
             if hour_of((m, t, f, at)) == hour}
     here.update(late)
-    here.update({(m, t, f, at + 1): v for (m, t, f, at), v in late.items()})
+    if more:
+        here.update({(m, t, f, at + 1): v for (m, t, f, at), v in late.items()})
     copy, _ = home.copier(own_node_id=NODE2)
     assert copy.run() is True
     assert there.items() <= home.fakes[STANDBY_URL].points[LOCAL].items()
@@ -605,6 +608,82 @@ def test_a_run_without_the_old_lead_does_not_say_done_for_own_hours_it_never_com
     assert copy.run() is True and any(text.startswith("Done without") for text in said)
 
 
+#: This Pi when no lead before it was sent anything of it: a new dedicated lead.
+NEW = "0f1e2d3c-4b5a-4978-8a6b-5c4d3e2f1a0b"
+
+
+def test_a_lead_that_the_old_one_knows_nothing_of_is_done_without_it_too(home):
+    copy, said = home.copier(own_node_id=NEW)
+    assert copy.run() is True and any(text.startswith("Done: ") for text in said)
+    copy, said = home.copier(own_node_id=NEW, transport=Wsgi())
+    assert copy.run() is True and any(text.startswith("Done without") for text in said)
+    assert not any("own measurements" in text for text in said)
+
+
+def test_a_lead_that_led_again_since_is_compared_again(home):
+    measured_here(home)
+    assert home.copier(own_node_id=NODE2)[0].run() is True
+    home.clock.advance(HOUR)
+    home.move(LEAD_URL)
+    home.clock.advance(HOUR)
+    home.move(STANDBY_URL)
+    copy, said = home.copier(own_node_id=NODE2, transport=Wsgi())
+    assert copy.run() is False and said[-1].startswith("NOT COMPARED")
+    home.share(STANDBY_URL)
+    assert home.copier(own_node_id=NODE2)[0].run() is True
+    assert home.copier(own_node_id=NODE2, transport=Wsgi())[0].run() is True
+
+
+def test_a_standby_leaves_its_own_hours_for_when_it_leads(tmp_path):
+    """What it writes to its own bucket goes to the active lead's through its
+    replication queue."""
+    home = FullHome(tmp_path)
+    home.measure(hours=5)
+    home.start_standby()
+    home.share(STANDBY_URL)
+    empty = no_store(home)
+    there = measured_here(home, lambda hour: hour in empty)
+    held = dict(home.fakes[STANDBY_URL].points[LOCAL])
+    copy, said = home.copier(own_node_id=NODE2)
+    assert copy.run() is True
+    assert any(text.startswith("Done for now") for text in said)
+    assert said[-1].startswith("This Pi's own measurements wait until this Pi leads")
+    assert home.fakes[STANDBY_URL].points[LOCAL] == held
+    assert OWN not in copy.ledger.buckets()
+    home.move(STANDBY_URL)
+    home.measure(hours=1)
+    copy, said = home.copier(own_node_id=NODE2)
+    assert copy.run() is True and not any("wait until" in text for text in said)
+    assert home.fakes[STANDBY_URL].points[LOCAL] == there
+
+
+def test_a_standby_is_not_done_with_a_retired_lead_that_has_own_hours(three):
+    three.move(STANDBY_URL)
+    three.share(THIRD_URL)
+    three.fakes[THIRD_URL].points[LOCAL] = {}
+    copy, said = three.copier(THIRD_URL, three.lead_id(LEAD_URL), own_node_id=NODE2)
+    assert copy.run() is True and three.fakes[THIRD_URL].points[LOCAL] == {}
+    assert any(text.startswith("Done for now: every hour") and "of the other probes" in text
+               for text in said)
+    assert any("Keep that lead's data" in text for text in said)
+    assert not any(text.startswith("Done:") for text in said)
+
+
+def test_a_lead_that_is_a_standby_again_keeps_what_it_compared(home):
+    measured_here(home, lambda hour: hour in no_store(home))
+    copy, _ = home.copier(own_node_id=NODE2)
+    assert copy.run() is True
+    compared = copy.ledger.hours(OWN)
+    home.clock.advance(HOUR)
+    home.move(LEAD_URL)
+    home.share(STANDBY_URL)
+    copy, said = home.copier(own_node_id=NODE2)
+    assert copy.run() is True and "wait until this Pi leads" in said[-1]
+    assert not any(text.startswith("Done:") for text in said)
+    assert copy.ledger.hours(OWN) == compared
+    assert not any(text.startswith("DELETED") for text in said)
+
+
 def test_its_own_bucket_keeps_its_retention_and_is_not_counted_in_the_size(home):
     measured_here(home)
     env = {"FLEET_STORE_RETENTION_DAYS": "100"}
@@ -627,6 +706,52 @@ def test_another_old_lead_that_can_have_own_hours_is_named(three):
     assert copy.run() is True
     assert not any("led this fleet too" in text for text in said)
     assert fakes[LEAD_URL].points[OWN].items() <= fakes[THIRD_URL].points[LOCAL].items()
+
+
+def named(said) -> list[str]:
+    return [text for text in said if "led this fleet too" in text]
+
+
+def test_an_old_lead_that_never_had_own_hours_is_named_until_it_was_asked(three):
+    first, second = (three.lead_id(url) for url in (STANDBY_URL, LEAD_URL))
+    for ref, others in ((first, 1), (second, 0), (first, 0)):
+        copy, said = three.copier(THIRD_URL, ref, own_node_id=NEW)
+        assert copy.run() is True and len(named(said)) == others
+
+
+def test_an_old_lead_whose_own_hours_were_compared_in_part_is_still_named(three):
+    three.fakes[THIRD_URL].points[LOCAL] = {}
+    first, second = (three.lead_id(url) for url in (STANDBY_URL, LEAD_URL))
+    copy, _ = three.copier(THIRD_URL, second, own_node_id=NODE2)
+    record, calls = copy.ledger.record, []
+
+    def stops(*args):
+        calls.append(args)
+        if len(calls) == 5:
+            raise Killed()
+        record(*args)
+
+    copy.ledger.record = stops
+    with pytest.raises(Killed):
+        copy.run()
+    for ref, others in ((first, 1), (second, 0), (first, 0)):
+        copy, said = three.copier(THIRD_URL, ref, own_node_id=NODE2)
+        assert copy.run() is True and len(named(said)) == others
+
+
+def test_an_old_lead_that_is_a_standby_again_is_named(three):
+    """The second lead says that it took the role from it."""
+    three.fakes[THIRD_URL].points[LOCAL] = {}
+    path, old = three.paths[THIRD_URL].fleet, three.lead_id(LEAD_URL)
+    fleet = json.loads(path.read_text())
+    for entry in fleet["leads"]:
+        if entry["lead_id"] == old:
+            entry["role"] = "standby"
+    path.write_text(json.dumps(fleet))
+    copy, said = three.copier(THIRD_URL, three.lead_id(STANDBY_URL), own_node_id=NODE2)
+    assert copy.run() is True and old[:8] in named(said)[0]
+    copy, said = three.copier(THIRD_URL, old, own_node_id=NODE2)
+    assert copy.run() is True and named(said) == []
 
 
 # -- refusals -------------------------------------------------------------------------

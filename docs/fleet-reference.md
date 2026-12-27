@@ -624,14 +624,19 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
   the other lead's, so a count here would say that the hour is complete
   without one point copied.
 - **This lead's own bucket on the other lead** is compared with
-  `INFLUX_BUCKET` here, where this Pi measures. An hour with the same count of
-  each measurement on both is done. Any other hour is read from both, and only
-  the values with no value here in their place (series, field and time) are
-  written. The hour is done when none is missing. The five measurements that
-  the inference service corrects by deleting (`CORRECTED` in
-  `fleet/copyhistory.py`) are left out of an hour that has any point here,
-  because InfluxDB does not replicate a deletion. The bucket keeps its
-  retention.
+  `INFLUX_BUCKET` here, where this Pi measures. Each hour is read from both, and
+  only the values with no value here in their place (series, field and time) are
+  written. The hour is done when none is missing. Counts are not enough: in the
+  first and the last hour of a time with no store, each side can hold a
+  different part and the same number. The five measurements that the inference
+  service corrects by deleting (`CORRECTED` in `fleet/copyhistory.py`) are left
+  out of an hour that has any point here, because InfluxDB does not replicate a
+  deletion. The bucket keeps its retention.
+- **Only the active lead does that.** Its agent has no replication:
+  `fleet lead promote` deletes it (`fleet.dropstore`), and a lead gives its own
+  node no store. A standby is a probe, and what it writes to `INFLUX_BUCKET`
+  goes into its queue for the active lead (256 MB by default), which drops the
+  newest points when it is full.
 - **The ledger** is `lead/history-copy.db` in the lead's state volume, and
   holds no secret:
 
@@ -640,6 +645,7 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
     | `sources` | source lead | `term` (when it stopped leading), `terms` (each time it led, the lead it took the role from and the one it handed it to) |
     | `buckets` | source lead and bucket | `bucket_id` (this lead's), `first` and `last` hour on the source, `lacks` (the periods the source does not hold), `joined` (its `joined_at`) |
     | `hours` | source lead, bucket and hour | `state` (`done`, `failed` or `gone`), `total` (the most values the source counted), `term`, `since` and `until` (its first and last point), `why` |
+    | `own` | source lead and this lead's own bucket there | `at` (when it was looked for and compared, while this lead led and the source did not), `last` (the last hour compared, or empty when the source held none) |
 
     An hour with no row is pending. When this lead's bucket was deleted and
     made again, its hours are pending again. An hour is `gone` when the
