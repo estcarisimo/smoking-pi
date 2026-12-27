@@ -114,7 +114,8 @@ def _minute(ts: int) -> str:
 
 def _long(seconds: int) -> str:
     days, rest = divmod(seconds, 86400)
-    return f"{seconds // HOUR} hours" if rest or not days else f"{days} days"
+    n, unit = (seconds // HOUR, "hour") if rest else (days, "day")
+    return f"{n} {unit}{'' if n == 1 else 's'}"
 
 
 def _size(size: float) -> str:
