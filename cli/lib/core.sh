@@ -77,14 +77,21 @@ stack_lock() {
 
 compose() {
     need_edition
+    local held=0
     case "${1:-}" in
         up|down|create|start|stop|restart|rm|kill) stack_lock ;;
     esac
     case "${1:-}" in
         up|start|restart)
             tunnel_checked_or_off || return
-            # Compose starts a stopped container as it was made.
-            tunnel_sso_apply || [ $? != 2 ] || { echo "Nothing was started." >&2; return 1; } ;;
+            # Compose starts a stopped container as it was made. (The
+            # connector's own start: `enable` looks at Grafana after it.)
+            if [ -z "${TUNNEL_STARTS:-}" ] && ! tunnel_sso_apply && [ "$TUNNEL_SSO_RC" = 2 ]; then
+                # What measures starts, whatever is wrong with Grafana.
+                local -a kept=()
+                compose_but_grafana "$@" || { echo "Grafana was not started, for the reason above." >&2; return 1; }
+                set -- "$1" ${kept[@]+"${kept[@]}"}
+            fi ;;
     esac
     # The connector publishes Grafana, so only the command that checks the
     # name for a login first starts it by name (cli/lib/tunnel.sh). Compose
@@ -101,10 +108,32 @@ compose() {
                 fi
             done ;;
     esac
-    if [ "${1:-}" = up ]; then shift; compose_up "$@"; return; fi
-    compose_exec "$@" || return
+    if [ "${1:-}" = up ]; then compose_up "${@:2}" || return
+    else compose_exec "$@" || return
+    fi
+    if [ "$held" = 1 ]; then
+        echo "All but Grafana was started. Grafana is held back, for the reason above. Once that is put right: $(cli_name) up" >&2
+        return 1
+    fi
     # Compose leaves a container whose profile is off, and this one publishes.
     if [ "${1:-}" = down ] && edition_has_profile tunnel && ! profile_on tunnel; then tunnel_remove; fi
+}
+
+# For compose(), the arguments $2... of command $1 without Grafana, in `kept`: the
+# other services by name when none is named. `held` is 1 when that leaves Grafana
+# out. Status 1: they name only Grafana, or Compose does not list the services.
+compose_but_grafana() {
+    local services arg others=0
+    services="$(compose_exec config --services)" || return 1
+    for arg in "${@:2}"; do
+        if [ "$arg" = grafana ]; then held=1; continue; fi
+        if grep -qxF -- "$arg" <<<"$services"; then others=1; fi
+        kept+=("$arg")
+    done
+    [ "$others" = 0 ] || return 0
+    [ "$held" = 0 ] || return 1
+    held=1
+    mapfile -t -O "${#kept[@]}" kept < <(grep -vx grafana <<<"$services")
 }
 
 # Where `fleet lead install --data-device` mounts a lead's data device
@@ -198,8 +227,10 @@ compose_exec() {
         for file in "${extra[@]:2}"; do [ "$file" = -f ] || files+=("$EDITION_DIR/$file"); done
         p="$(profiles_expanded "$p" "${files[@]}")"
     fi
+    # Compose takes a variable of the shell before the env file's, and the tunnel
+    # is checked, and Grafana compared, with the env file's.
     # 9<&-: the lock is this command's, not something a child could keep.
-    ( cd "$EDITION_DIR" && COMPOSE_PROFILES="$p" docker compose "${extra[@]}" "$@" 9<&- )
+    ( cd "$EDITION_DIR" && unset CLOUDFLARE_TUNNEL_TOKEN CLOUDFLARE_ACCESS_TEAM CLOUDFLARE_ACCESS_AUD && COMPOSE_PROFILES="$p" docker compose "${extra[@]}" "$@" 9<&- )
 }
 
 # The host's /etc, overridable so the tests never touch the real one.

@@ -58,7 +58,7 @@ would keep it. It asks for the name without cookies, starts the connector, and
 asks again. If Grafana answers without a login, the command stops the connector.
 If you interrupt it, or the SSH session drops, it turns the connector off. Until
 the second answer is right, Docker does not start the connector again after a
-power cut either.
+power cut either, and the next `smoking-pi up` turns the tunnel off.
 
 To change the token or the name, run the command again. If the connector does not
 connect, the one that ran before starts again with the settings it had. If that
@@ -118,7 +118,7 @@ would end the TLS that the lead and its probes
 | 0 | Everything that was asked is right |
 | 1 | The name answers without a login. The connector was stopped, if this host has one. If Docker did not remove it, the command says so |
 | 2 | The command was typed wrong, or cannot do that on this host |
-| 3 | A port, or how Grafana signs people in, is not as it should be |
+| 3 | A port, or how Grafana signs people in, is not as it should be, or Grafana does not run |
 | 4 | An answer is not your team's login, and it does not say whether Grafana is open: a 403, a 5xx, another team's login, or no answer. Nothing was stopped |
 | 5 | `enable` only: the connector did not start, did not connect, or could not be kept on. It is off, or runs again with the settings it had |
 
@@ -199,15 +199,29 @@ sudo smoking-pi tunnel sso off
 ```
 
 Grafana accepts Access's tokens only while the tunnel is on. Grafana's container
-changes when the settings do, whether it runs or not, and Grafana restarts for it. If
-Docker cannot make the container again, the command removes it, and `smoking-pi up`
-makes a new one with the same data. `tunnel disable`, a
+changes when the settings do, whether it runs or not, and Grafana restarts for it. A
+container that takes tokens against the settings is stopped and removed before the
+new one is made. If Docker then cannot make the new one, Grafana is down, the command
+says so, and `smoking-pi up` tries again with the same data. If Docker cannot remove
+the old one, `up` and `restart` start everything but Grafana and exit with status 1,
+so the measurements go on. `tunnel disable`, a
 `restore` with the backup's settings, a `check` that finds the name open, and a
 move to another machine all turn both off. `tunnel enable` brings both back. If
 you enable another name or another team, the command removes the tag, because it
 belongs to the application before. `sudo smoking-pi tunnel sso` says how Grafana
 signs people in now, and `sudo smoking-pi doctor --live` compares the Grafana that
 runs with the settings.
+
+Between a boot and the next `smoking-pi up`, Docker starts Grafana's container as it
+was made, whatever the settings say. Two cases differ from the settings:
+
+- The disk or card is in another machine. Grafana still takes the same people's
+  tokens there, as the connector still runs ([Start the connector](#2-start-the-connector)).
+- The power failed after a command changed the settings and before it stopped the old
+  container. The command that was cut did not say that it finished.
+
+The apt package runs `up` at every boot. On a clone or a Homebrew install, run
+`smoking-pi up` yourself.
 
 ### 5. Turn it off
 

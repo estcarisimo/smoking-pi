@@ -33,7 +33,8 @@ env_set() {
     # Each write is checked here, because a caller in an `if` or a `||` runs
     # without errexit: with a full disk, a file cut short or empty would
     # replace the one with every password.
-    local k="$1" v tmp
+    local k="$1" v tmp sso
+    sso="$(env_sso "$k")"
     v="$(env_quote "$2")"
     tmp="$(mktemp "$(dirname "$ENV_FILE")/.env.XXXXXX")" || return 1
     if ! env_written "$k" "$v" > "$tmp" \
@@ -43,22 +44,32 @@ env_set() {
         echo "$k could not be written: $ENV_FILE is as it was." >&2
         return 1
     fi
-    env_changed "$k"
+    env_changed "$k" "$sso"
 }
 
 # File $1 as the env file, whole.
 env_replace() {
+    local sso
+    sso="$(env_sso COMPOSE_PROFILES)"
     mv -f "$1" "$ENV_FILE" || return
-    env_changed
+    env_changed COMPOSE_PROFILES "$sso"
 }
 
-# After setting $1, or all of them, changed. The command writes an installed env file
-# only with env_set and env_replace, so a Grafana that takes Access's tokens never
-# outlives the settings that said so. ENV_STAGED: a file that is not in place yet.
-env_changed() {
-    case "${ENV_STAGED:-}${1:-COMPOSE_PROFILES}" in
-        COMPOSE_PROFILES|CLOUDFLARE_ACCESS_*) tunnel_sso_apply || true ;;
+# Whether setting $1 is one that decides how Grafana signs people in, on a host
+# where that is not only its own login: yes, or nothing. ENV_STAGED: a file that
+# is not in place yet.
+env_sso() {
+    case "${ENV_STAGED:-}$1" in
+        COMPOSE_PROFILES|CLOUDFLARE_ACCESS_*) ! tunnel_sso_set || echo yes ;;
     esac
+}
+
+# After setting $1 changed; $2 is what env_sso said before. The command writes an
+# installed env file only with env_set and env_replace, so a Grafana that takes
+# Access's tokens never outlives the settings that said so.
+env_changed() {
+    [ -n "$2$(env_sso "$1")" ] || return 0
+    tunnel_sso_apply "$2" || true
 }
 
 # The env file with VAR=value in it, on standard output.

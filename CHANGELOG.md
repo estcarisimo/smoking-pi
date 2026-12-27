@@ -58,8 +58,9 @@ version gets a matching GitHub release and git tag.
   The guide and the command say
   to let in only people you trust with that. `tunnel sso off` takes it back. Grafana
   accepts these tokens only while the tunnel is on. Its container changes at the
-  moment the settings do, also when it is stopped or a `restore` ends halfway, and
-  nothing starts one that still takes tokens. `tunnel check` and the doctor's new
+  moment the settings do, also when it is stopped or a `restore` ends halfway. The
+  command starts no container that takes tokens against the settings: if Docker does
+  not remove one, `up` starts the rest of the stack without Grafana and fails. `tunnel check` and the doctor's new
   `grafana-access-login` compare every JWT setting of the container with the file
   that sets them. The real Grafana image has accepted and refused
   tokens signed with a test key, and nothing has run against a real Cloudflare
