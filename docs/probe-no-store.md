@@ -110,7 +110,9 @@ lead.
 
 A [dedicated lead](fleet.md#a-dedicated-lead) runs no alerter, and
 `enable alerts` is refused there. Under one, only a probe that keeps its store
-can have alerts.
+can have alerts. `smoking-pi role probe --store` turns them on again if
+`--no-store` had turned them off. Otherwise run `sudo smoking-pi enable alerts`
+on the probe too.
 
 Two rules decide what the lead says about a probe:
 
@@ -180,8 +182,8 @@ lead shows, and what moving back does.
 After you come back to a store, the weeks without one are still only on the
 lead that led then. If the role moves later, nothing names those weeks, but
 `fleet lead copy-history` brings them over as well. If this probe becomes the
-lead itself, the command puts them in the probe's own InfluxDB, where its own
-charts show them
+lead itself, the command puts them in the probe's own InfluxDB. The charts of a
+lead that measures show them. A dedicated lead keeps them and does not show them
 ([This Pi's own weeks](fleet.md#this-pis-own-weeks)).
 
 ## Dead letters

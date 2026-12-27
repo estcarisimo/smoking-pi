@@ -623,7 +623,8 @@ Commands that would measure are refused with what to do instead, such as
 converted host kept. `purge` deletes those kept volumes too.
 
 **This lead sends no alerts**, and the commands that make one end by saying so.
-A probe that keeps its store alerts for itself. Nothing alerts for a
+A probe that keeps its store sends its own alerts, once
+`smoking-pi enable alerts` turned them on there. Nothing alerts for a
 [probe with no store](probe-no-store.md#who-alerts) under a dedicated lead, and
 `fleet status` here names it under `NO ALERTS`.
 
@@ -1135,26 +1136,44 @@ and it goes on from the hours it has.
 A new lead that was a probe of the old one has its own measurements in its own
 InfluxDB. The old lead has a copy of them. When this Pi ran
 [with no store](probe-no-store.md) for some weeks, that copy is the only one of
-those weeks. `copy-history` compares the two copies hour by hour, and writes to
-this Pi's own InfluxDB only the values that it lacks:
+those weeks. On the active lead, `copy-history` compares the two copies hour by
+hour and value by value. It writes to this Pi's own InfluxDB (`INFLUX_BUCKET`)
+only the values that it lacks:
 
 ```text
 This Pi's own measurements: 1344 hours that its own InfluxDB did not have whole are here now, copied from Home.
 ```
 
 - **When this Pi lacks nothing**, the command says `Not copied: this Pi's own
-  measurements, which are in its own InfluxDB`. Counting a year of hours takes a
-  while the first time, and the command says how far it is.
+  measurements, which are in its own InfluxDB`. The first run still reads each
+  hour from the old lead, which takes about as long as the history of one more
+  probe. The command says how far it is, and a later run does not read them
+  again.
+- **On a standby** it compares and writes none of them, and says that they
+  `wait until this Pi leads`. What a standby writes to its own InfluxDB also goes
+  to the active lead, and weeks of it could fill that queue. Run the command
+  again after the move.
+- **Where you see them.** A lead that measures shows them on its own dashboards,
+  and in the Fleet folder with `FLEET_LEAD_MODE=node`. A
+  [dedicated lead](#a-dedicated-lead) keeps them in `INFLUX_BUCKET`, and its
+  Grafana does not show that bucket. After `smoking-pi role all` its own
+  dashboards show them.
 - **A value that this Pi has stays as it is.** What the
   [inference service](inference.md) found and later withdrew here does not come
   back either.
 - **The size that the command shows first** does not count these hours. It
   stops when less than 1 GiB is free here, as for any probe.
-- **`NOT COMPARED`** means that an earlier release made the copy, without this
-  comparison, and that the old lead does not answer now. Keep its disk, and run
-  the command again when it is on.
-- **When a second old lead can have some of them**, the command names it. Run
-  it once more with `--from` that lead.
+- **`NOT COMPARED`** means that the old lead does not answer now, and that this
+  Pi has no record of a comparison since that lead led last. That is so when an
+  earlier release made the copy. Keep the old lead's disk, and run the command
+  again when it is on. If that disk is gone, nothing brings those hours back.
+  An old lead that was asked once and had nothing of this Pi is on record too.
+- **When another old lead can have some of them**, the command names it, also
+  when that lead is a standby again. Run it once more with `--from` that lead.
+  The name goes when that lead was compared, or when
+  `sudo smoking-pi fleet lead remove` took it off the list. This Pi knows of a
+  lead that is a standby again only if one of the two took the role from the
+  other, or if a lead that it copied from did.
 
 When the command says that the old lead does not need to share its history
 any more, take the permission back there:
@@ -1195,6 +1214,8 @@ lead says what to do:
 - **`not needed`**: this host measures nothing, or you set
   `FLEET_LEAD_MODE=dedicated` to keep its measurements out of the fleet. On the
   active lead, `not needed (this host is the lead)`.
+- **`not known: this host's lead service does not say now`**: the lead service is
+  not running, or has no fleet yet. Look at the line again when it runs.
 - **Any other `not known`**, **`not as this node`** or **`revoked`**: the
   line names the step or the page to read. Look at the line again after that.
 

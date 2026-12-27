@@ -229,18 +229,22 @@ version gets a matching GitHub release and git tag.
   (`role probe --no-store`) has those weeks only on the lead that led then. When
   that Pi became the lead, the command skipped its own measurements, because
   they "are in its own InfluxDB". Wiping the old lead would have lost the weeks
-  for good. The command now compares this Pi's own hours with the old lead's copy
-  and writes the values that are missing to this Pi's own InfluxDB, where its own
-  charts read them. A value that this Pi has is never written over, and a
+  for good. On the active lead, the command now compares this Pi's own hours
+  with the old lead's copy, value by value, and writes the missing values to
+  this Pi's own InfluxDB. A value that this Pi has is never written over, and a
   detection that the inference service withdrew does not come back. While an hour
   is missing, or was never compared, the command does not say `Done` and says to
-  keep the old lead's data. A lead that always had a store gets the same output
-  as before, but the first run takes longer, because it counts each hour.
+  keep the old lead's data. It also names any other old lead that can hold some
+  of these hours. On a standby they wait until it leads. A lead that always had a
+  store gets the same output as before, but its first run takes longer, by about
+  the time of one more probe.
 - **`fleet status` on a retired lead called its agent "not needed (this host is
   the lead)".** A retired lead is not the lead. With its agent off, what it
   measures reaches no other lead, and the line read as nothing to do. On a
-  retired or a standby lead, the line now says that and gives the command,
-  `sudo smoking-pi enable fleet`.
+  retired, standby, replaced or removed lead, the line now says that and gives
+  the command, `sudo smoking-pi enable fleet`. When the lead service does not
+  answer or has no fleet yet, the line says that it is not known whether this
+  host leads.
 - **Nothing said that a dedicated lead alerts for no probe.** A probe with no
   store runs no alerter and counts on its lead, and a dedicated lead runs none
   either. An operator could have both and learn of it from an outage that nobody
