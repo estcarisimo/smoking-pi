@@ -1221,6 +1221,7 @@ def run_all(repo, docker: Docker | None = None, environ=os.environ) -> list[Chec
         unless_absent("uplink-counters", check_uplink_counters, docker),
         check_avahi_host_name(),
         check_disk_free(docker),
+        check_grafana_access_login(repo, docker, environ),
         unless_absent("influxdb-query-limits", check_influxdb_query_limits, docker),
         check_fleet_lead_role(docker),
         check_fleet_lead_credential(docker),
@@ -2833,6 +2834,68 @@ def _container_env(docker: Docker, container: str, names) -> dict[str, str] | No
         if key in wanted:
             env[key] = value
     return env
+
+
+#: What docker-compose.access-login.yml gives Grafana.
+_ACCESS_LOGIN_ENV = ("GF_AUTH_JWT_ENABLED", "GF_AUTH_JWT_JWK_SET_URL",
+                     "GF_AUTH_JWT_EXPECT_CLAIMS")
+
+
+def check_grafana_access_login(repo, docker: Docker | None = None,
+                               environ=os.environ) -> CheckResult:
+    """The running Grafana takes Cloudflare Access's tokens only as the settings say.
+
+    `smoking-pi tunnel sso` has Grafana sign in whoever one Access application
+    let through, while the tunnel is on. The keys, the issuer and the audience
+    are read from the container: a Grafana recreated by hand, or not recreated
+    since the tunnel went off, differs from the env file.
+    """
+    name = "grafana-access-login"
+    docker = docker or Docker()
+    if not docker.available():
+        return skipped(name, "docker is not available here")
+    container = docker.container_for_service("grafana")
+    if not container:
+        return skipped(name, "no Grafana here")
+    path = dashboard_queries._env_path(repo, environ)
+    try:
+        settings = dashboard_queries.read_env_file(path)
+    except (OSError, ValueError):
+        return skipped(name, f"cannot read {path} (run with sudo)")
+    running = _container_env(docker, container, _ACCESS_LOGIN_ENV)
+    if running is None:
+        return result(name, [Finding("could not read the Grafana container's environment "
+                                     "(docker inspect)")], "", status=Status.WARN)
+    team = settings.get("CLOUDFLARE_ACCESS_TEAM", "").strip()
+    tag = settings.get("CLOUDFLARE_ACCESS_AUD", "").strip()
+    profiles = {p.strip() for p in settings.get("COMPOSE_PROFILES", "").split(",")}
+    takes_tokens = running.get("GF_AUTH_JWT_ENABLED") == "true"
+    if not tag or "tunnel" not in profiles:
+        why = "the tunnel is off" if tag else "no audience tag is set"
+        if takes_tokens:
+            return result(name, [Finding(
+                f"Grafana takes Cloudflare Access's tokens, but {why}: "
+                "`sudo smoking-pi up` recreates it")], "")
+        if not tag:
+            return skipped(name, "Grafana has only its own login (`smoking-pi tunnel sso`)")
+        return result(name, [], f"Grafana has only its own login: {why}")
+    issuer = f"https://{team}.cloudflareaccess.com"
+    try:
+        claims = json.loads(running.get("GF_AUTH_JWT_EXPECT_CLAIMS", "{}"))
+    except ValueError:
+        claims = None
+    if not takes_tokens:
+        problem = ("does not take Cloudflare Access's tokens, although an audience tag is "
+                   "set and the tunnel is on")
+    elif running.get("GF_AUTH_JWT_JWK_SET_URL") != f"{issuer}/cdn-cgi/access/certs":
+        problem = f"does not check signatures with the keys of the team {team}"
+    elif claims != {"iss": issuer, "aud": [tag]}:
+        problem = f"does not ask for the issuer {issuer} and the audience tag that is set"
+    else:
+        return result(name, [], f"whoever the team {team} lets through is a Viewer")
+    return result(name, [Finding(
+        f"Grafana {problem}: `sudo smoking-pi up` recreates it. If this stays, set the tag "
+        "again: `sudo smoking-pi tunnel sso TAG`")], "")
 
 
 def check_influxdb_query_limits(docker: Docker | None = None) -> CheckResult:

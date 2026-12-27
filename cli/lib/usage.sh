@@ -365,6 +365,12 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      again with its settings. Interrupted, it leaves the
                      tunnel off. On another machine, with this one's disk or
                      card, the next 'up' turns the tunnel off.
+  tunnel sso [TAG | off]
+                     One login instead of two: Grafana signs in, as a Viewer,
+                     whoever the Access application with this audience tag let
+                     through. Any other token gets Grafana's own login. Only
+                     while the tunnel is on. 'off' brings back Grafana's own
+                     login for everybody. Alone: how it is now.
   tunnel check [HOSTNAME --team TEAM]
         [--ip ADDRESS [--listen tailscale|public] [--lead-port PORT]]
                      The name as a stranger sees it: three requests without
@@ -376,9 +382,10 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      and the fleet lead's as --listen says. --lead-port: that
                      port, when it is not 8443 (on a lead, its own is known).
                      Exits 1 when the name answers without a login, 3 when a
-                     port is not as it should be, 4 when an answer is not the
-                     login and does not say whether Grafana is open ('enable'
-                     too, and 5 when the connector does not connect).
+                     port or Grafana's sign-in is not as it should be, 4 when
+                     an answer is not the login and does not say whether
+                     Grafana is open ('enable' too, and 5 when the connector
+                     does not connect).
   upgrade [--skip-doctor]
                      After a new package or checkout: pull the release's images
                      (or rebuild, from a clone), recreate what changed, refresh

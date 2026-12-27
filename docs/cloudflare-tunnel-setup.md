@@ -22,7 +22,8 @@ login.
 
 !!! note "Not yet run against Cloudflare"
     These commands have run against local servers that answer as Cloudflare
-    does. They have not run against a real Access application or tunnel.
+    does, and Grafana's sign-in against tokens signed with a test key. They have
+    not run against a real Access application or tunnel.
 
 ### 1. Protect the name, then point it at Grafana
 
@@ -117,7 +118,7 @@ would end the TLS that the lead and its probes
 | 0 | Everything that was asked is right |
 | 1 | The name answers without a login. The connector was stopped, if this host has one. If Docker did not remove it, the command says so |
 | 2 | The command was typed wrong, or cannot do that on this host |
-| 3 | A port is not as it should be |
+| 3 | A port, or how Grafana signs people in, is not as it should be |
 | 4 | An answer is not your team's login, and it does not say whether Grafana is open: a 403, a 5xx, another team's login, or no answer. Nothing was stopped |
 | 5 | `enable` only: the connector did not start, did not connect, or could not be kept on. It is off, or runs again with the settings it had |
 
@@ -132,7 +133,69 @@ A route at Cloudflare can name any service on the stack's network, not only
 Grafana. Whoever can edit the tunnel in your Cloudflare account can publish
 InfluxDB too, so protect that account with a second factor.
 
-### 4. Turn it off
+### 4. Sign in once
+
+A person who passes Access's login then meets Grafana's own. `smoking-pi tunnel
+sso` makes Grafana accept the identity that Access already checked. Access adds a
+signed token to every request that it lets through, in the
+`Cf-Access-Jwt-Assertion` header. Grafana checks the token on every request.
+
+!!! danger "Let in only people whom you trust with the stored data"
+    A Viewer cannot change a dashboard, but Grafana lets every signed-in person
+    send any query to its data sources. The stack's data sources can write, so a
+    person whom your policy lets in can write false measurements in InfluxDB, and
+    change or delete targets in PostgreSQL.
+
+1. In [Cloudflare's dashboard](https://dash.cloudflare.com/), go to **Zero
+   Trust** > **Access controls** > **Applications**.
+2. Select **Edit** for the application of `grafana.example.com`.
+3. Under **Additional settings**, copy the **Application Audience (AUD) Tag**. It
+   has 64 characters.
+4. On the host, with the tunnel on, run the command with that tag:
+
+    ```bash
+    sudo smoking-pi tunnel sso TAG
+    ```
+
+Steps 1 to 3 follow
+[Cloudflare's documentation](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/).
+Nobody has followed them in a real account for this guide.
+
+The command restarts Grafana. Open `https://grafana.example.com`: after Access's
+login, Grafana opens without asking for another one.
+
+| Question | Answer |
+| --- | --- |
+| Who gets in | A person whose token has your team's signature and issuer, the tag of this application, and dates that are valid now |
+| Who they are in Grafana | A user named `you@example.com (access)`, created on the first visit |
+| What they can do | The **Viewer** role, set again on every request. A role that you give them in Grafana does not last |
+| A token of another application or another team | Grafana's own login |
+| A service token of Access | Grafana's own login, because it names no person |
+| Port 3000, on your network or tailnet | Grafana's own login. A header that somebody writes there has no valid signature, so it changes nothing |
+
+A person's token also works on port 3000 until it expires, as that same Viewer.
+Treat it as a password, and note that port 3000 has no `https`.
+
+The local `admin` account stays as it was. No address at Cloudflare becomes that
+account, even if both have the same email. Through the public name, Access's token
+wins over Grafana's login form, so you are always the Viewer there. To administer
+Grafana, open port 3000 of the host and sign in as `admin`.
+
+To go back to Grafana's own login after Access's, run:
+
+```bash
+sudo smoking-pi tunnel sso off
+```
+
+Grafana accepts Access's tokens only while the tunnel is on. `tunnel disable`, a
+`restore` with the backup's settings, a `check` that finds the name open, and a
+move to another machine all turn both off. `tunnel enable` brings both back. If
+you enable another name or another team, the command removes the tag, because it
+belongs to the application before. `sudo smoking-pi tunnel sso` says how Grafana
+signs people in now, and `sudo smoking-pi doctor --live` compares the Grafana that
+runs with the settings.
+
+### 5. Turn it off
 
 ```bash
 sudo smoking-pi tunnel disable
@@ -234,6 +297,11 @@ Do not give an assistant a tunnel address. `sudo smoking-pi connect
 - `tunnel enable` exits 5: read the connector's last lines, which the command
   prints. `Unauthorized` means that Cloudflare no longer takes the token. A
   timeout means that the network blocks outbound port 7844.
+- Grafana still asks for its own login after `tunnel sso`: the tag belongs to
+  another Access application, or the host cannot reach
+  `https://TEAM.cloudflareaccess.com` for the team's keys. Copy the tag again, then
+  run `sudo smoking-pi tunnel sso TAG`. Grafana keeps the keys for up to an hour,
+  so this can also happen for that long after Cloudflare changes them.
 
 The rest is about a connector that you run by hand.
 

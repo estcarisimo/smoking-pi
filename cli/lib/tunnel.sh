@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # smoking-pi tunnel: public addresses through Cloudflare. `start` and `stop`
-# are the quick tunnels, for a look without an account; `enable`, `disable` and
-# `check` are Grafana at a name of yours, behind Cloudflare Access.
+# are the quick tunnels, for a look without an account; `enable`, `disable`,
+# `check` and `sso` are Grafana at a name of yours, behind Cloudflare Access.
 # Sourced by cli/smoking-pi, never run on its own.
 
 # A quick tunnel (TryCloudflare) needs no account: cloudflared asks for a
@@ -182,7 +182,7 @@ tunnel_access_read() {
     # (Neither is shown: it may be a secret that is in the wrong place.)
     [[ "${TUNNEL[host]}" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$ ]] \
         || { echo "That is not a public hostname: one is like grafana.example.com, with no port and no path." >&2; return 2; }
-    [[ "${TUNNEL[team]}" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] \
+    tunnel_team_valid "${TUNNEL[team]}" \
         || { echo "--team takes the name of your Zero Trust team: TEAM in TEAM.cloudflareaccess.com." >&2; return 2; }
     [ -z "${TUNNEL[ip]:-}" ] || ipv4_valid "${TUNNEL[ip]}" || { echo "--ip takes an IPv4 address." >&2; return 2; }
     [[ "${TUNNEL[listen]:-public}" =~ ^(tailscale|public)$ ]] \
@@ -282,6 +282,8 @@ tunnel_checked_or_off() {
     if here="$(tunnel_machine)" && [ "$(env_get CLOUDFLARE_TUNNEL_CHECKED_ON)" = "$here" ]; then return 0; fi
     tunnel_unchecked "this machine has not checked that the name asks for a login" || ! profile_on tunnel \
         || { echo "Nothing was started." >&2; return 1; }
+    # (`restart`, or an `up` of other services, does not recreate Grafana.)
+    tunnel_sso_apply || true
 }
 
 # The profile, and which machine had looked at the name.
@@ -292,9 +294,105 @@ tunnel_profile_off() {
     list="$(profiles_from "$(profiles)" remove tunnel)" && env_set COMPOSE_PROFILES "$list"
 }
 
+# --- Grafana's sign-in with Access's token (`tunnel sso`) ---
+
+# The team and the audience tag whose tokens Grafana is to accept, or nothing.
+# Compose gets docker-compose.access-login.yml by this and nothing else, so with
+# the tunnel off, for any reason, Grafana has only its own login.
+tunnel_sso_wanted() {
+    local team aud
+    if ! edition_has_profile tunnel || ! profile_on tunnel; then return 0; fi
+    team="$(env_get CLOUDFLARE_ACCESS_TEAM)"; aud="$(env_get CLOUDFLARE_ACCESS_AUD)"
+    # (Both go into a JSON value: Grafana does not start with a broken one.)
+    if tunnel_team_valid "$team" && tunnel_aud_valid "$aud"; then echo "$team $aud"; fi
+}
+
+tunnel_team_valid() { [[ "$1" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; }
+
+# As Cloudflare writes one: a SHA-256, in hex.
+tunnel_aud_valid() { [[ "$1" =~ ^[0-9a-f]{64}$ ]]; }
+
+# Whether the Grafana that runs accepts just that. Status 1: it does not.
+# Status 4: Docker did not say.
+tunnel_sso_right() {
+    local running
+    running="$(docker ps --filter "label=com.docker.compose.project=$(project_assumed)" \
+        --filter label=com.docker.compose.service=grafana \
+        --format 'is {{.Label "io.smoking-pi.access-login"}}' 2>/dev/null)" || return 4
+    [ -z "$running" ] || [ "$running" = "is $(tunnel_sso_wanted)" ]
+}
+
+# The Grafana that runs, recreated when it is not as the settings say. One that
+# does not run is left alone: it starts right.
+tunnel_sso_apply() {
+    if [ ! -f "$ENV_FILE" ] || ! command -v docker >/dev/null 2>&1 || tunnel_sso_right; then return 0; fi
+    echo "Restarting Grafana, because how it signs people in changes (at most three minutes)." >&2
+    if ! compose up -d --no-deps --wait --wait-timeout 180 grafana; then
+        echo "Grafana did not start again (Docker says why above). Try again: $(cli_name) up" >&2
+        return 1
+    fi
+}
+
+tunnel_sso_status() {
+    local wanted aud rc=0
+    wanted="$(tunnel_sso_wanted)"; aud="$(env_get CLOUDFLARE_ACCESS_AUD)"
+    tunnel_sso_right || rc=$?
+    case "$rc" in
+        1) echo "Grafana's sign-in: NOT AS THE SETTINGS SAY. Put it right: $(cli_name) up"; return 3 ;;
+        4) echo "Grafana's sign-in: not known, because Docker did not answer."; return 3 ;;
+    esac
+    if [ -n "$wanted" ]; then
+        echo "Grafana's sign-in: whoever Access lets through is a Viewer (team ${wanted% *}, audience tag ${wanted#* })."
+    elif [ -z "$aud" ]; then
+        echo "Grafana's sign-in: its own login, after Access's. For one login: $(cli_name) tunnel sso TAG"
+    elif ! profile_on tunnel; then
+        echo "Grafana's sign-in: its own login only, because the tunnel is off. 'tunnel enable' brings the sign-in with Access back."
+    else
+        echo "Grafana's sign-in: its own login only, because the audience tag or the team in $ENV_FILE is not one. Set the tag again: $(cli_name) tunnel sso TAG"
+        return 3
+    fi
+}
+
+tunnel_sso() {
+    local aud="${1:-}" kept
+    [ $# -le 1 ] || { echo "Usage: smoking-pi tunnel sso [TAG | off]" >&2; return 2; }
+    need_edition
+    edition_has_profile tunnel || { echo "This is about Grafana, which only the Pro edition has." >&2; return 2; }
+    [ -f "$ENV_FILE" ] || { echo "Not installed on this machine yet: $(cli_name) install" >&2; return 1; }
+    [ -n "$aud" ] || { tunnel_sso_status; return; }
+    aud="${aud,,}"
+    if [ "$aud" = off ]; then
+        aud=""
+    else
+        # (Not shown: it may be the tunnel's token, in the wrong place.)
+        tunnel_aud_valid "$aud" || { echo "That is not an audience tag: one has 64 characters, 0 to 9 and a to f. Nothing was changed." >&2; return 2; }
+        profile_on tunnel || { echo "The tunnel is off, so nobody comes through Access. First: $(cli_name) tunnel enable. Nothing was changed." >&2; return 2; }
+    fi
+    stack_lock
+    kept="$(env_get CLOUDFLARE_ACCESS_AUD)"
+    [ "$aud" = "$kept" ] || env_set CLOUDFLARE_ACCESS_AUD "$aud" || return
+    if ! tunnel_sso_apply; then
+        # Off stays off: the next start has it.
+        [ -n "$aud" ] || return 5
+        env_set CLOUDFLARE_ACCESS_AUD "$kept" && tunnel_sso_apply || return 5
+        echo "Nothing new was kept: Grafana signs people in as before." >&2
+        return 5
+    fi
+    if [ -z "$aud" ]; then echo "Grafana asks for its own login again."; return 0; fi
+    tunnel_sso_status
+    echo "Each of them can also change what is stored: Grafana gives a Viewer any query to its databases. Let in only people you trust with that. To administer Grafana, sign in as its admin on port 3000 of this host."
+}
+
 # The connector removed, and its profile off, so that no later `up` or boot
 # starts it. Status 1: it may still run or come back, and `disable` tries again.
 tunnel_off() {
+    tunnel_connector_off || return
+    # (It says so if it fails, and the connector is off all the same.)
+    tunnel_sso_apply || true
+}
+
+# The same, for a caller that stops or starts Grafana itself.
+tunnel_connector_off() {
     stack_lock
     tunnel_profile_off || true
     tunnel_remove || return
@@ -309,7 +407,7 @@ tunnel_off() {
 tunnel_unchecked() {
     edition_has_profile tunnel || return 0
     if [ "${2:-0}" = 0 ] && ! profile_on tunnel && [ "$(tunnel_connector)" != yes ]; then return 0; fi
-    tunnel_off || return
+    tunnel_connector_off || return
     echo "The tunnel to Grafana is turned off: $1. To turn it on again, with its token still set: $(cli_name) tunnel enable" >&2
 }
 
@@ -363,13 +461,13 @@ tunnel_token_read() {
     printf '%s' "$token"
 }
 
-# What `enable` found, for the ways it can fail: the three settings, and
+# What `enable` found, for the ways it can fail: the four settings, and
 # whether the connector ran. Global, for the exit trap.
 declare -A TUNNEL_BEFORE=()
 
 tunnel_remember() {
     local key
-    for key in CLOUDFLARE_TUNNEL_TOKEN CLOUDFLARE_TUNNEL_HOST CLOUDFLARE_ACCESS_TEAM; do
+    for key in CLOUDFLARE_TUNNEL_TOKEN CLOUDFLARE_TUNNEL_HOST CLOUDFLARE_ACCESS_TEAM CLOUDFLARE_ACCESS_AUD; do
         TUNNEL_BEFORE[$key]="$(env_get "$key")"
     done
     TUNNEL_BEFORE[ran]=no
@@ -378,11 +476,11 @@ tunnel_remember() {
 
 tunnel_settings() {
     env_set CLOUDFLARE_TUNNEL_TOKEN "$1" && env_set CLOUDFLARE_TUNNEL_HOST "$2" \
-        && env_set CLOUDFLARE_ACCESS_TEAM "$3"
+        && env_set CLOUDFLARE_ACCESS_TEAM "$3" && env_set CLOUDFLARE_ACCESS_AUD "$4"
 }
 
 tunnel_settings_back() {
-    tunnel_settings "${TUNNEL_BEFORE[CLOUDFLARE_TUNNEL_TOKEN]}" "${TUNNEL_BEFORE[CLOUDFLARE_TUNNEL_HOST]}" "${TUNNEL_BEFORE[CLOUDFLARE_ACCESS_TEAM]}"
+    tunnel_settings "${TUNNEL_BEFORE[CLOUDFLARE_TUNNEL_TOKEN]}" "${TUNNEL_BEFORE[CLOUDFLARE_TUNNEL_HOST]}" "${TUNNEL_BEFORE[CLOUDFLARE_ACCESS_TEAM]}" "${TUNNEL_BEFORE[CLOUDFLARE_ACCESS_AUD]}"
 }
 
 # The exit trap from the first change until the name has passed the second
@@ -449,7 +547,7 @@ tunnel_back() {
 }
 
 tunnel_enable() {
-    local rc=0 token
+    local rc=0 token aud
     local -A TUNNEL=()
     need_edition
     edition_has_profile tunnel || { echo "This publishes Grafana, which only the Pro edition has. For $SMOKING_PI_EDITION: docs/cloudflare-tunnel-setup.md" >&2; return 2; }
@@ -482,7 +580,10 @@ tunnel_enable() {
     trap 'exit 129' HUP
     trap 'exit 141' PIPE
     tunnel_profile_off || return
-    tunnel_settings "$token" "${TUNNEL[host]}" "${TUNNEL[team]}" || return
+    # The audience tag is of one Access application, so of one name.
+    aud="${TUNNEL_BEFORE[CLOUDFLARE_ACCESS_AUD]}"
+    if [ "${TUNNEL[host]} ${TUNNEL[team]}" != "${TUNNEL_BEFORE[CLOUDFLARE_TUNNEL_HOST]} ${TUNNEL_BEFORE[CLOUDFLARE_ACCESS_TEAM]}" ]; then aud=""; fi
+    tunnel_settings "$token" "${TUNNEL[host]}" "${TUNNEL[team]}" "$aud" || return
     echo "Starting the connector (at most a minute)."
     tunnel_connect || rc=$?
     if [ "$rc" != 0 ]; then
@@ -515,8 +616,12 @@ tunnel_enable() {
         return 5
     fi
     trap - EXIT INT TERM HUP PIPE
+    tunnel_sso_apply || true
     echo
     echo "Grafana is at https://${TUNNEL[host]}, for whoever your Access policy lets in. Look again after every change at Cloudflare: $(cli_name) tunnel check"
+    if [ -n "$aud" ]; then tunnel_sso_status || true
+    else echo "It asks for its own login after Access's. For one login: $(cli_name) tunnel sso TAG, with the audience tag of the Access application${TUNNEL_BEFORE[CLOUDFLARE_ACCESS_AUD]:+ (the tag that was set belongs to the name or the team before, so it was removed)}"
+    fi
     [ "$(host_role)" = lead ] || echo "For links to it in alerts and answers: $(cli_name) config set GRAFANA_TUNNEL_URL https://${TUNNEL[host]}"
 }
 
@@ -571,6 +676,10 @@ tunnel_check() {
         1) tunnel_stop_open || true ;;
         4) echo "Not every answer was the login of ${TUNNEL[team]}.cloudflareaccess.com. This does not say whether Grafana is open to others, and nothing was stopped." >&2 ;;
     esac
+    # This host's own Grafana, when this host has that tunnel.
+    if [ "$(env_get CLOUDFLARE_TUNNEL_HOST)" = "${TUNNEL[host]}" ] && edition_has_profile tunnel; then
+        tunnel_sso_status || [ "$rc" != 0 ] || rc=3
+    fi
     if [ -n "${TUNNEL[ip]:-}" ]; then
         tunnel_ports || [ "$rc" != 0 ] || rc=3
     else
@@ -598,6 +707,7 @@ tunnel_access_status() {
     else
         echo "Grafana behind Cloudflare Access: off (https://$host). Turn it on: $(cli_name) tunnel enable"
     fi
+    tunnel_sso_status || true
 }
 
 cmd_tunnel() {
@@ -609,7 +719,8 @@ cmd_tunnel() {
         enable) tunnel_enable "$@" ;;
         disable) tunnel_disable "$@" ;;
         check) tunnel_check "$@" ;;
+        sso) tunnel_sso "$@" ;;
         -h|--help) usage ;;
-        *) echo "unknown tunnel action: $action (status, start, stop, enable, disable, check)" >&2; return 2 ;;
+        *) echo "unknown tunnel action: $action (status, start, stop, enable, disable, check, sso)" >&2; return 2 ;;
     esac
 }

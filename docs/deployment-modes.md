@@ -101,6 +101,8 @@ Grafana stays on `127.0.0.1`. To open it from a browser without Tailscale, the
 server connects out to Cloudflare, and Cloudflare Access asks for a login
 before it lets anyone through
 ([Grafana on Pro, with one command](cloudflare-tunnel-setup.md#grafana-on-pro-with-one-command)).
+Grafana can accept that login in place of its own
+([Sign in once](cloudflare-tunnel-setup.md#4-sign-in-once)).
 Without a Cloudflare account, an SSH tunnel opens the same page, and
 `sudo smoking-pi url` prints its command.
 

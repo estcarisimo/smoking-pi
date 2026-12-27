@@ -165,6 +165,8 @@ compose_exec() {
             && [ -f "$EDITION_DIR/docker-compose.fleet-lead.yml" ]; then
         extra+=(-f docker-compose.fleet-lead.yml)
     fi
+    # Grafana signs in whoever Cloudflare Access let through (cli/lib/tunnel.sh).
+    if [ -n "$(tunnel_sso_wanted)" ]; then extra+=(-f docker-compose.access-login.yml); fi
     # Every port bound to one address (SMOKING_PI_LISTEN_ADDRESS, `fleet
     # lead listen`): each is published on loopback too, where the
     # host-network services, this command and the doctor reach InfluxDB,

@@ -91,7 +91,7 @@ goes red.
 | Every edition | `deployed-code-current`, `container-dns-fresh`, `targets-measured`, `uplink-interface`, `public-address`, `avahi-host-name`, `disk-free` |
 | Standard and Pro | `config-manager-database`, `targets-labeled` |
 | Pro with InfluxDB | `influxdb-query-limits`, `silent-series`, `targets-in-tsdb`, `monitor-radio` |
-| Pro, either backend | `uplink-counters`, `dashboard-queries-run`, and `listen-address` when it is set |
+| Pro, either backend | `uplink-counters`, `dashboard-queries-run`, `grafana-access-login`, and `listen-address` when it is set |
 | Pro, in a fleet | `fleet-*`, `spool-*`, `pathmeter-targets` and `light-probe`, each on the role its entry names |
 
 A check that does not apply skips and says why. Without Docker the Docker
@@ -318,6 +318,15 @@ When images of other releases are on disk, the finding lists their tags.
 `sudo smoking-pi upgrade` removes them
 ([Upgrades](upgrades.md#with-the-command)). `docker system df -v` shows
 what else takes space ([Maintenance](maintenance.md)).
+
+### `grafana-access-login`
+
+Compares the Grafana that runs with the settings of
+[`smoking-pi tunnel sso`](cloudflare-tunnel-setup.md#4-sign-in-once). It fails
+when Grafana takes Cloudflare Access's tokens and the tunnel is off, when it does
+not take them and should, and when it checks them against another team's keys,
+issuer or audience tag. `sudo smoking-pi up` recreates Grafana from the settings.
+It skips when no audience tag is set.
 
 ### `influxdb-query-limits`
 

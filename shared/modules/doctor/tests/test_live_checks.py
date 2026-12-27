@@ -14,6 +14,7 @@ import json
 import pathlib
 
 import pytest
+import yaml
 
 from doctor import live_checks
 from doctor.report import Status
@@ -605,6 +606,7 @@ def test_run_all_returns_every_check(repo, host_resolv):
         "uplink-counters",
         "avahi-host-name",
         "disk-free",
+        "grafana-access-login",
         "influxdb-query-limits",
         "fleet-lead-role",
         "fleet-lead-credential",
@@ -3130,3 +3132,59 @@ def test_census_turned_off_or_never_written_says_nothing():
         docker = _with_census(labels) if labels else _with_kinds(
             _unknown({"version": 1, "targets": []}), {"YouTube": "cdn"})
         assert live_checks.check_targets_labeled(docker, now=lambda: TODAY).status == Status.OK
+
+
+# --- grafana-access-login -------------------------------------------------
+
+ACCESS_TAG = "a1b2c3d4" * 8
+_GRAFANA_PS = "ps --filter label=com.docker.compose.service=grafana"
+_CONTAINER_ENV = "inspect -f {{range .Config.Env}}"
+
+
+def _access_grafana(team=None, tag=ACCESS_TAG):
+    """A running Grafana; with a team, as docker-compose.access-login.yml makes it."""
+    lines = ["GF_SECURITY_ADMIN_PASSWORD=secret"]
+    if team:
+        overlay = yaml.safe_load(
+            (REAL_REPO.root / "editions/pro/docker-compose.access-login.yml").read_text())
+        for key, value in overlay["services"]["grafana"]["environment"].items():
+            value = value.replace("${CLOUDFLARE_ACCESS_TEAM:?}", team)
+            lines.append(f"{key}={value.replace('${CLOUDFLARE_ACCESS_AUD:?}', tag)}")
+    return FakeDocker({_GRAFANA_PS: (0, "pro-grafana-1\n"),
+                       _CONTAINER_ENV: (0, "\n".join(lines) + "\n")})
+
+
+def _access_check(tmp_path, docker, profiles="influxdb,tunnel", tag=ACCESS_TAG):
+    env = tmp_path / "env"
+    env.write_text(f"COMPOSE_PROFILES={profiles}\nCLOUDFLARE_ACCESS_TEAM=example\n"
+                   f"CLOUDFLARE_ACCESS_AUD={tag}\n")
+    return live_checks.check_grafana_access_login(
+        Repo(tmp_path), docker, environ={"SMOKING_PI_ENV_FILE": str(env)})
+
+
+def test_access_login_as_the_settings_say_is_ok(tmp_path):
+    res = _access_check(tmp_path, _access_grafana("example"))
+    assert res.status is Status.OK
+    assert "example" in res.summary
+    res = _access_check(tmp_path, _access_grafana(), profiles="influxdb")
+    assert res.status is Status.OK
+    assert "the tunnel is off" in res.summary
+
+
+def test_access_login_off_skips(tmp_path):
+    assert _access_check(tmp_path, _access_grafana(), tag="").status is Status.SKIP
+    assert _access_check(tmp_path, FakeDocker({})).status is Status.SKIP
+
+
+@pytest.mark.parametrize("grafana, settings, said", [
+    (("example",), {"profiles": "influxdb"}, "the tunnel is off"),
+    (("example",), {"tag": ""}, "no audience tag"),
+    ((), {}, "does not take"),
+    (("somebody-else",), {}, "the keys of the team example"),
+    (("example", "f" * 64), {}, "the audience tag"),
+])
+def test_access_login_that_differs_from_the_settings_fails(tmp_path, grafana, settings, said):
+    res = _access_check(tmp_path, _access_grafana(*grafana), **settings)
+    assert res.status is Status.FAIL
+    assert said in res.findings[0].message
+    assert "smoking-pi up" in res.findings[0].message

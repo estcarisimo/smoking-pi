@@ -44,6 +44,21 @@ version gets a matching GitHub release and git tag.
   address. The tunnel's token comes from standard input or a prompt that does
   not show it. It is in no argument and not in `docker inspect`. This has not run
   against a real Cloudflare account (docs/cloudflare-tunnel-setup.md).
+- **One login for Grafana behind Cloudflare Access.** A person who passed
+  Access's login then met Grafana's own. To let somebody look at the charts, the
+  operator had to make them a Grafana account or give them the admin's password.
+  `smoking-pi tunnel sso TAG`, with the audience tag of the Access application,
+  makes Grafana accept the token that Access signs for each request. Grafana checks
+  its signature, issuer, audience and dates. Anything else gets Grafana's own
+  login, and so does port 3000. The person is a Viewer, never the local admin, even
+  with the same email. A Viewer can still send any query to Grafana's data sources,
+  which can write, so the guide and the command say to let in only people you trust
+  with the stored data. `tunnel sso off` takes it back. Grafana accepts these tokens only
+  while the tunnel is on, so everything that turns the tunnel off ends this too.
+  `tunnel check` and the doctor's new `grafana-access-login` compare the Grafana
+  that runs with the settings. The real Grafana image has accepted and refused
+  tokens signed with a test key, and nothing has run against a real Cloudflare
+  account (docs/cloudflare-tunnel-setup.md).
 - **A dedicated lead on Hetzner with one command.** `smoking-pi cloud apply
   NAME` creates the volume, the firewall and the server, waits for SSH, and
   installs the lead on it. Until now an operator created the server by hand,

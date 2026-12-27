@@ -1,5 +1,5 @@
 #!/usr/bin/env bats
-# `smoking-pi tunnel enable | disable | check`: Grafana behind Cloudflare
+# `smoking-pi tunnel enable | disable | check | sso`: Grafana behind Cloudflare
 # Access, against local HTTPS servers that answer as Cloudflare and as an open
 # Grafana do (fake_edge.py), and a fake docker. Nothing here reaches
 # Cloudflare: the fake curl sends every request to one of those servers.
@@ -14,7 +14,7 @@ setup() {
     export HOME="$PWD/home" SMOKING_PI_HOME="$REPO" SMOKING_PI_DEFAULTS=/dev/null
     export SMOKING_PI_ENV_FILE="$PWD/env" SMOKING_PI_HOST_DATA="$PWD/none"
     export SMOKING_PI_HOST_ETC="$PWD/etc" SMOKING_PI_HOST_SERIAL="$PWD/serial"
-    export CALLS="$PWD/calls" DOCKER_ENV="$PWD/docker-env" EDGE="$PWD/edge" CONNECTOR="$PWD/connector"
+    export CALLS="$PWD/calls" DOCKER_ENV="$PWD/docker-env" EDGE="$PWD/edge" CONNECTOR="$PWD/connector" GRAFANA="$PWD/grafana"
     export REQUESTS="$PWD/requests"
     unset SMOKING_PI_PACKAGED SMOKING_PI_EDITION
     # Not the repository's, which `purge --config` would empty.
@@ -66,10 +66,19 @@ STUB
     # UP_FAILS: the connector does not connect; a token here fails only that
     # one. OPENS: the name loses its login once the connector is up. SIGNAL: what
     # reaches the command, whose process is in the file `pid`, meanwhile.
+    # The file GRAFANA is there while Grafana runs, and holds the team and the
+    # audience tag whose tokens it accepts. GRAFANA_FAILS: it does not start so.
     cat > bin/docker <<'STUB'
 #!/bin/sh
 echo "docker $*" >> "$CALLS"
 env >> "$DOCKER_ENV"
+grafana_starts() {
+    case "$*" in *" -f docker-compose.access-login.yml "*)
+        [ -z "$GRAFANA_FAILS" ] || exit 1
+        sed -n 's/^CLOUDFLARE_ACCESS_\(TEAM\|AUD\)=//p' "$SMOKING_PI_ENV_FILE" | paste -sd' ' > "$GRAFANA" ;;
+    *) : > "$GRAFANA" ;;
+    esac
+}
 case "$*" in
     # The connector's restart policy is what its file holds.
     *" up --no-start "*" cloudflared") echo unless-stopped > "$CONNECTOR" ;;
@@ -85,8 +94,12 @@ case "$*" in
         [ -z "$UP_FAILS" ] || ! grep -q "=$UP_FAILS$" "$SMOKING_PI_ENV_FILE" || exit 1 ;;
     "rm -f 0123456789ab") [ -z "$RM_FAILS" ] || exit 1; rm -f "$CONNECTOR" ;;
     *" restart "*cloudflared) touch "$CONNECTOR" ;;
+    "ps --filter "*project=pro*service=grafana*) [ -z "$PS_FAILS" ] || exit 1; [ ! -e "$GRAFANA" ] || echo "is $(cat "$GRAFANA")" ;;
+    *" up "*" grafana") grafana_starts "$*" ;;
+    *" down"*) rm -f "$GRAFANA" ;;
     # The whole stack: the connector too, with its profile.
-    *" up "*) case ",$COMPOSE_PROFILES," in *,tunnel,*|*\**) touch "$CONNECTOR" ;; esac ;;
+    *" up "*) grafana_starts "$*"
+        case ",$COMPOSE_PROFILES," in *,tunnel,*|*\**) touch "$CONNECTOR" ;; esac ;;
     "volume ls "*) [ -z "$VOLUMES" ] || echo pro_influxdb-data ;;
     *":/to alpine"*" tar czf /to/"*)
         all="$*"; to="${all%%:/to alpine*}"; name="${all##* /to/}"
@@ -932,4 +945,171 @@ HUP 129"
         "$REPO/shared/cloudflare-tunnel/docker-compose.yml" "$REPO/cli/lib/tunnel.sh")"
     [ "$(wc -l <<< "$pins")" -eq 3 ]
     [ "$(sort -u <<< "$pins" | wc -l)" -eq 1 ]
+}
+
+# --- tunnel sso ---
+
+TAG=a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4
+
+# Whose tokens the Grafana that runs accepts.
+accepts() { cat "$GRAFANA"; }
+
+# The tunnel on, Grafana running, and its sign-in with Access on.
+sso_on() {
+    edge access
+    enable
+    "$CLI" up
+    "$CLI" tunnel sso "$TAG"
+    [ "$(accepts)" = "example $TAG" ]
+}
+
+@test "sso has Grafana accept the tokens of one application, and off takes that back" {
+    enable
+    "$CLI" up
+    [ -z "$(accepts)" ]
+    : > "$CALLS"
+    run "$CLI" tunnel sso "${TAG^^}"
+    [ "$status" -eq 0 ]
+    [ "$(accepts)" = "example $TAG" ]
+    [ "$(setting CLOUDFLARE_ACCESS_AUD)" = "$TAG" ]
+    [[ "$output" == *"is a Viewer (team example, audience tag $TAG)"*"any query to its databases"* ]]
+    # Only Grafana is recreated, and once.
+    [ "$(grep -c '^docker compose .* up ' "$CALLS")" -eq 1 ]
+    grep -q ' up -d --no-deps --wait .* grafana$' "$CALLS"
+    run "$CLI" tunnel sso "$TAG"
+    [ "$status" -eq 0 ]
+    [ "$(grep -c '^docker compose .* up ' "$CALLS")" -eq 1 ]
+    # Any later start has it too.
+    "$CLI" down
+    "$CLI" up
+    [ "$(accepts)" = "example $TAG" ]
+    run "$CLI" tunnel sso off
+    [ "$status" -eq 0 ]
+    [ -z "$(accepts)" ]
+    [ -z "$(setting CLOUDFLARE_ACCESS_AUD)" ]
+    # The tunnel is as it was.
+    [ -e "$CONNECTOR" ]
+    profiles_have_tunnel
+}
+
+@test "sso refuses what is no audience tag, and a tunnel that is off, and changes nothing" {
+    run "$CLI" tunnel sso "$TAG"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"The tunnel is off"* ]]
+    enable
+    "$CLI" up
+    local before wrong
+    before="$(cat "$SMOKING_PI_ENV_FILE")"
+    for wrong in "${TAG}0" "${TAG%4}" "${TAG%4}g" "$TOKEN" 'x"], "aud": ["y' on; do
+        run "$CLI" tunnel sso "$wrong"
+        [ "$status" -eq 2 ]
+        [[ "$output" == *"Nothing was changed."* && "$output" != *"$TOKEN"* ]]
+    done
+    run "$CLI" tunnel sso "$TAG" "$TAG"
+    [ "$status" -eq 2 ]
+    [ "$(cat "$SMOKING_PI_ENV_FILE")" = "$before" ]
+    [ -z "$(accepts)" ]
+    run "$CLI" config set CLOUDFLARE_ACCESS_AUD "$TAG"
+    [ "$status" -eq 2 ]
+}
+
+@test "whatever turns the tunnel off has Grafana ask for its own login" {
+    local how
+    for how in disable "open name" "failed enable" "enable interrupted" "other machine, up" \
+               "other machine, restart" "other machine, another service" "restore"; do
+        echo "$how"
+        echo 0123456789abcdef0123456789abcdef > etc/machine-id
+        sso_on
+        case "$how" in
+            disable) "$CLI" tunnel disable ;;
+            "open name") edge grafana; run "$CLI" tunnel check ;;
+            "failed enable") UP_FAILS=1 run enable ;;
+            "enable interrupted")
+                SIGNAL=TERM run bash -c 'echo $$ > "$BATS_TEST_TMPDIR/pid"; exec "$0" tunnel enable' "$CLI" <<< "$TOKEN" ;;
+            "other machine, up") other_machine; "$CLI" up ;;
+            "other machine, restart") other_machine; "$CLI" restart ;;
+            "other machine, another service") other_machine; "$CLI" enable pathmeter ;;
+            restore)
+                rm -rf b; mkdir -p b/volumes
+                printf 'edition=pro\nproject=pro\nonline=0\n' > b/manifest
+                cp "$SMOKING_PI_ENV_FILE" b/env
+                tar czf b/volumes/influxdb-data.tgz -T /dev/null
+                "$CLI" restore b --force --yes ;;
+        esac
+        [ ! -e "$CONNECTOR" ]
+        [ -e "$GRAFANA" ]
+        [ -z "$(accepts)" ]
+        run "$CLI" tunnel
+        [[ "$output" == *"its own login only, because the tunnel is off"* ]]
+        # Kept, as the token is: enable brings it back.
+        edge access
+        run enable
+        [ "$status" -eq 0 ]
+        [ "$(accepts)" = "example $TAG" ]
+        [[ "$output" == *"is a Viewer"* ]]
+    done
+}
+
+@test "a new token keeps the sign-in, and another name or team drops the tag" {
+    sso_on
+    : > "$CALLS"
+    run enable
+    [ "$status" -eq 0 ]
+    [ "$(accepts)" = "example $TAG" ]
+    if grep -q ' up .* grafana$' "$CALLS"; then false; fi
+    # One that fails drops nothing: the name before comes back with its tag.
+    sed -i 's/^CLOUDFLARE_TUNNEL_HOST=.*/CLOUDFLARE_TUNNEL_HOST=other.example.com/' "$SMOKING_PI_ENV_FILE"
+    UP_FAILS=1 run enable
+    [ "$status" -eq 5 ]
+    [ "$(setting CLOUDFLARE_ACCESS_AUD)" = "$TAG" ]
+    run enable
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"belongs to the name or the team before"* ]]
+    [ -z "$(setting CLOUDFLARE_ACCESS_AUD)" ]
+    [ -z "$(accepts)" ]
+}
+
+@test "a Grafana that does not start with the sign-in gets back what it had" {
+    enable
+    "$CLI" up
+    GRAFANA_FAILS=1 run "$CLI" tunnel sso "$TAG"
+    [ "$status" -eq 5 ]
+    [[ "$output" == *"Nothing new was kept"* ]]
+    [ -z "$(setting CLOUDFLARE_ACCESS_AUD)" ]
+    [ -z "$(accepts)" ]
+}
+
+@test "check says when Grafana is not as the settings say, and sso on its own does too" {
+    sso_on
+    run "$CLI" tunnel check
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"is a Viewer"* ]]
+    # Recreated without the command, or with another team's tokens.
+    local other
+    for other in "" "somebody-else $TAG"; do
+        echo "$other" > "$GRAFANA"
+        run "$CLI" tunnel check
+        [ "$status" -eq 3 ]
+        [[ "$output" == *"NOT AS THE SETTINGS SAY"* ]]
+        run "$CLI" tunnel sso
+        [ "$status" -eq 3 ]
+    done
+    "$CLI" up
+    run "$CLI" tunnel sso
+    [ "$status" -eq 0 ]
+    PS_FAILS=1 run "$CLI" tunnel sso
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"Docker did not answer"* ]]
+    # A tag or a team that somebody wrote by hand never reaches Grafana.
+    sed -i 's/^CLOUDFLARE_ACCESS_AUD=.*/CLOUDFLARE_ACCESS_AUD=x"]}/' "$SMOKING_PI_ENV_FILE"
+    "$CLI" up
+    [ -z "$(accepts)" ]
+    run "$CLI" tunnel check
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"is not one"* ]]
+    # Another name than this host's says nothing of this host's Grafana.
+    sed -i 's/^CLOUDFLARE_TUNNEL_HOST=.*/CLOUDFLARE_TUNNEL_HOST=other.example.com/' "$SMOKING_PI_ENV_FILE"
+    run "$CLI" tunnel check grafana.example.com --team example
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"sign-in"* ]]
 }

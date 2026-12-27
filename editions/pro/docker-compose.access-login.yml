@@ -1,0 +1,30 @@
+# Grafana signs in whoever Cloudflare Access let through
+# (docs/cloudflare-tunnel-setup.md, "Sign in once").
+#
+# The smoking-pi command adds this file (cli/lib/core.sh) while the tunnel
+# profile is on and `smoking-pi tunnel sso TAG` has set the audience tag, and
+# only then. So whatever turns the tunnel off also makes Grafana stop taking
+# Access's tokens, and without the file Grafana has only its own login.
+#
+# Access signs a token for every request that it lets through. Grafana checks
+# the signature against the team's keys, and the token's issuer, audience and
+# dates, on every request. Without a header, or with one that fails, a request
+# gets Grafana's own login, on the LAN port too.
+#
+# A person is a Viewer, set again on every request. The login is their address
+# with " (access)" after it, and the email stays empty on purpose: Grafana looks
+# up an existing account by login and by email, and a person at Cloudflare must
+# never become a local account, the admin above all.
+services:
+  grafana:
+    labels:
+      # What `smoking-pi tunnel` compares with the settings.
+      io.smoking-pi.access-login: "${CLOUDFLARE_ACCESS_TEAM:?} ${CLOUDFLARE_ACCESS_AUD:?}"
+    environment:
+      GF_AUTH_JWT_ENABLED: "true"
+      GF_AUTH_JWT_HEADER_NAME: Cf-Access-Jwt-Assertion
+      GF_AUTH_JWT_JWK_SET_URL: "https://${CLOUDFLARE_ACCESS_TEAM:?}.cloudflareaccess.com/cdn-cgi/access/certs"
+      GF_AUTH_JWT_EXPECT_CLAIMS: '{"iss": "https://${CLOUDFLARE_ACCESS_TEAM:?}.cloudflareaccess.com", "aud": ["${CLOUDFLARE_ACCESS_AUD:?}"]}'
+      GF_AUTH_JWT_USERNAME_ATTRIBUTE_PATH: "join('', [email, ' (access)'])"
+      GF_AUTH_JWT_ROLE_ATTRIBUTE_PATH: "'Viewer'"
+      GF_AUTH_JWT_AUTO_SIGN_UP: "true"
