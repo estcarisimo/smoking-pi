@@ -290,6 +290,7 @@ if "lead" in role:
 _lead_now = out.get("lead") or {}
 _not_active = bool(_lead_now.get("role") not in (None, "active") or _lead_now.get("superseded")
                    or _lead_now.get("removed"))
+_place_unknown = not _not_active and _lead_now.get("role") is None
 if (role == "lead" and agent_state == "off" and out["lead_mode"] == "node"
         and _lead_now.get("role") == "active" and not _lead_now.get("superseded")
         and not _lead_now.get("removed")):
@@ -300,7 +301,8 @@ if (role == "lead" and agent_state == "off" and out["lead_mode"] == "node"
                      f"lead role to another Pi ('{cli} fleet join --self' does both)")
 elif role == "lead" and agent_state == "off" and e["FLEET_HOST_ROLE"] == "lead":
     enrolled_text = "not needed (this host measures nothing)"
-elif role == "lead" and agent_state == "off" and _not_active and out["lead_mode"] == "dedicated":
+elif role == "lead" and agent_state == "off" and (_not_active or _place_unknown) and (
+        out["lead_mode"] == "dedicated"):
     enrolled_text = ("not needed (FLEET_LEAD_MODE=dedicated: this host's own measurements stay out "
                      "of the fleet)")
 elif role == "lead" and agent_state == "off" and _not_active:
@@ -309,6 +311,9 @@ elif role == "lead" and agent_state == "off" and _not_active:
     enrolled_text = (f"no, or its agent is off: this host is not the fleet's active lead, so its "
                      f"own measurements reach that lead only through its agent (sudo {cli} enable "
                      "fleet, then look at this line again)")
+elif role == "lead" and agent_state == "off" and _place_unknown:
+    enrolled_text = ("not known: this host's lead service does not say now whether this host is "
+                     "the fleet's active lead. Look at this line again when it does")
 elif role == "lead" and agent_state == "off":
     enrolled_text = "not needed (this host is the lead)"
 elif agent_state == "off":
@@ -788,7 +793,8 @@ if lead is not None:
                       + ", ".join(map(str, lead["probes_with_no_store"]))
                       + ": a probe with no store runs no alerter, and "
                       + ("this dedicated lead runs none either. To have alerts, give the probe "
-                         f"its store again: on it, {cli} role probe --store"
+                         f"its store again: on it, {cli} role probe --store, then {cli} enable "
+                         "alerts if it says that its own are off"
                          if e["FLEET_HOST_ROLE"] == "lead" else
                          f"alerts are off on this lead: {cli} enable alerts")
                       + " (docs/probe-no-store.md, \"Who alerts\")")

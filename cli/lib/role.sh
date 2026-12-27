@@ -111,8 +111,8 @@ role_probe_dashboards_line() {
 # Said at the end of whatever makes a dedicated lead: `role lead`, `install
 # --role lead`, `fleet lead install` and `cloud apply`.
 role_lead_no_alerts_said() {
-    echo "This lead sends no alerts: a dedicated lead runs no alerter. A probe that keeps its store alerts for"
-    echo "itself. Nothing alerts for a probe with no store (smoking-pi role probe --no-store) under this lead."
+    echo "This lead sends no alerts: a dedicated lead runs no alerter. A probe that keeps its store sends its"
+    echo "own, once they are on there (smoking-pi enable alerts). Nothing alerts for a probe with no store under it."
 }
 
 role_describe() {

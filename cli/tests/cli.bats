@@ -6966,8 +6966,8 @@ TWO_LEADS_JOINED='{"joined": true, "fleet_id": "0b1e2f3a-0000-4000-8000-00000000
     [[ "$output" == *"NO ALERTS:  nothing alerts for Attic, Cabin: a probe with no store runs no alerter, and alerts are off on this lead: smoking-pi enable alerts"* ]]
     printf 'SMOKING_PI_ROLE=lead\nFLEET_LEAD_MODE=dedicated\n' >> "$SMOKING_PI_ENV_FILE"
     run "$CLI" fleet status
-    [[ "$output" == *"this dedicated lead runs none either. To have alerts, give the probe its store again: on it, smoking-pi role probe --store"* ]]
-    [[ "$output" != *"enable alerts"* ]]
+    [[ "$output" == *"this dedicated lead runs none either. To have alerts, give the probe its store again: on it, smoking-pi role probe --store, then smoking-pi enable alerts if it says that its own are off"* ]]
+    [[ "$output" != *"alerts are off on this lead"* ]]
     # With no such probe, with alerts on, and from a lead too old to say.
     local facts
     for facts in '"alerts_for_probes": false, "probes_with_no_store": []' \
@@ -8148,7 +8148,9 @@ os.execvp("bash", ["bash", "-c", sys.argv[1]])' "$1"
     [ "$status" -eq 0 ]
     [[ "$output" == *"role:       lead, lead mode node (its own measurements are in the Fleet views)"* ]]
     [[ "$output" == *"leads:      https://192.0.2.10:8443"* ]]
-    [[ "$output" == *"enrolled:   not needed (this host is the lead)"* ]]
+    # No lead service answers: whether this host still leads is not known.
+    [[ "$output" == *"enrolled:   not known: this host's lead service does not say now whether this host is the fleet's active lead."* ]]
+    [[ "$output" != *"this host is the lead)"* ]]
     [[ "$output" != *"Join a fleet"* ]]
     [[ "$output" != *"enable fleet"* ]]
     printf 'FLEET_LEAD_MODE=dedicated\n' >> "$SMOKING_PI_ENV_FILE"
@@ -9788,7 +9790,7 @@ sudo -n smoking-pi fleet init --yes --url 'https://203.0.113.7:8443' --name 'Hom
     [[ "$output" == *"ssh -L 3000:localhost:3000 admin@192.0.2.10"* ]]
     [[ "$output" != *promote* ]]
     [[ "${lines[-2]}" == "This lead sends no alerts: a dedicated lead runs no alerter."* ]]
-    [[ "${lines[-1]}" == *"Nothing alerts for a probe with no store"* ]]
+    [[ "${lines[-1]}" == *"own, once they are on there (smoking-pi enable alerts). Nothing alerts for a probe with no store"* ]]
     # The host's standard input gets the package script, and nothing after it.
     [ -s "$SSH_LOG.stdin.2" ]
     [ ! -s "$SSH_LOG.stdin.3" ]
