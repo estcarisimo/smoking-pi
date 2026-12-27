@@ -171,7 +171,8 @@ Every probe goes on measuring in all of these cases, except the first.
     Its history may exist nowhere else. For a machine that has led, do both:
 
     1. Move the lead role. Then run `smoking-pi fleet lead copy-history` on the
-       new lead until it says `Done`.
+       new lead until it says `Done:`. `Done with NAME` is not enough. It
+       names another old lead to copy from.
        [Bringing the history over](fleet.md#bringing-the-history-over) has the
        steps, and the case of more than one old lead.
     2. Keep the machine's disk, or a backup of it that `smoking-pi backup` made
@@ -212,7 +213,7 @@ lead addresses`, the first step of
 [Moving an existing lead onto the tailnet](fleet.md#moving-an-existing-lead-onto-the-tailnet).
 
 Some history stays on the old lead. Before you wipe it, run `smoking-pi fleet
-lead copy-history` on the new lead until it says `Done`, and also keep the old
+lead copy-history` on the new lead until it says `Done:`, and also keep the old
 lead's disk or a backup of it, because `copy-history` does not copy everything
 ([the full rule](#what-protects-the-history)).
 

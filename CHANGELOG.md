@@ -233,11 +233,13 @@ version gets a matching GitHub release and git tag.
   with the old lead's copy, value by value, and writes the missing values to
   this Pi's own InfluxDB. A value that this Pi has is never written over, and a
   detection that the inference service withdrew does not come back. While an hour
-  is missing, or was never compared, the command does not say `Done` and says to
-  keep the old lead's data. It also names any other old lead that can hold some
-  of these hours. On a standby they wait until it leads. A lead that always had a
-  store gets the same output as before, but its first run takes longer, by about
-  the time of one more probe.
+  is missing, or was never compared, the command says to keep the old lead's
+  data and ends with an error. When another old lead was never asked for these
+  hours, it says `Done with` the one it read, names the other, and ends with an
+  error too. A plain `Done:` means that none of this is left. On a standby
+  these hours wait until it leads, and the command says so. An active lead that
+  always had a store, with one old lead, gets the same output as before. Its
+  first run takes longer, by about the time of one more probe.
 - **`fleet status` on a retired lead called its agent "not needed (this host is
   the lead)".** A retired lead is not the lead. With its agent off, what it
   measures reaches no other lead, and the line read as nothing to do. On a

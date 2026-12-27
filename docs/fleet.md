@@ -1110,7 +1110,7 @@ and it goes on from the hours it has.
       than an hour. The probe was off, or its points were lost. The leads
       cannot tell which, so an outage of the probe stays on record too.
 - **An hour that did not arrive whole** is listed as `NOT COPIED`, and
-  another run tries it again. Until then, keep the old lead's data.
+  another run tries it again, unless the message says that it cannot help. Until then, keep the old lead's data.
 - **`DELETED on Home`** counts the hours that the old lead deleted before
   they were copied and counted again there. Its
   `FLEET_STORE_RETENTION_DAYS` or `fleet delete-data` did that. `--status`
@@ -1141,10 +1141,12 @@ hour and value by value. It writes to this Pi's own InfluxDB (`INFLUX_BUCKET`)
 only the values that it lacks:
 
 ```text
-This Pi's own measurements: 1344 hours that its own InfluxDB did not have whole are here now, copied from Home.
+This Pi's own measurements: 1344 hours that its own InfluxDB did not have whole were copied from Home and read back here.
 ```
 
-- **When this Pi lacks nothing**, the command says `Not copied: this Pi's own
+A later run says the same number, with `by earlier runs`.
+
+- **When this Pi lacked nothing**, the command says `Not copied: this Pi's own
   measurements, which are in its own InfluxDB`. The first run still reads each
   hour from the old lead, which takes about as long as the history of one more
   probe. The command says how far it is, and a later run does not read them
@@ -1163,15 +1165,24 @@ This Pi's own measurements: 1344 hours that its own InfluxDB did not have whole 
   back either.
 - **The size that the command shows first** does not count these hours. It
   stops when less than 1 GiB is free here, as for any probe.
-- **`NOT COMPARED`** means that the old lead does not answer now, and that this
-  Pi has no record of a comparison since that lead led last. That is so when an
-  earlier release made the copy. Keep the old lead's disk, and run the command
-  again when it is on. If that disk is gone, nothing brings those hours back.
-  An old lead that was asked once and had nothing of this Pi is on record too.
-- **When another old lead can have some of them**, the command names it, also
-  when that lead is a standby again. Run it once more with `--from` that lead.
-  The name goes when that lead was compared, or when
-  `sudo smoking-pi fleet lead remove` took it off the list. This Pi knows of a
+- **`NOT COMPARED`** means that the old lead could not be read now, and that this
+  Pi has no record of a comparison since that lead led last. That is so when it
+  led again, or when the copy was made before this check existed. Keep the old
+  lead's disk. If it does not answer, run the command again when it is on. If it
+  does not let this lead read any more, the message ends with the
+  `share-history` command to run there. An old lead that was asked once and had
+  nothing of this Pi is on record too.
+- **`NOT DONE` names another old lead** that can have some of them, also when
+  that lead is a standby again. The first line then says `Done with Home`, and
+  the command ends with an error until you ran it with `--from` that lead too.
+- **When an old lead's disk is gone**, nothing brings its hours back. Run
+  `sudo smoking-pi fleet lead remove NAME`, and the command stops asking for
+  that lead.
+- **When `INFLUX_BUCKET` has a retention** that somebody set by hand, InfluxDB
+  refuses the hours that are older. The command counts them as `NOT COPIED`,
+  says how long the bucket keeps points, and does not change it. Another run
+  cannot bring them while the bucket keeps no more.
+- **Which leads it can name.** This Pi knows of a
   lead that is a standby again only if one of the two took the role from the
   other, or if a lead that it copied from did.
 

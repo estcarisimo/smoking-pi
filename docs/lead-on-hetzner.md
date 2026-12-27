@@ -295,7 +295,7 @@ probes sent it, its settings and its passwords. Hetzner keeps no copy of a
 deleted volume. Before you run the command, do both:
 
 1. [Move the lead role](fleet.md#moving-the-lead) to another machine. Then run
-   `smoking-pi fleet lead copy-history` there until it says `Done`
+   `smoking-pi fleet lead copy-history` there until it says `Done:`
    ([Bringing the history over](fleet.md#bringing-the-history-over)). After
    `--with-data` there is nothing to copy from.
 2. [Copy a backup off the server](install-lead-over-ssh.md#a-data-device-is-not-a-backup),
