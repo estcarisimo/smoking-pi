@@ -17,12 +17,11 @@
 # never become a local account, the admin above all.
 services:
   grafana:
-    labels:
-      # What `smoking-pi tunnel` compares with the settings.
-      io.smoking-pi.access-login: "${CLOUDFLARE_ACCESS_TEAM:?} ${CLOUDFLARE_ACCESS_AUD:?}"
     environment:
+      # Each on one line, in quotes: `smoking-pi tunnel` and the doctor compare
+      # Grafana's container with this list.
       GF_AUTH_JWT_ENABLED: "true"
-      GF_AUTH_JWT_HEADER_NAME: Cf-Access-Jwt-Assertion
+      GF_AUTH_JWT_HEADER_NAME: "Cf-Access-Jwt-Assertion"
       GF_AUTH_JWT_JWK_SET_URL: "https://${CLOUDFLARE_ACCESS_TEAM:?}.cloudflareaccess.com/cdn-cgi/access/certs"
       GF_AUTH_JWT_EXPECT_CLAIMS: '{"iss": "https://${CLOUDFLARE_ACCESS_TEAM:?}.cloudflareaccess.com", "aud": ["${CLOUDFLARE_ACCESS_AUD:?}"]}'
       GF_AUTH_JWT_USERNAME_ATTRIBUTE_PATH: "join('', [email, ' (access)'])"

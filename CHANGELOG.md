@@ -50,13 +50,18 @@ version gets a matching GitHub release and git tag.
   `smoking-pi tunnel sso TAG`, with the audience tag of the Access application,
   makes Grafana accept the token that Access signs for each request. Grafana checks
   its signature, issuer, audience and dates. Anything else gets Grafana's own
-  login, and so does port 3000. The person is a Viewer, never the local admin, even
-  with the same email. A Viewer can still send any query to Grafana's data sources,
-  which can write, so the guide and the command say to let in only people you trust
-  with the stored data. `tunnel sso off` takes it back. Grafana accepts these tokens only
-  while the tunnel is on, so everything that turns the tunnel off ends this too.
-  `tunnel check` and the doctor's new `grafana-access-login` compare the Grafana
-  that runs with the settings. The real Grafana image has accepted and refused
+  login. A valid token also works on port 3000 until it expires. The person is a
+  Viewer, never the local admin, even with the same email. But a Viewer can send any
+  query to Grafana's data sources, which use the databases' own accounts. Such a
+  person can run commands in the PostgreSQL container, read and delete what
+  PostgreSQL holds, and write false measurements (on ClickHouse, delete them too).
+  The guide and the command say
+  to let in only people you trust with that. `tunnel sso off` takes it back. Grafana
+  accepts these tokens only while the tunnel is on. Its container changes at the
+  moment the settings do, also when it is stopped or a `restore` ends halfway, and
+  nothing starts one that still takes tokens. `tunnel check` and the doctor's new
+  `grafana-access-login` compare every JWT setting of the container with the file
+  that sets them. The real Grafana image has accepted and refused
   tokens signed with a test key, and nothing has run against a real Cloudflare
   account (docs/cloudflare-tunnel-setup.md).
 - **A dedicated lead on Hetzner with one command.** `smoking-pi cloud apply

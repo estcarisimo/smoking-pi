@@ -140,11 +140,17 @@ sso` makes Grafana accept the identity that Access already checked. Access adds 
 signed token to every request that it lets through, in the
 `Cf-Access-Jwt-Assertion` header. Grafana checks the token on every request.
 
-!!! danger "Let in only people whom you trust with the stored data"
+!!! danger "You trust each of these people with the stored data and the PostgreSQL container"
     A Viewer cannot change a dashboard, but Grafana lets every signed-in person
-    send any query to its data sources. The stack's data sources can write, so a
-    person whom your policy lets in can write false measurements in InfluxDB, and
-    change or delete targets in PostgreSQL.
+    send any query to its data sources, and the data sources use the databases' own
+    accounts. So a person whom your policy lets in can:
+
+    - run commands in the PostgreSQL container, as its `postgres` user, which
+      reaches the stack's network and the Internet
+    - read, change and delete everything in PostgreSQL, the targets included
+    - with InfluxDB, read the measurements, write false ones, and have InfluxDB send
+      them to any address
+    - with ClickHouse, change and delete the measurements too, and create accounts in it
 
 1. In [Cloudflare's dashboard](https://dash.cloudflare.com/), go to **Zero
    Trust** > **Access controls** > **Applications**.
@@ -168,7 +174,7 @@ login, Grafana opens without asking for another one.
 | --- | --- |
 | Who gets in | A person whose token has your team's signature and issuer, the tag of this application, and dates that are valid now |
 | Who they are in Grafana | A user named `you@example.com (access)`, created on the first visit |
-| What they can do | The **Viewer** role, set again on every request. A role that you give them in Grafana does not last |
+| What they can do | The **Viewer** role, set again on every request. A role in the organization that you give them in Grafana does not last. Server administrator, membership of a team, and permissions on a folder or a dashboard do last, so do not give them to such a user by mistake |
 | A token of another application or another team | Grafana's own login |
 | A service token of Access | Grafana's own login, because it names no person |
 | Port 3000, on your network or tailnet | Grafana's own login. A header that somebody writes there has no valid signature, so it changes nothing |
@@ -181,13 +187,21 @@ account, even if both have the same email. Through the public name, Access's tok
 wins over Grafana's login form, so you are always the Viewer there. To administer
 Grafana, open port 3000 of the host and sign in as `admin`.
 
+**Sign out** in Grafana does nothing through the public name, because the next
+request carries Access's token again. To sign out, open
+`https://grafana.example.com/cdn-cgi/access/logout`, which is Access's own. Nobody
+has tried this against a real Access for this guide.
+
 To go back to Grafana's own login after Access's, run:
 
 ```bash
 sudo smoking-pi tunnel sso off
 ```
 
-Grafana accepts Access's tokens only while the tunnel is on. `tunnel disable`, a
+Grafana accepts Access's tokens only while the tunnel is on. Grafana's container
+changes when the settings do, whether it runs or not, and Grafana restarts for it. If
+Docker cannot make the container again, the command removes it, and `smoking-pi up`
+makes a new one with the same data. `tunnel disable`, a
 `restore` with the backup's settings, a `check` that finds the name open, and a
 move to another machine all turn both off. `tunnel enable` brings both back. If
 you enable another name or another team, the command removes the tag, because it

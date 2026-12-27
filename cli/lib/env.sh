@@ -43,6 +43,22 @@ env_set() {
         echo "$k could not be written: $ENV_FILE is as it was." >&2
         return 1
     fi
+    env_changed "$k"
+}
+
+# File $1 as the env file, whole.
+env_replace() {
+    mv -f "$1" "$ENV_FILE" || return
+    env_changed
+}
+
+# After setting $1, or all of them, changed. The command writes an installed env file
+# only with env_set and env_replace, so a Grafana that takes Access's tokens never
+# outlives the settings that said so. ENV_STAGED: a file that is not in place yet.
+env_changed() {
+    case "${ENV_STAGED:-}${1:-COMPOSE_PROFILES}" in
+        COMPOSE_PROFILES|CLOUDFLARE_ACCESS_*) tunnel_sso_apply || true ;;
+    esac
 }
 
 # The env file with VAR=value in it, on standard output.

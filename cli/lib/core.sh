@@ -80,7 +80,12 @@ compose() {
     case "${1:-}" in
         up|down|create|start|stop|restart|rm|kill) stack_lock ;;
     esac
-    case "${1:-}" in up|start|restart) tunnel_checked_or_off || return ;; esac
+    case "${1:-}" in
+        up|start|restart)
+            tunnel_checked_or_off || return
+            # Compose starts a stopped container as it was made.
+            tunnel_sso_apply || [ $? != 2 ] || { echo "Nothing was started." >&2; return 1; } ;;
+    esac
     # The connector publishes Grafana, so only the command that checks the
     # name for a login first starts it by name (cli/lib/tunnel.sh). Compose
     # starts a stopped container by name with its profile off.

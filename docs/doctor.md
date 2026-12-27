@@ -323,10 +323,12 @@ what else takes space ([Maintenance](maintenance.md)).
 
 Compares the Grafana that runs with the settings of
 [`smoking-pi tunnel sso`](cloudflare-tunnel-setup.md#4-sign-in-once). It fails
-when Grafana takes Cloudflare Access's tokens and the tunnel is off, when it does
-not take them and should, and when it checks them against another team's keys,
-issuer or audience tag. `sudo smoking-pi up` recreates Grafana from the settings.
-It skips when no audience tag is set.
+when Grafana takes Cloudflare Access's tokens and the tunnel is off or no audience
+tag is set, and when it does not take them and should. When it should take them, the
+check compares every `GF_AUTH_JWT_` variable of the container with
+`docker-compose.access-login.yml`: the team's keys, the issuer, the audience tag,
+the role, the user name and the rest. `sudo smoking-pi up` recreates Grafana from the
+settings. The check skips when no audience tag is set and Grafana takes no tokens.
 
 ### `influxdb-query-limits`
 

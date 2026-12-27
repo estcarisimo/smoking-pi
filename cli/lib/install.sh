@@ -85,7 +85,7 @@ install_fleet_settle() {
     fi
     id="$(env_get FLEET_NODE_ID)"
     before="$(profiles)"
-    mv -f "$snap" "$ENV_FILE"
+    env_replace "$snap"
     [ "$(profiles)" = "$before" ] || config_apply COMPOSE_PROFILES >/dev/null 2>&1 || true
     first="${fleet_urls%%,*}"
     if [ "$fleet" = lead ]; then

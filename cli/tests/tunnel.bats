@@ -66,19 +66,24 @@ STUB
     # UP_FAILS: the connector does not connect; a token here fails only that
     # one. OPENS: the name loses its login once the connector is up. SIGNAL: what
     # reaches the command, whose process is in the file `pid`, meanwhile.
-    # The file GRAFANA is there while Grafana runs, and holds the team and the
-    # audience tag whose tokens it accepts. GRAFANA_FAILS: it does not start so.
+    # The file GRAFANA is Grafana's container: its JWT settings. With it,
+    # GRAFANA.stopped: it does not run. GRAFANA_FAILS: `sso`, Compose does not make
+    # one that takes tokens; `own`, one that does not. GRAFANA_STAYS: no `rm`.
     cat > bin/docker <<'STUB'
 #!/bin/sh
 echo "docker $*" >> "$CALLS"
 env >> "$DOCKER_ENV"
-grafana_starts() {
+grafana_made() {
     case "$*" in *" -f docker-compose.access-login.yml "*)
-        [ -z "$GRAFANA_FAILS" ] || exit 1
-        sed -n 's/^CLOUDFLARE_ACCESS_\(TEAM\|AUD\)=//p' "$SMOKING_PI_ENV_FILE" | paste -sd' ' > "$GRAFANA" ;;
-    *) : > "$GRAFANA" ;;
+        [ "$GRAFANA_FAILS" != sso ] || exit 1
+        team="$(sed -n 's/^CLOUDFLARE_ACCESS_TEAM=//p' "$SMOKING_PI_ENV_FILE")"
+        aud="$(sed -n 's/^CLOUDFLARE_ACCESS_AUD=//p' "$SMOKING_PI_ENV_FILE")"
+        sed -n "s/^ *\(GF_[A-Z_]*\): ['\"]\(.*\)['\"]\$/\1=\2/p" "$SMOKING_PI_HOME/editions/pro/docker-compose.access-login.yml" \
+            | sed "s/\${CLOUDFLARE_ACCESS_TEAM:?}/$team/g; s/\${CLOUDFLARE_ACCESS_AUD:?}/$aud/g" > "$GRAFANA" ;;
+    *) [ "$GRAFANA_FAILS" != own ] || exit 1; : > "$GRAFANA" ;;
     esac
 }
+grafana_starts() { grafana_made "$*"; rm -f "$GRAFANA.stopped"; }
 case "$*" in
     # The connector's restart policy is what its file holds.
     *" up --no-start "*" cloudflared") echo unless-stopped > "$CONNECTOR" ;;
@@ -94,9 +99,16 @@ case "$*" in
         [ -z "$UP_FAILS" ] || ! grep -q "=$UP_FAILS$" "$SMOKING_PI_ENV_FILE" || exit 1 ;;
     "rm -f 0123456789ab") [ -z "$RM_FAILS" ] || exit 1; rm -f "$CONNECTOR" ;;
     *" restart "*cloudflared) touch "$CONNECTOR" ;;
-    "ps --filter "*project=pro*service=grafana*) [ -z "$PS_FAILS" ] || exit 1; [ ! -e "$GRAFANA" ] || echo "is $(cat "$GRAFANA")" ;;
+    "ps -aq "*project=pro*service=grafana) [ -z "$PS_FAILS" ] || exit 1; [ ! -e "$GRAFANA" ] || echo ba9876543210 ;;
+    "inspect -f "*" ba9876543210")
+        if [ -e "$GRAFANA.stopped" ]; then echo exited; else echo running; fi
+        cat "$GRAFANA" ;;
+    "rm -f ba9876543210") [ -z "$GRAFANA_STAYS" ] || exit 1; rm -f "$GRAFANA" "$GRAFANA.stopped" ;;
+    *" up --no-start "*" grafana") grafana_made "$*"; touch "$GRAFANA.stopped" ;;
     *" up "*" grafana") grafana_starts "$*" ;;
-    *" down"*) rm -f "$GRAFANA" ;;
+    # (As it was made.)
+    *" restart"*) rm -f "$GRAFANA.stopped" ;;
+    *" down"*) rm -f "$GRAFANA" "$GRAFANA.stopped" ;;
     # The whole stack: the connector too, with its profile.
     *" up "*) grafana_starts "$*"
         case ",$COMPOSE_PROFILES," in *,tunnel,*|*\**) touch "$CONNECTOR" ;; esac ;;
@@ -951,8 +963,8 @@ HUP 129"
 
 TAG=a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4
 
-# Whose tokens the Grafana that runs accepts.
-accepts() { cat "$GRAFANA"; }
+# Whose tokens Grafana's container accepts, running or not: "TEAM TAG".
+accepts() { sed -n 's/^GF_AUTH_JWT_EXPECT_CLAIMS=.*:\/\/\(.*\)\.cloudflareaccess.*\["\(.*\)"\].*/\1 \2/p' "$GRAFANA"; }
 
 # The tunnel on, Grafana running, and its sign-in with Access on.
 sso_on() {
@@ -972,7 +984,7 @@ sso_on() {
     [ "$status" -eq 0 ]
     [ "$(accepts)" = "example $TAG" ]
     [ "$(setting CLOUDFLARE_ACCESS_AUD)" = "$TAG" ]
-    [[ "$output" == *"is a Viewer (team example, audience tag $TAG)"*"any query to its databases"* ]]
+    [[ "$output" == *"is a Viewer (team example, audience tag $TAG)"*"WARNING"*"run commands in the PostgreSQL container"* ]]
     # Only Grafana is recreated, and once.
     [ "$(grep -c '^docker compose .* up ' "$CALLS")" -eq 1 ]
     grep -q ' up -d --no-deps --wait .* grafana$' "$CALLS"
@@ -1056,7 +1068,8 @@ sso_on() {
     run enable
     [ "$status" -eq 0 ]
     [ "$(accepts)" = "example $TAG" ]
-    if grep -q ' up .* grafana$' "$CALLS"; then false; fi
+    # The tunnel is off meanwhile, so its own login comes between the two.
+    [ "$(grep -c ' up .* grafana$' "$CALLS")" -eq 2 ]
     # One that fails drops nothing: the name before comes back with its tag.
     sed -i 's/^CLOUDFLARE_TUNNEL_HOST=.*/CLOUDFLARE_TUNNEL_HOST=other.example.com/' "$SMOKING_PI_ENV_FILE"
     UP_FAILS=1 run enable
@@ -1072,7 +1085,7 @@ sso_on() {
 @test "a Grafana that does not start with the sign-in gets back what it had" {
     enable
     "$CLI" up
-    GRAFANA_FAILS=1 run "$CLI" tunnel sso "$TAG"
+    GRAFANA_FAILS=sso run "$CLI" tunnel sso "$TAG"
     [ "$status" -eq 5 ]
     [[ "$output" == *"Nothing new was kept"* ]]
     [ -z "$(setting CLOUDFLARE_ACCESS_AUD)" ]
@@ -1084,13 +1097,15 @@ sso_on() {
     run "$CLI" tunnel check
     [ "$status" -eq 0 ]
     [[ "$output" == *"is a Viewer"* ]]
-    # Recreated without the command, or with another team's tokens.
-    local other
-    for other in "" "somebody-else $TAG"; do
-        echo "$other" > "$GRAFANA"
+    # Recreated without the command: with its own login, another team's tokens,
+    # another role, or one setting more.
+    local made other
+    made="$(cat "$GRAFANA")"
+    for other in d s/example/somebody-else/ "s/'Viewer'/'Admin'/" '$aGF_AUTH_JWT_EMAIL_CLAIM=email'; do
+        sed "$other" <<< "$made" > "$GRAFANA"
         run "$CLI" tunnel check
         [ "$status" -eq 3 ]
-        [[ "$output" == *"NOT AS THE SETTINGS SAY"* ]]
+        [[ "$output" == *"does NOT have the JWT settings"* ]]
         run "$CLI" tunnel sso
         [ "$status" -eq 3 ]
     done
@@ -1112,4 +1127,123 @@ sso_on() {
     run "$CLI" tunnel check grafana.example.com --team example
     [ "$status" -eq 0 ]
     [[ "$output" != *"sign-in"* ]]
+}
+
+# --- a Grafana that takes tokens never outlives the settings ---
+
+@test "a restore that stops anywhere leaves no Grafana that takes tokens" {
+    local how
+    for how in "the connector stays" "no tarball matches" "answered no"; do
+        echo "$how"
+        sso_on
+        rm -rf b; mkdir -p b/volumes
+        printf 'edition=pro\nproject=pro\nonline=0\n' > b/manifest
+        cp "$SMOKING_PI_ENV_FILE" b/env
+        tar czf b/volumes/influxdb-data.tgz -T /dev/null
+        case "$how" in
+            "the connector stays") RM_FAILS=1 run "$CLI" restore b --force ;;
+            "no tarball matches")
+                mv b/volumes/influxdb-data.tgz b/volumes/other.tgz
+                run "$CLI" restore b --force ;;
+            "answered no") run "$CLI" restore b --force <<< no ;;
+        esac
+        [ "$status" -eq 1 ]
+        [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp ]
+        # It runs, with its own login.
+        [ -e "$GRAFANA" ]
+        [ ! -e "$GRAFANA.stopped" ]
+        [ -z "$(accepts)" ]
+        if grep -q '^docker compose .* down' "$CALLS"; then false; fi
+    done
+    # A backup from before the tunnel, with the connector gone already.
+    sso_on
+    rm "$CONNECTOR"
+    printf 'COMPOSE_PROFILES=influxdb\n' > b/env
+    run "$CLI" restore b --force <<< no
+    [ "$status" -eq 1 ]
+    [ -z "$(accepts)" ]
+}
+
+@test "a stopped Grafana that takes tokens is made again, and not started, when the sign-in goes off" {
+    local off start
+    for off in "disable" "sso off"; do
+        for start in "restart" "restart grafana" "up influxdb"; do
+            echo "$off, $start"
+            sso_on
+            touch "$GRAFANA.stopped"
+            # shellcheck disable=SC2086
+            run "$CLI" tunnel $off
+            [ "$status" -eq 0 ]
+            [ -e "$GRAFANA.stopped" ]
+            [ -z "$(accepts)" ]
+            # shellcheck disable=SC2086
+            "$CLI" $start
+            [ -z "$(accepts)" ]
+        done
+    done
+    # One that got past the settings, as an earlier release could leave it.
+    for start in "restart" "restart grafana" "up influxdb"; do
+        echo "$start"
+        sso_on
+        cp "$GRAFANA" made
+        "$CLI" tunnel disable
+        cp made "$GRAFANA"; touch "$GRAFANA.stopped"
+        # shellcheck disable=SC2086
+        "$CLI" $start
+        [ -z "$(accepts)" ]
+    done
+    # `disable` with nothing to turn off puts it right too.
+    cp made "$GRAFANA"
+    run "$CLI" tunnel disable
+    [ "$status" -eq 0 ]
+    [ -z "$(accepts)" ]
+}
+
+@test "a connector that cannot be removed does not keep Grafana's sign-in" {
+    sso_on
+    RM_FAILS=1 run "$CLI" tunnel disable
+    [ "$status" -eq 1 ]
+    [ -e "$CONNECTOR" ]
+    [ -z "$(accepts)" ]
+    # Again, with the profile off already and a Grafana that still takes tokens.
+    sso_on
+    cp "$GRAFANA" made
+    RM_FAILS=1 run "$CLI" tunnel disable
+    cp made "$GRAFANA"
+    RM_FAILS=1 run "$CLI" tunnel disable
+    [ "$status" -eq 1 ]
+    [ -z "$(accepts)" ]
+}
+
+@test "a profile list written without applying it still changes Grafana's sign-in" {
+    sso_on
+    run "$CLI" config set COMPOSE_PROFILES influxdb --no-apply
+    [ "$status" -eq 0 ]
+    [ -z "$(accepts)" ]
+}
+
+@test "a Grafana that cannot be made again is removed, and nothing starts one that stays" {
+    sso_on
+    cp "$GRAFANA" made
+    GRAFANA_FAILS=own run "$CLI" tunnel disable
+    [[ "$output" == *"Grafana was removed"*"Its data is kept"* ]]
+    [ ! -e "$GRAFANA" ]
+    cp made "$GRAFANA"; touch "$GRAFANA.stopped"
+    GRAFANA_FAILS=own GRAFANA_STAYS=1 run "$CLI" tunnel disable
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"STILL TAKES"* && "$output" != *"is off"* ]]
+    GRAFANA_FAILS=own GRAFANA_STAYS=1 run "$CLI" restart
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"STILL TAKES"*"Nothing was started."* ]]
+    [ -e "$GRAFANA.stopped" ]
+    PS_FAILS=1 run "$CLI" restart
+    [ "$status" -eq 1 ]
+    [ -e "$GRAFANA.stopped" ]
+    # On a role that has no Grafana, nothing makes one.
+    echo SMOKING_PI_ROLE=probe >> "$SMOKING_PI_ENV_FILE"
+    : > "$CALLS"
+    run "$CLI" up
+    [ "$status" -eq 0 ]
+    grep -q '^docker rm -f ba9876543210$' "$CALLS"
+    if grep -q '^docker compose .* up .* grafana$' "$CALLS"; then false; fi
 }

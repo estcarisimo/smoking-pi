@@ -3141,7 +3141,7 @@ _GRAFANA_PS = "ps --filter label=com.docker.compose.service=grafana"
 _CONTAINER_ENV = "inspect -f {{range .Config.Env}}"
 
 
-def _access_grafana(team=None, tag=ACCESS_TAG):
+def _access_grafana(team=None, tag=ACCESS_TAG, **other):
     """A running Grafana; with a team, as docker-compose.access-login.yml makes it."""
     lines = ["GF_SECURITY_ADMIN_PASSWORD=secret"]
     if team:
@@ -3150,6 +3150,8 @@ def _access_grafana(team=None, tag=ACCESS_TAG):
         for key, value in overlay["services"]["grafana"]["environment"].items():
             value = value.replace("${CLOUDFLARE_ACCESS_TEAM:?}", team)
             lines.append(f"{key}={value.replace('${CLOUDFLARE_ACCESS_AUD:?}', tag)}")
+    # (Docker keeps one line per variable; the reader keeps the last.)
+    lines += [f"GF_AUTH_JWT_{key}={value}" for key, value in other.items()]
     return FakeDocker({_GRAFANA_PS: (0, "pro-grafana-1\n"),
                        _CONTAINER_ENV: (0, "\n".join(lines) + "\n")})
 
@@ -3159,7 +3161,7 @@ def _access_check(tmp_path, docker, profiles="influxdb,tunnel", tag=ACCESS_TAG):
     env.write_text(f"COMPOSE_PROFILES={profiles}\nCLOUDFLARE_ACCESS_TEAM=example\n"
                    f"CLOUDFLARE_ACCESS_AUD={tag}\n")
     return live_checks.check_grafana_access_login(
-        Repo(tmp_path), docker, environ={"SMOKING_PI_ENV_FILE": str(env)})
+        REAL_REPO, docker, environ={"SMOKING_PI_ENV_FILE": str(env)})
 
 
 def test_access_login_as_the_settings_say_is_ok(tmp_path):
@@ -3180,11 +3182,25 @@ def test_access_login_off_skips(tmp_path):
     (("example",), {"profiles": "influxdb"}, "the tunnel is off"),
     (("example",), {"tag": ""}, "no audience tag"),
     ((), {}, "does not take"),
-    (("somebody-else",), {}, "the keys of the team example"),
-    (("example", "f" * 64), {}, "the audience tag"),
+    (("somebody-else",), {}, "GF_AUTH_JWT_JWK_SET_URL"),
+    (("example", "f" * 64), {}, "in GF_AUTH_JWT_EXPECT_CLAIMS:"),
 ])
 def test_access_login_that_differs_from_the_settings_fails(tmp_path, grafana, settings, said):
     res = _access_check(tmp_path, _access_grafana(*grafana), **settings)
     assert res.status is Status.FAIL
     assert said in res.findings[0].message
     assert "smoking-pi up" in res.findings[0].message
+
+
+@pytest.mark.parametrize("name, value", [
+    ("ROLE_ATTRIBUTE_PATH", "'Admin'"),
+    ("USERNAME_ATTRIBUTE_PATH", "email"),
+    ("AUTO_SIGN_UP", "false"),
+    ("HEADER_NAME", "X-Other"),
+    # Not in the file at all: a person would become the account of that email.
+    ("EMAIL_CLAIM", "email"),
+])
+def test_access_login_compares_every_jwt_setting(tmp_path, name, value):
+    res = _access_check(tmp_path, _access_grafana("example", **{name: value}))
+    assert res.status is Status.FAIL
+    assert f"in GF_AUTH_JWT_{name}:" in res.findings[0].message

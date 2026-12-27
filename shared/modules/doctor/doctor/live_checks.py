@@ -60,6 +60,8 @@ import subprocess
 import sys
 import time
 
+import yaml
+
 from . import dashboard_queries, influx_limits, sources
 from .report import CheckResult, Finding, Status, result, skipped
 
@@ -2817,8 +2819,9 @@ _INFLUX_CONFIG = ('curl -fsS --max-time 10 -H "Authorization: Token '
                   '$DOCKER_INFLUXDB_INIT_ADMIN_TOKEN" http://127.0.0.1:8086/api/v2/config')
 
 
-def _container_env(docker: Docker, container: str, names) -> dict[str, str] | None:
-    """The named variables of a container's environment, and only those.
+def _container_env(docker: Docker, container: str, names=(),
+                   prefix: str | None = None) -> dict[str, str] | None:
+    """The variables of these names, or this prefix, in a container's environment.
 
     The environment also holds the InfluxDB token and password: every other
     line is dropped here, unread.
@@ -2827,18 +2830,24 @@ def _container_env(docker: Docker, container: str, names) -> dict[str, str] | No
         ["inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", container])
     if code != 0:
         return None
-    wanted = set(names)
     env = {}
     for line in out.splitlines():
         key, _, value = line.partition("=")
-        if key in wanted:
+        if key in names or (prefix and key.startswith(prefix)):
             env[key] = value
     return env
 
 
-#: What docker-compose.access-login.yml gives Grafana.
-_ACCESS_LOGIN_ENV = ("GF_AUTH_JWT_ENABLED", "GF_AUTH_JWT_JWK_SET_URL",
-                     "GF_AUTH_JWT_EXPECT_CLAIMS")
+#: What gives Grafana its JWT settings, and the only list of them.
+_ACCESS_LOGIN_FILE = "editions/pro/docker-compose.access-login.yml"
+
+
+def _access_login_env(repo, team: str, tag: str) -> dict[str, str]:
+    """The JWT settings of a Grafana that takes the tokens of this application."""
+    text = (pathlib.Path(repo.root) / _ACCESS_LOGIN_FILE).read_text()
+    text = (text.replace("${CLOUDFLARE_ACCESS_TEAM:?}", team)
+            .replace("${CLOUDFLARE_ACCESS_AUD:?}", tag))
+    return yaml.safe_load(text)["services"]["grafana"]["environment"]
 
 
 def check_grafana_access_login(repo, docker: Docker | None = None,
@@ -2846,9 +2855,9 @@ def check_grafana_access_login(repo, docker: Docker | None = None,
     """The running Grafana takes Cloudflare Access's tokens only as the settings say.
 
     `smoking-pi tunnel sso` has Grafana sign in whoever one Access application
-    let through, while the tunnel is on. The keys, the issuer and the audience
-    are read from the container: a Grafana recreated by hand, or not recreated
-    since the tunnel went off, differs from the env file.
+    let through, while the tunnel is on. Every GF_AUTH_JWT_ variable of the
+    container is compared with docker-compose.access-login.yml: a Grafana
+    recreated by hand may give another role, or name people as local accounts.
     """
     name = "grafana-access-login"
     docker = docker or Docker()
@@ -2862,14 +2871,14 @@ def check_grafana_access_login(repo, docker: Docker | None = None,
         settings = dashboard_queries.read_env_file(path)
     except (OSError, ValueError):
         return skipped(name, f"cannot read {path} (run with sudo)")
-    running = _container_env(docker, container, _ACCESS_LOGIN_ENV)
+    running = _container_env(docker, container, prefix="GF_AUTH_JWT_")
     if running is None:
         return result(name, [Finding("could not read the Grafana container's environment "
                                      "(docker inspect)")], "", status=Status.WARN)
     team = settings.get("CLOUDFLARE_ACCESS_TEAM", "").strip()
     tag = settings.get("CLOUDFLARE_ACCESS_AUD", "").strip()
     profiles = {p.strip() for p in settings.get("COMPOSE_PROFILES", "").split(",")}
-    takes_tokens = running.get("GF_AUTH_JWT_ENABLED") == "true"
+    takes_tokens = bool(running)
     if not tag or "tunnel" not in profiles:
         why = "the tunnel is off" if tag else "no audience tag is set"
         if takes_tokens:
@@ -2879,20 +2888,18 @@ def check_grafana_access_login(repo, docker: Docker | None = None,
         if not tag:
             return skipped(name, "Grafana has only its own login (`smoking-pi tunnel sso`)")
         return result(name, [], f"Grafana has only its own login: {why}")
-    issuer = f"https://{team}.cloudflareaccess.com"
     try:
-        claims = json.loads(running.get("GF_AUTH_JWT_EXPECT_CLAIMS", "{}"))
-    except ValueError:
-        claims = None
-    if not takes_tokens:
-        problem = ("does not take Cloudflare Access's tokens, although an audience tag is "
-                   "set and the tunnel is on")
-    elif running.get("GF_AUTH_JWT_JWK_SET_URL") != f"{issuer}/cdn-cgi/access/certs":
-        problem = f"does not check signatures with the keys of the team {team}"
-    elif claims != {"iss": issuer, "aud": [tag]}:
-        problem = f"does not ask for the issuer {issuer} and the audience tag that is set"
-    else:
+        expected = _access_login_env(repo, team, tag)
+    except (OSError, yaml.YAMLError, KeyError, TypeError):
+        return result(name, [Finding(f"could not read {_ACCESS_LOGIN_FILE}")], "",
+                      status=Status.WARN)
+    differ = sorted(key for key in expected.keys() | running.keys()
+                    if expected.get(key) != running.get(key))
+    if not differ:
         return result(name, [], f"whoever the team {team} lets through is a Viewer")
+    problem = (f"differs from {_ACCESS_LOGIN_FILE} in {', '.join(differ)}" if takes_tokens
+               else "does not take Cloudflare Access's tokens, although an audience tag is "
+                    "set and the tunnel is on")
     return result(name, [Finding(
         f"Grafana {problem}: `sudo smoking-pi up` recreates it. If this stays, set the tag "
         "again: `sudo smoking-pi tunnel sso TAG`")], "")
