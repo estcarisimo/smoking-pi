@@ -27,32 +27,68 @@ env_quote() {
 curl_cfg_quote() { printf '%s' "$1" | sed 's/[\\"]/\\&/g'; }
 
 env_set() {
+    if [ -n "$(env_sso "$1")" ]; then
+        stack_lock
+        env_unbroken env_put "$1" "$2" yes
+    else
+        env_put "$1" "$2" ""
+    fi
+}
+
+# env_set's work. $3: what env_sso said of $1.
+env_put() {
     # Add or replace VAR=value, keeping the rest of the file and its mode:
     # this file holds every secret, so a widened mode here undoes what
     # `passwords` checks for.
     # Each write is checked here, because a caller in an `if` or a `||` runs
     # without errexit: with a full disk, a file cut short or empty would
     # replace the one with every password.
-    local k="$1" v tmp sso
-    sso="$(env_sso "$k")"
+    local k="$1" v tmp
     v="$(env_quote "$2")"
     tmp="$(mktemp "$(dirname "$ENV_FILE")/.env.XXXXXX")" || return 1
     if ! env_written "$k" "$v" > "$tmp" \
             || ! { chmod --reference="$ENV_FILE" "$tmp" 2>/dev/null || chmod 600 "$tmp"; } \
-            || ! mv "$tmp" "$ENV_FILE"; then
+            || ! env_move "$tmp"; then
         rm -f "$tmp"
         echo "$k could not be written: $ENV_FILE is as it was." >&2
         return 1
     fi
-    env_changed "$k" "$sso"
+    env_changed "$k" "$3"
 }
+
+# (No signal reaches `mv`, so that its status says what it did.)
+env_move() { ( trap '' INT TERM HUP PIPE; exec mv -f "$1" "$ENV_FILE" ); }
 
 # File $1 as the env file, whole.
 env_replace() {
-    local sso
-    sso="$(env_sso COMPOSE_PROFILES)"
-    mv -f "$1" "$ENV_FILE" || return
-    env_changed COMPOSE_PROFILES "$sso"
+    if [ -n "$(env_sso COMPOSE_PROFILES)$(ENV_FILE="$1"; env_sso COMPOSE_PROFILES)" ]; then
+        stack_lock
+        env_unbroken env_put_file "$1" yes
+    else
+        env_put_file "$1" ""
+    fi
+}
+
+env_put_file() {
+    env_move "$1" || return
+    env_changed COMPOSE_PROFILES "$2"
+}
+
+# Runs $@, and lets Ctrl-C, a dropped session or a `kill` have its effect only
+# after it: between a setting and Grafana's container, one would leave a Grafana
+# that takes tokens against the settings.
+env_unbroken() {
+    local traps rc=0 caught=""
+    traps="$(trap -p INT TERM HUP PIPE)"
+    trap 'caught=INT' INT
+    trap 'caught=TERM' TERM
+    trap 'caught=HUP' HUP
+    trap 'caught=PIPE' PIPE
+    "$@" || rc=$?
+    trap - INT TERM HUP PIPE
+    eval "$traps"
+    [ -z "$caught" ] || kill -s "$caught" "$BASHPID"
+    return "$rc"
 }
 
 # Whether setting $1 is one that decides how Grafana signs people in, on a host
@@ -69,7 +105,7 @@ env_sso() {
 # Access's tokens never outlives the settings that said so.
 env_changed() {
     [ -n "$2$(env_sso "$1")" ] || return 0
-    tunnel_sso_apply "$2" || true
+    tunnel_sso_apply "$2"
 }
 
 # The env file with VAR=value in it, on standard output.

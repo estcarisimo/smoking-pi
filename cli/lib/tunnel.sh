@@ -357,7 +357,7 @@ tunnel_sso_look() {
     done
 }
 
-# Whether a container of $1, as tunnel_sso_look has them, runs.
+# Whether a container of $1, as tunnel_sso_look has them, runs or will by itself.
 tunnel_sso_runs() { grep -qE '^[^ ]+ (running|restarting|paused) ' <<<"$1"; }
 
 # Stops what $1, as tunnel_sso_look has it, does not show to be safe, and removes
@@ -388,51 +388,76 @@ tunnel_sso_out() {
 # after each change of them (env_changed) and before anything starts (compose).
 # One that takes tokens against the settings goes first, so that nothing that
 # stops this leaves it. Then one is made: started if Grafana ran, else not.
-# compose_up, not compose, which would come back here. $1: not empty when the
-# settings named the tunnel or a tag until now. Status 1: Grafana was not made
-# again, or is not ready. Status 2: one that should not be is still there, or Docker
-# did not say.
+# $1: not empty when the settings named the tunnel or a tag until now.
+#
+# It always succeeds, so that a problem of Grafana's sign-in never stops what the
+# command does besides. The problem is kept here for tunnel_sso_report, at the end
+# of the command. 1: Grafana was not made again, or is not ready. 2: one that should
+# not be is still there, or Docker did not say.
 TUNNEL_SSO_RC=0
-# 1 while a Grafana that ran does not, because of this, and the sign-in that it
-# was last made for in vain: it is tried again for another one.
+tunnel_sso_apply() {
+    if tunnel_sso_make "$@"; then TUNNEL_SSO_RC=0; else TUNNEL_SSO_RC=$?; fi
+}
+
+# 1 while a Grafana that ran does not, or is not ready, because of this. And the
+# sign-in that it was last made for in vain: it is tried again for another one.
 TUNNEL_SSO_DOWN=0
 TUNNEL_SSO_TRIED="-"
-tunnel_sso_apply() {
-    TUNNEL_SSO_RC=0
+# compose_up, not compose, which would come back here.
+tunnel_sso_make() {
     if [ ! -f "$ENV_FILE" ] || ! edition_has_profile tunnel || ! command -v docker >/dev/null 2>&1; then return 0; fi
-    local look set=""
-    if [ -n "${1:-}" ] || tunnel_sso_set; then set=1; fi
+    local look rc=0 set=""
+    if [ -n "${1:-}" ] || tunnel_sso_set; then
+        set=1
+        # Before the look, which another command would make old.
+        stack_lock
+    fi
     if ! look="$(tunnel_sso_look)"; then
         # (With nothing set, Compose says it when something starts.)
         [ -n "$set" ] || return 0
         echo "Docker did not say how Grafana signs people in." >&2
-        TUNNEL_SSO_RC=2; return 2
+        return 2
     fi
     look="$(awk -v set="$set" '$3 != "right" && (set || $3 != "unknown")' <<<"$look")"
-    if [ -z "$look" ] && { [ "$TUNNEL_SSO_DOWN" = 0 ] || [ "$TUNNEL_SSO_TRIED" = "$(tunnel_sso_wanted)" ]; }; then return 0; fi
-    stack_lock
+    if [ -z "$look" ]; then
+        [ "$TUNNEL_SSO_DOWN" = 1 ] || return 0
+        [ "$TUNNEL_SSO_TRIED" != "$(tunnel_sso_wanted)" ] || return 1
+    fi
     if tunnel_sso_runs "$look"; then TUNNEL_SSO_DOWN=1; fi
-    tunnel_sso_out "$look" || { TUNNEL_SSO_RC=2; return 2; }
+    # (With nothing set, only when there is something to do.)
+    stack_lock
+    tunnel_sso_out "$look" || return
     case " $(role_excluded_services) " in *" grafana "*) TUNNEL_SSO_DOWN=0; return 0 ;; esac
     if [ "$TUNNEL_SSO_DOWN" = 0 ]; then
-        compose_up --no-start --no-deps grafana >&2 || TUNNEL_SSO_RC=1
+        compose_up --no-start --no-deps grafana >&2 || rc=1
     else
         echo "Restarting Grafana, because how it signs people in changes (at most three minutes)." >&2
-        compose_up -d --no-deps --wait --wait-timeout 180 grafana >&2 || TUNNEL_SSO_RC=1
+        compose_up -d --no-deps --wait --wait-timeout 180 grafana >&2 || rc=1
     fi
-    look="$(tunnel_sso_look)" && tunnel_sso_out "$look" || { TUNNEL_SSO_RC=2; return 2; }
-    if tunnel_sso_runs "$look"; then TUNNEL_SSO_DOWN=0; fi
-    if [ "$TUNNEL_SSO_RC" != 0 ]; then
+    look="$(tunnel_sso_look)" && tunnel_sso_out "$look" || return 2
+    if [ "$rc" = 0 ]; then
+        TUNNEL_SSO_DOWN=0
+    else
         TUNNEL_SSO_TRIED="$(tunnel_sso_wanted)"
         echo "Docker did not make Grafana again, or it is not ready (Docker says why above)." >&2
     fi
-    return "$TUNNEL_SSO_RC"
+    return "$rc"
+}
+
+# The end of every command that has not failed (cli/smoking-pi): the problem that
+# tunnel_sso_apply kept. Nothing else here ends with status 75. The systemd unit
+# and lead_ssh take it as a success.
+tunnel_sso_report() {
+    [ "$TUNNEL_SSO_RC" != 0 ] || return 0
+    tunnel_sso_status >&2 || true
+    echo "Grafana's part of this command did not succeed, for the reason above, and the rest was done: exit status 75." >&2
+    return 75
 }
 
 # How Grafana signs people in, from its container. Status 3: not as the settings
 # say, or there is none that runs.
 tunnel_sso_status() {
-    local wanted aud look
+    local wanted aud look state
     wanted="$(tunnel_sso_wanted)"; aud="$(env_get CLOUDFLARE_ACCESS_AUD)"
     if ! look="$(tunnel_sso_look)" || grep -q ' unknown$' <<<"$look"; then
         echo "Grafana's sign-in: not known, because Docker did not answer."; return 3
@@ -443,8 +468,9 @@ tunnel_sso_status() {
     if grep -qv ' right$' <<<"$look"; then
         echo "Grafana's sign-in: its container does NOT have the JWT settings that it should. Put it right: $(cli_name) up"; return 3
     fi
-    if ! tunnel_sso_runs "$look"; then
-        echo "Grafana's sign-in: Grafana DOES NOT RUN. Its container is as the settings say. Start it: $(cli_name) up"; return 3
+    state="$(cut -d' ' -f2 <<<"$look" | head -n 1)"
+    if [ "$state" != running ]; then
+        echo "Grafana's sign-in: Grafana DOES NOT RUN (its container is $state). Start it: $(cli_name) up. Why it stopped: $(cli_name) logs grafana"; return 3
     fi
     if [ -n "$wanted" ]; then
         echo "Grafana's sign-in: whoever Access lets through is a Viewer (team ${wanted% *}, audience tag ${wanted#* })."
@@ -459,7 +485,7 @@ tunnel_sso_status() {
 }
 
 tunnel_sso() {
-    local aud="${1:-}" kept
+    local aud="${1:-}" kept rc=0
     [ $# -le 1 ] || { echo "Usage: smoking-pi tunnel sso [TAG | off]" >&2; return 2; }
     need_edition
     edition_has_profile tunnel || { echo "This is about Grafana, which only the Pro edition has." >&2; return 2; }
@@ -475,7 +501,7 @@ tunnel_sso() {
     fi
     stack_lock
     kept="$(env_get CLOUDFLARE_ACCESS_AUD)"
-    if [ "$aud" = "$kept" ]; then tunnel_sso_apply || true
+    if [ "$aud" = "$kept" ]; then tunnel_sso_apply
     else env_set CLOUDFLARE_ACCESS_AUD "$aud" || return
     fi
     if [ "$TUNNEL_SSO_RC" != 0 ]; then
@@ -486,26 +512,23 @@ tunnel_sso() {
         tunnel_sso_status >&2 || true
         return 5
     fi
-    # (One that does not run is right all the same.)
-    tunnel_sso_status || true
-    [ -n "$aud" ] || return 0
+    tunnel_sso_status || rc=$?
+    [ -n "$aud" ] || return "$rc"
     echo "WARNING: each of them can also run commands in the PostgreSQL container and change or delete what the databases hold, because Grafana sends any query of a Viewer, with the databases' own passwords. Let in only people you trust with that. To administer Grafana, sign in as its admin on port 3000 of this host."
+    return "$rc"
 }
 
 # The connector removed, and its profile off, so that no later `up` or boot
-# starts it. Status 1: it may still run or come back, or Grafana still takes
-# Access's tokens, and `disable` tries again.
+# starts it. Status 1: it may still run or come back, and `disable` tries again.
 tunnel_off() {
     local rc=0
-    TUNNEL_SSO_RC=0
     stack_lock
     # First, so that no start brings the connector back, whatever stops this. The
     # connector goes before the profile, which restarts Grafana.
     tunnel_forget || true
     tunnel_remove || rc=1
     # (With the profile off already, nothing is written.)
-    if profile_on tunnel; then tunnel_profile_off || true; else tunnel_sso_apply || true; fi
-    [ "$TUNNEL_SSO_RC" != 2 ] || rc=1
+    if profile_on tunnel; then tunnel_profile_off || true; else tunnel_sso_apply; fi
     [ "$rc" = 0 ] || return "$rc"
     profile_on tunnel || return 0
     echo "The connector was removed, but its profile is STILL ON, so the next start brings it back. Once $ENV_FILE can be written: $(cli_name) tunnel disable" >&2
@@ -602,6 +625,8 @@ tunnel_interrupted() {
     local rc=$?
     trap - EXIT
     trap '' INT TERM HUP PIPE
+    # (What stopped this may have stopped Compose too, while it made Grafana.)
+    TUNNEL_SSO_TRIED="-"
     # (`|| true`: the terminal may be gone, and nothing below may stop here.)
     echo "It did not finish: turning the connector off." >&2 || true
     tunnel_stopped || true
@@ -742,22 +767,20 @@ tunnel_enable() {
     echo "https://${TUNNEL[host]} asks for Access's login, and the connector is on. Behind the login is what your route at Cloudflare names, which has to be http://grafana:3000. Look again after every change at Cloudflare: $(cli_name) tunnel check"
     [ -n "$aud" ] || [ -z "${TUNNEL_BEFORE[CLOUDFLARE_ACCESS_AUD]}" ] \
         || echo "The audience tag that was set belongs to the name or the team before, so it was removed."
-    tunnel_sso_status || true
+    # (A problem that was kept is said at the end of the command.)
+    [ "$TUNNEL_SSO_RC" != 0 ] || tunnel_sso_status || true
     [ "$(host_role)" = lead ] || echo "For links to it in alerts and answers: $(cli_name) config set GRAFANA_TUNNEL_URL https://${TUNNEL[host]}"
-    [ "$TUNNEL_SSO_RC" = 0 ] || return 3
 }
 
 tunnel_disable() {
     [ $# = 0 ] || { echo "tunnel disable takes no arguments" >&2; return 2; }
     if ! profile_on tunnel && [ "$(tunnel_connector)" = no ]; then
         echo "The tunnel to Grafana is off already."
-        tunnel_sso_apply || { tunnel_sso_status >&2 || true; return 1; }
+        tunnel_sso_apply
         return 0
     fi
     tunnel_off || return
     echo "The tunnel to Grafana is off.$([ -z "$(env_get CLOUDFLARE_TUNNEL_TOKEN)" ] || echo " Its token is still in $ENV_FILE; to remove it: $(cli_name) config unset CLOUDFLARE_TUNNEL_TOKEN")"
-    # (The tunnel is off, but Grafana did not come back.)
-    [ "$TUNNEL_SSO_RC" = 0 ] || { tunnel_sso_status >&2 || true; return 1; }
 }
 
 # The ports of --ip, which a connector does not need open. Status 3: one is not

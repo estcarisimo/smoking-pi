@@ -35,11 +35,16 @@ LEAD_HOST_APT="${SMOKING_PI_APT_URL:-https://estcarisimo.github.io/smoking-pi/ap
 # standard input as its own. Never a password prompt, never the operator's
 # agent on the host, and only a host key pinned in this command's own file
 # (ControlPath: a connection the operator has open would skip that check).
+# Status 75 of a smoking-pi there is a success that has said why
+# (tunnel_sso_report).
 lead_ssh() {
+    local rc=0
     ssh -T -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
         -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlPath=none -o LogLevel=ERROR \
         -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=\"$LEAD_HOST_KNOWN\"" \
-        -- "$LEAD_HOST_SSH" "$1"
+        -- "$LEAD_HOST_SSH" "$1" || rc=$?
+    [ "$rc" != 75 ] || return 0
+    return "$rc"
 }
 
 # lead_ssh_failed STATUS STEP: what to do after a step that failed. ssh's own

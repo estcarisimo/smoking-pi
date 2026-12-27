@@ -370,7 +370,9 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      whoever the Access application with this audience tag let
                      through. Any other token gets Grafana's own login. Only
                      while the tunnel is on. 'off' brings back Grafana's own
-                     login for everybody. Alone: how it is now.
+                     login for everybody. Alone: how it is now. Exits 3 when
+                     Grafana does not run or is not as the settings say, 5
+                     when it did not take the change (a new tag is not kept).
   tunnel check [HOSTNAME --team TEAM]
         [--ip ADDRESS [--listen tailscale|public] [--lead-port PORT]]
                      The name as a stranger sees it: three requests without
@@ -385,7 +387,8 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      port or Grafana's sign-in is not as it should be, 4 when
                      an answer is not the login and does not say whether
                      Grafana is open ('enable' too, and 5 when the connector
-                     does not connect).
+                     does not connect). Any command that did its work but for
+                     Grafana's sign-in exits 75.
   upgrade [--skip-doctor]
                      After a new package or checkout: pull the release's images
                      (or rebuild, from a clone), recreate what changed, refresh

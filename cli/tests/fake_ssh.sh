@@ -66,7 +66,8 @@ case "$cmd" in
         if cut_here install; then echo all > "$SIM/role"; exit 255; fi
         echo lead > "$SIM/role"; echo pro_influxdb-data > "$SIM/volumes"; touch "$SIM/up"
         [ ! -f "$SIM/disk" ] || cp "$SIM/package" "$SIM/release"
-        cut_here start && exit 255 ;;
+        cut_here start && exit 255
+        [ ! -f "$SIM/grafana_wrong" ] || exit 75 ;;
     *"smoking-pi fleet lead listen "*) ;;
     *"smoking-pi fleet init "*)
         [ -f "$SIM/fleet" ] || echo "$n" >> "$SIM/created"

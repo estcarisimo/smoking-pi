@@ -19,7 +19,7 @@ setup() {
     unset SMOKING_PI_PACKAGED SMOKING_PI_EDITION
     # Not the repository's, which `purge --config` would empty.
     export SMOKING_PI_CONFIG_DIR="$PWD/config" SMOKING_PI_OUTPUT_DIR="$PWD/output"
-    export SMOKING_PI_VERSION=9.9.9
+    export SMOKING_PI_VERSION=9.9.9 SMOKING_PI_AVAHI_FILE="$PWD/avahi/smoking-pi.service"
     mkdir "$HOME" bin etc
     echo 0123456789abcdef0123456789abcdef > etc/machine-id
     : > etc/localtime
@@ -55,6 +55,7 @@ exec "$(command -v curl)" -q --noproxy '*' --cacert "$PWD/cert.pem" \
     --connect-to "grafana.example.com:443:127.0.0.1:\$(cat "$EDGE")" \
     --connect-to "203.0.113.9:\${LEAD_AT:-8443}:127.0.0.1:\${LEAD_PORT:-1}" "\$@"
 STUB
+    REAL_TIMEOUT="$(command -v timeout)"
     # tcp_open's: the last two arguments are the address and the port. One of
     # OPEN_PORTS is a server's here, and any other is port 1, where none listens.
     cat > bin/timeout <<STUB
@@ -69,6 +70,7 @@ STUB
     # The file GRAFANA is Grafana's container: its JWT settings. With it,
     # GRAFANA.stopped: it does not run. GRAFANA_FAILS: `sso`, Compose does not make
     # one that takes tokens; a tag, one that takes this tag's; `own`, one that takes none. GRAFANA_STAYS: no `rm`.
+    # STATE: how a Grafana that is not stopped is, for `running`.
     # GRAFANA_SIGNAL: what reaches the command (in `pid`) while Grafana is made, once:
     # `before` the new container is there, or `after` it runs.
     cat > bin/docker <<'STUB'
@@ -106,9 +108,12 @@ case "$*" in
     "ps -aq "*project=pro*service=grafana) [ -z "$PS_FAILS" ] || exit 1; [ ! -e "$GRAFANA" ] || echo ba9876543210 ;;
     "inspect -f "*" ba9876543210")
         [ -z "$INSPECT_FAILS" ] || exit 1
-        if [ -e "$GRAFANA.stopped" ]; then echo exited; else echo running; fi
+        if [ -e "$GRAFANA.stopped" ]; then echo exited; else echo "${STATE:-running}"; fi
         cat "$GRAFANA" ;;
-    "stop -t 30 ba9876543210") [ "$GRAFANA_STAYS" != running ] || exit 1; touch "$GRAFANA.stopped" ;;
+    "stop -t 30 ba9876543210")
+        # GRAFANA_CTRL_C: as in a terminal, to every program of the command.
+        [ -z "$GRAFANA_CTRL_C" ] || { kill -s INT -- "-$(cat "$BATS_TEST_TMPDIR/pid")"; sleep 0.3; }
+        [ "$GRAFANA_STAYS" != running ] || exit 1; touch "$GRAFANA.stopped" ;;
     "rm -f ba9876543210") [ -z "$GRAFANA_STAYS" ] || exit 1; rm -f "$GRAFANA" "$GRAFANA.stopped" ;;
     *" up --no-start "*" grafana") grafana_made "$*"; touch "$GRAFANA.stopped" ;;
     *" up "*" grafana")
@@ -120,7 +125,7 @@ case "$*" in
         grafana_starts "$*"
         [ "$sent" = 0 ] || kill -s TERM "$(cat "$BATS_TEST_TMPDIR/pid")" ;;
     # (As it was made.)
-    *" restart influxdb postgres") ;;
+    *" restart influxdb"*) ;;
     *" restart"*) rm -f "$GRAFANA.stopped" ;;
     *" down"*) rm -f "$GRAFANA" "$GRAFANA.stopped" ;;
     *" up "*" influxdb"*) ;;
@@ -131,6 +136,8 @@ case "$*" in
     *":/to alpine"*" tar czf /to/"*)
         all="$*"; to="${all%%:/to alpine*}"; name="${all##* /to/}"
         tar czf "${to##* }/${name%% *}" -T /dev/null ;;
+    # A service that the profiles do not have, which `up` leaves there.
+    "ps -a --filter "*project=pro" --format "*) echo "mcp-server pro-mcp-server-1" ;;
     *" config "*) echo '{"name":"pro","volumes":{"influxdb-data":{"name":"pro_influxdb-data"}},"services":{"influxdb":{"volumes":[{"type":"volume","source":"influxdb-data"}]}}}' ;;
     "ps -aq "*project=pro*service=cloudflared) [ -z "$PS_FAILS" ] || exit 1; [ ! -e "$CONNECTOR" ] || echo 0123456789ab ;;
     *" logs "*" cloudflared") echo "ERR Unauthorized: Invalid tunnel secret" ;;
@@ -1210,7 +1217,8 @@ sso_on() {
             touch "$GRAFANA.stopped"
             # shellcheck disable=SC2086
             run "$CLI" tunnel $off
-            [ "$status" -eq 0 ]
+            # (`sso` says that Grafana does not run.)
+            if [ "$off" = disable ]; then [ "$status" -eq 0 ]; else [ "$status" -eq 3 ]; fi
             [ -e "$GRAFANA.stopped" ]
             [ -z "$(accepts)" ]
             # shellcheck disable=SC2086
@@ -1263,12 +1271,12 @@ sso_on() {
     sso_on
     cp "$GRAFANA" made
     GRAFANA_FAILS=own run "$CLI" tunnel disable
-    [ "$status" -eq 1 ]
+    [ "$status" -eq 75 ]
     [[ "$output" == *"The tunnel to Grafana is off."*"Grafana has NO CONTAINER here"* ]]
     [ ! -e "$GRAFANA" ]
     cp made "$GRAFANA"; touch "$GRAFANA.stopped"
     GRAFANA_FAILS=own GRAFANA_STAYS=1 run "$CLI" tunnel disable
-    [ "$status" -eq 1 ]
+    [ "$status" -eq 75 ]
     [[ "$output" == *"Grafana is stopped"*"did not remove it"* ]]
     # A running one is stopped, when Docker does that much.
     rm "$GRAFANA.stopped"
@@ -1278,7 +1286,7 @@ sso_on() {
     # And when it does not, nobody says that all is well.
     rm "$GRAFANA.stopped"
     GRAFANA_STAYS=running run "$CLI" tunnel disable
-    [ "$status" -eq 1 ]
+    [ "$status" -eq 75 ]
     [[ "$output" == *"may STILL TAKE"* ]]
     # On a role that has no Grafana, nothing makes one.
     echo SMOKING_PI_ROLE=probe >> "$SMOKING_PI_ENV_FILE"
@@ -1289,33 +1297,163 @@ sso_on() {
     if grep -q '^docker compose .* up .* grafana$' "$CALLS"; then false; fi
 }
 
-@test "what measures starts, whatever is wrong with Grafana" {
-    local how
-    sso_on
-    cp "$GRAFANA" made
-    "$CLI" tunnel disable
+# The tunnel off, and a stopped Grafana that takes tokens all the same, as an
+# earlier release could leave it. `held` runs a command while Docker does not remove it.
+stale_grafana() {
+    [ -e made ] || { sso_on; cp "$GRAFANA" made; "$CLI" tunnel disable; }
+    cp made "$GRAFANA"; touch "$GRAFANA.stopped"; : > "$CALLS"
+}
+held() {
+    stale_grafana
+    GRAFANA_STAYS=1 run "$CLI" "$@"
+    [ -e "$GRAFANA.stopped" ]
+    [ -n "$(accepts)" ]
+    # Said by the end of every command, once.
+    [ "$(grep -c "Grafana's part of this command did not succeed" <<< "$output")" -eq 1 ]
+}
+
+@test "a command does all its steps, whatever is wrong with Grafana, and ends with 75" {
+    local how command
     for how in GRAFANA_STAYS INSPECT_FAILS PS_FAILS; do
-        echo "$how"
-        cp made "$GRAFANA"; touch "$GRAFANA.stopped"; : > "$CALLS"
-        run env "$how=1" "$CLI" up
-        [ "$status" -eq 1 ]
-        [[ "$output" == *"All but Grafana was started."* ]]
-        grep -q '^docker compose .* up -d influxdb postgres$' "$CALLS"
-        run env "$how=1" "$CLI" restart
-        [ "$status" -eq 1 ]
-        grep -q '^docker compose .* restart influxdb postgres$' "$CALLS"
-        # By name: Grafana is not started, and another service is.
-        run env "$how=1" "$CLI" restart grafana
-        [ "$status" -eq 1 ]
-        [[ "$output" == *"Grafana was not started"* ]]
-        run env "$how=1" "$CLI" up influxdb
-        [ "$status" -eq 0 ]
-        [ -e "$GRAFANA.stopped" ]
-        if grep -q '^docker compose .* \(up\|restart\).* grafana' "$CALLS"; then false; fi
+        for command in up restart; do
+            echo "$how, $command"
+            stale_grafana
+            run env "$how=1" "$CLI" "$command"
+            [ "$status" -eq 75 ]
+            [[ "$output" == *"Grafana is left out of this start"* ]]
+            grep -q "^docker compose .* $command .*influxdb postgres\$" "$CALLS"
+            # By name: Grafana is not started, and another service is.
+            run env "$how=1" "$CLI" "$command" grafana
+            [ "$status" -eq 75 ]
+            run env "$how=1" "$CLI" "$command" influxdb
+            [ "$status" -eq 75 ]
+            grep -q "^docker compose .* $command .*influxdb\$" "$CALLS"
+            [ -e "$GRAFANA.stopped" ]
+            if grep -q '^docker compose .* \(up\|restart\).* grafana' "$CALLS"; then false; fi
+        done
     done
     run "$CLI" up
     [ "$status" -eq 0 ]
     [ -z "$(accepts)" ]
+}
+
+@test "up, disable, upgrade and restart go on after a Grafana that is held back" {
+    mkdir -p avahi
+    held up
+    [ "$status" -eq 75 ]
+    grep -q '^docker rm pro-mcp-server-1$' "$CALLS"
+    [ -e avahi/smoking-pi.service ]
+    # The service that was turned off goes, though Grafana is not right.
+    local name
+    for name in mcp alerts; do
+        printf 'ALERT_WEBHOOK_URL=http://192.168.1.10/\n' >> "$SMOKING_PI_ENV_FILE"
+        "$CLI" config set COMPOSE_PROFILES influxdb,mcp,alerts --no-apply
+        held disable "$name"
+        [ "$status" -eq 75 ]
+        grep -q '^docker rm pro-mcp-server-1$' "$CALLS"
+    done
+    rm avahi/smoking-pi.service
+    # (It waits for a Grafana that answers.)
+    printf '#!/bin/sh\n' > bin/sleep; chmod +x bin/sleep
+    held upgrade --skip-doctor
+    rm bin/sleep
+    [ "$status" -eq 75 ]
+    grep -q '^docker rm pro-mcp-server-1$' "$CALLS"
+    [ -e avahi/smoking-pi.service ]
+    # The check of InfluxDB's token.
+    held restart
+    [ "$status" -eq 75 ]
+    grep -q '^docker compose .* exec -T influxdb influx ping$' "$CALLS"
+}
+
+@test "backup and restore finish, and a removed connector is called stopped, whatever is wrong with Grafana" {
+    export VOLUMES=1
+    # `down` removes a Grafana that Docker lets go, so it fails only after that.
+    sso_on
+    PS_FAILS=1 run "$CLI" backup b
+    [ "$status" -eq 75 ]
+    [[ "$output" == *"Done: "* && "$output" != *"The stack is DOWN"* ]]
+    grep -q '^docker compose .* up -d influxdb postgres$' "$CALLS"
+    # restore: the volumes come back too.
+    sso_on
+    GRAFANA_STAYS=1 run "$CLI" restore b --force --yes --no-start
+    echo "$output"
+    grep -q '^docker run .*tar xzf' "$CALLS"
+    [[ "$output" == *"The tunnel to Grafana is turned off"* ]]
+    # check, with a name that lost its login; and `up` on another machine.
+    sso_on
+    edge grafana
+    GRAFANA_STAYS=1 run "$CLI" tunnel check
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"This host's connector was STOPPED"* ]]
+    sso_on
+    echo ffffffffffffffffffffffffffffffff > etc/machine-id
+    GRAFANA_STAYS=1 run "$CLI" up
+    [ "$status" -eq 75 ]
+    [[ "$output" == *"The tunnel to Grafana is turned off"* ]]
+    [ ! -e "$CONNECTOR" ]
+}
+
+@test "enable turns the connector on, and starts nothing else, with a Grafana that Docker does not remove" {
+    stale_grafana
+    # (With other tokens than the settings', so not right after `enable` either.)
+    sed -i s/example/somebody-else/ "$GRAFANA"
+    GRAFANA_STAYS=1 run enable
+    [ "$status" -eq 75 ]
+    [ -e "$CONNECTOR" ]
+    profiles_have_tunnel
+    [[ "$output" == *"the connector is on"*"Grafana's part of this command did not succeed"* ]]
+    if grep '^docker compose .* up ' "$CALLS" | grep -v ' cloudflared$'; then false; fi
+}
+
+@test "nothing is written while another command has the stack, so Ctrl-C there changes nothing" {
+    sso_on
+    local before
+    before="$(cat "$SMOKING_PI_ENV_FILE")"
+    # (The lock is on the edition's directory, which other tests use too.)
+    ( exec 9<"$REPO/editions/pro"; "$(command -v flock)" 9; touch locked; exec sleep 5 ) 3>&- &
+    local other=$!
+    while [ ! -e locked ]; do sleep 0.05; done
+    run "$REAL_TIMEOUT" -s INT 2 "$CLI" config set COMPOSE_PROFILES influxdb,mcp --no-apply
+    [ "$status" -eq 124 ]
+    [[ "$output" == *"waiting for it to finish"* ]]
+    [ "$(cat "$SMOKING_PI_ENV_FILE")" = "$before" ]
+    [ "$(accepts)" = "example $TAG" ]
+    wait "$other"
+}
+
+@test "a signal between a setting and Grafana's container waits for the container" {
+    local when command
+    for command in "config set COMPOSE_PROFILES influxdb,mcp --no-apply" "tunnel sso off" "tunnel disable"; do
+        for when in before after; do
+            echo "$command, $when"
+            sso_on
+            rm -f signaled
+            # shellcheck disable=SC2016
+            GRAFANA_SIGNAL="$when" run bash -c 'echo $$ > "$BATS_TEST_TMPDIR/pid"; exec "$0" "$@"' "$CLI" $command
+            [ "$status" -eq 143 ]
+            [ -e signaled ]
+            # Interrupted, it does nothing more: no later message.
+            [[ "$output" != *"own login only"* && "$output" != *"tunnel to Grafana is off"* ]]
+            [ -z "$(accepts 2>/dev/null)" ]
+            "$CLI" up
+        done
+    done
+    # Ctrl-C ends Docker's client too, and the container goes all the same.
+    sso_on
+    # shellcheck disable=SC2016
+    GRAFANA_CTRL_C=1 run setsid -w bash -c 'echo $$ > "$BATS_TEST_TMPDIR/pid"; exec "$0" "$@"' "$CLI" tunnel sso off
+    [ "$status" -eq 130 ]
+    grep -q '^docker rm -f ba9876543210$' "$CALLS"
+    [ -z "$(accepts 2>/dev/null)" ]
+}
+
+@test "the systemd unit stays active when only Grafana's sign-in has a problem" {
+    # As a failed unit, its ExecStop would not run at shutdown.
+    grep -qx 'SuccessExitStatus=75' "$REPO/packaging/systemd/smoking-pi.service"
+    grep -qx 'ExecStart=/usr/bin/smoking-pi up' "$REPO/packaging/systemd/smoking-pi.service"
+    held up
+    [ "$status" -eq 75 ]
 }
 
 @test "an enable that is interrupted while Grafana is made again leaves it with its own login" {
@@ -1362,6 +1500,17 @@ sso_on() {
     run "$CLI" tunnel sso
     [ "$status" -eq 3 ]
     [[ "$output" == *"DOES NOT RUN"* && "$output" != *"is a Viewer"* ]]
+    # One that Docker starts again and again does not either.
+    rm "$GRAFANA.stopped"
+    local state
+    for state in restarting paused; do
+        STATE="$state" run "$CLI" tunnel check
+        [ "$status" -eq 3 ]
+        [[ "$output" == *"DOES NOT RUN (its container is $state)"* && "$output" != *"is a Viewer"* ]]
+        STATE="$state" run "$CLI" tunnel sso "$TAG"
+        [ "$status" -eq 3 ]
+    done
+    touch "$GRAFANA.stopped"
     rm "$GRAFANA" "$GRAFANA.stopped"
     run "$CLI" tunnel sso
     [ "$status" -eq 3 ]

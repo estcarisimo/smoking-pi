@@ -60,11 +60,12 @@ version gets a matching GitHub release and git tag.
   accepts these tokens only while the tunnel is on. Its container changes at the
   moment the settings do, also when it is stopped or a `restore` ends halfway. The
   command starts no container that takes tokens against the settings: if Docker does
-  not remove one, `up` starts the rest of the stack without Grafana and fails. `tunnel check` and the doctor's new
-  `grafana-access-login` compare every JWT setting of the container with the file
-  that sets them. The real Grafana image has accepted and refused
-  tokens signed with a test key, and nothing has run against a real Cloudflare
-  account (docs/cloudflare-tunnel-setup.md).
+  not remove one, `up` starts the rest of the stack without Grafana. A problem with
+  this sign-in stops no other step of a command, which then exits with status 75.
+  `tunnel check` and the doctor's new `grafana-access-login` compare every JWT
+  setting of the container with the file that sets them. The real Grafana image
+  has accepted and refused tokens signed with a test key, and nothing has run
+  against a real Cloudflare account (docs/cloudflare-tunnel-setup.md).
 - **A dedicated lead on Hetzner with one command.** `smoking-pi cloud apply
   NAME` creates the volume, the firewall and the server, waits for SSH, and
   installs the lead on it. Until now an operator created the server by hand,

@@ -203,3 +203,6 @@ case "${1:-}" in
     -h|--help|help) usage ;;
     *) echo "unknown command: $1" >&2; usage >&2; exit 2 ;;
 esac
+
+# Last: a command does all its work first (cli/lib/tunnel.sh).
+tunnel_sso_report

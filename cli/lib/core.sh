@@ -77,20 +77,21 @@ stack_lock() {
 
 compose() {
     need_edition
-    local held=0
     case "${1:-}" in
         up|down|create|start|stop|restart|rm|kill) stack_lock ;;
     esac
     case "${1:-}" in
         up|start|restart)
             tunnel_checked_or_off || return
-            # Compose starts a stopped container as it was made. (The
-            # connector's own start: `enable` looks at Grafana after it.)
-            if [ -z "${TUNNEL_STARTS:-}" ] && ! tunnel_sso_apply && [ "$TUNNEL_SSO_RC" = 2 ]; then
-                # What measures starts, whatever is wrong with Grafana.
+            # (Not at the connector's own start: `enable` has looked at Grafana.)
+            if [ -z "${TUNNEL_STARTS:-}" ] && tunnel_sso_apply && [ "$TUNNEL_SSO_RC" = 2 ]; then
+                # Without Grafana, which `restart` would start as it was made.
+                # And when Docker does not remove a container that `up` replaces,
+                # Compose starts none of the others (seen with 5.8.1).
                 local -a kept=()
-                compose_but_grafana "$@" || { echo "Grafana was not started, for the reason above." >&2; return 1; }
-                set -- "$1" ${kept[@]+"${kept[@]}"}
+                compose_but_grafana "$@" || return
+                if [ "${#kept[@]}" = 0 ]; then return 0; fi
+                set -- "$1" "${kept[@]}"
             fi ;;
     esac
     # The connector publishes Grafana, so only the command that checks the
@@ -111,28 +112,28 @@ compose() {
     if [ "${1:-}" = up ]; then compose_up "${@:2}" || return
     else compose_exec "$@" || return
     fi
-    if [ "$held" = 1 ]; then
-        echo "All but Grafana was started. Grafana is held back, for the reason above. Once that is put right: $(cli_name) up" >&2
-        return 1
-    fi
     # Compose leaves a container whose profile is off, and this one publishes.
-    if [ "${1:-}" = down ] && edition_has_profile tunnel && ! profile_on tunnel; then tunnel_remove; fi
+    if [ "${1:-}" = down ] && edition_has_profile tunnel; then
+        # (No Grafana is there now, and none has to be.)
+        TUNNEL_SSO_RC=0; TUNNEL_SSO_DOWN=0
+        profile_on tunnel || tunnel_remove
+    fi
 }
 
 # For compose(), the arguments $2... of command $1 without Grafana, in `kept`: the
-# other services by name when none is named. `held` is 1 when that leaves Grafana
-# out. Status 1: they name only Grafana, or Compose does not list the services.
+# other services by name when none is named, and nothing when only Grafana is.
 compose_but_grafana() {
-    local services arg others=0
-    services="$(compose_exec config --services)" || return 1
+    local services arg grafana=0 others=0
+    services="$(compose_exec config --services)" || return
     for arg in "${@:2}"; do
-        if [ "$arg" = grafana ]; then held=1; continue; fi
+        if [ "$arg" = grafana ]; then grafana=1; continue; fi
         if grep -qxF -- "$arg" <<<"$services"; then others=1; fi
         kept+=("$arg")
     done
-    [ "$others" = 0 ] || return 0
-    [ "$held" = 0 ] || return 1
-    held=1
+    if [ "$grafana" = 0 ] && [ "$others" = 1 ]; then return 0; fi
+    echo "Grafana is left out of this start, for the reason above." >&2
+    if [ "$others" = 1 ]; then return 0; fi
+    if [ "$grafana" = 1 ]; then kept=(); return 0; fi
     mapfile -t -O "${#kept[@]}" kept < <(grep -vx grafana <<<"$services")
 }
 
