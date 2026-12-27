@@ -120,8 +120,7 @@ would end the TLS that the lead and its probes
 | 2 | The command was typed wrong, or cannot do that on this host |
 | 3 | A port, or how Grafana signs people in, is not as it should be, or Grafana does not run |
 | 4 | An answer is not your team's login, and it does not say whether Grafana is open: a 403, a 5xx, another team's login, or no answer. Nothing was stopped |
-| 5 | `enable`: the connector did not start, did not connect, or could not be kept on. It is off, or runs again with the settings it had. `sso`: Grafana did not take the change. After `sso TAG`, the tag is the one it had before |
-| 75 | Any `smoking-pi` command that changes or starts the stack: the command did its work, except that Grafana was not made again, is not ready, or may take tokens against the settings. The command says which |
+| 5 | `enable`: the connector did not start, did not connect, or could not be kept on. It is off, or runs again with the settings it had. Or Docker did not remove a Grafana with the old name's tag, and nothing changed. `sso`: Grafana did not take the change. After `sso TAG`, the tag is the one it had before |
 
 The check cannot see these:
 
@@ -199,42 +198,42 @@ To go back to Grafana's own login after Access's, run:
 sudo smoking-pi tunnel sso off
 ```
 
-Grafana accepts Access's tokens only while the tunnel is on. Grafana's container
-changes when the settings do, whether it runs or not, and Grafana restarts for it. A
-container that takes tokens against the settings is stopped and removed before the
-new one is made. Two things can go wrong there:
+Grafana accepts Access's tokens only while the tunnel is on. `tunnel disable`, a
+`restore`, a `check` that finds the name open, and a move to another machine all turn
+off the tunnel and the sign-in. `tunnel enable` brings both back. If you enable
+another name or another team, the command removes the tag, because it belongs to the
+application before.
 
-- Docker does not remove the old container. Then `up` and `restart` start everything
-  but Grafana, so the measurements go on.
-- Docker does not make the new one. Then Grafana is down, and `smoking-pi up` tries
-  again with the same data. If Docker cannot create it at all, `up` fails as it does
-  for any service of the stack, and Compose may start none of the others.
+A command that turns the sign-in off, or changes its tag, does three things in this
+order:
 
-The command says so at once and again at its end. If nothing else failed, it exits
-with status 75.
+1. It removes Grafana's container. Grafana's data is in a volume and stays.
+2. It writes the settings.
+3. It makes Grafana's container again.
 
-`tunnel disable`, a `restore` with the backup's settings, a `check` that finds the
-name open, and a move to another machine all turn off the tunnel and the sign-in.
-`tunnel enable` brings both back. If you enable another name or another team, the
-command removes the tag, because it belongs to the application before.
-`sudo smoking-pi tunnel sso` says how Grafana signs people in now, and
-`sudo smoking-pi doctor --live` compares the Grafana that runs with the settings.
+If the command is interrupted, no Grafana runs with a sign-in that the settings do not
+describe. Grafana can be down then, and `smoking-pi up` makes it again. If Docker
+cannot make the new container, the command says so, and `up` tries again too.
 
-A command that changes the sign-in first waits for any other command that has the
-stack, and then writes the setting. From there, Ctrl-C, a dropped SSH session or a
-`kill` takes effect after the old container is gone. Ctrl-C can also stop Docker from
-making the new one: Grafana is then down, and `smoking-pi up` makes it.
+If Docker does not remove the old container, `tunnel sso`, `restore` and `config set`
+stop before they write anything. `tunnel disable` has removed the connector by then,
+and leaves the profile on. A `check` that finds the name open, and `up` on another
+machine, turn the tunnel off all the same. They stop Grafana if Docker lets them, and
+show a warning. `up` and `restart` never start such a container, and start the other
+services.
 
-Grafana can still take tokens against the settings in these cases, until the next
-`smoking-pi up`:
+Three things can still leave a Grafana that takes tokens against your settings, until
+the next `smoking-pi up`:
 
-- Between the setting and the container, the command was killed with `kill -9`, or the
-  power failed. The command did not say that it finished.
+- Somebody edited the env file by hand.
+- A `check` or an `up` turned the tunnel off, and Docker neither removed nor stopped the
+  container. The warning says so.
 - The disk or card is in another machine, which has booted. Docker starts Grafana's
   container as it was made, as it does the connector's
   ([Start the connector](#2-start-the-connector)).
-- Docker did not stop the container. The command says so.
-- Somebody edited the env file by hand.
+
+`sudo smoking-pi tunnel sso` says how Grafana signs people in now. `tunnel check` and
+`sudo smoking-pi doctor --live` compare the Grafana that runs with the settings.
 
 The apt package runs `up` at every boot. On a clone or a Homebrew install, run
 `smoking-pi up` yourself.
@@ -341,14 +340,6 @@ Do not give an assistant a tunnel address. `sudo smoking-pi connect
 - `tunnel enable` exits 5: read the connector's last lines, which the command
   prints. `Unauthorized` means that Cloudflare no longer takes the token. A
   timeout means that the network blocks outbound port 7844.
-- A command exits 75: Docker says why above the last lines. Put that right, then run
-  `sudo smoking-pi up`. The systemd unit counts 75 as started, because the rest of the
-  stack runs. `systemctl status smoking-pi` shows the status and the message.
-- Grafana still asks for its own login after `tunnel sso`: the tag belongs to
-  another Access application, or the host cannot reach
-  `https://TEAM.cloudflareaccess.com` for the team's keys. Copy the tag again, then
-  run `sudo smoking-pi tunnel sso TAG`. Grafana keeps the keys for up to an hour,
-  so this can also happen for that long after Cloudflare changes them.
 
 The rest is about a connector that you run by hand.
 

@@ -84,13 +84,13 @@ compose() {
         up|start|restart)
             tunnel_checked_or_off || return
             # (Not at the connector's own start: `enable` has looked at Grafana.)
-            if [ -z "${TUNNEL_STARTS:-}" ] && tunnel_sso_apply && [ "$TUNNEL_SSO_RC" = 2 ]; then
-                # Without Grafana, which `restart` would start as it was made.
-                # And when Docker does not remove a container that `up` replaces,
-                # Compose starts none of the others (seen with 5.8.1).
+            if [ -z "${TUNNEL_STARTS:-}" ] && ! tunnel_sso_guard "$@"; then
+                # `restart` would start Grafana as it was made, and `up`, which
+                # Docker does not let replace it, none of the services that are
+                # stopped (seen with Compose 5.8.1).
                 local -a kept=()
                 compose_but_grafana "$@" || return
-                if [ "${#kept[@]}" = 0 ]; then return 0; fi
+                [ "${#kept[@]}" != 0 ] || return 0
                 set -- "$1" "${kept[@]}"
             fi ;;
     esac
@@ -109,15 +109,10 @@ compose() {
                 fi
             done ;;
     esac
-    if [ "${1:-}" = up ]; then compose_up "${@:2}" || return
-    else compose_exec "$@" || return
-    fi
+    if [ "${1:-}" = up ]; then shift; compose_up "$@"; return; fi
+    compose_exec "$@" || return
     # Compose leaves a container whose profile is off, and this one publishes.
-    if [ "${1:-}" = down ] && edition_has_profile tunnel; then
-        # (No Grafana is there now, and none has to be.)
-        TUNNEL_SSO_RC=0; TUNNEL_SSO_DOWN=0
-        profile_on tunnel || tunnel_remove
-    fi
+    if [ "${1:-}" = down ] && edition_has_profile tunnel && ! profile_on tunnel; then tunnel_remove; fi
 }
 
 # For compose(), the arguments $2... of command $1 without Grafana, in `kept`: the
@@ -130,9 +125,7 @@ compose_but_grafana() {
         if grep -qxF -- "$arg" <<<"$services"; then others=1; fi
         kept+=("$arg")
     done
-    if [ "$grafana" = 0 ] && [ "$others" = 1 ]; then return 0; fi
-    echo "Grafana is left out of this start, for the reason above." >&2
-    if [ "$others" = 1 ]; then return 0; fi
+    [ "$others" = 0 ] || return 0
     if [ "$grafana" = 1 ]; then kept=(); return 0; fi
     mapfile -t -O "${#kept[@]}" kept < <(grep -vx grafana <<<"$services")
 }

@@ -357,101 +357,93 @@ tunnel_sso_look() {
     done
 }
 
-# Whether a container of $1, as tunnel_sso_look has them, runs or will by itself.
-tunnel_sso_runs() { grep -qE '^[^ ]+ (running|restarting|paused) ' <<<"$1"; }
+# The rule of the functions below: no Grafana runs that takes tokens which the env
+# file does not describe. So the old container is removed first, then the settings
+# are written, and the new container is made last. A command can be interrupted
+# anywhere in between.
 
-# Stops what $1, as tunnel_sso_look has it, does not show to be safe, and removes
-# what takes tokens against the settings. Grafana's data is in a volume. Status 2:
-# one is still there.
-tunnel_sso_out() {
-    local ids left
-    ids="$(awk '$3 == "tokens" || $3 == "unknown" { print $1 }' <<<"$1")"
+# What tunnel_sso_make has to make: a Grafana that is `running`, or `stopped`.
+TUNNEL_SSO_OWED=""
+TUNNEL_SSO_SAID=""
+
+# Removes the Grafana that takes tokens against the settings of env file $1. Its data
+# is in a volume. Status 1: it is still there, or Docker did not say.
+tunnel_sso_revoke() {
+    local look ids how="may STILL RUN"
+    if ! look="$(ENV_FILE="$1"; tunnel_sso_look)" || grep -q ' unknown$' <<<"$look"; then
+        # (With nothing set, Compose says it when something starts.)
+        tunnel_sso_set || return 0
+        tunnel_sso_warn "Docker did not say how Grafana signs people in."
+        return 1
+    fi
+    look="$(grep -v ' right$' <<<"$look")" || return 0
+    if grep -qE '^[^ ]+ (running|restarting|paused) ' <<<"$look"; then TUNNEL_SSO_OWED=running
+    else TUNNEL_SSO_OWED="${TUNNEL_SSO_OWED:-stopped}"
+    fi
+    ids="$(awk '$3 == "tokens" { print $1 }' <<<"$look")"
     [ -n "$ids" ] || return 0
     # shellcheck disable=SC2086  # one word per container
-    docker stop -t 30 $ids >/dev/null 9>&- || true
-    ids="$(awk '$3 == "tokens" { print $1 }' <<<"$1")"
+    if docker stop -t 30 $ids >/dev/null 9>&-; then how="is stopped"; fi
     # shellcheck disable=SC2086
-    [ -z "$ids" ] || docker rm -f $ids >/dev/null 9>&- || true
-    if left="$(tunnel_sso_look)"; then
-        left="$(awk '$3 == "tokens" || $3 == "unknown"' <<<"$left")"
-        [ -n "$left" ] || return 0
-    fi
-    if [ -n "$left" ] && ! grep -qvE '^[^ ]+ (exited|created|dead) ' <<<"$left"; then
-        echo "Grafana is stopped, because its container takes Access's tokens against the settings, and Docker did not remove it (it says why above)." >&2
-    else
-        echo "Grafana may STILL TAKE Access's tokens against the settings: Docker did not say how it signs people in, or did not remove it. By hand: docker ps, then docker rm -f NAME" >&2
-    fi
-    return 2
+    if docker rm -f $ids >/dev/null 9>&-; then return 0; fi
+    tunnel_sso_warn "Docker did not remove Grafana's container, which would take Access's tokens against the settings (Docker says why above). It $how."
+    return 1
 }
 
-# The one place that makes Grafana's container what the settings say. It runs
-# after each change of them (env_changed) and before anything starts (compose).
-# One that takes tokens against the settings goes first, so that nothing that
-# stops this leaves it. Then one is made: started if Grafana ran, else not.
-# $1: not empty when the settings named the tunnel or a tag until now.
-#
-# It always succeeds, so that a problem of Grafana's sign-in never stops what the
-# command does besides. The problem is kept here for tunnel_sso_report, at the end
-# of the command. 1: Grafana was not made again, or is not ready. 2: one that should
-# not be is still there, or Docker did not say.
-TUNNEL_SSO_RC=0
-tunnel_sso_apply() {
-    if tunnel_sso_make "$@"; then TUNNEL_SSO_RC=0; else TUNNEL_SSO_RC=$?; fi
+# Once per command.
+tunnel_sso_warn() {
+    [ -n "$TUNNEL_SSO_SAID" ] || echo "WARNING: $1" >&2
+    TUNNEL_SSO_SAID=1
 }
 
-# 1 while a Grafana that ran does not, or is not ready, because of this. And the
-# sign-in that it was last made for in vain: it is tried again for another one.
-TUNNEL_SSO_DOWN=0
-TUNNEL_SSO_TRIED="-"
-# compose_up, not compose, which would come back here.
+# Makes the Grafana that tunnel_sso_revoke found not to be as the settings say.
+# compose_up, not compose, which would come back here. A failure is said, and
+# TUNNEL_SSO_OWED keeps it.
 tunnel_sso_make() {
-    if [ ! -f "$ENV_FILE" ] || ! edition_has_profile tunnel || ! command -v docker >/dev/null 2>&1; then return 0; fi
-    local look rc=0 set=""
-    if [ -n "${1:-}" ] || tunnel_sso_set; then
-        set=1
-        # Before the look, which another command would make old.
-        stack_lock
-    fi
-    if ! look="$(tunnel_sso_look)"; then
-        # (With nothing set, Compose says it when something starts.)
-        [ -n "$set" ] || return 0
-        echo "Docker did not say how Grafana signs people in." >&2
-        return 2
-    fi
-    look="$(awk -v set="$set" '$3 != "right" && (set || $3 != "unknown")' <<<"$look")"
-    if [ -z "$look" ]; then
-        [ "$TUNNEL_SSO_DOWN" = 1 ] || return 0
-        [ "$TUNNEL_SSO_TRIED" != "$(tunnel_sso_wanted)" ] || return 1
-    fi
-    if tunnel_sso_runs "$look"; then TUNNEL_SSO_DOWN=1; fi
-    # (With nothing set, only when there is something to do.)
-    stack_lock
-    tunnel_sso_out "$look" || return
-    case " $(role_excluded_services) " in *" grafana "*) TUNNEL_SSO_DOWN=0; return 0 ;; esac
-    if [ "$TUNNEL_SSO_DOWN" = 0 ]; then
-        compose_up --no-start --no-deps grafana >&2 || rc=1
-    else
+    local -a how=(--no-start --no-deps)
+    [ -n "$TUNNEL_SSO_OWED" ] || return 0
+    case " $(role_excluded_services) " in *" grafana "*) TUNNEL_SSO_OWED=""; return 0 ;; esac
+    if [ "$TUNNEL_SSO_OWED" = running ]; then
         echo "Restarting Grafana, because how it signs people in changes (at most three minutes)." >&2
-        compose_up -d --no-deps --wait --wait-timeout 180 grafana >&2 || rc=1
+        how=(-d --no-deps --wait --wait-timeout 180)
     fi
-    look="$(tunnel_sso_look)" && tunnel_sso_out "$look" || return 2
-    if [ "$rc" = 0 ]; then
-        TUNNEL_SSO_DOWN=0
-    else
-        TUNNEL_SSO_TRIED="$(tunnel_sso_wanted)"
-        echo "Docker did not make Grafana again, or it is not ready (Docker says why above)." >&2
+    if compose_up "${how[@]}" grafana >&2; then TUNNEL_SSO_OWED=""; return 0; fi
+    echo "WARNING: Docker did not make Grafana again, or it is not ready (Docker says why above). To try again: $(cli_name) up" >&2
+}
+
+# File $1 as the env file. When that changes whose tokens Grafana takes, the old
+# container goes before it, and the new one comes after it. Status 1: nothing was
+# written. TUNNEL_SSO_ANYWAY: written also when the old one stays.
+tunnel_sso_place() {
+    local rc=0
+    if [ "$(tunnel_sso_wanted)" = "$(ENV_FILE="$1"; tunnel_sso_wanted)" ]; then
+        mv -f "$1" "$ENV_FILE"
+        return
     fi
+    stack_lock
+    if tunnel_sso_revoke "$1"; then mv -f "$1" "$ENV_FILE" || rc=1
+    elif [ -n "${TUNNEL_SSO_ANYWAY:-}" ]; then
+        TUNNEL_SSO_OWED=""
+        mv -f "$1" "$ENV_FILE"
+        return
+    else rc=1
+    fi
+    tunnel_sso_make
     return "$rc"
 }
 
-# The end of every command that has not failed (cli/smoking-pi): the problem that
-# tunnel_sso_apply kept. Nothing else here ends with status 75. The systemd unit
-# and lead_ssh take it as a success.
-tunnel_sso_report() {
-    [ "$TUNNEL_SSO_RC" != 0 ] || return 0
-    tunnel_sso_status >&2 || true
-    echo "Grafana's part of this command did not succeed, for the reason above, and the rest was done: exit status 75." >&2
-    return 75
+# Before something starts: for a container that is not as the settings say all the
+# same, after an env file edited by hand or a disk from another machine. $@: what is
+# asked of Compose, if anything. Status 1: Grafana must not be started.
+tunnel_sso_guard() {
+    if [ ! -f "$ENV_FILE" ] || ! edition_has_profile tunnel; then return 0; fi
+    stack_lock
+    if ! tunnel_sso_revoke "$ENV_FILE"; then TUNNEL_SSO_OWED=""; return 1; fi
+    # (An `up` of the whole stack makes it, and does not wait for it.)
+    case "$*" in
+        up|"up -d"|"up -d --remove-orphans") TUNNEL_SSO_OWED="" ;;
+        *) tunnel_sso_make ;;
+    esac
 }
 
 # How Grafana signs people in, from its container. Status 3: not as the settings
@@ -501,10 +493,10 @@ tunnel_sso() {
     fi
     stack_lock
     kept="$(env_get CLOUDFLARE_ACCESS_AUD)"
-    if [ "$aud" = "$kept" ]; then tunnel_sso_apply
-    else env_set CLOUDFLARE_ACCESS_AUD "$aud" || return
+    if [ "$aud" = "$kept" ]; then tunnel_sso_guard || return 5
+    else env_set CLOUDFLARE_ACCESS_AUD "$aud" || return 5
     fi
-    if [ "$TUNNEL_SSO_RC" != 0 ]; then
+    if [ -n "$TUNNEL_SSO_OWED" ]; then
         # Off stays off.
         if [ -n "$aud" ] && [ "$aud" != "$kept" ] && env_set CLOUDFLARE_ACCESS_AUD "$kept"; then
             echo "The audience tag is what it was before: ${kept:-none}." >&2
@@ -520,18 +512,22 @@ tunnel_sso() {
 
 # The connector removed, and its profile off, so that no later `up` or boot
 # starts it. Status 1: it may still run or come back, and `disable` tries again.
+# $1: `strict` keeps the profile on when Docker does not remove a Grafana that takes
+# Access's tokens. Without it, the tunnel is off all the same, with a warning.
 tunnel_off() {
-    local rc=0
+    local rc=0 TUNNEL_SSO_ANYWAY=1
+    [ "${1:-}" != strict ] || TUNNEL_SSO_ANYWAY=""
     stack_lock
     # First, so that no start brings the connector back, whatever stops this. The
     # connector goes before the profile, which restarts Grafana.
     tunnel_forget || true
     tunnel_remove || rc=1
-    # (With the profile off already, nothing is written.)
-    if profile_on tunnel; then tunnel_profile_off || true; else tunnel_sso_apply; fi
+    if profile_on tunnel; then tunnel_profile_off || true
+    else tunnel_sso_guard || [ -n "$TUNNEL_SSO_ANYWAY" ] || rc=1
+    fi
     [ "$rc" = 0 ] || return "$rc"
     profile_on tunnel || return 0
-    echo "The connector was removed, but its profile is STILL ON, so the next start brings it back. Once $ENV_FILE can be written: $(cli_name) tunnel disable" >&2
+    echo "The connector was removed, but its profile is STILL ON, for the reason above. Once that is put right: $(cli_name) tunnel disable" >&2
     return 1
 }
 
@@ -625,11 +621,11 @@ tunnel_interrupted() {
     local rc=$?
     trap - EXIT
     trap '' INT TERM HUP PIPE
-    # (What stopped this may have stopped Compose too, while it made Grafana.)
-    TUNNEL_SSO_TRIED="-"
     # (`|| true`: the terminal may be gone, and nothing below may stop here.)
     echo "It did not finish: turning the connector off." >&2 || true
     tunnel_stopped || true
+    # (What stopped this may have stopped Compose too, while it made Grafana.)
+    tunnel_sso_make
     exit "$rc"
 }
 
@@ -725,12 +721,16 @@ tunnel_enable() {
     trap 'exit 143' TERM
     trap 'exit 129' HUP
     trap 'exit 141' PIPE
+    # The audience tag is of one Access application, so of one name.
+    aud="${TUNNEL_BEFORE[CLOUDFLARE_ACCESS_AUD]}"
+    if [ "${TUNNEL[host]} ${TUNNEL[team]}" != "${TUNNEL_BEFORE[CLOUDFLARE_TUNNEL_HOST]} ${TUNNEL_BEFORE[CLOUDFLARE_ACCESS_TEAM]}" ]; then
+        aud=""
+        # (The first change: when it is refused, all is as it was.)
+        if ! env_set CLOUDFLARE_ACCESS_AUD ""; then trap - EXIT INT TERM HUP PIPE; return 5; fi
+    fi
     # Not the profile, which would take Grafana's sign-in away and give it back:
     # with no machine recorded, the next start turns the tunnel off.
     tunnel_forget || return
-    # The audience tag is of one Access application, so of one name.
-    aud="${TUNNEL_BEFORE[CLOUDFLARE_ACCESS_AUD]}"
-    if [ "${TUNNEL[host]} ${TUNNEL[team]}" != "${TUNNEL_BEFORE[CLOUDFLARE_TUNNEL_HOST]} ${TUNNEL_BEFORE[CLOUDFLARE_ACCESS_TEAM]}" ]; then aud=""; fi
     tunnel_settings "$token" "${TUNNEL[host]}" "${TUNNEL[team]}" "$aud" || return
     echo "Starting the connector (at most a minute)."
     tunnel_connect || rc=$?
@@ -767,8 +767,7 @@ tunnel_enable() {
     echo "https://${TUNNEL[host]} asks for Access's login, and the connector is on. Behind the login is what your route at Cloudflare names, which has to be http://grafana:3000. Look again after every change at Cloudflare: $(cli_name) tunnel check"
     [ -n "$aud" ] || [ -z "${TUNNEL_BEFORE[CLOUDFLARE_ACCESS_AUD]}" ] \
         || echo "The audience tag that was set belongs to the name or the team before, so it was removed."
-    # (A problem that was kept is said at the end of the command.)
-    [ "$TUNNEL_SSO_RC" != 0 ] || tunnel_sso_status || true
+    tunnel_sso_status || true
     [ "$(host_role)" = lead ] || echo "For links to it in alerts and answers: $(cli_name) config set GRAFANA_TUNNEL_URL https://${TUNNEL[host]}"
 }
 
@@ -776,10 +775,10 @@ tunnel_disable() {
     [ $# = 0 ] || { echo "tunnel disable takes no arguments" >&2; return 2; }
     if ! profile_on tunnel && [ "$(tunnel_connector)" = no ]; then
         echo "The tunnel to Grafana is off already."
-        tunnel_sso_apply
-        return 0
+        tunnel_sso_guard
+        return
     fi
-    tunnel_off || return
+    tunnel_off strict || return
     echo "The tunnel to Grafana is off.$([ -z "$(env_get CLOUDFLARE_TUNNEL_TOKEN)" ] || echo " Its token is still in $ENV_FILE; to remove it: $(cli_name) config unset CLOUDFLARE_TUNNEL_TOKEN")"
 }
 

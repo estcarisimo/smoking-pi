@@ -25,9 +25,6 @@ Environment=SMOKING_PI_HOME=/opt/smoking-pi
 # not fixed here: an Environment= line would win over that record.
 EnvironmentFile=-/etc/default/smoking-pi
 ExecStart=/usr/bin/smoking-pi up
-# The stack runs, but Grafana does not sign people in as the settings say
-# (tunnel_sso_report). As a failure, the unit would not run ExecStop at shutdown.
-SuccessExitStatus=75
 ExecStop=/usr/bin/smoking-pi down
 # The first `up` on a fresh host builds nine images (until they are pulled
 # from a registry -- docs/packaging.md backlog #3), which can take longer

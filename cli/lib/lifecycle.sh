@@ -587,7 +587,7 @@ cmd_restore() {
         if ( ENV_FILE="$dir/env"; profile_on tunnel ); then tunnel_was=1; fi
         # A backup from before a retirement brings its profile back.
         if ! install -m 0600 "$dir/env" "$new" || ! ( ENV_FILE="$new"; ENV_STAGED=1; retire_profiles && tunnel_profile_off ) \
-                || ! env_replace "$new"; then
+                || ! tunnel_sso_place "$new"; then
             rm -f "$new"
             echo "The restore stopped, and nothing was changed: the env file could not be written." >&2
             exit 1

@@ -9802,12 +9802,6 @@ sudo -n smoking-pi fleet init --yes --url 'https://203.0.113.7:8443' --name 'Hom
     lead_install --listen public --init
     [ "$status" -eq 0 ]
     if lead_host_ran | grep -q sudo; then false; fi
-    # A host that did its work but for Grafana's sign-in (status 75) goes on.
-    sim_new_host
-    touch "$SIM/grafana_wrong"
-    lead_install --listen public --init
-    [ "$status" -eq 0 ]
-    lead_host_ran | grep -q 'smoking-pi fleet init'
 }
 
 @test "fleet lead install --join: the string reaches the host on standard input and nowhere else" {

@@ -387,8 +387,7 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      port or Grafana's sign-in is not as it should be, 4 when
                      an answer is not the login and does not say whether
                      Grafana is open ('enable' too, and 5 when the connector
-                     does not connect). Any command that did its work but for
-                     Grafana's sign-in exits 75.
+                     does not connect).
   upgrade [--skip-doctor]
                      After a new package or checkout: pull the release's images
                      (or rebuild, from a clone), recreate what changed, refresh
