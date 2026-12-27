@@ -1557,6 +1557,12 @@ class LeadTerm:
                                  "is not known.", required=False)
     handed_to: str | None = spec("uuid", "The lead it handed the role to, or stepped down for. "
                                  "Absent: none, or it is not known.", required=False)
+    since_epoch: int | None = spec("int", "The epoch of the lead list that began it. The lead it "
+                                   "took the role from has the same one as `until_epoch`. Absent: "
+                                   "not known.", min=1, max=2**53, required=False)
+    until_epoch: int | None = spec("int", "The epoch of the lead list that ended it. Absent: it "
+                                   "leads now, or it is not known.", min=1, max=2**53,
+                                   required=False)
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -234,7 +234,9 @@ version gets a matching GitHub release and git tag.
   this Pi's own InfluxDB. A value that this Pi has is never written over, and a
   detection that the inference service withdrew does not come back. Every run now
   ends with the state of each lead that led before. It prints the command for each
-  one that is not finished, then `Done:`, or `NOT DONE` with an error. An old lead
+  one that is not finished, then `Done:`, or `NOT DONE` with an error. A lead that
+  led again since it was copied is not finished, whatever the clocks of the leads
+  say, because both leads of a move now record the lead list epoch of it. An old lead
   that `fleet lead remove` took off the list counts as finished. Hours that a
   retention on `INFLUX_BUCKET` refuses do not hold the command up. It counts them
   in every run, says that they are only on the old lead's disk, and ends with

@@ -1077,7 +1077,7 @@ Cabin: 8760 hours, 2026-01-31 05:00 to 2027-01-31 05:00
 Cabin: 65 of 8760 hours, about 134 min left
 ```
 
-Every run ends with one of these lines, and its exit code follows it:
+A run that can start ends with one of these lines, and its exit code follows it:
 
 | The last line | Exit code | What it means |
 | --- | --- | --- |
@@ -1085,6 +1085,12 @@ Every run ends with one of these lines, and its exit code follows it:
 | `Done, except what this bucket's retention refuses: …` | 0 | The same, but some of this Pi's own hours are older than `INFLUX_BUCKET` keeps. They exist only on the old lead's disk ([This Pi's own weeks](#this-pis-own-weeks)). |
 | `Done for now: …` | 0 | This Pi does not lead yet. Run the command again when it does. |
 | `NOT DONE: …` | 1 | It counts the leads that are not finished, and names them. |
+
+A run can also stop before it has a verdict. It then prints only the reason, with
+exit code 1. That is so when this Pi keeps its history in ClickHouse, when its
+InfluxDB is not ready or fails during the run, when another copy is running, and
+when `--from` names a lead that is not on the list or never led. Ctrl-C stops it
+with exit code 130. What was copied stays in each case.
 
 Above `NOT DONE`, each of those leads has a `NOT FINISHED` line with the reason
 and the command to run:
@@ -1115,6 +1121,9 @@ and it goes on from the hours it has.
   list with `sudo smoking-pi fleet lead remove NAME`, and it counts as finished.
   The command says `REMOVED` when that lead was not compared before. When no old
   lead is on the list, it says `Done: there is no lead left to copy from`.
+- **Two leads with one name**, such as a Pi that you installed again: the command
+  adds the start of the lead's id to the name, and uses that id in the commands
+  that it prints.
 - **On a standby, from a lead that no longer leads.** That part comes over
   now. When this Pi has the lead role, run the command once more, so that it
   records whose history is here.
@@ -1201,12 +1210,18 @@ A later run says the same number, with `by earlier runs`.
   Each run says `NOT KEPT`, with the number of hours, the bucket, and how long it
   keeps points. Those hours exist only on the old lead's disk, so keep it or a
   backup of it if they matter. They do not hold the command up, and the last line
-  is then `Done, except what this bucket's retention refuses:`. If you raise the
-  retention, another run brings the hours that now fit. `--status` counts all of
-  them as failed.
+  is then `Done, except what this bucket's retention refuses:`. `--status` counts
+  them as failed. If you raise the retention, another run brings the hours that
+  now fit. The old lead has to share its history again for that run, if you
+  stopped it or its 7 days are over. No run can bring them from a lead that you
+  removed, and `NOT KEPT` says so.
 - **Which leads it can name.** This Pi knows of a
   lead that is a standby again only if one of the two took the role from the
-  other, or if a lead that it copied from did.
+  other, or if a lead that it copied from did. Take a role that went from Home
+  to Second and then to this Pi, with Home a standby again. If you remove Second
+  before this Pi copied from it, nothing here says that Home led. The command
+  then says `Done: there is no lead left to copy from`, and Home can still hold
+  hours. Run it once with `--from Home` in that case.
 
 When the command says that the old lead does not need to share its history
 any more, take the permission back there:

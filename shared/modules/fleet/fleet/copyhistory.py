@@ -134,6 +134,17 @@ class Term(NamedTuple):
     handed_to: str | None
 
 
+class Move(NamedTuple):
+    """The role went from one lead to another."""
+
+    giver: str
+    taker: str
+    #: The epoch of the lead list that did it, which is the same in the record
+    #: of both. A record of an earlier release has none, and only the lead
+    #: that made it (its id and its time, as text) tells such a move from others.
+    which: int | str
+
+
 class Source(NamedTuple):
     """What a lead that was copied from says of a probe, and what of it is here."""
 
@@ -189,8 +200,8 @@ class Ledger:
                 " total INTEGER NOT NULL, term TEXT, since INTEGER, until INTEGER, why TEXT,"
                 " PRIMARY KEY (source, name, hour)) WITHOUT ROWID")
             self.db.execute(
-                "CREATE TABLE IF NOT EXISTS own (source TEXT NOT NULL, name TEXT NOT NULL,"
-                " at REAL NOT NULL, last INTEGER, PRIMARY KEY (source, name))")
+                "CREATE TABLE IF NOT EXISTS asked (source TEXT NOT NULL, name TEXT NOT NULL,"
+                " moves TEXT NOT NULL, PRIMARY KEY (source, name))")
             self.db.execute(
                 "CREATE TABLE IF NOT EXISTS own_written (source TEXT NOT NULL, name TEXT NOT NULL,"
                 " hour INTEGER NOT NULL, empty INTEGER NOT NULL,"
@@ -270,20 +281,19 @@ class Ledger:
         return self.db.execute("SELECT MAX(term) FROM sources WHERE source = ?",
                                (self.source,)).fetchone()[0]
 
-    def asked(self, name: str, at: float) -> None:
-        """The other lead had stopped leading, and everything it held at this
-        time was looked at: the probes' buckets (``name`` is empty), or this
-        Pi's own one."""
-        last = self.buckets().get(name, (None, None))[1]
+    def asks(self, name: str, moves: set[Move]) -> None:
+        """The other lead does not lead now, and everything it held was looked
+        at: the probes' buckets (``name`` is empty), or this Pi's own one.
+        ``moves``: each move of the role to it or from it that was known then."""
         with self.db:
-            self.db.execute("INSERT OR REPLACE INTO own VALUES (?, ?, ?, ?)",
-                            (self.source, name, at, last))
+            self.db.execute("INSERT OR REPLACE INTO asked VALUES (?, ?, ?)",
+                            (self.source, name, json.dumps(sorted(moves, key=repr))))
 
-    def asked_at(self, name: str) -> float:
-        """When :meth:`asked` said so last."""
-        found = self.db.execute("SELECT at FROM own WHERE source = ? AND name = ?",
+    def asked(self, name: str) -> set[Move] | None:
+        """The moves that :meth:`asks` knew last. None: no run came that far."""
+        found = self.db.execute("SELECT moves FROM asked WHERE source = ? AND name = ?",
                                 (self.source, name)).fetchone()
-        return found[0] if found else -math.inf
+        return {Move(*move) for move in json.loads(found[0])} if found else None
 
     def writes(self, name: str, hour: int, empty: bool) -> None:
         """An hour of this Pi's own is about to be written, and nothing of it
@@ -306,11 +316,10 @@ class Ledger:
             " WHERE source = ? AND name = ? AND state = 'done'",
             (self.source, name)).fetchone()[0]
 
-    def led(self) -> dict[str, float]:
-        """The leads that those copied from say they took the role from or
-        handed it to, and when that was last."""
-        return _led([t for text, in self.db.execute("SELECT terms FROM sources")
-                     for t in _terms(json.loads(text))])
+    def moves(self) -> set[Move]:
+        """The moves of the role that the leads copied from have on record."""
+        return {move for source, terms in self.db.execute("SELECT source, terms FROM sources")
+                for move in _moves(source, json.loads(terms))}
 
     def leads(self) -> list[str]:
         """The leads that were copied from. Each said when it led."""
@@ -373,11 +382,11 @@ class Ledger:
 class Remote:
     """The other lead's history routes (fleet/service.py)."""
 
-    def __init__(self, paths: LeadPaths, ca: pki.CA, lead_id: str, entry: dict,
+    def __init__(self, paths: LeadPaths, ca: pki.CA, lead_id: str, entry: dict, name: str,
                  transport: Transport):
         self.paths, self.ca, self.lead_id = paths, ca, lead_id
         self.entry, self.transport = entry, transport
-        self.name = roster.lead_label(entry)
+        self.name = name
         self.urls = [u.rstrip("/") for u in entry["urls"]]
         # Pinned to this one lead: its answer decides what is on it alone.
         self.tls = Tls(root=paths.root_cert, chain=paths.lead_client, key=paths.lead_client,
@@ -463,11 +472,28 @@ def _command(*words: str) -> str:
     return "\n  " + shlex.join(["sudo", "smoking-pi", *words])
 
 
-def _ref(entry: dict) -> str:
-    """What a command takes for the lead: a lead with no name has a label that
-    none takes (roster.lead_label), and a name can look like an option."""
+def _ref(entry: dict, leads: list[dict]) -> str:
+    """What a command takes for the lead, and for no other of ``leads``. Two
+    leads can have one name, a lead with no name has a label that no command
+    takes (roster.lead_label), and a name can look like an option."""
+    id_ = entry["lead_id"]
     name = str(entry.get("name") or "").strip()
-    return name if name and not name.startswith("-") else entry["lead_id"][:8]
+    for ref in (*([name] if name and not name.startswith("-") else ()),
+                *(id_[:n] for n in range(8, len(id_)))):
+        try:
+            if _roster_match(leads, ref)["lead_id"] == id_:
+                return ref
+        except Refusal:
+            continue
+    return id_
+
+
+def _label(entry: dict, leads: list[dict]) -> str:
+    """roster.lead_label, with the id when another lead has the same one."""
+    label = roster.lead_label(entry)
+    if all(e["lead_id"] == entry["lead_id"] or roster.lead_label(e) != label for e in leads):
+        return label
+    return f"{label} ({_ref(dict(entry, name=None), leads)})"
 
 
 def _ts(text: str) -> int:
@@ -480,13 +506,13 @@ def _terms(terms: list[dict]) -> list[Term]:
                  t.get("took_from"), t.get("handed_to")) for t in terms]
 
 
-def _led(terms: list[Term]) -> dict[str, float]:
-    out: dict[str, float] = {}
-    for term in terms:
-        for lead, at in ((term.took_from, term.since), (term.handed_to, term.until)):
-            if lead is not None:
-                out[lead] = max(at, out.get(lead, -math.inf))
-    return out
+def _moves(lead: str, terms: list[dict]) -> Iterator[Move]:
+    """The moves in the terms that the lead has on record of itself."""
+    for t in terms:
+        if t.get("took_from"):
+            yield Move(t["took_from"], lead, t.get("since_epoch") or f"{lead} {t.get('since')}")
+        if t.get("handed_to"):
+            yield Move(lead, t["handed_to"], t.get("until_epoch") or f"{lead} {t.get('until')}")
 
 
 def _values(body: bytes) -> Iterator[tuple[bytes, bytes, int]]:
@@ -638,7 +664,8 @@ class Copy:
         self.entry = self._source(ref)
         if self.entry is not None:
             self.ledger = self.ledger._of(self.entry["lead_id"])
-            self.remote = Remote(paths, self.ca, self.me, self.entry, transport)
+            self.remote = Remote(paths, self.ca, self.me, self.entry,
+                                 _label(self.entry, self.leads), transport)
         self.here = History(self.store, sleep=sleep)
         self.writer = (Influx(http_sender(self.store.cfg.url, self.store.cfg.token, WRITE_TIMEOUT))
                        if self.store.configured else None)
@@ -737,12 +764,11 @@ class Copy:
             if name == self.own:
                 self._own_said()
         if self.term is not None:
-            # It says that it does not lead now, so each time it led is over,
-            # whatever its clock says.
-            at = max(self.clock(), self._led().get(self.ledger.source, -math.inf))
-            self.ledger.asked("", at)
+            # Each time it led is over: it says that it does not lead now.
+            known = {move for move in self._moves() if self.ledger.source in move[:2]}
+            self.ledger.asks("", known)
             if self.own is not None and self.role == "active":
-                self.ledger.asked(self.own, at)
+                self.ledger.asks(self.own, known)
         return True
 
     def _names(self, its: Ledger) -> list[str]:
@@ -969,24 +995,31 @@ class Copy:
                     self._settle(node, bucket_name(node["node_id"]) in listed, waiting, staying)
         others = self._others(stopped)
         self._did(read, others, staying, waiting)
-        kept = [o for o in others if o.refused and o.entry]
-        for o in kept:
-            self.say(f"NOT KEPT: {_hours(o.refused)} of this Pi's own measurements, the first "
-                     f"{_minute(o.refused[0])}, that {o.label} has and this Pi lacks. The bucket "
-                     f"{self.store.cfg.local_bucket} here keeps {_long(self.local.retention_seconds)}"
-                     f", so InfluxDB refuses what is older. They exist only on {o.label}'s disk: "
-                     "keep it, or a backup of it, if they matter.")
         for o in others:
-            if o.entry is None and (o.refused or not o.whole):
+            if o.refused:
+                self.say(f"NOT KEPT: {_hours(o.refused)} of this Pi's own measurements, the first "
+                         f"{_minute(o.refused[0])}, that {o.label} has and this Pi lacks. The "
+                         f"bucket {self.store.cfg.local_bucket} here keeps "
+                         f"{_long(self.local.retention_seconds)}, so InfluxDB refuses what is "
+                         f"older. They exist only on {o.label}'s disk: keep it, or a backup of it, "
+                         "if they matter. " + (
+                             "To bring them later, make the bucket keep more, share the history "
+                             f"again on {o.label} (fleet lead share-history), and run this again."
+                             if o.entry else
+                             "That lead is off the lead list, so no run can bring them."))
+        for o in others:
+            if o.entry is None and not o.whole:
                 self.say(f"REMOVED: {o.label} led this fleet, and was taken off the lead list "
                          "before everything it held was compared with what is here. What only it "
                          "had is not copied.")
         left = [o for o in others if o.left]
         for o in left:
             self.say(f"NOT FINISHED: {o.label}. {o.left}\nKeep its data, and run here:"
-                     + _command("fleet", "lead", "copy-history", "--from", _ref(o.entry))
+                     + _command("fleet", "lead", "copy-history", "--from", _ref(o.entry, self.leads))
                      + self._gone(o))
-        self.say(self._verdict([o.label for o in left], sum(len(o.refused) for o in kept),
+        # Two leads can hold the same hour.
+        refused = set().union(*(o.refused for o in others))
+        self.say(self._verdict([o.label for o in left], len(refused),
                                any(o.entry for o in others)))
         return not left
 
@@ -1011,7 +1044,7 @@ class Copy:
             return ""
         where = "" if self.role == "active" else ", on the lead that leads"
         return (f"\nIf its disk is gone, take it off the lead list{where}:"
-                + _command("fleet", "lead", "remove", _ref(other.entry)))
+                + _command("fleet", "lead", "remove", _ref(other.entry, self.leads)))
 
     def _did(self, read: bool, others: list[Other], staying: list[str],
              waiting: list[str]) -> None:
@@ -1049,23 +1082,22 @@ class Copy:
             self.say(f"{there} does not need to share its history any more. On it, run:"
                      + _command("fleet", "lead", "share-history", "--stop"))
 
-    def _led(self) -> dict[str, float]:
-        """The leads known to have led, and when they took or handed over the
-        role last, as far as this lead and those it copied from saw it."""
-        mine = _led(_terms(roster.terms_of(self.fleet)))
-        its = self.ledger.led()
-        return {lead: max(mine.get(lead, -math.inf), its.get(lead, -math.inf))
-                for lead in mine.keys() | its.keys()}
+    def _moves(self) -> set[Move]:
+        """The moves of the role, as far as this lead and those it copied from
+        have them on record."""
+        return {*_moves(self.me, roster.terms_of(self.fleet)), *self.ledger.moves()}
 
     def _that_led(self) -> set[str]:
         """Every other lead that led this fleet, also one that is off the list."""
-        return (self._led().keys() | set(self.ledger.leads()) | {
-            e["lead_id"] for e in self.leads if e["role"] in ("active", "retired")}) - {self.me}
+        return ({lead for move in self._moves() for lead in move[:2]}
+                | set(self.ledger.leads())
+                | {e["lead_id"] for e in self.leads if e["role"] in ("active", "retired")}
+                ) - {self.me}
 
     def _others(self, stopped: str | None) -> list[Other]:
         """The state of every other lead that led this fleet, by the ledger and
         the lead list."""
-        led, that_led = self._led(), self._that_led()
+        moves, that_led = self._moves(), self._that_led()
         entries = {e["lead_id"]: e for e in self.leads if e["lead_id"] in that_led}
         out = []
         for id_ in [*entries, *sorted(that_led - entries.keys())]:
@@ -1078,14 +1110,16 @@ class Copy:
             elif entry and entry["role"] == "active" and self.role != "active":
                 whole = id_ in self.ledger.leads() and self._whole(its)
             else:
-                at = its.asked_at(self.own if self.own and self.role == "active" else "")
-                whole = its.term() is not None and at >= led.get(id_, at) and at > -math.inf and (
-                    self._whole(its))
+                # A move it was not asked after: it led again since. No clock
+                # says that, since the leads' clocks can differ.
+                known = its.asked(self.own if self.own and self.role == "active" else "")
+                whole = known is not None and its.term() is not None and (
+                    known >= {move for move in moves if id_ in move[:2]}) and self._whole(its)
             left = None
             if entry and not whole:
                 left = stopped if mine and stopped else self._left(its) + (
                     f" {self.unread}" if mine and self.unread else "")
-            out.append(Other(roster.lead_label(entry or {"lead_id": id_}), entry, left, whole,
+            out.append(Other(_label(entry or {"lead_id": id_}, self.leads), entry, left, whole,
                              refused))
         return out
 

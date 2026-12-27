@@ -445,15 +445,19 @@ def add_standby(paths, state: LeadState, registry, entry: dict, urls: tuple[str,
         return endpoints
 
 
-def _terms_with(fleet: dict, until: str | None, handed_to: str | None) -> list[dict]:
+def _terms_with(fleet: dict, until: str | None, handed_to: str | None,
+                until_epoch: int | None = None) -> list[dict]:
     """fleet.json's ``terms`` and the current one: when each term of this lead
     began (None: at the fleet's setup) and ended, the lead it took the role
     from, and the one that has it from then on. The history copy knows by them
     that the role went straight from one lead to the next
-    (fleet/copyhistory.py)."""
+    (fleet/copyhistory.py). The two epochs are those of the lead lists that
+    began and ended the term. Both leads of a move record the same one, so it
+    says which move it was, and no clock does."""
     return [*(fleet.get("terms") or []),
             {"since": fleet.get("promoted_at"), "until": until,
-             "took_from": fleet.get("handover_from"), "handed_to": handed_to}]
+             "took_from": fleet.get("handover_from"), "handed_to": handed_to,
+             "since_epoch": active_since_of(fleet), "until_epoch": until_epoch}]
 
 
 def terms_of(fleet: dict) -> list[dict]:
@@ -510,7 +514,7 @@ def handover(paths, state: LeadState, registry, new_lead_id: str,
             return None
         try:
             _write(paths, dict(read, leads=new_roster, lead_list=protocol.encode(endpoints),
-                               retired_at=at, terms=_terms_with(read, at, new_lead_id)))
+                               retired_at=at, terms=_terms_with(read, at, new_lead_id, epoch)))
         except OSError as err:
             log.error("could not write fleet.json to hand the lead role over (%s); this "
                       "lead goes on serving", type(err).__name__)
@@ -524,7 +528,8 @@ def handover(paths, state: LeadState, registry, new_lead_id: str,
 
 
 def step_down(paths, state: LeadState, leads: list, lead_list: dict, by_lead: str,
-              at: str, rule: dict | None = None, term: dict | None = None) -> bool:
+              at: str, rule: dict | None = None, term: dict | None = None,
+              began: int | None = None) -> bool:
     """This lead serves, and another lead of its roster answers that it is
     the active one with a newer list (it took the role while this one was
     away: `fleet lead promote --old-lead-gone`). This lead takes that
@@ -537,7 +542,9 @@ def step_down(paths, state: LeadState, leads: list, lead_list: dict, by_lead: st
     this one's term began lower: stepdown.verdict): the same, to a lead
     this one lists retired, which is otherwise refused; ``rule`` (both
     terms' epochs) and ``term`` (what this lead did during its term,
-    stepdown.term_list) are kept in the record, for `fleet status`."""
+    stepdown.term_list) are kept in the record, for `fleet status`.
+    ``began``: the epoch at which the new lead says its term began. It goes
+    in this lead's ``terms`` and decides nothing here."""
     with state._lock:
         # An active lead, serving or superseded (a probe already said it was
         # replaced: stepping down tells it by whom, and what it is now).
@@ -594,6 +601,8 @@ def step_down(paths, state: LeadState, leads: list, lead_list: dict, by_lead: st
             if mine is not None:
                 fresh = [dict(mine, role=e["role"]) if e["lead_id"] == state.lead_id else e
                          for e in fresh]
+        if began is None or not 1 <= began <= new_list.epoch:
+            began = new_list.epoch
         record = {"at": at, "epoch": new_list.epoch, "lead_id": by_lead,
                   "from_epoch": state.endpoints.epoch, "notice": "pending"}
         if rule is not None:
@@ -607,7 +616,7 @@ def step_down(paths, state: LeadState, leads: list, lead_list: dict, by_lead: st
             try:
                 out = dict(read, leads=fresh, lead_list=protocol.encode(new_list),
                            stepped_down=record, retired_at=at,
-                           terms=_terms_with(read, at, by_lead))
+                           terms=_terms_with(read, at, by_lead, began))
                 for gone in ("unplanned", "promoted_at", "handover_from", "superseded",
                              "active_since"):
                     out.pop(gone, None)
