@@ -645,7 +645,7 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
     | `sources` | source lead | `term` (when it stopped leading), `terms` (each time it led, the lead it took the role from and the one it handed it to) |
     | `buckets` | source lead and bucket | `bucket_id` (this lead's), `first` and `last` hour on the source, `lacks` (the periods the source does not hold), `joined` (its `joined_at`) |
     | `hours` | source lead, bucket and hour | `state` (`done`, `failed` or `gone`), `total` (the most values the source counted), `term`, `since` and `until` (its first and last point), `why` |
-    | `asked` | source lead, and this lead's own bucket there or an empty name for the rest | `moves` (each move of the role to or from the source that was known when a run last read all of it, while the source did not lead) |
+    | `asked` | source lead, and this lead's own bucket there or an empty name for the rest | `moves` (each move of the role to or from the source that was known when a run last read all of it, while the source did not lead, and for the own bucket while this lead did) |
     | `own_written` | hour of that bucket that needed values from the source | `empty` (nothing of the hour was here before the first write, recorded before it, so that a run stopped in between still copies the inference service's measurements) |
 
     An hour with no row is pending. When this lead's bucket was deleted and
