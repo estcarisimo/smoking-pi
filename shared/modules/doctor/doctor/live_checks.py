@@ -2841,6 +2841,11 @@ def _container_env(docker: Docker, container: str, names=(),
 #: What gives Grafana its JWT settings, and the only list of them.
 _ACCESS_LOGIN_FILE = "editions/pro/docker-compose.access-login.yml"
 
+#: What the CLI takes for a team and for an audience tag (tunnel_team_valid and
+#: tunnel_aud_valid in cli/lib/tunnel.sh). With any other value it leaves the file out.
+_ACCESS_TEAM_RE = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
+_ACCESS_TAG_RE = re.compile(r"[0-9a-f]{64}")
+
 
 def _access_login_env(repo, team: str, tag: str) -> dict[str, str]:
     """The JWT settings of a Grafana that takes the tokens of this application."""
@@ -2888,6 +2893,10 @@ def check_grafana_access_login(repo, docker: Docker | None = None,
         if not tag:
             return skipped(name, "Grafana has only its own login (`smoking-pi tunnel sso`)")
         return result(name, [], f"Grafana has only its own login: {why}")
+    if not (_ACCESS_TEAM_RE.fullmatch(team) and _ACCESS_TAG_RE.fullmatch(tag)):
+        return result(name, [Finding(
+            f"the audience tag or the team in {path} is not one, so Grafana is to have only "
+            "its own login. Set the tag again: `sudo smoking-pi tunnel sso TAG`")], "")
     try:
         expected = _access_login_env(repo, team, tag)
     except (OSError, yaml.YAMLError, KeyError, TypeError):

@@ -582,17 +582,33 @@ cmd_restore() {
             = "$(sed -n 's/^MCP_API_TOKEN=//p' "$dir/env" | tail -1)" ] && [ -f "$ENV_FILE" ] || token_changed=1
         # Put in place only once its profiles are right, so that no run that
         # stops here leaves one that starts the tunnel.
-        local new tunnel_was=0
-        mkdir -p "$(dirname "$ENV_FILE")" && new="$(mktemp "$(dirname "$ENV_FILE")/.env.XXXXXX")"
+        local new="" tunnel_was=0
         if ( ENV_FILE="$dir/env"; profile_on tunnel ); then tunnel_was=1; fi
+        # The backup's file never turns the tunnel on, so no Grafana that takes
+        # Access's tokens stays. Before $new, which holds passwords, because this can
+        # take 30 seconds. The stack's start makes it again.
+        if [ "$tunnel_was" = 1 ] || tunnel_sso_set; then
+            stack_lock
+            if ! tunnel_sso_revoke COMPOSE_PROFILES ""; then
+                tunnel_sso_make
+                echo "The restore stopped, and nothing was changed: put that right, then run it again." >&2
+                exit 1
+            fi
+        fi
         # A backup from before a retirement brings its profile back.
-        if ! install -m 0600 "$dir/env" "$new" || ! ( ENV_FILE="$new"; ENV_STAGED=1; retire_profiles && tunnel_profile_off ) \
-                || ! tunnel_sso_place "$new"; then
+        if ! mkdir -p "$(dirname "$ENV_FILE")" || ! new="$(mktemp "$(dirname "$ENV_FILE")/.env.XXXXXX")" \
+                || ! install -m 0600 "$dir/env" "$new" || ! ( ENV_FILE="$new"; ENV_STAGED=1; retire_profiles && tunnel_profile_off ) \
+                || ! mv "$new" "$ENV_FILE"; then
             rm -f "$new"
+            tunnel_sso_make
             echo "The restore stopped, and nothing was changed: the env file could not be written." >&2
             exit 1
         fi
         echo "  env file restored to $ENV_FILE"
+        if [ -n "$TUNNEL_SSO_OWED" ]; then
+            TUNNEL_SSO_OWED=""
+            echo "  Grafana's container is removed until the stack starts ($(cli_name) up): it had the sign-in with Access"
+        fi
         if ! tunnel_unchecked "the backup is from when it was last on, and the name may have lost its login since" "$tunnel_was"; then
             echo "The restore stopped before the config and the volumes: put that right, then run it again." >&2
             exit 1

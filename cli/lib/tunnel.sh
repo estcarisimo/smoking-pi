@@ -305,12 +305,19 @@ tunnel_profile_off() {
 # --- Grafana's sign-in with Access's token (`tunnel sso`) ---
 
 # The team and the audience tag whose tokens Grafana is to accept, or nothing.
+# $1 and $2, if given: a setting, and a value to take in place of the env file's.
 # Compose gets docker-compose.access-login.yml by this and nothing else, so with
 # the tunnel off, for any reason, Grafana has only its own login.
 tunnel_sso_wanted() {
-    local team aud
-    if ! edition_has_profile tunnel || ! profile_on tunnel; then return 0; fi
-    team="$(env_get CLOUDFLARE_ACCESS_TEAM)"; aud="$(env_get CLOUDFLARE_ACCESS_AUD)"
+    local list team aud
+    edition_has_profile tunnel || return 0
+    list="$(profiles)"; team="$(env_get CLOUDFLARE_ACCESS_TEAM)"; aud="$(env_get CLOUDFLARE_ACCESS_AUD)"
+    case "${1:-}" in
+        COMPOSE_PROFILES) list="$(profiles_clean "$2")" ;;
+        CLOUDFLARE_ACCESS_TEAM) team="$2" ;;
+        CLOUDFLARE_ACCESS_AUD) aud="$2" ;;
+    esac
+    [[ ",$list," == *,tunnel,* ]] || return 0
     # (Both go into a JSON value: Grafana does not start with a broken one.)
     if tunnel_team_valid "$team" && tunnel_aud_valid "$aud"; then echo "$team $aud"; fi
 }
@@ -321,10 +328,10 @@ tunnel_team_valid() { [[ "$1" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; }
 tunnel_aud_valid() { [[ "$1" =~ ^[0-9a-f]{64}$ ]]; }
 
 # The JWT settings that Grafana's container is to have, one per line and sorted:
-# all that the overlay sets, or none.
+# all that the overlay sets, or none. $@: as for tunnel_sso_wanted.
 tunnel_sso_settings() {
     local wanted
-    wanted="$(tunnel_sso_wanted)"
+    wanted="$(tunnel_sso_wanted "$@")"
     [ -n "$wanted" ] || return 0
     sed -n "s/^ *\\(GF_AUTH_JWT_[A-Z_]*\\): [\"']\\(.*\\)[\"']\$/\\1=\\2/p" "$EDITION_DIR/docker-compose.access-login.yml" \
         | sed "s/\${CLOUDFLARE_ACCESS_TEAM:?}/${wanted% *}/g; s/\${CLOUDFLARE_ACCESS_AUD:?}/${wanted#* }/g" | LC_ALL=C sort
@@ -339,12 +346,12 @@ tunnel_sso_set() {
 # Grafana's containers, one per line: "ID STATE KIND". The kind is `right`, when
 # its JWT settings are those of the settings; `tokens`, when it takes others, or
 # any that it should not; `none`, when it takes none and should; or `unknown`.
-# Status 4: Docker did not say.
+# Status 4: Docker did not say. $@: as for tunnel_sso_wanted.
 tunnel_sso_look() {
     local ids id want got kind
     ids="$(docker ps -aq --filter "label=com.docker.compose.project=$(project_assumed)" \
         --filter label=com.docker.compose.service=grafana 2>/dev/null 9>&-)" || return 4
-    want="$(tunnel_sso_settings)"
+    want="$(tunnel_sso_settings "$@")"
     for id in $ids; do
         # (Only these settings: the others hold passwords.)
         if ! got="$(docker inspect -f '{{.State.Status}}{{range .Config.Env}}{{if ge (len .) 12}}{{if eq (slice . 0 12) "GF_AUTH_JWT_"}}{{println}}{{.}}{{end}}{{end}}{{end}}' "$id" 9>&-)"; then
@@ -366,11 +373,12 @@ tunnel_sso_look() {
 TUNNEL_SSO_OWED=""
 TUNNEL_SSO_SAID=""
 
-# Removes the Grafana that takes tokens against the settings of env file $1. Its data
-# is in a volume. Status 1: it is still there, or Docker did not say.
+# Removes the Grafana that takes tokens against the settings. Its data is in a
+# volume. $@: as for tunnel_sso_wanted, for a setting about to change. Status 1: it
+# is still there, or Docker did not say.
 tunnel_sso_revoke() {
     local look ids how="may STILL RUN"
-    if ! look="$(ENV_FILE="$1"; tunnel_sso_look)" || grep -q ' unknown$' <<<"$look"; then
+    if ! look="$(tunnel_sso_look "$@")" || grep -q ' unknown$' <<<"$look"; then
         # (With nothing set, Compose says it when something starts.)
         tunnel_sso_set || return 0
         tunnel_sso_warn "Docker did not say how Grafana signs people in."
@@ -396,13 +404,16 @@ tunnel_sso_warn() {
     TUNNEL_SSO_SAID=1
 }
 
+# Whether this host's role has no Grafana: `up` removes the one that is there.
+tunnel_sso_left_out() { [[ " $(role_excluded_services) " == *" grafana "* ]]; }
+
 # Makes the Grafana that tunnel_sso_revoke found not to be as the settings say.
 # compose_up, not compose, which would come back here. A failure is said, and
 # TUNNEL_SSO_OWED keeps it.
 tunnel_sso_make() {
     local -a how=(--no-start --no-deps)
     [ -n "$TUNNEL_SSO_OWED" ] || return 0
-    case " $(role_excluded_services) " in *" grafana "*) TUNNEL_SSO_OWED=""; return 0 ;; esac
+    if tunnel_sso_left_out; then TUNNEL_SSO_OWED=""; return 0; fi
     if [ "$TUNNEL_SSO_OWED" = running ]; then
         echo "Restarting Grafana, because how it signs people in changes (at most three minutes)." >&2
         how=(-d --no-deps --wait --wait-timeout 180)
@@ -411,22 +422,25 @@ tunnel_sso_make() {
     echo "WARNING: Docker did not make Grafana again, or it is not ready (Docker says why above). To try again: $(cli_name) up" >&2
 }
 
-# File $1 as the env file. When that changes whose tokens Grafana takes, the old
-# container goes before it, and the new one comes after it. Status 1: nothing was
-# written. TUNNEL_SSO_ANYWAY: written also when the old one stays.
-tunnel_sso_place() {
+# env_set, for the settings that say whose tokens Grafana takes. When $1=$2 changes
+# that, the old container goes first, and the new one comes last. The env file is
+# read only once the old one is gone, which takes up to 30 seconds: another command
+# may write another setting meanwhile. Status 1: nothing was written.
+# TUNNEL_SSO_ANYWAY: written also when the old container stays.
+tunnel_sso_env_set() {
     local rc=0
-    if [ "$(tunnel_sso_wanted)" = "$(ENV_FILE="$1"; tunnel_sso_wanted)" ]; then
-        mv -f "$1" "$ENV_FILE"
-        return
-    fi
+    # Not over what another command writes while this one waits for it.
+    if tunnel_sso_set; then stack_lock; fi
+    if [ "$(tunnel_sso_wanted)" = "$(tunnel_sso_wanted "$1" "$2")" ]; then env_put "$1" "$2"; return; fi
     stack_lock
-    if tunnel_sso_revoke "$1"; then mv -f "$1" "$ENV_FILE" || rc=1
-    elif [ -n "${TUNNEL_SSO_ANYWAY:-}" ]; then
+    if tunnel_sso_revoke "$1" "$2"; then env_put "$1" "$2" || rc=1
+    elif [ -n "${TUNNEL_SSO_ANYWAY:-}" ] || tunnel_sso_left_out; then
         TUNNEL_SSO_OWED=""
-        mv -f "$1" "$ENV_FILE"
+        env_put "$1" "$2"
         return
-    else rc=1
+    else
+        rc=1
+        echo "$1 could not be written: $ENV_FILE is as it was." >&2
     fi
     tunnel_sso_make
     return "$rc"
@@ -438,7 +452,7 @@ tunnel_sso_place() {
 tunnel_sso_guard() {
     if [ ! -f "$ENV_FILE" ] || ! edition_has_profile tunnel; then return 0; fi
     stack_lock
-    if ! tunnel_sso_revoke "$ENV_FILE"; then TUNNEL_SSO_OWED=""; return 1; fi
+    if ! tunnel_sso_revoke; then TUNNEL_SSO_OWED=""; return 1; fi
     # (An `up` of the whole stack makes it, and does not wait for it.)
     case "$*" in
         up|"up -d"|"up -d --remove-orphans") TUNNEL_SSO_OWED="" ;;

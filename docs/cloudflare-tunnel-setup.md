@@ -215,19 +215,23 @@ If the command is interrupted, no Grafana runs with a sign-in that the settings 
 describe. Grafana can be down then, and `smoking-pi up` makes it again. If Docker
 cannot make the new container, the command says so, and `up` tries again too.
 
+`restore` does the first two steps before it asks you to confirm. Grafana's container
+comes back when the stack starts. If you answer no, or restore with `--no-start`, run
+`smoking-pi up`.
+
 If Docker does not remove the old container, `tunnel sso`, `restore` and `config set`
 stop before they write anything. `tunnel disable` has removed the connector by then,
 and leaves the profile on. A `check` that finds the name open, and `up` on another
-machine, turn the tunnel off all the same. They stop Grafana if Docker lets them, and
-show a warning. `up` and `restart` never start such a container, and start the other
-services.
+machine, turn the tunnel off all the same. So does `role probe`. They stop Grafana if
+Docker lets them, and show a warning. `up` and `restart` never start such a container,
+and start the other services. They fail only when you named `grafana`.
 
 Three things can still leave a Grafana that takes tokens against your settings, until
 the next `smoking-pi up`:
 
 - Somebody edited the env file by hand.
-- A `check` or an `up` turned the tunnel off, and Docker neither removed nor stopped the
-  container. The warning says so.
+- A `check`, an `up` or `role probe` turned the tunnel off, and Docker neither removed
+  nor stopped the container. The warning says so.
 - The disk or card is in another machine, which has booted. Docker starts Grafana's
   container as it was made, as it does the connector's
   ([Start the connector](#2-start-the-connector)).

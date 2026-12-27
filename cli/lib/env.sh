@@ -27,6 +27,15 @@ env_quote() {
 curl_cfg_quote() { printf '%s' "$1" | sed 's/[\\"]/\\&/g'; }
 
 env_set() {
+    # The settings of Grafana's sign-in have an order of their own (cli/lib/tunnel.sh),
+    # but not in ENV_STAGED, a file that is not in place yet.
+    case "${ENV_STAGED:-}$1" in
+        COMPOSE_PROFILES|CLOUDFLARE_ACCESS_*) tunnel_sso_env_set "$@" ;;
+        *) env_put "$@" ;;
+    esac
+}
+
+env_put() {
     # Add or replace VAR=value, keeping the rest of the file and its mode:
     # this file holds every secret, so a widened mode here undoes what
     # `passwords` checks for.
@@ -34,29 +43,15 @@ env_set() {
     # without errexit: with a full disk, a file cut short or empty would
     # replace the one with every password.
     local k="$1" v tmp
-    # Not over what another command writes while this one waits for it.
-    case "${ENV_STAGED:-}$k" in
-        COMPOSE_PROFILES|CLOUDFLARE_ACCESS_*) if tunnel_sso_set; then stack_lock; fi ;;
-    esac
     v="$(env_quote "$2")"
     tmp="$(mktemp "$(dirname "$ENV_FILE")/.env.XXXXXX")" || return 1
     if ! env_written "$k" "$v" > "$tmp" \
             || ! { chmod --reference="$ENV_FILE" "$tmp" 2>/dev/null || chmod 600 "$tmp"; } \
-            || ! env_place "$k" "$tmp"; then
+            || ! mv "$tmp" "$ENV_FILE"; then
         rm -f "$tmp"
         echo "$k could not be written: $ENV_FILE is as it was." >&2
         return 1
     fi
-}
-
-# File $2 as the env file, for a change of $1. The settings of Grafana's sign-in
-# have their own order (cli/lib/tunnel.sh), but not in ENV_STAGED, a file that is
-# not in place yet.
-env_place() {
-    case "${ENV_STAGED:-}$1" in
-        COMPOSE_PROFILES|CLOUDFLARE_ACCESS_*) tunnel_sso_place "$2" ;;
-        *) mv "$2" "$ENV_FILE" ;;
-    esac
 }
 
 # The env file with VAR=value in it, on standard output.

@@ -80,6 +80,7 @@ STUB
     # SIGNAL_AT: `CALL before` or `CALL after`: Ctrl-C, to every program of the command
     # (whose process group is in `pid`), once, before or after what CALL does: ps,
     # inspect, stop, rm or up of Grafana here, or mv of the env file.
+    # STOP_WAITS: `stop` ends once this file is there.
     # GRAFANA_SIGNAL: what reaches the command (in `pid`) while Grafana is made, once:
     # `before` the new container is there, or `after` it runs.
     cat > bin/docker <<'STUB'
@@ -106,6 +107,8 @@ case "$*" in
 esac
 grafana_starts() { grafana_made "$*"; rm -f "$GRAFANA.stopped"; }
 case "$*" in
+    *" -f docker-compose.role-probe.yml "*" config --services") printf 'influxdb\npostgres\nsmokeping\n' ;;
+    *" exec -T fleet-agent python -m fleet.status"*) echo '{"state":"enrolled","enrolled":true,"data":{"capable":true}}' ;;
     *" config --services") printf 'influxdb\ngrafana\npostgres\nsmokeping\n' ;;
     # The connector's restart policy is what its file holds.
     *" up --no-start "*" cloudflared") echo unless-stopped > "$CONNECTOR" ;;
@@ -127,7 +130,9 @@ case "$*" in
         if [ -e "$GRAFANA.stopped" ]; then echo exited; else echo "${STATE:-running}"; fi
         cat "$GRAFANA" ;;
     "stop -t 30 ba9876543210")
-        [ "$GRAFANA_STAYS" != running ] || exit 1; touch "$GRAFANA.stopped" ;;
+        [ "$GRAFANA_STAYS" != running ] || exit 1
+        touch "$GRAFANA.stopped"
+        while [ -n "$STOP_WAITS" ] && [ ! -e "$STOP_WAITS" ]; do sleep 0.05; done ;;
     "rm -f ba9876543210") [ -z "$GRAFANA_STAYS" ] || exit 1; rm -f "$GRAFANA" "$GRAFANA.stopped" ;;
     *" up --no-start "*" grafana") grafana_made "$*"; touch "$GRAFANA.stopped" ;;
     *" up "*" grafana")
@@ -200,6 +205,9 @@ interrupted() {
     [ -e signaled ]
     [ "$status" -ne 0 ]
     described
+    # No copy of the passwords, but in the moment before it becomes the env file.
+    [ "$1" = "mv before" ] || [ -z "$(compgen -G "$BATS_TEST_TMPDIR/.env.*")" ]
+    rm -f "$BATS_TEST_TMPDIR"/.env.*
 }
 
 # A tunnel token as Cloudflare makes one, for account $1.
@@ -1228,6 +1236,7 @@ sso_on() {
     for how in "the connector stays" "no tarball matches" "answered no"; do
         echo "$how"
         sso_on
+        : > "$CALLS"
         rm -rf b; mkdir -p b/volumes
         printf 'edition=pro\nproject=pro\nonline=0\n' > b/manifest
         cp "$SMOKING_PI_ENV_FILE" b/env
@@ -1241,11 +1250,14 @@ sso_on() {
         esac
         [ "$status" -eq 1 ]
         [ "$(setting COMPOSE_PROFILES)" = influxdb,mcp ]
-        # It runs, with its own login.
+        # Not made from the backup's settings over the volumes that are here.
+        [ ! -e "$GRAFANA" ]
+        [[ "$output" == *"Grafana's container is removed until the stack starts"* ]]
+        if grep -qE '^docker compose .* (down|up .*grafana)$' "$CALLS"; then false; fi
+        # The next start makes it, with its own login.
+        "$CLI" up
         [ -e "$GRAFANA" ]
-        [ ! -e "$GRAFANA.stopped" ]
         [ -z "$(accepts)" ]
-        if grep -q '^docker compose .* down' "$CALLS"; then false; fi
     done
     # A backup from before the tunnel, with the connector gone already.
     sso_on
@@ -1253,7 +1265,14 @@ sso_on() {
     printf 'COMPOSE_PROFILES=influxdb\n' > b/env
     run "$CLI" restore b --force <<< no
     [ "$status" -eq 1 ]
-    [ -z "$(accepts)" ]
+    [ ! -e "$GRAFANA" ]
+    # Without a start, none is made either.
+    sso_on
+    tar czf b/volumes/influxdb-data.tgz -T /dev/null
+    : > "$CALLS"
+    "$CLI" restore b --force --yes --no-start
+    [ ! -e "$GRAFANA" ]
+    if grep -q '^docker compose .* up ' "$CALLS"; then false; fi
 }
 
 @test "a stopped Grafana that takes tokens is made again, and not started, when the sign-in goes off" {
@@ -1383,16 +1402,20 @@ held() {
     [ "$(grep -c "WARNING: Docker did not remove Grafana's container" <<< "$output")" -eq 1 ]
 }
 
-@test "up and restart leave out a Grafana that Docker does not remove, and end as without it" {
+@test "up and restart leave out a Grafana that Docker does not remove, and fail only when it was named" {
     local command how
     for command in up restart; do
         echo "$command"
         held "$command"
         [ "$status" -eq 0 ]
         grep -q "^docker compose .* $command .*influxdb postgres smokeping\$" "$CALLS"
+        # Asked for by name, it fails, and what else is named starts.
         held "$command" grafana
-        [ "$status" -eq 0 ]
+        [ "$status" -eq 1 ]
         if grep -q "^docker compose .* $command " "$CALLS"; then false; fi
+        held "$command" grafana influxdb
+        [ "$status" -eq 1 ]
+        grep -q "^docker compose .* $command .*influxdb\$" "$CALLS"
         held "$command" influxdb
         [ "$status" -eq 0 ]
         grep -q "^docker compose .* $command .*influxdb\$" "$CALLS"
@@ -1405,6 +1428,9 @@ held() {
             [ -e "$GRAFANA.stopped" ]
         done
     done
+    # Setting a key that Grafana reads names it too.
+    held config set GF_SNAPSHOTS_ENABLED true
+    [ "$status" -eq 1 ]
     # One that runs is stopped, or said to run.
     stale_grafana; rm "$GRAFANA.stopped"
     GRAFANA_STAYS=1 run "$CLI" up
@@ -1513,6 +1539,36 @@ held() {
     wait "$other"
 }
 
+@test "a setting that another command writes while Grafana stops is kept" {
+    local command
+    for command in "tunnel sso off" "tunnel disable" "config set COMPOSE_PROFILES influxdb --no-apply"; do
+        echo "$command"
+        sso_on
+        rm -f go "$GRAFANA.stopped"
+        # shellcheck disable=SC2086
+        STOP_WAITS="$PWD/go" "$CLI" $command 3>&- &
+        local other=$!
+        while [ ! -e "$GRAFANA.stopped" ]; do sleep 0.05; done
+        "$CLI" config set PUBLIC_BASE_HOST 192.0.2.77 --no-apply
+        touch go
+        wait "$other"
+        [ "$(setting PUBLIC_BASE_HOST)" = 192.0.2.77 ]
+        [ -z "$(accepts)" ]
+        "$CLI" config unset PUBLIC_BASE_HOST --no-apply
+    done
+}
+
+@test "a host becomes a light probe also when Docker keeps its Grafana, which is said" {
+    sso_on
+    "$CLI" config set COMPOSE_PROFILES influxdb,mcp,fleet,tunnel --no-apply
+    GRAFANA_STAYS=1 run "$CLI" role probe
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"WARNING: Docker did not remove Grafana's container"*"It is stopped."*"This host is a light probe"* ]]
+    [ "$(setting SMOKING_PI_ROLE)" = probe ]
+    [ "$(setting COMPOSE_PROFILES)" = influxdb,fleet ]
+    [ -e "$GRAFANA.stopped" ]
+}
+
 @test "Ctrl-C at any point of turning the sign-in off leaves no Grafana that the settings do not describe" {
     local at when command
     for at in ps inspect stop rm mv up; do
@@ -1527,9 +1583,15 @@ held() {
             described
         done
     done
-    for command in "tunnel disable" "config set COMPOSE_PROFILES influxdb,mcp --no-apply" "tunnel sso $(printf 'f%.0s' $(seq 64))"; do
+    mkdir -p b/volumes
+    printf 'edition=pro\nproject=pro\nonline=0\n' > b/manifest
+    printf 'COMPOSE_PROFILES=influxdb,tunnel\n' > b/env
+    tar czf b/volumes/influxdb-data.tgz -T /dev/null
+    for command in "tunnel disable" "config set COMPOSE_PROFILES influxdb,mcp --no-apply" "restore b --force --yes" "tunnel sso $(printf 'f%.0s' $(seq 64))"; do
         for at in "ps before" "stop after" "rm after" "mv after" "up before"; do
             echo "$command: $at"
+            # (A restore makes no Grafana of its own.)
+            case "$command, $at" in restore*"up before") continue ;; esac
             sso_on
             # shellcheck disable=SC2086
             interrupted "$at" $command

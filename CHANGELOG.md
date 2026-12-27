@@ -61,8 +61,9 @@ version gets a matching GitHub release and git tag.
   sign-in off removes Grafana's old container before it writes the settings, so
   an interrupted command never leaves a Grafana that takes tokens against them.
   If Docker does not remove the container, `up` starts the rest of the stack
-  without it. `tunnel check` and the doctor's new `grafana-access-login` compare
-  every JWT setting of the container with the file that sets them. The real
+  without it, and fails only when `grafana` was named. `tunnel check` and the
+  doctor's new `grafana-access-login` compare every JWT setting of the container
+  with the file that sets them. The real
   Grafana image has accepted and refused tokens signed with a test key, and
   nothing has run against a real Cloudflare account
   (docs/cloudflare-tunnel-setup.md).

@@ -3156,9 +3156,10 @@ def _access_grafana(team=None, tag=ACCESS_TAG, **other):
                        _CONTAINER_ENV: (0, "\n".join(lines) + "\n")})
 
 
-def _access_check(tmp_path, docker, profiles="influxdb,tunnel", tag=ACCESS_TAG):
+def _access_check(tmp_path, docker, profiles="influxdb,tunnel", tag=ACCESS_TAG,
+                  team="example"):
     env = tmp_path / "env"
-    env.write_text(f"COMPOSE_PROFILES={profiles}\nCLOUDFLARE_ACCESS_TEAM=example\n"
+    env.write_text(f"COMPOSE_PROFILES={profiles}\nCLOUDFLARE_ACCESS_TEAM={team}\n"
                    f"CLOUDFLARE_ACCESS_AUD={tag}\n")
     return live_checks.check_grafana_access_login(
         REAL_REPO, docker, environ={"SMOKING_PI_ENV_FILE": str(env)})
@@ -3190,6 +3191,19 @@ def test_access_login_that_differs_from_the_settings_fails(tmp_path, grafana, se
     assert res.status is Status.FAIL
     assert said in res.findings[0].message
     assert "smoking-pi up" in res.findings[0].message
+
+
+@pytest.mark.parametrize("settings", [
+    {"tag": ACCESS_TAG.upper()}, {"tag": ACCESS_TAG[:-1]}, {"tag": "not-a-tag"},
+    {"team": "-example"}, {"team": "example.com"}, {"team": ""},
+])
+@pytest.mark.parametrize("grafana", [(), ("example",)])
+def test_access_login_with_a_value_the_cli_does_not_take_only_asks_for_the_tag(
+        tmp_path, settings, grafana):
+    res = _access_check(tmp_path, _access_grafana(*grafana), **settings)
+    assert res.status is Status.FAIL
+    assert "sudo smoking-pi tunnel sso TAG" in res.findings[0].message
+    assert "smoking-pi up" not in res.findings[0].message
 
 
 @pytest.mark.parametrize("name, value", [
