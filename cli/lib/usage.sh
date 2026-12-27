@@ -237,8 +237,16 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      read back here. Stop it and run it again at any time: it
                      goes on from there. The other lead has to let this
                      one read first; until then this prints the command to
-                     run on it. Deletes nothing on either. --status: hours
-                     done, pending, failed and gone.
+                     run on it. Deletes nothing on either. Once this Pi
+                     leads, it also copies what its own InfluxDB lacks of its
+                     own measurements, such as the weeks it kept no store.
+                     The last line is 'Done:', 'Done, except what this
+                     bucket's retention refuses:', 'Done for now:' (this Pi
+                     does not lead yet), or 'NOT DONE:' with an error and,
+                     above it, the command to run for each lead that led and
+                     is not finished. A run that cannot start says why
+                     instead (docs/fleet.md, "Bringing the history over").
+                     --status: hours done, pending, failed and gone.
   fleet lead catch-up [--yes]
                      Probes hold a newer lead list than this lead's (a lead
                      restored from an older backup), or another lead's at its

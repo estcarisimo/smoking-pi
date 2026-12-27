@@ -108,6 +108,13 @@ role_probe_dashboards_line() {
     fi
 }
 
+# Said at the end of whatever makes a dedicated lead: `role lead`, `install
+# --role lead`, `fleet lead install` and `cloud apply`.
+role_lead_no_alerts_said() {
+    echo "This lead sends no alerts: a dedicated lead runs no alerter. A probe that keeps its store sends its"
+    echo "own, once they are on there (smoking-pi enable alerts). Nothing alerts for a probe with no store under it."
+}
+
 role_describe() {
     case "$1" in
         all) echo "all: this host measures, stores and shows (SmokePing, the web admin, Grafana)" ;;
@@ -243,7 +250,7 @@ role_show() {
 }
 
 role_to_lead() {
-    local stop="$1" cli p next name off=() created rc=0
+    local stop="$1" quiet="${2:-}" cli p next name off=() created rc=0
     cli="$(cli_name)"
     # A light probe is a probe of a fleet; a dedicated lead is no probe and
     # leads one. Through `all` (Grafana back, the agent still on), so that
@@ -326,6 +333,7 @@ role_to_lead() {
     else
         echo "'$cli fleet status' shows its fleet and its place in it."
     fi
+    [ "$quiet" = quiet ] || role_lead_no_alerts_said
 }
 
 # Whether this host's fleet agent is an enrolled probe whose data plane
@@ -594,7 +602,9 @@ role_no_store_refused() {
         if [ "$(role_lead_alerts)" = unknown ]; then
             echo "Whether this probe's lead alerts for its probes is not known yet (its fleet agent has had no answer from it). This host's alerts are on, and with no store they go: nothing might alert for it. Nothing was changed." >&2
         else
-            echo "This probe's lead does not alert for its probes (a dedicated lead, a lead with alerts off, or one too old to say). This host's alerts are on, and with no store they go: nothing would alert for it. Nothing was changed." >&2
+            echo "This probe's lead does not alert for its probes. This host's alerts are on, and with no store they go: nothing would alert for it. Nothing was changed." >&2
+            echo "If the lead also measures, turn its alerts on there ($cli enable alerts), upgrade it if it is older than this host, and try again after the next heartbeat." >&2
+            echo "A dedicated lead runs no alerter, so it never alerts for a probe: under one, keep this probe's store. $cli role probe, without --no-store, keeps the store and the alerts." >&2
         fi
         echo "To go anyway, knowing it: $cli role probe --no-store --without-alerts" >&2
         return 0

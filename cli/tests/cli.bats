@@ -6930,10 +6930,53 @@ TWO_LEADS_JOINED='{"joined": true, "fleet_id": "0b1e2f3a-0000-4000-8000-00000000
     # A replaced lead (which join --self refuses): no such hint.
     STUB_FLEET_LEAD='{"role": "lead", "state": "serving", "fleet_id": "0b1e2f3a-0000-4000-8000-000000000001", "lead": {"fleet_name": "Home", "nodes": {}, "role": "active", "epoch": 3, "superseded": {"epoch": 4, "lead_id": "x", "at": "2027-01-15T08:00:00Z"}}}' run "$CLI" fleet status
     [[ "$output" != *"join --self"* ]]
-    [[ "$output" == *"enrolled:   not needed (this host is the lead)"* ]]
+    [[ "$output" == *"enrolled:   no, or its agent is off: this host is not the fleet's active lead"* ]]
     printf 'FLEET_LEAD_MODE=dedicated\n' >> "$SMOKING_PI_ENV_FILE"
     run "$CLI" fleet status
     [[ "$output" == *"enrolled:   not needed (this host is the lead)"* ]]
+}
+
+@test "fleet status on a retired or a standby lead whose own agent is off: its measurements reach no other lead" {
+    local role
+    for role in retired standby; do
+        printf "$LEAD_ENV" > "$SMOKING_PI_ENV_FILE"
+        export STUB_FLEET_LEAD="{\"role\": \"lead\", \"state\": \"serving\", \"fleet_id\": \"0b1e2f3a-0000-4000-8000-000000000001\", \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {}, \"role\": \"$role\", \"epoch\": 3}}"
+        run "$CLI" fleet status
+        [ "$status" -eq 0 ]
+        [[ "$output" == *"enrolled:   no, or its agent is off: this host is not the fleet's active lead, so its own measurements reach that lead only through its agent (sudo smoking-pi enable fleet, then look at this line again)"* ]]
+        [[ "$output" != *"this host is the lead)"* ]]
+        # Its own measurements are to stay out of the fleet, or there are none.
+        printf 'FLEET_LEAD_MODE=dedicated\n' >> "$SMOKING_PI_ENV_FILE"
+        run "$CLI" fleet status
+        [[ "$output" == *"enrolled:   not needed (FLEET_LEAD_MODE=dedicated: this host's own measurements stay out of the fleet)"* ]]
+        printf 'SMOKING_PI_ROLE=lead\n' >> "$SMOKING_PI_ENV_FILE"
+        run "$CLI" fleet status
+        [[ "$output" == *"enrolled:   not needed (this host measures nothing)"* ]]
+    done
+}
+
+@test "fleet status on a lead that alerts for no probe names the probes with no store, and what to run" {
+    lead_with() {
+        export STUB_FLEET_LEAD="{\"role\": \"lead\", \"state\": \"serving\", \"fleet_id\": \"0b1e2f3a-0000-4000-8000-000000000001\", \"lead\": {\"fleet_name\": \"Home\", \"nodes\": {\"active\": 2}, \"role\": \"active\", \"epoch\": 3, \"store\": {\"state\": \"ready\"}, $1}}"
+    }
+    printf "$LEAD_ENV" > "$SMOKING_PI_ENV_FILE"
+    lead_with '"alerts_for_probes": false, "probes_with_no_store": ["Attic", "Cabin"]'
+    run "$CLI" fleet status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"NO ALERTS:  nothing alerts for Attic, Cabin: a probe with no store runs no alerter, and alerts are off on this lead: smoking-pi enable alerts"* ]]
+    printf 'SMOKING_PI_ROLE=lead\nFLEET_LEAD_MODE=dedicated\n' >> "$SMOKING_PI_ENV_FILE"
+    run "$CLI" fleet status
+    [[ "$output" == *"this dedicated lead runs none either. To have alerts, give the probe its store again: on it, smoking-pi role probe --store, then smoking-pi enable alerts if it says that its own are off"* ]]
+    [[ "$output" != *"alerts are off on this lead"* ]]
+    # With no such probe, with alerts on, and from a lead too old to say.
+    local facts
+    for facts in '"alerts_for_probes": false, "probes_with_no_store": []' \
+            '"alerts_for_probes": true, "probes_with_no_store": ["Cabin"]' '"nodes_ahead": 0'; do
+        lead_with "$facts"
+        run "$CLI" fleet status
+        [ "$status" -eq 0 ]
+        [[ "$output" != *"NO ALERTS"* ]]
+    done
 }
 
 @test "fleet lead promote --old-lead-gone: says what is lost, needs the fleet's name, then takes the role" {
@@ -8105,7 +8148,9 @@ os.execvp("bash", ["bash", "-c", sys.argv[1]])' "$1"
     [ "$status" -eq 0 ]
     [[ "$output" == *"role:       lead, lead mode node (its own measurements are in the Fleet views)"* ]]
     [[ "$output" == *"leads:      https://192.0.2.10:8443"* ]]
-    [[ "$output" == *"enrolled:   not needed (this host is the lead)"* ]]
+    # No lead service answers: whether this host still leads is not known.
+    [[ "$output" == *"enrolled:   not known: this host's lead service does not say now whether this host is the fleet's active lead."* ]]
+    [[ "$output" != *"this host is the lead)"* ]]
     [[ "$output" != *"Join a fleet"* ]]
     [[ "$output" != *"enable fleet"* ]]
     printf 'FLEET_LEAD_MODE=dedicated\n' >> "$SMOKING_PI_ENV_FILE"
@@ -9300,6 +9345,8 @@ STUB
     [[ "$output" == *"Published on 203.0.113.7, a public address: the fleet lead 8443, and no other port."* ]]
     [[ "$output" == *"On this host's loopback only: Grafana 3000, InfluxDB 8086."* ]]
     [[ "$output" == *"fleet init --url https://203.0.113.7:8443"* ]]
+    [[ "$output" == *"This lead sends no alerts: a dedicated lead runs no alerter."* ]]
+    [ "$(grep -c 'sends no alerts' <<< "$output")" -eq 1 ]
     # Without --listen, empty: the lead listens where every other port does.
     rm -f "$SMOKING_PI_ENV_FILE"
     run "$CLI" install --yes
@@ -9428,6 +9475,7 @@ STUB
     [ "$status" -eq 0 ] || { echo "$output"; false; }
     [[ "$output" == *"already a dedicated lead"* ]]
     [[ "$output" == *"nothing to change"* ]]
+    [[ "$output" == *"This lead sends no alerts: a dedicated lead runs no alerter."* ]]
     cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/env.first"
     compose_calls | grep -q ' up -d'
     # Another --listen moves it; the passwords stay.
@@ -9741,6 +9789,8 @@ sudo -n smoking-pi fleet init --yes --url 'https://203.0.113.7:8443' --name 'Hom
     [[ "$output" == *"ssh admin@192.0.2.10 sudo smoking-pi fleet token --name NAME"* ]]
     [[ "$output" == *"ssh -L 3000:localhost:3000 admin@192.0.2.10"* ]]
     [[ "$output" != *promote* ]]
+    [[ "${lines[-2]}" == "This lead sends no alerts: a dedicated lead runs no alerter."* ]]
+    [[ "${lines[-1]}" == *"own, once they are on there (smoking-pi enable alerts). Nothing alerts for a probe with no store"* ]]
     # The host's standard input gets the package script, and nothing after it.
     [ -s "$SSH_LOG.stdin.2" ]
     [ ! -s "$SSH_LOG.stdin.3" ]
@@ -10467,6 +10517,7 @@ lead_env() {
     grep -q '^FLEET_NODE_ID=' "$SMOKING_PI_ENV_FILE"
     [[ "$output" == *"Turned off (a lead does not run them): mcp alerts pathmeter"* ]]
     [[ "$output" == *"What it measured before is kept"* ]]
+    [[ "$output" == *"This lead sends no alerts: a dedicated lead runs no alerter."* ]]
     [[ "$output" == *"Next, create the fleet: smoking-pi fleet init --url https://192.0.2.10:8443"* ]]
     run compose_calls
     [[ "$output" == *"-f docker-compose.yml -f docker-compose.role-lead.yml -f docker-compose.fleet-lead.yml up -d --remove-orphans"* ]]
@@ -11201,6 +11252,7 @@ no_store_ready() {
     run "$CLI" role probe --no-store
     [ "$status" -eq 1 ]
     [[ "$output" == *"lead does not alert for its probes"* ]]
+    [[ "$output" == *"A dedicated lead runs no alerter, so it never alerts for a probe: under one, keep this probe's store."* ]]
     cmp "$SMOKING_PI_ENV_FILE" "$BATS_TEST_TMPDIR/before"
     run compose_calls
     [[ "$output" != *" stop "* ]]

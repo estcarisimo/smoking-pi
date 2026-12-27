@@ -307,6 +307,7 @@ install_lead_settle() {
     fleet_lead_credential_ensure || true
     enable_unit
     install_exposure || true
+    role_lead_no_alerts_said
 }
 
 cmd_install() {
@@ -570,7 +571,7 @@ cmd_install() {
         # A dedicated lead's first start is `role lead`'s, over settings no
         # service has started on: nothing that measures ever runs here.
         if [ "$role" = lead ]; then
-            if ! role_to_lead 1; then
+            if ! role_to_lead 1 quiet; then
                 # Without the role written, `up` would start measuring.
                 [ "$(host_role)" = lead ] || install_failed "making this host a lead failed" "role lead"
                 install_failed "starting the lead failed"
@@ -659,6 +660,7 @@ cmd_install() {
     echo
     if [ "$role" = lead ]; then
         echo "Installed: the $edition edition, as a dedicated lead. It measures nothing."
+        role_lead_no_alerts_said
         echo "'$(cli_name) doctor --live' checks it."
     else
         echo "Installed: the $edition edition. The first measurements arrive after one"

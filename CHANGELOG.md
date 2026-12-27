@@ -224,6 +224,41 @@ version gets a matching GitHub release and git tag.
 
 ### Fixed
 
+- **`fleet lead copy-history` could say `Done` and leave weeks of the new lead's
+  own history behind.** A Pi that ran for some weeks with no store
+  (`role probe --no-store`) has those weeks only on the lead that led then. When
+  that Pi became the lead, the command skipped its own measurements, because
+  they "are in its own InfluxDB". Wiping the old lead would have lost the weeks
+  for good. On the active lead, the command now compares this Pi's own hours
+  with the old lead's copy, value by value, and writes the missing values to
+  this Pi's own InfluxDB. A value that this Pi has is never written over, and a
+  detection that the inference service withdrew does not come back. Every run now
+  ends with the state of each lead that led before. It prints the command for each
+  one that is not finished, then `Done:`, or `NOT DONE` with an error. A lead that
+  led again since it was copied is not finished, whatever the clocks of the leads
+  say, because both leads of a move now record the lead list epoch of it. An old lead
+  that `fleet lead remove` took off the list counts as finished. Hours that a
+  retention on `INFLUX_BUCKET` refuses do not hold the command up. It counts them
+  in every run, says that they are only on the old lead's disk, and ends with
+  `Done, except what this bucket's retention refuses:`. On a standby these hours
+  wait until it leads, and the command ends with `Done for now:`. The first run of
+  a lead that always had a store takes longer, by about the time of one more
+  probe.
+- **`fleet status` on a retired lead called its agent "not needed (this host is
+  the lead)".** A retired lead is not the lead. With its agent off, what it
+  measures reaches no other lead, and the line read as nothing to do. On a
+  retired, standby, replaced or removed lead, the line now says that and gives
+  the command, `sudo smoking-pi enable fleet`. When the lead service does not
+  answer or has no fleet yet, the line says that it is not known whether this
+  host leads.
+- **Nothing said that a dedicated lead alerts for no probe.** A probe with no
+  store runs no alerter and counts on its lead, and a dedicated lead runs none
+  either. An operator could have both and learn of it from an outage that nobody
+  announced. `role lead`, `install --role lead`, `fleet lead install` and
+  `cloud apply` now say it when they finish. `fleet status` on a lead that sends
+  no alerts names the probes with no store, under `NO ALERTS`. The refusal of
+  `role probe --no-store` says what to do under each kind of lead. A dedicated
+  lead still runs no alerter.
 - **Other users of the host could see a secret while the command wrote it.**
   When `smoking-pi` replaced a value in the env file, such as an alert bot's
   token, the value was in the arguments of `awk` for a moment, and `ps` shows

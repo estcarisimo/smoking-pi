@@ -885,6 +885,7 @@ lead_host_next() {
     echo "  Grafana: $(lead_host_grafana "$listen")"
     [ "$mode" != --init ] || [ "$(fleet_json_get "${LEAD_HOST[fleet]:-}" lead root_key_online)" = False ] \
         || echo "The fleet's root key is on the host. Take it offline (docs/fleet.md, \"The root key\")."
+    role_lead_no_alerts_said
 }
 
 # The lead that came with the data device, once it is started: which one it is.

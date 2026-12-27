@@ -423,7 +423,7 @@ def test_a_lead_says_when_it_led_and_who_led_before(handed):
     # same, without the lead that has the role since.
     [last] = fleet["terms"]
     assert roster.terms_of({k: v for k, v in fleet.items() if k != "terms"}) == [
-        dict(last, handed_to=None)]
+        dict(last, handed_to=None, until_epoch=None)]
     handed.clock.advance(7200)
     handed.move(LEAD_URL)
     handed.share(THIRD_URL)
@@ -433,6 +433,9 @@ def test_a_lead_says_when_it_led_and_who_led_before(handed):
     [other] = roster.terms_of(json.loads(handed.paths[STANDBY_URL].fleet.read_text()))
     assert (other["took_from"], other["until"]) == (handed.lead_id(LEAD_URL), again[1].since)
     assert first.until <= other["since"] < other["until"]
+    # Both leads of a move have the same epoch for it.
+    assert first.since_epoch < first.until_epoch == other["since_epoch"]
+    assert other["since_epoch"] < other["until_epoch"] == again[1].since_epoch
 
 
 @pytest.mark.parametrize("table, change", [

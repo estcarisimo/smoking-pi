@@ -298,7 +298,8 @@ def _scan(paths, state, registry, transport, others, mine, tls, store, seen):
                                     protocol.encode(answer.lead_endpoints), answer.lead_id,
                                     protocol.now_rfc3339(),
                                     rule={"theirs": answer.active_since_epoch}
-                                    if what == "rule" else None, term=term):
+                                    if what == "rule" else None, term=term,
+                                    began=answer.active_since_epoch):
                 if what == "rule":
                     # The rule says step down, and step_down refused the
                     # answer (it logs why, once): two leads serve still.

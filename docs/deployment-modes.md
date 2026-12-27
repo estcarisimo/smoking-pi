@@ -137,6 +137,8 @@ with `smoking-pi alerts`, they are only logged.
     probe's alerts are on and its lead does not alert for it, `smoking-pi role
     probe --no-store` refuses. `smoking-pi role probe --no-store
     --without-alerts` goes on, and then nothing alerts for that probe.
+    `smoking-pi fleet status` on the lead then names the probe under
+    `NO ALERTS`.
 
 ## What a failure costs
 
@@ -169,13 +171,15 @@ Every probe goes on measuring in all of these cases, except the first.
     Its history may exist nowhere else. For a machine that has led, do both:
 
     1. Move the lead role. Then run `smoking-pi fleet lead copy-history` on the
-       new lead until it says `Done`.
+       new lead until its last line starts with `Done:`. `NOT DONE` names the
+       old leads that are left, with the command for each. `Done, except what
+       this bucket's retention refuses:` also ends it, but then some hours exist
+       only on this machine's disk. Step 2 is then what keeps them.
        [Bringing the history over](fleet.md#bringing-the-history-over) has the
        steps, and the case of more than one old lead.
     2. Keep the machine's disk, or a backup of it that `smoking-pi backup` made
        after step 1. `copy-history` does not copy everything. It leaves the old
-       lead's own measurements. It also leaves the new lead's own history from a
-       time when that machine ran [with no store](probe-no-store.md).
+       lead's own measurements.
 
     For a machine that measured and never led, keep its disk or a backup.
 
@@ -211,7 +215,8 @@ lead addresses`, the first step of
 [Moving an existing lead onto the tailnet](fleet.md#moving-an-existing-lead-onto-the-tailnet).
 
 Some history stays on the old lead. Before you wipe it, run `smoking-pi fleet
-lead copy-history` on the new lead until it says `Done`, and also keep the old
+lead copy-history` on the new lead until its last line starts with `Done`
+(`Done for now` is from a Pi that does not lead yet), and also keep the old
 lead's disk or a backup of it, because `copy-history` does not copy everything
 ([the full rule](#what-protects-the-history)).
 

@@ -623,6 +623,20 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
   then has points of that hour that came to it directly. They can outnumber
   the other lead's, so a count here would say that the hour is complete
   without one point copied.
+- **This lead's own bucket on the other lead** is compared with
+  `INFLUX_BUCKET` here, where this Pi measures. Each hour is read from both, and
+  only the values with no value here in their place (series, field and time) are
+  written. The hour is done when none is missing. Counts are not enough: in the
+  first and the last hour of a time with no store, each side can hold a
+  different part and the same number. The five measurements that the inference
+  service corrects by deleting (`CORRECTED` in `fleet/copyhistory.py`) are left
+  out of an hour that has any point here, because InfluxDB does not replicate a
+  deletion. The bucket keeps its retention.
+- **Only the active lead does that.** Its agent has no replication:
+  `fleet lead promote` deletes it (`fleet.dropstore`), and a lead gives its own
+  node no store. A standby is a probe, and what it writes to `INFLUX_BUCKET`
+  goes into its queue for the active lead (256 MB by default), which drops the
+  newest points when it is full.
 - **The ledger** is `lead/history-copy.db` in the lead's state volume, and
   holds no secret:
 
@@ -631,6 +645,8 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
     | `sources` | source lead | `term` (when it stopped leading), `terms` (each time it led, the lead it took the role from and the one it handed it to) |
     | `buckets` | source lead and bucket | `bucket_id` (this lead's), `first` and `last` hour on the source, `lacks` (the periods the source does not hold), `joined` (its `joined_at`) |
     | `hours` | source lead, bucket and hour | `state` (`done`, `failed` or `gone`), `total` (the most values the source counted), `term`, `since` and `until` (its first and last point), `why` |
+    | `asked` | source lead, and this lead's own bucket there or an empty name for the rest | `moves` (each move of the role to or from the source that was known when a run last read all of it, while the source did not lead, and for the own bucket while this lead did) |
+    | `own_written` | hour of that bucket that needed values from the source | `empty` (nothing of the hour was here before the first write, recorded before it, so that a run stopped in between still copies the inference service's measurements) |
 
     An hour with no row is pending. When this lead's bucket was deleted and
     made again, its hours are pending again. An hour is `gone` when the
@@ -638,6 +654,22 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
     source counts fewer values than before, or holds the hour no more and
     never counted it after it stopped leading. No run waits for such an hour.
 
+- **The end of a run** comes from the ledger and the lead list (`Copy._others`),
+  not from what the run did. A lead that led is finished when every hour it said
+  it held is `done` or `gone`, in a bucket that is still the one here, and `moves`
+  in `asked` has every move of the role to or from it that is on record now. The
+  record is this lead's `terms` and those of each lead that it copied from. A
+  move that is not in `moves` means that the lead led again after it was read. No
+  clock decides that, because the clocks of two leads can differ. A move is known
+  by its giver, its taker and the epoch of the lead list that made it
+  (`since_epoch` and `until_epoch`), which both leads record alike. A term from a
+  release that recorded no epoch is known by the lead that recorded it and its
+  time as text. A second lead's record of the same move then reads as another
+  one, and the command asks for one more run. Two things do not
+  keep it open: an hour of `INFLUX_BUCKET` that failed because the retention of
+  the bucket refuses it, for as long as it is older than that, and a lead that
+  `fleet lead remove` took off the list. The exit code is 0 only when none is
+  open.
 - **While the other lead still leads**, an hour that was copied can grow,
   because a probe's queue brings old points. Such an hour has no `term`.
   Once that lead handed over, the next run counts the hour there again. The
@@ -2163,6 +2195,8 @@ A time in which the answering lead led the fleet.
 | `until` | time | no | Its end. Absent: it leads now. |
 | `took_from` | UUID | no | The lead it took the role from. Absent: none, or it is not known. |
 | `handed_to` | UUID | no | The lead it handed the role to, or stepped down for. Absent: none, or it is not known. |
+| `since_epoch` | integer | no | The epoch of the lead list that began it. The lead it took the role from has the same one as `until_epoch`. Absent: not known. (1..9007199254740992) |
+| `until_epoch` | integer | no | The epoch of the lead list that ended it. Absent: it leads now, or it is not known. (1..9007199254740992) |
 
 #### LeadHistoryHourRequest
 
