@@ -2847,6 +2847,18 @@ _ACCESS_TEAM_RE = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 _ACCESS_TAG_RE = re.compile(r"[0-9a-f]{64}")
 
 
+def _cli_env_get(text: str, key: str) -> str:
+    """The value as `env_get` in cli/lib/env.sh reads it: the last line that sets the
+    key, without a pair of single quotes. Double quotes and spaces stay."""
+    value = ""
+    for line in text.split("\n"):
+        if line.startswith(f"{key}="):
+            value = line.partition("=")[2]
+    if len(value) >= 2 and value[0] == value[-1] == "'":
+        value = value[1:-1]
+    return value
+
+
 def _access_login_env(repo, team: str, tag: str) -> dict[str, str]:
     """The JWT settings of a Grafana that takes the tokens of this application."""
     text = (pathlib.Path(repo.root) / _ACCESS_LOGIN_FILE).read_text()
@@ -2874,14 +2886,15 @@ def check_grafana_access_login(repo, docker: Docker | None = None,
     path = dashboard_queries._env_path(repo, environ)
     try:
         settings = dashboard_queries.read_env_file(path)
+        text = path.read_bytes().decode()  # (read_text drops a \r, which the CLI keeps.)
     except (OSError, ValueError):
         return skipped(name, f"cannot read {path} (run with sudo)")
     running = _container_env(docker, container, prefix="GF_AUTH_JWT_")
     if running is None:
         return result(name, [Finding("could not read the Grafana container's environment "
                                      "(docker inspect)")], "", status=Status.WARN)
-    team = settings.get("CLOUDFLARE_ACCESS_TEAM", "").strip()
-    tag = settings.get("CLOUDFLARE_ACCESS_AUD", "").strip()
+    team = _cli_env_get(text, "CLOUDFLARE_ACCESS_TEAM")
+    tag = _cli_env_get(text, "CLOUDFLARE_ACCESS_AUD")
     profiles = {p.strip() for p in settings.get("COMPOSE_PROFILES", "").split(",")}
     takes_tokens = bool(running)
     if not tag or "tunnel" not in profiles:
@@ -2893,10 +2906,14 @@ def check_grafana_access_login(repo, docker: Docker | None = None,
         if not tag:
             return skipped(name, "Grafana has only its own login (`smoking-pi tunnel sso`)")
         return result(name, [], f"Grafana has only its own login: {why}")
-    if not (_ACCESS_TEAM_RE.fullmatch(team) and _ACCESS_TAG_RE.fullmatch(tag)):
+    if not _ACCESS_TEAM_RE.fullmatch(team):
         return result(name, [Finding(
-            f"the audience tag or the team in {path} is not one, so Grafana is to have only "
-            "its own login. Set the tag again: `sudo smoking-pi tunnel sso TAG`")], "")
+            f"Grafana is to have its own login only, because the team in {path} is not one. "
+            "Set the team again: `sudo smoking-pi tunnel enable HOST --team TEAM`")], "")
+    if not _ACCESS_TAG_RE.fullmatch(tag):
+        return result(name, [Finding(
+            f"Grafana is to have its own login only, because the audience tag in {path} is "
+            "not one. Set the tag again: `sudo smoking-pi tunnel sso TAG`")], "")
     try:
         expected = _access_login_env(repo, team, tag)
     except (OSError, yaml.YAMLError, KeyError, TypeError):

@@ -372,6 +372,8 @@ tunnel_sso_look() {
 # What tunnel_sso_make has to make: a Grafana that is `running`, or `stopped`.
 TUNNEL_SSO_OWED=""
 TUNNEL_SSO_SAID=""
+# 1: the caller starts a Grafana that Docker does not remove again, as it was.
+TUNNEL_SSO_BACK=""
 
 # Removes the Grafana that takes tokens against the settings. Its data is in a
 # volume. $@: as for tunnel_sso_wanted, for a setting about to change. Status 1: it
@@ -394,7 +396,9 @@ tunnel_sso_revoke() {
     if docker stop -t 30 $ids >/dev/null 9>&-; then how="is stopped"; fi
     # shellcheck disable=SC2086
     if docker rm -f $ids >/dev/null 9>&-; then return 0; fi
-    tunnel_sso_warn "Docker did not remove Grafana's container, which would take Access's tokens against the settings (Docker says why above). It $how."
+    if [ -n "$TUNNEL_SSO_BACK" ]; then tunnel_sso_warn "Docker did not remove Grafana's container (Docker says why above), so its sign-in cannot change."
+    else tunnel_sso_warn "Docker did not remove Grafana's container, which would take Access's tokens against the settings (Docker says why above). It $how."
+    fi
     return 1
 }
 
@@ -409,16 +413,24 @@ tunnel_sso_left_out() { [[ " $(role_excluded_services) " == *" grafana "* ]]; }
 
 # Makes the Grafana that tunnel_sso_revoke found not to be as the settings say.
 # compose_up, not compose, which would come back here. A failure is said, and
-# TUNNEL_SSO_OWED keeps it.
+# TUNNEL_SSO_OWED keeps it. $1: `back` when the settings did not change.
 tunnel_sso_make() {
+    local why="because how it signs people in changes"
     local -a how=(--no-start --no-deps)
     [ -n "$TUNNEL_SSO_OWED" ] || return 0
     if tunnel_sso_left_out; then TUNNEL_SSO_OWED=""; return 0; fi
     if [ "$TUNNEL_SSO_OWED" = running ]; then
-        echo "Restarting Grafana, because how it signs people in changes (at most three minutes)." >&2
+        [ "${1:-}" != back ] || why="as it was"
+        echo "Restarting Grafana, $why (at most three minutes)." >&2
         how=(-d --no-deps --wait --wait-timeout 180)
     fi
-    if compose_up "${how[@]}" grafana >&2; then TUNNEL_SSO_OWED=""; return 0; fi
+    if compose_up "${how[@]}" grafana >&2; then
+        TUNNEL_SSO_OWED=""
+        if [ "${1:-}" = back ] && [ -n "$(tunnel_sso_wanted)" ]; then
+            echo "The settings are unchanged, and Grafana still takes Access's sign-in." >&2
+        fi
+        return 0
+    fi
     echo "WARNING: Docker did not make Grafana again, or it is not ready (Docker says why above). To try again: $(cli_name) up" >&2
 }
 
@@ -428,13 +440,14 @@ tunnel_sso_make() {
 # may write another setting meanwhile. Status 1: nothing was written.
 # TUNNEL_SSO_ANYWAY: written also when the old container stays.
 tunnel_sso_env_set() {
-    local rc=0
+    local rc=0 TUNNEL_SSO_BACK=""
     # Not over what another command writes while this one waits for it.
     if tunnel_sso_set; then stack_lock; fi
     if [ "$(tunnel_sso_wanted)" = "$(tunnel_sso_wanted "$1" "$2")" ]; then env_put "$1" "$2"; return; fi
     stack_lock
+    if [ -z "${TUNNEL_SSO_ANYWAY:-}" ] && ! tunnel_sso_left_out; then TUNNEL_SSO_BACK=1; fi
     if tunnel_sso_revoke "$1" "$2"; then env_put "$1" "$2" || rc=1
-    elif [ -n "${TUNNEL_SSO_ANYWAY:-}" ] || tunnel_sso_left_out; then
+    elif [ -z "$TUNNEL_SSO_BACK" ]; then
         TUNNEL_SSO_OWED=""
         env_put "$1" "$2"
         return
@@ -442,7 +455,7 @@ tunnel_sso_env_set() {
         rc=1
         echo "$1 could not be written: $ENV_FILE is as it was." >&2
     fi
-    tunnel_sso_make
+    if [ "$rc" = 0 ]; then tunnel_sso_make; else tunnel_sso_make back; fi
     return "$rc"
 }
 
@@ -484,8 +497,11 @@ tunnel_sso_status() {
         echo "Grafana's sign-in: its own login only, because the tunnel is off.${aud:+ 'tunnel enable' brings the sign-in with Access back.}"
     elif [ -z "$aud" ]; then
         echo "Grafana's sign-in: its own login, after Access's. For one login: $(cli_name) tunnel sso TAG, with the audience tag of the Access application"
+    elif ! tunnel_team_valid "$(env_get CLOUDFLARE_ACCESS_TEAM)"; then
+        echo "Grafana's sign-in: its own login only, because the team in $ENV_FILE is not one. Set the team again: $(cli_name) tunnel enable HOST --team TEAM"
+        return 3
     else
-        echo "Grafana's sign-in: its own login only, because the audience tag or the team in $ENV_FILE is not one. Set the tag again: $(cli_name) tunnel sso TAG"
+        echo "Grafana's sign-in: its own login only, because the audience tag in $ENV_FILE is not one. Set the tag again: $(cli_name) tunnel sso TAG"
         return 3
     fi
 }

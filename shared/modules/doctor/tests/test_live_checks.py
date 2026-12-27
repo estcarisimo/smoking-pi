@@ -3193,17 +3193,31 @@ def test_access_login_that_differs_from_the_settings_fails(tmp_path, grafana, se
     assert "smoking-pi up" in res.findings[0].message
 
 
-@pytest.mark.parametrize("settings", [
-    {"tag": ACCESS_TAG.upper()}, {"tag": ACCESS_TAG[:-1]}, {"tag": "not-a-tag"},
-    {"team": "-example"}, {"team": "example.com"}, {"team": ""},
+@pytest.mark.parametrize("settings, advice", [
+    ({"tag": ACCESS_TAG.upper()}, "tunnel sso TAG"),
+    ({"tag": ACCESS_TAG[:-1]}, "tunnel sso TAG"),
+    ({"tag": "not-a-tag"}, "tunnel sso TAG"),
+    # The CLI takes neither double quotes nor a space nor a carriage return off a value.
+    ({"tag": f'"{ACCESS_TAG}"'}, "tunnel sso TAG"),
+    ({"tag": f"{ACCESS_TAG} "}, "tunnel sso TAG"),
+    ({"team": "example\r"}, "tunnel enable HOST --team TEAM"),
+    ({"team": '"example"'}, "tunnel enable HOST --team TEAM"),
+    ({"team": "-example"}, "tunnel enable HOST --team TEAM"),
+    ({"team": "example.com"}, "tunnel enable HOST --team TEAM"),
+    ({"team": ""}, "tunnel enable HOST --team TEAM"),
 ])
 @pytest.mark.parametrize("grafana", [(), ("example",)])
-def test_access_login_with_a_value_the_cli_does_not_take_only_asks_for_the_tag(
-        tmp_path, settings, grafana):
+def test_access_login_with_a_value_the_cli_does_not_take_says_how_to_set_it(
+        tmp_path, settings, advice, grafana):
     res = _access_check(tmp_path, _access_grafana(*grafana), **settings)
     assert res.status is Status.FAIL
-    assert "sudo smoking-pi tunnel sso TAG" in res.findings[0].message
+    assert res.findings[0].message.endswith(f"`sudo smoking-pi {advice}`")
     assert "smoking-pi up" not in res.findings[0].message
+
+
+def test_access_login_takes_a_value_in_single_quotes_as_the_cli_does(tmp_path):
+    res = _access_check(tmp_path, _access_grafana("example"), team="'example'")
+    assert res.status is Status.OK
 
 
 @pytest.mark.parametrize("name, value", [

@@ -80,7 +80,7 @@ STUB
     # SIGNAL_AT: `CALL before` or `CALL after`: Ctrl-C, to every program of the command
     # (whose process group is in `pid`), once, before or after what CALL does: ps,
     # inspect, stop, rm or up of Grafana here, or mv of the env file.
-    # STOP_WAITS: `stop` ends once this file is there.
+    # STOP_WAITS: `stop` ends once this file is there, or after 20 seconds.
     # GRAFANA_SIGNAL: what reaches the command (in `pid`) while Grafana is made, once:
     # `before` the new container is there, or `after` it runs.
     cat > bin/docker <<'STUB'
@@ -132,7 +132,8 @@ case "$*" in
     "stop -t 30 ba9876543210")
         [ "$GRAFANA_STAYS" != running ] || exit 1
         touch "$GRAFANA.stopped"
-        while [ -n "$STOP_WAITS" ] && [ ! -e "$STOP_WAITS" ]; do sleep 0.05; done ;;
+        waits=400
+        while [ -n "$STOP_WAITS" ] && [ ! -e "$STOP_WAITS" ] && [ "$waits" -gt 0 ]; do waits=$((waits - 1)); sleep 0.05; done ;;
     "rm -f ba9876543210") [ -z "$GRAFANA_STAYS" ] || exit 1; rm -f "$GRAFANA" "$GRAFANA.stopped" ;;
     *" up --no-start "*" grafana") grafana_made "$*"; touch "$GRAFANA.stopped" ;;
     *" up "*" grafana")
@@ -185,6 +186,9 @@ STUB
 }
 
 teardown() {
+    # A `stop` that a failed test left waiting.
+    touch "$BATS_TEST_TMPDIR/go"
+    [ -z "${STOPPING:-}" ] || wait "$STOPPING" || true
     [ -z "${FAKE_PID:-}" ] || kill "$FAKE_PID" 2>/dev/null || true
     # (Not in a test whose last step is a Docker that refuses, or an edit by hand.)
     [ -e stale ] || described
@@ -1221,7 +1225,15 @@ sso_on() {
     [ -z "$(accepts)" ]
     run "$CLI" tunnel check
     [ "$status" -eq 3 ]
-    [[ "$output" == *"is not one"* ]]
+    [[ "$output" == *"the audience tag in "*" is not one. Set the tag again: smoking-pi tunnel sso TAG"* ]]
+    sed -i "s/^CLOUDFLARE_ACCESS_AUD=.*/CLOUDFLARE_ACCESS_AUD=$TAG/; s/^CLOUDFLARE_ACCESS_TEAM=.*/CLOUDFLARE_ACCESS_TEAM=\"example\"/" "$SMOKING_PI_ENV_FILE"
+    run "$CLI" tunnel sso
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"the team in "*" is not one. Set the team again: smoking-pi tunnel enable HOST --team TEAM"* ]]
+    # And that advice repairs it.
+    "$CLI" tunnel enable grafana.example.com --team example <<< "$TOKEN"
+    "$CLI" tunnel sso "$TAG"
+    [ "$(accepts)" = "example $TAG" ]
     # Another name than this host's says nothing of this host's Grafana.
     sed -i 's/^CLOUDFLARE_TUNNEL_HOST=.*/CLOUDFLARE_TUNNEL_HOST=other.example.com/' "$SMOKING_PI_ENV_FILE"
     run "$CLI" tunnel check grafana.example.com --team example
@@ -1371,6 +1383,10 @@ sso_on() {
             case "$what" in "tunnel sso"*) [ "$status" -eq 5 ] ;; *) [ "$status" -eq 1 ] ;; esac
             [ "$(grep -c WARNING: <<< "$output")" -eq 1 ]
             [ "$(cat "$SMOKING_PI_ENV_FILE")" = "$before" ]
+            [[ "$output" != *"It is stopped."* && "$output" != *"signs people in changes"* ]]
+            case "$how" in
+                GRAFANA_STAYS*) [[ "$output" == *"Restarting Grafana, as it was"*"The settings are unchanged, and Grafana still takes Access's sign-in."* ]] ;;
+            esac
             # It runs as before.
             [ "$(accepts)" = "example $TAG" ]
             [ ! -e "$GRAFANA.stopped" ]
@@ -1547,11 +1563,13 @@ held() {
         rm -f go "$GRAFANA.stopped"
         # shellcheck disable=SC2086
         STOP_WAITS="$PWD/go" "$CLI" $command 3>&- &
-        local other=$!
-        while [ ! -e "$GRAFANA.stopped" ]; do sleep 0.05; done
+        STOPPING=$!
+        for _ in $(seq 200); do [ ! -e "$GRAFANA.stopped" ] || break; sleep 0.05; done
+        [ -e "$GRAFANA.stopped" ]
         "$CLI" config set PUBLIC_BASE_HOST 192.0.2.77 --no-apply
         touch go
-        wait "$other"
+        wait "$STOPPING"
+        STOPPING=""
         [ "$(setting PUBLIC_BASE_HOST)" = 192.0.2.77 ]
         [ -z "$(accepts)" ]
         "$CLI" config unset PUBLIC_BASE_HOST --no-apply

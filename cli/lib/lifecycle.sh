@@ -589,8 +589,8 @@ cmd_restore() {
         # take 30 seconds. The stack's start makes it again.
         if [ "$tunnel_was" = 1 ] || tunnel_sso_set; then
             stack_lock
-            if ! tunnel_sso_revoke COMPOSE_PROFILES ""; then
-                tunnel_sso_make
+            if ! TUNNEL_SSO_BACK=1 tunnel_sso_revoke COMPOSE_PROFILES ""; then
+                tunnel_sso_make back
                 echo "The restore stopped, and nothing was changed: put that right, then run it again." >&2
                 exit 1
             fi
@@ -600,7 +600,7 @@ cmd_restore() {
                 || ! install -m 0600 "$dir/env" "$new" || ! ( ENV_FILE="$new"; ENV_STAGED=1; retire_profiles && tunnel_profile_off ) \
                 || ! mv "$new" "$ENV_FILE"; then
             rm -f "$new"
-            tunnel_sso_make
+            tunnel_sso_make back
             echo "The restore stopped, and nothing was changed: the env file could not be written." >&2
             exit 1
         fi
