@@ -232,14 +232,16 @@ version gets a matching GitHub release and git tag.
   for good. On the active lead, the command now compares this Pi's own hours
   with the old lead's copy, value by value, and writes the missing values to
   this Pi's own InfluxDB. A value that this Pi has is never written over, and a
-  detection that the inference service withdrew does not come back. While an hour
-  is missing, or was never compared, the command says to keep the old lead's
-  data and ends with an error. When another old lead was never asked for these
-  hours, it says `Done with` the one it read, names the other, and ends with an
-  error too. A plain `Done:` means that none of this is left. On a standby
-  these hours wait until it leads, and the command says so. An active lead that
-  always had a store, with one old lead, gets the same output as before. Its
-  first run takes longer, by about the time of one more probe.
+  detection that the inference service withdrew does not come back. Every run now
+  ends with the state of each lead that led before. It prints the command for each
+  one that is not finished, then `Done:`, or `NOT DONE` with an error. An old lead
+  that `fleet lead remove` took off the list counts as finished. Hours that a
+  retention on `INFLUX_BUCKET` refuses do not hold the command up. It counts them
+  in every run, says that they are only on the old lead's disk, and ends with
+  `Done, except what this bucket's retention refuses:`. On a standby these hours
+  wait until it leads, and the command ends with `Done for now:`. The first run of
+  a lead that always had a store takes longer, by about the time of one more
+  probe.
 - **`fleet status` on a retired lead called its agent "not needed (this host is
   the lead)".** A retired lead is not the lead. With its agent off, what it
   measures reaches no other lead, and the line read as nothing to do. On a

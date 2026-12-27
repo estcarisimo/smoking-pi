@@ -645,7 +645,7 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
     | `sources` | source lead | `term` (when it stopped leading), `terms` (each time it led, the lead it took the role from and the one it handed it to) |
     | `buckets` | source lead and bucket | `bucket_id` (this lead's), `first` and `last` hour on the source, `lacks` (the periods the source does not hold), `joined` (its `joined_at`) |
     | `hours` | source lead, bucket and hour | `state` (`done`, `failed` or `gone`), `total` (the most values the source counted), `term`, `since` and `until` (its first and last point), `why` |
-    | `own` | source lead and this lead's own bucket there | `at` (when it was looked for and compared, while this lead led and the source did not), `last` (the last hour compared, or empty when the source held none) |
+    | `own` | source lead, and this lead's own bucket there or an empty name for the rest | `at` (when a run last read all of it, while the source did not lead, and for the own bucket while this lead did), `last` (the last hour of the own bucket, or empty when the source held none) |
     | `own_written` | hour of that bucket that needed values from the source | `empty` (nothing of the hour was here before the first write, recorded before it, so that a run stopped in between still copies the inference service's measurements) |
 
     An hour with no row is pending. When this lead's bucket was deleted and
@@ -654,6 +654,14 @@ running. The guide has [the steps](fleet.md#bringing-the-history-over).
     source counts fewer values than before, or holds the hour no more and
     never counted it after it stopped leading. No run waits for such an hour.
 
+- **The end of a run** comes from the ledger and the lead list (`Copy._others`),
+  not from what the run did. A lead that led is finished when every hour it said
+  it held is `done` or `gone`, in a bucket that is still the one here, and `at` is
+  later than the last time it took or handed over the role. Two things do not
+  keep it open: an hour of `INFLUX_BUCKET` that failed because the retention of
+  the bucket refuses it, for as long as it is older than that, and a lead that
+  `fleet lead remove` took off the list. The exit code is 0 only when none is
+  open.
 - **While the other lead still leads**, an hour that was copied can grow,
   because a probe's queue brings old points. Such an hour has no `term`.
   Once that lead handed over, the next run counts the hour there again. The

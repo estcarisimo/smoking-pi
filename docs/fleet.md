@@ -1077,6 +1077,27 @@ Cabin: 8760 hours, 2026-01-31 05:00 to 2027-01-31 05:00
 Cabin: 65 of 8760 hours, about 134 min left
 ```
 
+Every run ends with one of these lines, and its exit code follows it:
+
+| The last line | Exit code | What it means |
+| --- | --- | --- |
+| `Done: …` | 0 | No lead that led before has anything left to copy. |
+| `Done, except what this bucket's retention refuses: …` | 0 | The same, but some of this Pi's own hours are older than `INFLUX_BUCKET` keeps. They exist only on the old lead's disk ([This Pi's own weeks](#this-pis-own-weeks)). |
+| `Done for now: …` | 0 | This Pi does not lead yet. Run the command again when it does. |
+| `NOT DONE: …` | 1 | It counts the leads that are not finished, and names them. |
+
+Above `NOT DONE`, each of those leads has a `NOT FINISHED` line with the reason
+and the command to run:
+
+```text
+NOT FINISHED: Second. It led this fleet, and no run asked it what it holds. It can have hours that are nowhere else, also of this Pi's own measurements.
+Keep its data, and run here:
+  sudo smoking-pi fleet lead copy-history --from Second
+If its disk is gone, take it off the lead list:
+  sudo smoking-pi fleet lead remove Second
+NOT DONE: 1 lead is not finished (Second). What to run for each is above.
+```
+
 It copies one hour at a time and reads each hour back on this lead. A year of
 a probe can take hours, so run it in a session that stays open, such as
 `tmux`. You can stop it, or lose the connection, at any point. Run it again
@@ -1086,14 +1107,18 @@ and it goes on from the hours it has.
   hour. Run it again after the move. It copies what came since, and counts
   the earlier hours on the old lead once more.
 - **More than one old lead.** When the role went from Home to a second lead
-  and then to this Pi, each of the two holds its own part. Run the command
-  once with `--from` for each. Until then, `fleet nodes` keeps naming the
-  period of the one that is left, and the command says that it
-  `stays on record as missing`.
+  and then to this Pi, each of the two holds its own part. Every run names the
+  leads that are left, with the command for each, and ends with `NOT DONE`.
+  Until you ran it for all of them, `fleet nodes` keeps naming the period of the
+  one that is left, and the command says that it `stays on record as missing`.
+- **An old lead whose disk is gone** has nothing to copy. Take it off the lead
+  list with `sudo smoking-pi fleet lead remove NAME`, and it counts as finished.
+  The command says `REMOVED` when that lead was not compared before. When no old
+  lead is on the list, it says `Done: there is no lead left to copy from`.
 - **On a standby, from a lead that no longer leads.** That part comes over
   now. When this Pi has the lead role, run the command once more, so that it
   records whose history is here.
-- **When it says `Done`** after the move, `fleet nodes` and `fleet status`
+- **When it says `Done:`** after the move, `fleet nodes` and `fleet status`
   no longer name the periods that are here. A probe that has not reported
   since the move is listed. Run the command again after its next report.
   That run also works when the old lead is off or no longer shares. It
@@ -1109,8 +1134,9 @@ and it goes on from the hours it has.
     - `no lead that was copied from has a point of it`: no point for more
       than an hour. The probe was off, or its points were lost. The leads
       cannot tell which, so an outage of the probe stays on record too.
-- **An hour that did not arrive whole** is listed as `NOT COPIED`, and
-  another run tries it again, unless the message says that it cannot help. Until then, keep the old lead's data.
+- **An hour that did not arrive whole** keeps its lead in `NOT FINISHED`, which
+  counts these hours and gives the reason. Another run tries them again. Until
+  then, keep that lead's data.
 - **`DELETED on Home`** counts the hours that the old lead deleted before
   they were copied and counted again there. Its
   `FLEET_STORE_RETENTION_DAYS` or `fleet delete-data` did that. `--status`
@@ -1118,7 +1144,7 @@ and it goes on from the hours it has.
   that period.
 - **It refuses before it writes** when `FLEET_STORE_RETENTION_DAYS` here
   would delete part of the copy, or when the copy could leave less than
-  1 GiB free on this disk.
+  1 GiB free on this disk. The reason is in the `NOT FINISHED` line.
 - **Nothing is deleted** on either lead. If you deleted a probe's data here
   and run it again, that data comes back.
 - **Do it before `fleet lead remove`** of the old lead. The command asks
@@ -1129,7 +1155,8 @@ and it goes on from the hours it has.
 - **`smoking-pi fleet status` on the old lead** says who may read its
   history, and until when.
 - **`--from LEAD`** names the lead to copy from. Without it, that is the
-  active lead, or the lead this one took the role from.
+  active lead, or the lead this one took the role from. When that one was
+  removed, it is another lead that led.
 
 #### This Pi's own weeks
 
@@ -1165,23 +1192,18 @@ A later run says the same number, with `by earlier runs`.
   back either.
 - **The size that the command shows first** does not count these hours. It
   stops when less than 1 GiB is free here, as for any probe.
-- **`NOT COMPARED`** means that the old lead could not be read now, and that this
-  Pi has no record of a comparison since that lead led last. That is so when it
-  led again, or when the copy was made before this check existed. Keep the old
-  lead's disk. If it does not answer, run the command again when it is on. If it
-  does not let this lead read any more, the message ends with the
-  `share-history` command to run there. An old lead that was asked once and had
-  nothing of this Pi is on record too.
-- **`NOT DONE` names another old lead** that can have some of them, also when
-  that lead is a standby again. The first line then says `Done with Home`, and
-  the command ends with an error until you ran it with `--from` that lead too.
-- **When an old lead's disk is gone**, nothing brings its hours back. Run
-  `sudo smoking-pi fleet lead remove NAME`, and the command stops asking for
-  that lead.
+- **Every lead that led is asked once**, also one that never had anything of this
+  Pi, and one that is a standby again. Until then it is in `NOT FINISHED`. A lead
+  that led again since the last run is asked again. If it no longer lets this
+  lead read, the line has the `share-history` command to run there.
 - **When `INFLUX_BUCKET` has a retention** that somebody set by hand, InfluxDB
-  refuses the hours that are older. The command counts them as `NOT COPIED`,
-  says how long the bucket keeps points, and does not change it. Another run
-  cannot bring them while the bucket keeps no more.
+  refuses the hours that are older. The command does not change the retention.
+  Each run says `NOT KEPT`, with the number of hours, the bucket, and how long it
+  keeps points. Those hours exist only on the old lead's disk, so keep it or a
+  backup of it if they matter. They do not hold the command up, and the last line
+  is then `Done, except what this bucket's retention refuses:`. If you raise the
+  retention, another run brings the hours that now fit. `--status` counts all of
+  them as failed.
 - **Which leads it can name.** This Pi knows of a
   lead that is a standby again only if one of the two took the role from the
   other, or if a lead that it copied from did.

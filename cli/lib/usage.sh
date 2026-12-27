@@ -239,9 +239,9 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      one read first; until then this prints the command to
                      run on it. Deletes nothing on either. Once this Pi
                      leads, it also copies what its own InfluxDB lacks of its
-                     own measurements, such as the weeks it kept no store,
-                     and ends with an error while another lead that led was
-                     not asked for them.
+                     own measurements, such as the weeks it kept no store.
+                     It ends with 'Done:', or with an error and the command
+                     to run for each lead that led and is not finished.
                      --status: hours done, pending, failed and gone.
   fleet lead catch-up [--yes]
                      Probes hold a newer lead list than this lead's (a lead
