@@ -376,7 +376,7 @@ tunnel_sso_revoke() {
         tunnel_sso_warn "Docker did not say how Grafana signs people in."
         return 1
     fi
-    look="$(grep -v ' right$' <<<"$look")" || return 0
+    look="$(grep -E ' (tokens|none)$' <<<"$look")" || return 0
     if grep -qE '^[^ ]+ (running|restarting|paused) ' <<<"$look"; then TUNNEL_SSO_OWED=running
     else TUNNEL_SSO_OWED="${TUNNEL_SSO_OWED:-stopped}"
     fi

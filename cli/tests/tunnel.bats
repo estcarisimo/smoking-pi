@@ -1621,6 +1621,9 @@ held() {
     [ "$status" -eq 0 ]
     [[ "$output" != *"signs people in"* ]]
     if grep -q '^docker ' "$CALLS"; then false; fi
+    # And nothing makes a Grafana that is not there.
+    "$CLI" up influxdb
+    [ ! -e "$GRAFANA" ]
     # The one that has just stopped having it is.
     sso_on
     "$CLI" config set COMPOSE_PROFILES influxdb,tunnel --no-apply || true
