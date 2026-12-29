@@ -1067,7 +1067,7 @@ sso_on() {
     [ "$status" -eq 0 ]
     [ "$(accepts)" = "example $TAG" ]
     [ "$(setting CLOUDFLARE_ACCESS_AUD)" = "$TAG" ]
-    [[ "$output" == *"is a Viewer (team example, audience tag $TAG)"*"WARNING"*"run commands in the PostgreSQL container"* ]]
+    [[ "$output" == *"is a Viewer (team example, audience tag $TAG)"*"WARNING: each of them can read all the measurements and the target list"*"The data sources can only read."* ]]
     # Only Grafana is recreated, and once.
     [ "$(grep -c '^docker compose .* up ' "$CALLS")" -eq 1 ]
     grep -q ' up -d --no-deps --wait .* grafana$' "$CALLS"

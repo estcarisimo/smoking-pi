@@ -3,6 +3,9 @@ FROM grafana/grafana-oss:13.0.2
 # Switch to root to install the entrypoint and provisioning files
 USER root
 
+# psql: the entrypoint makes the PostgreSQL role the data source reads with.
+RUN apk add --no-cache postgresql17-client
+
 COPY docker-entrypoint.sh /custom-entrypoint.sh
 RUN chmod +x /custom-entrypoint.sh
 

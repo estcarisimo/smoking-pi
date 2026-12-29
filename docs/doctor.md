@@ -91,7 +91,7 @@ goes red.
 | Every edition | `deployed-code-current`, `container-dns-fresh`, `targets-measured`, `uplink-interface`, `public-address`, `avahi-host-name`, `disk-free` |
 | Standard and Pro | `config-manager-database`, `targets-labeled` |
 | Pro with InfluxDB | `influxdb-query-limits`, `silent-series`, `targets-in-tsdb`, `monitor-radio` |
-| Pro, either backend | `uplink-counters`, `dashboard-queries-run`, `grafana-access-login`, and `listen-address` when it is set |
+| Pro, either backend | `uplink-counters`, `dashboard-queries-run`, `grafana-data-sources-read-only`, `grafana-access-login`, and `listen-address` when it is set |
 | Pro, in a fleet | `fleet-*`, `spool-*`, `pathmeter-targets` and `light-probe`, each on the role its entry names |
 
 A check that does not apply skips and says why. Without Docker the Docker
@@ -420,6 +420,39 @@ to offer yet, or a node that sent nothing for 15 minutes, is one warning
 It checks one value per variable, the one the dashboard opens with, so a
 query that fails only for another value is not caught. Dashboards a person
 created are not run. The check needs the env file, so run it with `sudo`.
+
+### `grafana-data-sources-read-only`
+
+Anyone who logs in to Grafana can send any query to a data source, a Viewer
+included. This check asks each provisioned data source, through Grafana,
+whether its credential can write. It asks PostgreSQL and ClickHouse what the
+user may do. It sends InfluxDB a write of no rows, which a read-only token
+refuses and which stores nothing if the token can write.
+
+It fails on:
+
+- a credential that can write. `sudo smoking-pi upgrade` brings the Grafana
+  image that makes a read-only one. If somebody granted `grafana_reader` a write
+  in PostgreSQL, revoke that grant.
+- a credential that does not work. The panels of that data source are empty.
+  `sudo smoking-pi restart grafana` sets it up again. A person who can log in to
+  Grafana can change the password or the settings of the PostgreSQL role, and
+  can leave a query open that locks it. The restart ends the role's sessions
+  and takes back what it changed. The same person can do it again, so take
+  their Grafana login away first. If that is not enough,
+  `sudo smoking-pi logs grafana` says why. If the log never names read-only
+  credentials, the image is older than the data source files. Run
+  `sudo smoking-pi upgrade`.
+
+One case leaves no line in Grafana's log. If PostgreSQL is paused or frozen
+while the container sets up the role, that step waits until PostgreSQL runs
+again. The other data sources do not wait for it. If the log has no line that
+says `postgres:`, run `sudo smoking-pi restart postgres`.
+
+A data source that a person added in Grafana is not checked. It has the
+credential that person gave it. [Upgrades](upgrades.md#what-the-data-sources-can-do)
+says what each credential allows. The check needs the env file, so run it with
+`sudo`.
 
 ### `fleet-lead-credential`
 

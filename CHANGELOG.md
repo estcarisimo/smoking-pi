@@ -51,12 +51,13 @@ version gets a matching GitHub release and git tag.
   makes Grafana accept the token that Access signs for each request. Grafana checks
   its signature, issuer, audience and dates. Anything else gets Grafana's own
   login. A valid token also works on port 3000 until it expires. The person is a
-  Viewer, never the local admin, even with the same email. But a Viewer can send any
-  query to Grafana's data sources, which use the databases' own accounts. Such a
-  person can run commands in the PostgreSQL container, read and delete what
-  PostgreSQL holds, and write false measurements (on ClickHouse, delete them too).
-  The guide and the command say
-  to let in only people you trust with that. `tunnel sso off` takes it back. Grafana
+  Viewer, never the local admin, even with the same email. A Viewer can send any
+  query to Grafana's data sources, whose credentials can only read
+  ([Upgrading](upgrades.md#what-the-data-sources-can-do)). So such a person can read
+  all the measurements and the target list. With InfluxDB they can also send what
+  they read to a public address. They can make the PostgreSQL data source fail until
+  Grafana restarts. The guide and the command say to let in only people who may see
+  all of that. `tunnel sso off` takes it back. Grafana
   accepts these tokens only while the tunnel is on. A command that turns the
   sign-in off removes Grafana's old container before it writes the settings, so
   an interrupted command never leaves a Grafana that takes tokens against them.
@@ -412,6 +413,23 @@ version gets a matching GitHub release and git tag.
   input, where `ps` does not show it either. The token check of `smoking-pi
   restart` and of the install had the same fault when it sets up an InfluxDB
   that has no token yet, and now takes such a password.
+- **A person who can log in to Grafana can no longer change or delete the
+  data.** Grafana lets every user send any query to a data source, a Viewer
+  included, and the data sources used the databases' own accounts. A Viewer
+  could drop the target list, run commands in the PostgreSQL container and write
+  false measurements to InfluxDB. On ClickHouse a Viewer could also delete the
+  measurements. Each data source now has a credential that can only read. The
+  Grafana container makes it each time it starts, with nothing to set, so an
+  install gets it on `smoking-pi upgrade` and keeps its data. If a database is
+  down, Grafana's panels stay empty and the container tries again. It never uses the
+  account that writes. The doctor's new `grafana-data-sources-read-only` fails
+  when a data source can write or its credential does not work. A dashboard of
+  your own that reads another PostgreSQL table than `targets` needs a grant
+  ([Upgrading](upgrades.md#what-the-data-sources-can-do)). InfluxDB
+  also runs with `INFLUXD_HARDENING_ENABLED` now, so a Flux query cannot make an
+  HTTP request to a private address. A request to a public address still works,
+  because InfluxDB has no setting against it. A Grafana user can still send
+  what they can read out of the house.
 
 ## [2.71.1] — 2026-12-22
 

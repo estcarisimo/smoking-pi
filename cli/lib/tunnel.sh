@@ -536,7 +536,7 @@ tunnel_sso() {
     fi
     tunnel_sso_status || rc=$?
     [ -n "$aud" ] || return "$rc"
-    echo "WARNING: each of them can also run commands in the PostgreSQL container and change or delete what the databases hold, because Grafana sends any query of a Viewer, with the databases' own passwords. Let in only people you trust with that. To administer Grafana, sign in as its admin on port 3000 of this host."
+    echo "WARNING: each of them can read all the measurements and the target list, not only what a dashboard shows, because Grafana sends any query of a Viewer to its data sources. The data sources can only read. With InfluxDB, a query can also send what it reads to a public address. A query can make the PostgreSQL data source fail until Grafana restarts. Let in only people who may see all of that. To administer Grafana, sign in as its admin on port 3000 of this host."
     return "$rc"
 }
 

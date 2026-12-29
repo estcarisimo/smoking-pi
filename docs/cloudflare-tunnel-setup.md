@@ -140,17 +140,19 @@ sso` makes Grafana accept the identity that Access already checked. Access adds 
 signed token to every request that it lets through, in the
 `Cf-Access-Jwt-Assertion` header. Grafana checks the token on every request.
 
-!!! danger "You trust each of these people with the stored data and the PostgreSQL container"
-    A Viewer cannot change a dashboard, but Grafana lets every signed-in person
-    send any query to its data sources, and the data sources use the databases' own
-    accounts. So a person whom your policy lets in can:
+!!! warning "Each of these people can read everything that Grafana's data sources read"
+    Grafana lets every signed-in person send any query to its data sources, a Viewer
+    included. The data sources have
+    [credentials that can only read](upgrades.md#what-the-data-sources-can-do), so
+    nobody can write, delete, or run commands through them. A person whom your policy
+    lets in can still:
 
-    - run commands in the PostgreSQL container, as its `postgres` user, which
-      reaches the stack's network and the Internet
-    - read, change and delete everything in PostgreSQL, the targets included
-    - with InfluxDB, read the measurements, write false ones, and have InfluxDB send
-      them to any address
-    - with ClickHouse, change and delete the measurements too, and create accounts in it
+    - read all the measurements and the `targets` table, not only what a dashboard shows
+    - with InfluxDB, send what they read to a public address, with Flux's `http.post()`.
+      InfluxDB refuses private, loopback, and tailnet addresses
+    - make the PostgreSQL data source fail until Grafana restarts
+
+    Let in only people who may see all of that.
 
 1. In [Cloudflare's dashboard](https://dash.cloudflare.com/), go to **Zero
    Trust** > **Access controls** > **Applications**.

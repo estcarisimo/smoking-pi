@@ -1481,6 +1481,7 @@ status or a message.
 | Intermediate key | `fleet-lead-state`: `lead/ca/intermediate-key.pem` |
 | Lead TLS key | `fleet-lead-state`: `lead/tls/server-key.pem` |
 | Lead client key | `fleet-lead-state`: `lead/tls/lead-client.pem` |
+| Grafana's InfluxDB read token | `grafana-data`: `influxdb-read-token`; reads every bucket, the nodes' included, and writes none |
 | The lead's InfluxDB credential | the env file (`FLEET_LEAD_INFLUX_TOKEN`), written by the command |
 
 `fleet/layout.py` is the one list of these paths. The secrets that travel
