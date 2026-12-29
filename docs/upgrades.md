@@ -231,6 +231,72 @@ Run `sudo smoking-pi backup` first. Then bump
 `shared/modules/grafana/Dockerfile`, rebuild, and check
 `smoking-pi logs grafana` for `migrations completed`.
 
+### What the data sources can do
+
+Anyone who logs in to Grafana can send any query to a data source, a Viewer
+included. Up to v2.71.1 the data sources used the databases' own accounts, so
+a Viewer could change or delete what they hold. Each data source now has a
+credential that can only read:
+
+| Data source | Credential | What it reads |
+| --- | --- | --- |
+| InfluxDB | A read token, kept in the `grafana-data` volume | Every bucket |
+| PostgreSQL | The role `grafana_reader` | The table `targets` |
+| ClickHouse | The user `grafana_reader` | The `smokeping` database |
+
+The Grafana container makes these credentials each time it starts.
+`sudo smoking-pi upgrade` is enough. No measurement changes and there is
+nothing to set.
+
+This change needs the new Grafana image. In a clone, Grafana reads the data
+source files from the checkout, and the old image cannot make their
+credentials. After a `git pull`, run `sudo smoking-pi upgrade`, which builds
+or pulls the images. `sudo smoking-pi restart` never changes the image.
+`sudo smoking-pi up` gets a new one only when this machine has no image of that
+version yet, so it does not rebuild a clone that is not on a release tag. With
+the old image, every panel is empty once Grafana starts again.
+
+If a database is down, Grafana starts without that credential and tries again
+until the database answers. It never uses the account that writes.
+`sudo smoking-pi doctor --live` checks the result
+(`grafana-data-sources-read-only`).
+
+Some things of your own may stop working after the upgrade:
+
+- A dashboard or an alert rule that reads another PostgreSQL table gets
+  `permission denied`. Grant the role that table. PostgreSQL keeps the grant:
+
+    ```bash
+    sudo docker exec "$(sudo docker ps -q --filter label=com.docker.compose.service=postgres)" psql -U smokeping smokeping_targets -c 'GRANT SELECT ON target_categories TO grafana_reader'
+    ```
+
+- Grafana uses 5 PostgreSQL connections, and more queries at the same time wait
+  for a free one. Just after a data source reload it can use up to 10 for a
+  moment, because the old connections close when their queries end. So
+  `grafana_reader` can hold 10.
+- A person or a tool that logs in to PostgreSQL as `grafana_reader` is
+  disconnected each time Grafana starts. If the role cannot be set up, that
+  happens again at each retry. Give them an account of their own.
+- A right of your own on ClickHouse's `grafana_reader` goes away. Each start of
+  Grafana replaces that user, with `SELECT` on the `smokeping` database and
+  nothing else. For more, add a data source in Grafana with a ClickHouse user of
+  your own.
+- A Flux query in Grafana that writes with `to()` is refused. Run it with a
+  token of your own.
+- A Flux query or an InfluxDB task that makes an HTTP request to a private
+  address is refused, because InfluxDB now runs with
+  `INFLUXD_HARDENING_ENABLED`. The address can be this host, a container or
+  another machine on the LAN. Replication to a fleet lead is not affected.
+- A PostgreSQL account of your own that is not a superuser can no longer create
+  temporary tables, large objects or tables in the `public` schema. Grant it
+  what it needs.
+
+!!! warning "A Grafana user can still send data to the Internet"
+    Flux has `http.post()`, and a read-only token does not turn it off. A person
+    who logs in to Grafana can have InfluxDB send what they can read to a public
+    address. InfluxDB has no setting that stops it. Give a Grafana login only to
+    people who may see all the measurements.
+
 ## AdGuard Home
 
 **An upgrade pauses the house's DNS.** Every release replaces the

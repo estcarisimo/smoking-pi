@@ -2,6 +2,9 @@ apiVersion: 1
 envInterpolation: true
 
 datasources:
+  # The users and passwords below only read: the container's entrypoint makes
+  # them ("The data sources' credentials").
+  #
   # Official Grafana ClickHouse datasource. This plugin takes host/port in
   # jsonData — it ignores the top-level `url` field that most datasources use,
   # and reports "invalid server host" if you only set that.
@@ -22,31 +25,31 @@ datasources:
       port: 8123
       protocol: http
       secure: false
-      username: ${CLICKHOUSE_USER}
+      username: grafana_reader
       defaultDatabase: ${CLICKHOUSE_DB}
       tlsSkipVerify: true
       dialTimeout: 10
       queryTimeout: 60
 
     secureJsonData:
-      password: ${CLICKHOUSE_PASSWORD}
+      password: ${GRAFANA_CLICKHOUSE_READER_PASSWORD}
 
   - name: PostgreSQL
     uid: postgresql-targets
     type: postgres
     access: proxy
     url: postgres:5432
-    user: smokeping
+    user: grafana_reader
     editable: false
 
     jsonData:
       database: smokeping_targets
       sslmode: disable
-      maxOpenConns: 100
+      maxOpenConns: 5  # below grafana_reader's limit of 10 (the entrypoint)
       maxIdleConns: 2
       connMaxLifetime: 14400
       postgresVersion: 1300
       timescaledb: false
       
     secureJsonData:
-      password: ${POSTGRES_PASSWORD}
+      password: ${GRAFANA_POSTGRES_READER_PASSWORD}

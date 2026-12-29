@@ -938,6 +938,24 @@ def _check_dashboard(run: _Run, dash: dict, now_ms: int, timezone: str,
     run.checked += 1
 
 
+def connect(repo, docker, env_file: pathlib.Path | None = None):
+    """(this host's Grafana as its admin, the env file's values, ""), or
+    (None, {}, why not)."""
+    if docker is None or not docker.available():
+        return None, {}, "docker is not available here"
+    if not docker.container_for_service("grafana"):
+        return None, {}, "no Grafana here (Basic and Standard have none, or it is stopped)"
+    path = env_file or _env_path(repo)
+    try:
+        env = read_env_file(path)
+    except (OSError, ValueError):
+        return None, {}, f"cannot read {path} for Grafana's admin password (run with sudo)"
+    password = env.get("GF_SECURITY_ADMIN_PASSWORD", "")
+    if not password:
+        return None, {}, f"no GF_SECURITY_ADMIN_PASSWORD in {path}"
+    return Grafana(env.get("GF_SECURITY_ADMIN_USER") or "admin", password), env, ""
+
+
 def check_dashboard_queries_run(
     repo=None,
     docker=None,
@@ -954,20 +972,9 @@ def check_dashboard_queries_run(
     started = clock()
     env: dict[str, str] = {}
     if grafana is None:
-        if docker is None or not docker.available():
-            return skipped(NAME, "docker is not available here")
-        if not docker.container_for_service("grafana"):
-            return skipped(NAME, "no Grafana here (Basic and Standard have none, or it is stopped)")
-        path = env_file or _env_path(repo)
-        try:
-            env = read_env_file(path)
-        except (OSError, ValueError):
-            return skipped(NAME, f"cannot read {path} for Grafana's admin password "
-                                 "(run with sudo)")
-        password = env.get("GF_SECURITY_ADMIN_PASSWORD", "")
-        if not password:
-            return skipped(NAME, f"no GF_SECURITY_ADMIN_PASSWORD in {path}")
-        grafana = Grafana(env.get("GF_SECURITY_ADMIN_USER") or "admin", password)
+        grafana, env, why = connect(repo, docker, env_file)
+        if grafana is None:
+            return skipped(NAME, why)
     elif env_file is not None:
         try:
             env = read_env_file(env_file)

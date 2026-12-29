@@ -616,6 +616,7 @@ def test_run_all_returns_every_check(repo, host_resolv):
         "spool-shared",
         "pathmeter-targets",
         "light-probe",
+        "grafana-data-sources-read-only",
         "dashboard-queries-run",
     ]
     # Without a daemon the two Docker checks skip rather than report a broken

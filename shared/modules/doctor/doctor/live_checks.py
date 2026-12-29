@@ -60,7 +60,7 @@ import subprocess
 import sys
 import time
 
-from . import dashboard_queries, influx_limits, sources
+from . import dashboard_queries, data_source_credentials, influx_limits, sources
 from .report import CheckResult, Finding, Status, result, skipped
 
 # module directory in the repo -> its docker-compose SERVICE name. Only
@@ -1050,6 +1050,7 @@ def lead_excused(name: str) -> CheckResult:
 PROBE_ABSENT = {
     "dashboard-queries-run": "no Grafana here: this node's dashboards are its lead's "
                              "Fleet views",
+    "grafana-data-sources-read-only": "no Grafana here",
 }
 
 
@@ -1232,6 +1233,8 @@ def run_all(repo, docker: Docker | None = None, environ=os.environ) -> list[Chec
         check_spool_shared(repo, docker, environ),
         check_pathmeter_targets(repo, docker, environ),
         check_light_probe(repo, docker, environ),
+        unless_absent("grafana-data-sources-read-only",
+                      data_source_credentials.check_data_sources_read_only, repo, docker),
         unless_absent("dashboard-queries-run",
                       dashboard_queries.check_dashboard_queries_run, repo, docker),
     ]

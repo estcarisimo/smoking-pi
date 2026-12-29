@@ -51,14 +51,6 @@ services:
       # The plugin is baked into the image at build time (see the Dockerfile),
       # so no boot-time download is needed. Left empty on purpose.
       GF_INSTALL_PLUGINS: ""
-      # ClickHouse datasource configuration via environment
-      GF_DATASOURCES_DEFAULT_NAME: "ClickHouse"
-      GF_DATASOURCES_DEFAULT_TYPE: "grafana-clickhouse-datasource" 
-      GF_DATASOURCES_DEFAULT_URL: "http://clickhouse:8123"
-      GF_DATASOURCES_DEFAULT_USER: ${CLICKHOUSE_USER:-smokeping}
-      GF_DATASOURCES_DEFAULT_PASSWORD: ${CLICKHOUSE_PASSWORD}
-      GF_DATASOURCES_DEFAULT_DATABASE: ${CLICKHOUSE_DB:-smokeping}
-      GF_DATASOURCES_DEFAULT_IS_DEFAULT: "true"
       # The Overview home page reads InfluxDB: Grafana's own home instead.
       GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: ""
     profiles:

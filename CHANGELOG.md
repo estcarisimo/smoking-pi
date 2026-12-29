@@ -389,6 +389,23 @@ version gets a matching GitHub release and git tag.
   input, where `ps` does not show it either. The token check of `smoking-pi
   restart` and of the install had the same fault when it sets up an InfluxDB
   that has no token yet, and now takes such a password.
+- **A person who can log in to Grafana can no longer change or delete the
+  data.** Grafana lets every user send any query to a data source, a Viewer
+  included, and the data sources used the databases' own accounts. A Viewer
+  could drop the target list, run commands in the PostgreSQL container and write
+  false measurements to InfluxDB. On ClickHouse a Viewer could also delete the
+  measurements. Each data source now has a credential that can only read. The
+  Grafana container makes it each time it starts, with nothing to set, so an
+  install gets it on `smoking-pi upgrade` and keeps its data. If a database is
+  down, Grafana's panels stay empty and the container tries again. It never uses the
+  account that writes. The doctor's new `grafana-data-sources-read-only` fails
+  when a data source can write or its credential does not work. A dashboard of
+  your own that reads another PostgreSQL table than `targets` needs a grant
+  ([Upgrading](upgrades.md#what-the-data-sources-can-do)). InfluxDB
+  also runs with `INFLUXD_HARDENING_ENABLED` now, so a Flux query cannot make an
+  HTTP request to a private address. A request to a public address still works,
+  because InfluxDB has no setting against it. A Grafana user can still send
+  what they can read out of the house.
 
 ## [2.71.1] — 2026-12-22
 
