@@ -176,6 +176,12 @@ services:
       INFLUXD_QUERY_CONCURRENCY: ${INFLUXD_QUERY_CONCURRENCY:-4}
       INFLUXD_QUERY_QUEUE_SIZE: ${INFLUXD_QUERY_QUEUE_SIZE:-1024}
       GOMEMLIMIT: ${INFLUXD_GOMEMLIMIT:-805306368}
+      # Any Grafana user can run Flux, and Flux can make HTTP requests even
+      # with a token that only reads. This refuses the ones to private
+      # addresses (this host, the containers, the LAN). InfluxDB has no
+      # setting for the public ones. Replication to a fleet lead is not Flux
+      # and still reaches a lead on the LAN.
+      INFLUXD_HARDENING_ENABLED: "true"
     healthcheck:
       test: ["CMD", "influx", "ping"]
       interval: 30s
@@ -200,7 +206,9 @@ services:
       - ../../shared/modules/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
       - /etc/localtime:/etc/localtime:ro
     environment:
-      # Database configuration
+      # Database configuration. The entrypoint makes the data sources'
+      # read-only credentials with the token and passwords here, then drops
+      # them: Grafana itself never has them.
       TSDB_TYPE: ${TSDB_TYPE:-influxdb}  # influxdb or clickhouse
       INFLUX_TOKEN: ${INFLUX_TOKEN}
       INFLUX_BUCKET: ${INFLUX_BUCKET}

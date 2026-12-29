@@ -231,6 +231,51 @@ Run `sudo smoking-pi backup` first. Then bump
 `shared/modules/grafana/Dockerfile`, rebuild, and check
 `smoking-pi logs grafana` for `migrations completed`.
 
+### What the data sources can do
+
+Anyone who logs in to Grafana can send any query to a data source, a Viewer
+included. Up to v2.71.1 the data sources used the databases' own accounts, so
+a Viewer could change or delete what they hold. Each data source now has a
+credential that can only read:
+
+| Data source | Credential | What it reads |
+| --- | --- | --- |
+| InfluxDB | A read token, kept in the `grafana-data` volume | Every bucket |
+| PostgreSQL | The role `grafana_reader` | The table `targets` |
+| ClickHouse | The user `grafana_reader` | The `smokeping` database |
+
+The Grafana container makes these credentials each time it starts, so
+`smoking-pi upgrade` and `smoking-pi up` are enough. No measurement changes
+and there is nothing to set. If a database is down, Grafana starts without that
+credential and tries again until the database answers. It never uses the
+account that writes. `sudo smoking-pi doctor --live` checks the result
+(`grafana-data-sources-read-only`).
+
+Four things of your own may stop working after the upgrade:
+
+- A dashboard or an alert rule that reads another PostgreSQL table gets
+  `permission denied`. Grant the role that table, and the grant stays:
+
+    ```bash
+    sudo docker exec "$(sudo docker ps -q --filter label=com.docker.compose.service=postgres)" psql -U smokeping smokeping_targets -c 'GRANT SELECT ON target_categories TO grafana_reader'
+    ```
+
+- A Flux query in Grafana that writes with `to()` is refused. Run it with a
+  token of your own.
+- A Flux query or an InfluxDB task that makes an HTTP request to a private
+  address is refused, because InfluxDB now runs with
+  `INFLUXD_HARDENING_ENABLED`. The address can be this host, a container or
+  another machine on the LAN. Replication to a fleet lead is not affected.
+- A PostgreSQL account of your own that is not a superuser can no longer create
+  temporary tables, large objects or tables in the `public` schema. Grant it
+  what it needs.
+
+!!! warning "A Grafana user can still send data to the Internet"
+    Flux has `http.post()`, and a read-only token does not turn it off. A person
+    who logs in to Grafana can have InfluxDB send what they can read to a public
+    address. InfluxDB has no setting that stops it. Give a Grafana login only to
+    people who may see all the measurements.
+
 ## AdGuard Home
 
 **An upgrade pauses the house's DNS.** Every release replaces the

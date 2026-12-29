@@ -4,7 +4,9 @@
 # Responsibilities (all before hand-off):
 #   1. Select the datasource provisioning file matching TSDB_TYPE, when possible.
 #   2. Optionally reset the admin password on an existing database.
-#   3. exec the stock /run.sh so Grafana is PID-adjacent to Docker's signal
+#   3. Give each data source a credential that can only read ("The data
+#      sources' credentials" below).
+#   4. exec the stock /run.sh so Grafana is PID-adjacent to Docker's signal
 #      handling — `docker stop` delivers SIGTERM straight to Grafana instead of
 #      timing out and SIGKILLing a backgrounded process.
 #
@@ -318,6 +320,162 @@ if [ "$LEAD_ONLY" = 1 ] && [ -n "${GF_SECURITY_ADMIN_PASSWORD:-}" ] && command -
 elif [ "$LEAD_ONLY" = 1 ]; then
     echo "grafana-entrypoint: dedicated lead — no admin password or no curl: emptied local folders, if any, are left to remove by hand" >&2
 fi
+
+# The data sources' credentials
+# -----------------------------
+# Anyone who can log in to Grafana, a Viewer included, can send any query to
+# a data source (POST /api/ds/query). So none of them holds the credential
+# that writes: each backend gets a reader of its own, made here, at every
+# start, with the stack's own credentials. Those are dropped before Grafana
+# runs, so a data source either reads or has no working credential at all.
+#
+# PostgreSQL and ClickHouse: the user grafana_reader. Its password is a hash
+# of the backend's own, so Grafana knows it without asking and there is
+# nothing to store. InfluxDB 2 chooses its tokens itself and shows each one
+# once, so the read token is kept in Grafana's volume, and a new one is made
+# when InfluxDB refuses it.
+#
+# In the background, because the databases may still be starting: Grafana's
+# start never waits for them, and a database that comes up late is set up
+# then.
+READER=grafana_reader
+INFLUX_READ_TOKEN_FILE="${GF_PATHS_DATA:-/var/lib/grafana}/influxdb-read-token"
+
+reader_password() { printf 'smoking-pi %s %s' "$READER" "$1" | sha256sum | cut -d' ' -f1; }
+
+# A request to a database: $1 URL, $2 the credential as a curl config line,
+# $3 the body (without one, a GET). The answer's body, then the HTTP status
+# on the last line ("000": no answer). On stdin (curl -K -), never in argv.
+database_call() {
+    { printf 'url = "%s"\n%s\n' "$1" "$2"
+      printf 'silent\nmax-time = 10\nwrite-out = "\\n%%{http_code}"\n'
+      [ -z "${3:-}" ] || printf 'data = "%s"\n' "$(curl_cfg_quote "$3")"
+    } | curl -K - 2>/dev/null || printf '\n000'
+}
+
+# Each *_reader makes its backend's reader, or finds it made. Status 1: not
+# yet, and WHY says what was in the way.
+postgres_reader() {
+    WHY="PostgreSQL has no tables yet, does not answer, or refuses POSTGRES_PASSWORD"
+    # The table is the one the dashboards read. PostgreSQL lets every role
+    # make temporary tables and large objects (and, on a database older than
+    # version 15, tables), so that is taken back from PUBLIC. The owner is a
+    # superuser and needs no grant. A role may change its own password and
+    # settings, so a start sets both back.
+    PGPASSWORD="$POSTGRES_PASSWORD" PGCONNECT_TIMEOUT=10 psql -X -q -v ON_ERROR_STOP=1 \
+        -h postgres -U smokeping smokeping_targets >/dev/null 2>&1 <<'SQL'
+\getenv password GRAFANA_POSTGRES_READER_PASSWORD
+BEGIN;
+SELECT 'CREATE ROLE grafana_reader'
+WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'grafana_reader') \gexec
+ALTER ROLE grafana_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
+    PASSWORD :'password';
+ALTER ROLE grafana_reader RESET ALL;
+GRANT USAGE ON SCHEMA public TO grafana_reader;
+GRANT SELECT ON targets TO grafana_reader;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+REVOKE TEMPORARY ON DATABASE :"DBNAME" FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION lo_creat(integer), lo_create(oid), lo_from_bytea(oid, bytea) FROM PUBLIC;
+COMMIT;
+SQL
+}
+
+clickhouse_reader() {
+    local url="http://${CLICKHOUSE_HOST:-clickhouse}:8123/" admin sql
+    WHY="ClickHouse does not answer, or refuses CLICKHOUSE_PASSWORD"
+    admin="user = \"$(curl_cfg_quote "${CLICKHOUSE_USER:-smokeping}:$CLICKHOUSE_PASSWORD")\""
+    # readonly = 2: no write and no DDL, but a query may still carry settings,
+    # as the Grafana plugin's do. url(), remote() and the like need grants of
+    # their own, which this user does not get.
+    for sql in \
+        "CREATE USER OR REPLACE $READER IDENTIFIED WITH sha256_password BY '$GRAFANA_CLICKHOUSE_READER_PASSWORD' SETTINGS readonly = 2" \
+        "GRANT SELECT ON \`${CLICKHOUSE_DB:-smokeping}\`.* TO $READER"; do
+        sql="$(database_call "$url" "$admin" "$sql")"
+        [ "${sql##*$'\n'}" = 200 ] || return 1
+    done
+}
+
+influxdb_reader() {
+    local url=http://influxdb:8086/api/v2 operator token answer org
+    WHY="InfluxDB does not answer"
+    token="$(cat "$INFLUX_READ_TOKEN_FILE")"
+    if [ -n "$token" ]; then
+        answer="$(database_call "$url/buckets?limit=1" "header = \"Authorization: Token $(curl_cfg_quote "$token")\"")"
+        case "${answer##*$'\n'}" in
+            200) return 0 ;;
+            401) ;;
+            *) return 1 ;;
+        esac
+    fi
+    operator="header = \"Authorization: Token $(curl_cfg_quote "$INFLUX_TOKEN")\""
+    answer="$(database_call "$url/orgs" "$operator"$'\n'"url-query = \"org=$(curl_cfg_quote "${INFLUX_ORG:-smokeping}")\"")"
+    [ "${answer##*$'\n'}" != 401 ] || WHY="InfluxDB refuses INFLUX_TOKEN"
+    [ "${answer##*$'\n'}" = 200 ] || return 1
+    org="$(grep -oE '"id": *"[0-9a-f]{16}"' <<< "$answer" | head -n 1 | grep -oE '[0-9a-f]{16}')"
+    WHY="InfluxDB did not make a read token"
+    # Every bucket: a fleet lead makes one per node, when the node enrolls.
+    answer="$(database_call "$url/authorizations" "$operator" \
+        "{\"orgID\":\"$org\",\"description\":\"smoking-pi grafana: read only\",\"permissions\":[{\"action\":\"read\",\"resource\":{\"type\":\"buckets\",\"orgID\":\"$org\"}}]}")"
+    [ "${answer##*$'\n'}" = 201 ] || return 1
+    token="$(grep -oE '"token": *"[^"]+"' <<< "$answer" | cut -d'"' -f4)"
+    [ -n "$token" ] || return 1
+    printf '%s\n' "$token" > "$INFLUX_READ_TOKEN_FILE.new" && mv "$INFLUX_READ_TOKEN_FILE.new" "$INFLUX_READ_TOKEN_FILE" || return 1
+    echo "grafana-entrypoint: InfluxDB made Grafana's read token"
+    # Grafana read the file when it started, or is about to.
+    while :; do
+        answer="$(grafana_call POST /api/admin/provisioning/datasources/reload)"
+        case "${answer##*$'\n'}" in
+            200) return 0 ;;
+            401|403)
+                echo "grafana-entrypoint: WARNING — Grafana refused its admin password, so it did not take the new read token: restart Grafana" >&2
+                return 0 ;;
+        esac
+        sleep 5
+    done
+}
+
+# $*: the *_reader steps this host needs. Again until each is done.
+make_readers() {
+    local pending="$*" left step tries=0
+    while :; do
+        left=""
+        for step in $pending; do
+            if "$step"; then continue; fi
+            left="$left $step"
+            [ "$tries" != 12 ] || echo "grafana-entrypoint: WARNING — ${step%_reader}: Grafana's read-only credential is not made yet, so its panels stay empty. $WHY. Still trying." >&2
+        done
+        pending="$left"
+        [ -n "$pending" ] || break
+        tries=$((tries + 1))
+        if [ "$tries" -le 12 ]; then sleep 5; else sleep 60; fi
+    done
+    echo "grafana-entrypoint: the data sources' read-only credentials are in place"
+}
+
+# What the data source files name, set before Grafana reads them.
+GRAFANA_POSTGRES_READER_PASSWORD="$(reader_password "${POSTGRES_PASSWORD:-}")"
+GRAFANA_CLICKHOUSE_READER_PASSWORD="$(reader_password "${CLICKHOUSE_PASSWORD:-}")"
+# Grafana replaces the variable first and then reads the file it names. Not
+# the file in the YAML itself: an image from before this mounts a newer
+# checkout's YAML, has no such file, and Grafana would refuse to start.
+GRAFANA_INFLUXDB_READ_TOKEN="\$__file{$INFLUX_READ_TOKEN_FILE}"
+export GRAFANA_POSTGRES_READER_PASSWORD GRAFANA_CLICKHOUSE_READER_PASSWORD GRAFANA_INFLUXDB_READ_TOKEN
+umask_was="$(umask)"; umask 077
+[ -e "$INFLUX_READ_TOKEN_FILE" ] || : > "$INFLUX_READ_TOKEN_FILE"
+readers=""
+# A dedicated lead has no PostgreSQL.
+if [ -n "${POSTGRES_PASSWORD:-}" ] && [ "${SMOKING_PI_ROLE:-}" != lead ]; then readers="postgres_reader"; fi
+if [ "$TSDB_TYPE" = clickhouse ]; then
+    if [ -n "${CLICKHOUSE_PASSWORD:-}" ]; then readers="$readers clickhouse_reader"; fi
+elif [ -n "${INFLUX_TOKEN:-}" ]; then
+    readers="$readers influxdb_reader"
+fi
+if [ -n "$readers" ]; then
+    # shellcheck disable=SC2086  # one word per step
+    make_readers $readers &
+fi
+umask "$umask_was"
+unset INFLUX_TOKEN POSTGRES_PASSWORD CLICKHOUSE_PASSWORD
 
 echo "grafana-entrypoint: handing off to /run.sh"
 exec /run.sh

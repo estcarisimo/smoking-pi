@@ -91,7 +91,7 @@ goes red.
 | Every edition | `deployed-code-current`, `container-dns-fresh`, `targets-measured`, `uplink-interface`, `public-address`, `avahi-host-name`, `disk-free` |
 | Standard and Pro | `config-manager-database`, `targets-labeled` |
 | Pro with InfluxDB | `influxdb-query-limits`, `silent-series`, `targets-in-tsdb`, `monitor-radio` |
-| Pro, either backend | `uplink-counters`, `dashboard-queries-run`, and `listen-address` when it is set |
+| Pro, either backend | `uplink-counters`, `dashboard-queries-run`, `grafana-data-sources-read-only`, and `listen-address` when it is set |
 | Pro, in a fleet | `fleet-*`, `spool-*`, `pathmeter-targets` and `light-probe`, each on the role its entry names |
 
 A check that does not apply skips and says why. Without Docker the Docker
@@ -409,6 +409,27 @@ to offer yet, or a node that sent nothing for 15 minutes, is one warning
 It checks one value per variable, the one the dashboard opens with, so a
 query that fails only for another value is not caught. Dashboards a person
 created are not run. The check needs the env file, so run it with `sudo`.
+
+### `grafana-data-sources-read-only`
+
+Anyone who logs in to Grafana can send any query to a data source, a Viewer
+included. This check asks each provisioned data source, through Grafana,
+whether its credential can write. It asks PostgreSQL and ClickHouse what the
+user may do. It sends InfluxDB a write of no rows, which a read-only token
+refuses and which stores nothing if the token can write.
+
+It fails on:
+
+- a credential that can write. `sudo smoking-pi up` recreates Grafana, which
+  makes a read-only one.
+- a credential that the database refuses. The panels of that data source are
+  empty. `sudo smoking-pi logs grafana` says why the read-only credential could
+  not be made, and `sudo smoking-pi restart grafana` tries again.
+
+A data source that a person added in Grafana is not checked. It has the
+credential that person gave it. [Upgrades](upgrades.md#what-the-data-sources-can-do)
+says what each credential allows. The check needs the env file, so run it with
+`sudo`.
 
 ### `fleet-lead-credential`
 

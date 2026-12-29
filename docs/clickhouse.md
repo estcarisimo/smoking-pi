@@ -17,7 +17,9 @@ other command then add the ClickHouse overlay and profile by themselves.
   database and the table itself.
 - The table has a one-year TTL: ClickHouse deletes rows older than a year.
 - Grafana uses the official `grafana-clickhouse-datasource` plugin, baked
-  into the image.
+  into the image. It connects as `grafana_reader`, a user that can only read
+  the `smokeping` database
+  ([What the data sources can do](upgrades.md#what-the-data-sources-can-do)).
 - Four dashboards have a ClickHouse version, under
   `provisioning/dashboards-clickhouse/`: Individual Pings, DNS Resolvers,
   HTTP by Version, and Side-by-Side. Every other dashboard reads InfluxDB
@@ -57,6 +59,7 @@ should show:
 grafana-entrypoint: building ClickHouse provisioning tree in /var/lib/grafana/provisioning-active
 grafana-entrypoint: ClickHouse dashboard provider activated
 grafana-entrypoint: datasources provisioned from /var/lib/grafana/provisioning-active
+grafana-entrypoint: the data sources' read-only credentials are in place
 ```
 
 ## Traps

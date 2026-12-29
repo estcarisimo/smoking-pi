@@ -4,6 +4,9 @@
 # container, so the entrypoint cannot remove the sibling clickhouse.yaml —
 # both files are provisioned. This file owns isDefault: true; clickhouse.yaml
 # must keep isDefault: false while ClickHouse support is parked.
+#
+# No data source holds a credential that writes: the container's entrypoint
+# makes the token and the user below ("The data sources' credentials").
 apiVersion: 1
 
 datasources:
@@ -22,7 +25,7 @@ datasources:
       httpMode: POST
 
     secureJsonData:
-      token: ${INFLUX_TOKEN}
+      token: ${GRAFANA_INFLUXDB_READ_TOKEN}
 
   - name: PostgreSQL
     uid: postgresql-targets
@@ -30,7 +33,7 @@ datasources:
     access: proxy
     url: postgres:5432
     database: smokeping_targets
-    user: smokeping
+    user: grafana_reader
     editable: false
 
     jsonData:
@@ -42,4 +45,4 @@ datasources:
       timescaledb: false
 
     secureJsonData:
-      password: ${POSTGRES_PASSWORD}
+      password: ${GRAFANA_POSTGRES_READER_PASSWORD}
