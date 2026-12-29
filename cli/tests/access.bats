@@ -403,10 +403,16 @@ print(*(r["instances"][0]["attributes"]["id"] for r in json.load(open(sys.argv[1
 @test "cloud access destroy: when only the last look at Cloudflare fails, the same command finishes" {
     cloudflare
     created
+    # From the last delete on, so the first look is answered.
+    echo "hold DELETE /access/policies/" > failing
+    : > "$LOG"
+    CLOUDFLARE_API_TOKEN="$TOKEN" "$CLI" cloud access destroy "$NAME" --confirm "$NAME" < /dev/null > destroyed 2>&1 3>&- &
+    local run=$!
+    until grep -q ^HELD "$LOG"; do sleep 0.1; done
     echo "500 GET name.exact" > failing
-    access destroy "$NAME" --confirm "$NAME"
-    exits 1
-    says "DNS record deleted"
+    if wait "$run"; then false; fi
+    grep -q "DNS record deleted" destroyed
+    grep -q "answered 500" destroyed
     rm failing
     access destroy "$NAME" --confirm "$NAME"
     exits 0
