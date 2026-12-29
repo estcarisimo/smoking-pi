@@ -510,13 +510,12 @@ left_of() {
     access destroy "$NAME" --confirm "$NAME"
     exits 1
     if grep '^DELETE .*/access/' "$LOG"; then false; fi
+    grep -q '^DELETE .*/dns_records/' "$LOG"
     rm "$CONNECTOR"
+    : > "$LOG"
     access destroy "$NAME" --confirm "$NAME"
     exits 0
-    local kind
-    for kind in access/policies access/apps cfd_tunnel dns_records; do
-        [ "$(left_of "$kind")" = 0 ]
-    done
+    changed "DELETE cfd_tunnel/ID" "DELETE access/apps/ID" "DELETE access/policies/ID"
 }
 
 @test "cloud access: two of one kind with this name stop it, with the ID of each" {
