@@ -63,14 +63,14 @@ HOST = re.compile(r"([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-
 class AccessTofu(Tofu):
     words = WORDS
 
-    def forget(self, module: str, *kinds: str) -> None:
-        """Take resources out of the state. Cloudflare is not asked anything."""
+    def forget(self, module: str, copy: Path, *kinds: str) -> None:
+        """Take resources out of a copy of the state."""
         self.init(module)
         names = {r["type"]: r["name"] for r in self.state(module)["resources"]}
         gone = [f"{kind}.{names[kind]}" for kind in kinds if kind in names]
-        # Its default is the working directory, which is the module's.
-        backup = f"-backup={self.home / module / 'terraform.tfstate.backup'}"
-        done = self._run(module, "state", "rm", "-no-color", backup, *gone)
+        shutil.copyfile(self.home / module / "terraform.tfstate", copy)
+        files = (f"-state={copy}", f"-backup={copy}.backup")
+        done = self._run(module, "state", "rm", "-no-color", *files, *gone)
         if done.returncode:
             raise Refused(f"OpenTofu keeps {gone}:\n{done.stderr.strip()}")
 
@@ -116,9 +116,12 @@ class Access:
         self.host = args.host
         self.home = args.dir / args.host
         self.chosen = read_json(self.home / "access.json")
-        # What a run would choose. OpenTofu reads this file, and a person who
-        # confirms makes it access.json.
-        self.asked = self.home / "asked.json"
+        # What a run has before a person confirms, and then throws away: the
+        # plan, what OpenTofu reads (`asked`, which becomes access.json), and the
+        # state without a tunnel that is gone (which becomes the state).
+        self.draft = self.home / "draft"
+        self.asked = self.draft / "asked.json"
+        self.without = self.draft / "terraform.tfstate"
         self.tofu = AccessTofu(args.tofu, args.modules, self.home)
         if self.state() and not self.chosen:
             raise Refused(
@@ -134,25 +137,30 @@ class Access:
             if r["instances"]
         }
 
-    def forget_deleted_tunnel(self) -> None:
+    def forget_deleted_tunnel(self) -> list[str]:
         """Cloudflare goes on answering for a tunnel that somebody deleted, with
         the date, and the provider takes that for one that exists. (One that is
-        not found is no matter: the provider drops it from the state.)"""
+        not found is no matter: the provider drops it from the state.) Gives the
+        option for a plan on the state without it."""
         if TUNNEL not in (state := self.state()):
-            return
+            return []
         path = f"accounts/{self.chosen['account_id']}/cfd_tunnel/{state[TUNNEL]['id']}"
         try:
-            deleted = get(path)["deleted_at"]
+            deleted = get(path).get("deleted_at")
         except Missing:
-            return
-        if deleted:
-            print(f"Somebody deleted the tunnel of {self.host} at Cloudflare.")
-            self.tofu.forget(MODULE, ROUTE, TUNNEL)
+            return []
+        if not deleted:
+            return []
+        print(f"Somebody deleted the tunnel of {self.host} at Cloudflare.")
+        self.tofu.forget(MODULE, self.without, ROUTE, TUNNEL)
+        return [f"-state={self.without}"]
 
     def changes(self, settings: dict, *options: str) -> dict[str, str]:
-        """What OpenTofu would do to have it as in `settings`."""
-        self.forget_deleted_tunnel()
-        self.home.mkdir(parents=True, exist_ok=True)
+        """What OpenTofu would do to have it as in `settings`. It writes only in
+        the draft."""
+        shutil.rmtree(self.draft, ignore_errors=True)
+        self.draft.mkdir(parents=True)
+        state = self.forget_deleted_tunnel()
         self.asked.write_text(json.dumps(settings, indent=2) + "\n")
         # A file, because OpenTofu evaluates a list in -var: "%{if ...}" in an
         # address would let in another one than the person confirmed.
@@ -160,6 +168,7 @@ class Access:
             MODULE,
             {"hostname": self.host},
             f"-var-file={self.asked}",
+            *state,
             *options,
             lock="-lock-timeout=60s",
         )
@@ -173,18 +182,19 @@ class Access:
     ) -> None:
         """Show a saved plan, have a person confirm it, and make it. A destroy is
         always confirmed: after it, this machine forgets the name."""
-        saved = self.home / MODULE / "plan"
+        saved = self.draft / "plan"
         try:
             changes = self.changes(settings, f"-out={saved}", *options)
             show(changes)
             if changes or "-destroy" in options:
                 confirm(args)
             self.asked.replace(self.home / "access.json")
+            if self.without.exists():
+                self.without.replace(self.home / MODULE / "terraform.tfstate")
             if changes:
                 self.tofu.make(MODULE, saved)
         finally:
-            saved.unlink(missing_ok=True)
-            self.asked.unlink(missing_ok=True)
+            shutil.rmtree(self.draft, ignore_errors=True)
 
 
 def confirm(args: argparse.Namespace) -> None:
@@ -242,11 +252,11 @@ def settings_of(args: argparse.Namespace, access: Access) -> dict:
     return settings
 
 
-def records(access: Access, settings: dict) -> object:
+def records(access: Access, settings: dict) -> list[dict]:
     """The DNS records that Cloudflare has with exactly this name."""
-    return get(
-        f"zones/{settings['zone_id']}/dns_records", **{"name.exact": access.host}
-    )
+    path = f"zones/{settings['zone_id']}/dns_records"
+    found = get(path, **{"name.exact": access.host})
+    return [record for record in found if record["name"] == access.host]
 
 
 def refuse_strangers(access: Access, settings: dict) -> None:
@@ -254,10 +264,23 @@ def refuse_strangers(access: Access, settings: dict) -> None:
     if records(access, settings):
         raise Refused(
             f"{access.host} already has a DNS record at Cloudflare, and this machine"
-            " did not create it. Nothing was changed. If another machine did, copy its"
-            f" {access.home} here. If you made it by hand, use another name, or delete"
-            " the record, and the Access application and the tunnel if they are only"
-            " for this name."
+            " has no state of it. Nothing was changed. If a run of this command was"
+            " cut here, delete the record in Cloudflare's dashboard, and run it again."
+            f" If another machine created it, copy its {access.home} here. If you made"
+            " it by hand, use another name, or delete the record, and the Access"
+            " application and the tunnel if they are only for this name."
+        )
+
+
+def refuse_another_domain(access: Access, settings: dict) -> None:
+    """Without the permission to look the domain up, this is what tells."""
+    if not records(access, settings):
+        raise Refused(
+            "OpenTofu created the DNS record, and Cloudflare has none named"
+            f" {access.host} in the domain of --zone-id. It is probably the ID of"
+            " another domain, and the record has that domain's name at its end."
+            f" Delete it: smoking-pi cloud access destroy {access.host}. Then apply"
+            " again with the ID of the right domain."
         )
 
 
@@ -265,6 +288,8 @@ def show(access: Access, settings: dict, changes: dict[str, str]) -> None:
     # The plan is made, so the module took these values.
     if changes.get(WORDS[RECORD]) == "create":
         refuse_strangers(access, settings)
+    elif WORDS[RECORD] not in changes:
+        refuse_another_domain(access, settings)
     print(f"https://{access.host}, behind Cloudflare Access")
     print(f"  login       {settings['team']}.cloudflareaccess.com")
     print(f"  let in      {', '.join(settings['emails'])}, and nobody else")
@@ -285,7 +310,7 @@ def plan(args: argparse.Namespace) -> int:
         try:
             changes = access.changes(settings)
         finally:
-            access.asked.unlink(missing_ok=True)
+            shutil.rmtree(access.draft, ignore_errors=True)
         show(access, settings, changes)
     if changes:
         print(f"Nothing was created or changed. To do it: {args.apply}")
@@ -297,21 +322,14 @@ def apply(args: argparse.Namespace) -> int:
         access = Access(args)
         settings = settings_of(args, access)
         access.carry_out(args, settings, lambda c: show(access, settings, c))
-        # Without the permission to look the domain up, this is what tells.
-        if not records(access, settings):
-            raise Refused(
-                f"OpenTofu created the DNS record, and Cloudflare has none named"
-                f" {args.host} in the domain of --zone-id. It is probably the ID of"
-                " another domain, and the record has that domain's name at its end."
-                f" Delete it: smoking-pi cloud access destroy {args.host}. Then apply"
-                " again with the ID of the right domain."
-            )
+        refuse_another_domain(access, settings)
     return 0
 
 
 def created(args: argparse.Namespace) -> Access:
     access = Access(args)
-    if not access.state():
+    # Not the state, which is empty when only the last look at Cloudflare failed.
+    if not access.chosen:
         raise Refused(
             f"This machine has no state of {args.host} ({access.home}), so it knows of"
             " nothing to delete."
@@ -341,14 +359,14 @@ def destroy(args: argparse.Namespace) -> int:
         shutil.rmtree(access.home)
     if left:
         raise Refused(
-            f"What this machine knew of {args.host} is deleted, but Cloudflare still has"
-            " a DNS record with that name. This machine has no state of it: a run may"
+            f"What this machine knew of {args.host} is deleted, but Cloudflare still"
+            " has a DNS record with that name. This machine has no state of it: a run may"
             " have been cut, or somebody else made it. Look at it in Cloudflare's"
             " dashboard, and delete it there if it is not in use."
         )
     print(
-        f"What this machine created for {args.host} is deleted, and Cloudflare has no DNS"
-        " record with that name."
+        f"What this machine created for {args.host} is deleted, and Cloudflare has no"
+        " DNS record with that name."
     )
     return 0
 

@@ -8,7 +8,8 @@ not deleted. The answer to a new tunnel also has its secret and its token, which
 API gave before. Nobody has seen what the real API does with a tunnel that is deleted
 already, or a record whose name is outside its zone. This one refuses every call for
 that tunnel but GET, which has two answers (`gone`), and puts the zone's name after
-the record's. It proves nothing about the real API.
+the record's. It also ignores the filters of a list. It proves nothing about the
+real API.
 
 test_module.py uses it as an object. cli/tests/access.bats runs this file, and
 reads the address to call from its output and every request from --log.
@@ -23,7 +24,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 Resource = dict[str, Any]
 
@@ -69,6 +70,7 @@ class FakeCloudflare:
         connector: Path | None = None,
         denied: tuple[str, ...] = (),
         gone: str = "deleted_at",
+        failing: Path | None = None,
     ) -> None:
         self.token = token
         #: While this file exists, a connector runs the tunnel.
@@ -77,6 +79,8 @@ class FakeCloudflare:
         self.denied = denied
         #: What GET answers for a deleted tunnel: "deleted_at", or "404".
         self.gone = gone
+        #: While this file exists, requests fail: "STATUS PART-OF-THE-PATH".
+        self.failing = failing
         self.resources: dict[str, dict[str, Resource]] = {
             kind: {} for kind in KINDS.values()
         }
@@ -107,13 +111,16 @@ class FakeCloudflare:
                         with log.open("a") as lines:
                             print(self.command, self.path, *keys, file=lines)
                     try:
+                        if api.failing and api.failing.exists():
+                            code, part = api.failing.read_text().split()
+                            if part in self.path:
+                                raise ApiError(int(code), 0, "The test asked for it")
                         if self.headers.get("Authorization") != f"Bearer {api.token}":
                             raise ApiError(401, 10000, "Authentication error")
                         status = 200
                         answer["result"] = api.handle(
                             self.command,
                             url.path.removeprefix("/client/v4/"),
-                            parse_qs(url.query),
                             body,
                         )
                     except ApiError as exc:
@@ -162,9 +169,7 @@ class FakeCloudflare:
             if any(not r.get("deleted_at") for r in found.values())
         ]
 
-    def handle(
-        self, method: str, path: str, query: dict[str, list[str]], body: Resource
-    ) -> Any:
+    def handle(self, method: str, path: str, body: Resource) -> Any:
         prefix = next((p for p in KINDS if path == p or path.startswith(p + "/")), None)
         if prefix is None:
             raise ApiError(403, 9109, "Unauthorized to access requested resource")
@@ -176,12 +181,7 @@ class FakeCloudflare:
             self.requests.append(Request(method, what, body))
         match method, rest:
             case "GET", []:
-                names = query.get("name.exact")
-                return [
-                    r
-                    for r in self.resources[kind].values()
-                    if not names or r["name"] in names
-                ]
+                return list(self.resources[kind].values())
             case "POST", []:
                 return self.create(kind, body)
             case "GET", [ref]:
@@ -344,9 +344,15 @@ def main() -> None:
     parser.add_argument("--connector", type=Path, metavar="FILE")
     parser.add_argument("--denied", action="append", default=[], choices=KINDS.values())
     parser.add_argument("--gone", default="deleted_at", choices=("deleted_at", "404"))
+    parser.add_argument("--failing", type=Path, metavar="FILE")
     args = parser.parse_args()
     with FakeCloudflare(
-        args.token, args.log, args.connector, tuple(args.denied), args.gone
+        args.token,
+        args.log,
+        args.connector,
+        tuple(args.denied),
+        args.gone,
+        args.failing,
     ) as fake:
         print(fake.endpoint, flush=True)
         threading.Event().wait()

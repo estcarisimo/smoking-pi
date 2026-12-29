@@ -77,7 +77,7 @@ cloudflare() {
         skip "$missing"
     fi
     PYTHONDONTWRITEBYTECODE=1 "$REAL_PYTHON" "$REPO/shared/cloud/cloudflare/tests/fake_cloudflare.py" \
-        --token "$TOKEN" --log "$LOG" --connector "$CONNECTOR" "$@" > "$BATS_TEST_TMPDIR/endpoint" 3>&- &
+        --token "$TOKEN" --log "$LOG" --connector "$CONNECTOR" --failing "$BATS_TEST_TMPDIR/failing" "$@" > "$BATS_TEST_TMPDIR/endpoint" 3>&- &
     FAKE_PID=$!
     for _ in $(seq 100); do [ ! -s "$BATS_TEST_TMPDIR/endpoint" ] || break; sleep 0.1; done
     CLOUDFLARE_BASE_URL="$(cat "$BATS_TEST_TMPDIR/endpoint")"
@@ -172,7 +172,7 @@ Nothing was created or changed. To do it: smoking-pi cloud access apply grafana.
     CLOUDFLARE_API_TOKEN="$TOKEN" run script -qec "'$CLI' cloud access apply $NAME ${CHOSEN[*]}" /dev/null <<< "yes"
     says "That is not $NAME. Nothing was changed."
     changed ""
-    [ ! -e "$STATES/$NAME/cloudflare/plan" ]
+    [ ! -e "$STATES/$NAME/draft" ]
     CLOUDFLARE_API_TOKEN="$TOKEN" run script -qec "'$CLI' cloud access apply $NAME ${CHOSEN[*]}" /dev/null <<< "$NAME"
     exits 0
     grep -q '^POST .*/dns_records' "$LOG"
@@ -297,6 +297,10 @@ PY
     exits 1
     says "already has a DNS record"
     changed ""
+    grep -q "dns_records?name.exact=$NAME$" "$LOG"
+    # Pair: a record with another name is no reason, also when the filter is ignored.
+    access apply other.example.com "${CHOSEN[@]}" --confirm other.example.com
+    exits 0
 }
 
 @test "cloud access destroy: the DNS record goes first and the login after the tunnel" {
@@ -341,6 +345,18 @@ print(*(r["instances"][0]["attributes"]["id"] for r in json.load(open(sys.argv[1
         created
         deleted_by_hand cloudflare_zero_trust_tunnel_cloudflared "accounts/$ACCOUNT/cfd_tunnel"
         : > "$LOG"
+        # Before a person confirms, they are told, and the state stays as it was.
+        cp "$STATES/$NAME/cloudflare/terraform.tfstate" before
+        access plan "$NAME"
+        exits 0
+        says "create      tunnel, the tunnel's route"
+        access destroy "$NAME"
+        exits 1
+        says "This deletes, in this order: DNS record, Access application, Access policy."
+        access apply "$NAME"
+        exits 1
+        cmp before "$STATES/$NAME/cloudflare/terraform.tfstate"
+        changed ""
         access apply "$NAME" --confirm "$NAME"
         exits 0
         changed "POST cfd_tunnel" "PUT cfd_tunnel/ID/configurations" "PUT dns_records/ID"
@@ -355,20 +371,76 @@ print(*(r["instances"][0]["attributes"]["id"] for r in json.load(open(sys.argv[1
     done
 }
 
-@test "cloud access destroy: a DNS record that is not in the state is said" {
-    cloudflare
-    created
-    # As a run that was killed while Cloudflare created it.
+# As a run that was killed while Cloudflare created it.
+without_dns_record() {
     "$REAL_PYTHON" - "$STATES/$NAME/cloudflare/terraform.tfstate" <<'PY'
 import json, sys
 state = json.load(open(sys.argv[1]))
 state["resources"] = [r for r in state["resources"] if r["type"] != "cloudflare_dns_record"]
 json.dump(state, open(sys.argv[1], "w"))
 PY
+}
+
+@test "cloud access destroy: a DNS record that is not in the state is said" {
+    cloudflare
+    created
+    without_dns_record
     access destroy "$NAME" --confirm "$NAME"
     exits 1
     says "Cloudflare still has a DNS record with that name"
     says_not "Cloudflare has no DNS record"
+}
+
+@test "cloud access: a tunnel lookup that fails changes no state" {
+    cloudflare
+    created
+    cp "$STATES/$NAME/cloudflare/terraform.tfstate" before
+    : > "$LOG"
+    local code command
+    for code in 500 403; do
+        echo "$code /cfd_tunnel/" > failing
+        for command in plan "apply --confirm $NAME" "destroy --confirm $NAME"; do
+            # shellcheck disable=SC2086
+            access ${command%% *} "$NAME" $([ "$command" = plan ] || echo "${command#* }")
+            exits 1
+            says "$code"
+            cmp before "$STATES/$NAME/cloudflare/terraform.tfstate"
+        done
+    done
+    changed ""
+}
+
+@test "cloud access destroy: when only the last look at Cloudflare fails, the same command finishes" {
+    cloudflare
+    created
+    echo "500 name.exact" > failing
+    access destroy "$NAME" --confirm "$NAME"
+    exits 1
+    says "DNS record deleted"
+    rm failing
+    access destroy "$NAME" --confirm "$NAME"
+    exits 0
+    says "Cloudflare has no DNS record with that name"
+    [ ! -e "$STATES/$NAME" ]
+}
+
+@test "cloud access apply: after a run that was killed before the DNS record was in the state, it says the way out" {
+    cloudflare
+    created
+    cp "$STATES/$NAME/cloudflare/terraform.tfstate" whole
+    without_dns_record
+    access apply "$NAME" --confirm "$NAME"
+    exits 1
+    says "If a run of this command was cut here, delete the record in Cloudflare's dashboard, and run it again."
+    # What it says to do.
+    cp "$STATES/$NAME/cloudflare/terraform.tfstate" cut
+    cp whole "$STATES/$NAME/cloudflare/terraform.tfstate"
+    deleted_by_hand cloudflare_dns_record "zones/$ZONE/dns_records"
+    cp cut "$STATES/$NAME/cloudflare/terraform.tfstate"
+    access apply "$NAME" --confirm "$NAME"
+    exits 0
+    access plan "$NAME"
+    says "OpenTofu would change nothing"
 }
 
 @test "cloud access destroy: the state is not forgotten without the name, even when Cloudflare has nothing" {
@@ -394,6 +466,9 @@ PY
     if grep "tunnel enable" "$SSH_LOG"; then false; fi
     # Nothing to change now, and still not right.
     access apply grafana.example.net
+    exits 1
+    says "has none named grafana.example.net"
+    access plan grafana.example.net
     exits 1
     says "has none named grafana.example.net"
     : > "$LOG"
