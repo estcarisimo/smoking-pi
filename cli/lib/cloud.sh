@@ -29,7 +29,7 @@ cloud_py() {
     local command="$1"; shift
     (
         umask 077
-        export HCLOUD_TOKEN="$CLOUD_TOKEN" TF_PLUGIN_CACHE_DIR="${TF_PLUGIN_CACHE_DIR:-$CLOUD_CACHE/plugins}"
+        export HCLOUD_TOKEN="$CLOUD_TOKEN" PYTHONDONTWRITEBYTECODE=1 TF_PLUGIN_CACHE_DIR="${TF_PLUGIN_CACHE_DIR:-$CLOUD_CACHE/plugins}"
         mkdir -p "$TF_PLUGIN_CACHE_DIR" || exit 1
         exec python3 "$CLI_DIR/lib/cloud_hetzner.py" "$command" --dir "$CLOUD_DIR" \
             --modules "$SMOKING_PI_HOME/shared/cloud/hetzner" --tofu "$CLOUD_TOFU" "$@"

@@ -26,17 +26,15 @@ import json
 import os
 import re
 import shutil
-import signal
-import subprocess
 import sys
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Iterator
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
+
+from cloud_tofu import Refused, Tofu, read_json
 
 ENDPOINT = "https://api.hetzner.cloud/v1"
 #: The user that the host module's cloud-init creates (host/main.tf).
@@ -63,16 +61,10 @@ DEFAULTS = {
     "volume_gb": 10,
     "public": False,
 }
-#: What a changed resource says when OpenTofu is done with it.
-DONE = {"create": "created", "update": "changed", "delete": "deleted"}
 #: A release of smoking-pi, spelled as its package.
 RELEASE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:~rc\.([0-9]+))?")
 #: Stands for an id that Hetzner has not given yet. Only a plan sees it.
 NO_ID_YET = 1
-
-
-class Refused(Exception):
-    """Why the command stops, in words for a person."""
 
 
 # --- Hetzner's API ------------------------------------------------------------
@@ -186,7 +178,7 @@ class State:
 
     def __init__(self, home: Path) -> None:
         self.home = home
-        raw = {m: self.read(home / m / "terraform.tfstate") for m in MODULES}
+        raw = {m: read_json(home / m / "terraform.tfstate") for m in MODULES}
         #: Module, then OpenTofu's type of a resource, then its attributes. Not
         #: the outputs: a destroy deletes those first, and may stop there.
         self.modules = {
@@ -197,14 +189,6 @@ class State:
             }
             for module, state in raw.items()
         }
-
-    @staticmethod
-    def read(path: Path) -> dict:
-        text = path.read_text() if path.exists() else ""
-        try:
-            return json.loads(text or "{}")
-        except ValueError:
-            raise Refused(f"{path} is not a state this command can read.") from None
 
     def __bool__(self) -> bool:
         return any(self.modules.values())
@@ -248,8 +232,8 @@ class Lead:
         #: server. And two servers: `installed`, where the install finished, and
         #: `replacing`, the one that an unfinished run replaces. And
         #: `data_release`, the newest release known to have run on the volume.
-        self.chosen = State.read(self.home / "lead.json")
-        self.tofu = Tofu(args.tofu, args.modules, self.home)
+        self.chosen = read_json(self.home / "lead.json")
+        self.tofu = HetznerTofu(args.tofu, args.modules, self.home)
         if self.state and not self.chosen:
             raise Refused(
                 f"{self.home} has the state of a lead and no lead.json. Copy the whole"
@@ -270,32 +254,13 @@ class Lead:
 # --- OpenTofu -----------------------------------------------------------------
 
 
-class Tofu:
-    def __init__(self, binary: str, modules: Path, home: Path) -> None:
-        self.binary, self.modules, self.home = binary, modules, home
-
-    def _call(self, module: str, *args: str) -> dict:
-        # Not the person's own OpenTofu settings: TF_WORKSPACE would look at
-        # another state, and TF_VAR_* would answer for a variable.
-        env = {k: v for k, v in os.environ.items() if not k.startswith("TF_")}
-        env |= {
-            "TF_DATA_DIR": str(self.home / module / "data"),
-            "TF_PLUGIN_CACHE_DIR": os.environ["TF_PLUGIN_CACHE_DIR"],
-        }
-        return {
-            "args": [self.binary, f"-chdir={self.modules / module}", *args],
-            "env": env,
-            "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.PIPE,
-            "text": True,
-            # Ctrl-C is for this process to handle.
-            "start_new_session": True,
-        }
-
-    def _run(self, module: str, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            **self._call(module, *args), stderr=subprocess.PIPE, check=False
-        )
+class HetznerTofu(Tofu):
+    words = WORDS
+    stopped = (
+        "Stopped. What was made is in this machine's state, and"
+        " 'smoking-pi cloud status' shows what it costs. The same command"
+        " again goes on from there."
+    )
 
     def plan(
         self,
@@ -303,46 +268,12 @@ class Tofu:
         settings: dict,
         *options: str,
         protect: bool = True,
+        # Only to look, it writes no state, waits for no lock and leaves no file.
         lock: str = "-lock=false",
     ) -> dict[str, str]:
         """What an apply would do now: our word for a resource, then the action."""
-        state = self.home / module / "terraform.tfstate"
-        ready = self._run(
-            module,
-            "init",
-            "-reconfigure",
-            "-input=false",
-            "-no-color",
-            "-lockfile=readonly",
-            f"-backend-config=path={state}",
-        )
-        if ready.returncode:
-            raise Refused(f"tofu init failed in {module}:\n{ready.stderr.strip()}")
-        # Only to look, it writes no state, waits for no lock and leaves no file.
-        planned = self._run(
-            module,
-            "plan",
-            "-json",
-            "-input=false",
-            lock,
-            *options,
-            *(
-                f"-var={name}={value if isinstance(value, str) else json.dumps(value)}"
-                for name, value in variables(module, settings, protect).items()
-            ),
-        )
-        events = [json.loads(line) for line in planned.stdout.splitlines()]
-        if planned.returncode:
-            raise Refused(
-                f"OpenTofu refuses this plan ({module}):\n"
-                + (errors(events) or planned.stderr.strip())
-            )
-        actions = {
-            e["change"]["resource"]["resource_type"]: e["change"]["action"]
-            for e in events
-            if e["type"] == "planned_change"
-        }
-        return {word: actions[t] for t, word in WORDS.items() if t in actions}
+        given = variables(module, settings, protect)
+        return self.changes(module, given, *options, lock=lock)
 
     def check(
         self,
@@ -384,72 +315,17 @@ class Tofu:
             )
             # With nothing to change, too: it may have been cut before the
             # module's outputs.
-            self._make(module, saved)
+            self.make(module, saved)
         finally:
             saved.unlink(missing_ok=True)
 
-    def _make(self, module: str, saved: Path) -> None:
-        """Apply a saved plan, so that OpenTofu always gets to write its state.
-
-        A resource that is created and not in the state is one that no command
-        here can find again. So OpenTofu is asked to stop once, as Ctrl-C does,
-        and waited for. It also outlives this process: its output goes to a
-        file, because a pipe that nobody reads kills it.
-        """
-        output = saved.with_name("output")
-        with output.open("w") as file:
-            tofu = subprocess.Popen(
-                **self._call(module, "apply", "-json", "-input=false", str(saved))
-                | {"stdout": file},
-                stderr=subprocess.STDOUT,
-            )
-        stopped = []
-
-        def stop(signum: int, frame: object) -> None:
-            if not stopped:
-                os.killpg(tofu.pid, signal.SIGINT)
-            stopped.append(signum)
-
-        signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-        before = {number: signal.signal(number, stop) for number in signals}
-        events, other = [], []
-        for line in follow(output, tofu):
-            try:
-                event = json.loads(line)
-            except ValueError:
-                other.append(line)
-                continue
-            events.append(event)
-            if event["type"] == "apply_complete":
-                hook = event["hook"]
-                if word := WORDS.get(hook["resource"]["resource_type"]):
-                    say(f"  {word} {DONE[hook['action']]}")
-        if stopped or tofu.returncode:
-            self._keep_what_exists(module)
-        for number, handler in before.items():
-            signal.signal(number, handler)
-        output.unlink()
-        if stopped:
-            raise Refused(
-                "Stopped. What was made is in this machine's state, and"
-                " 'smoking-pi cloud status' shows what it costs. The same command"
-                " again goes on from there."
-            )
-        if tofu.returncode:
-            raise Refused(
-                f"OpenTofu stopped in {module}:\n"
-                + (errors(events) or "".join(other).strip())
-                + "\nWhat was made before that is in this machine's state. The same"
-                " command again goes on from there."
-            )
-
-    def _keep_what_exists(self, module: str) -> None:
+    def cut(self, module: str) -> None:
         """Untaint what OpenTofu was in the middle of creating.
 
         It exists, and the next apply would delete it to create it again. What
         is missing on it is an update, such as a volume's protection.
         """
-        state = State.read(self.home / module / "terraform.tfstate")
+        state = read_json(self.home / module / "terraform.tfstate")
         for resource in state.get("resources", ()):
             for instance in resource["instances"]:
                 if instance.get("status") == "tainted":
@@ -460,39 +336,6 @@ class Tofu:
                         f"{resource['type']}.{resource['name']}"
                         + (f"[{index}]" if index is not None else ""),
                     )
-
-
-def follow(path: Path, process: subprocess.Popen) -> Iterator[str]:
-    """The lines that a process writes to a file, until it ends."""
-    line = ""
-    with path.open() as file:
-        while True:
-            ended = process.poll() is not None
-            while piece := file.readline():
-                line += piece
-                if line.endswith("\n"):
-                    yield line
-                    line = ""
-            if ended:
-                return
-            time.sleep(0.1)
-
-
-def errors(events: list[dict]) -> str:
-    """What OpenTofu says went wrong, from its -json output."""
-    return "\n".join(
-        f"  {e['diagnostic']['summary']}\n  {e['diagnostic']['detail']}".rstrip()
-        for e in events
-        if e["type"] == "diagnostic" and e["diagnostic"]["severity"] == "error"
-    )
-
-
-def say(line: str) -> None:
-    """Print, or not: a terminal that closed is no reason to stop half-way."""
-    try:
-        print(line, flush=True)
-    except OSError:
-        pass
 
 
 def variables(module: str, settings: dict, protect: bool) -> dict:
