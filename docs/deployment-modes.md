@@ -41,7 +41,7 @@ someone else takes over does not control your probes.
 
 | | One machine | A. Lead at home | B. Rented server, tailnet | C. Rented server, Cloudflare Access |
 | --- | --- | --- | --- | --- |
-| **Set up with** | `smoking-pi install` | `smoking-pi fleet init` | `smoking-pi cloud apply` | `smoking-pi cloud apply --listen public`, then `smoking-pi tunnel enable` |
+| **Set up with** | `smoking-pi install` | `smoking-pi fleet init` | `smoking-pi cloud apply` | `smoking-pi cloud apply --listen public`, then `smoking-pi cloud access apply --lead` |
 | **Probes reach the lead** | No probes | On your network. From elsewhere, by a forwarded port or a VPN | Over the tailnet | On the server's public address |
 | **Port 8443 listens on** | Closed | Every address | The tailnet address | The public address |
 | **Grafana and InfluxDB listen on** | Every address | Every address | The tailnet address | `127.0.0.1` |
@@ -101,6 +101,8 @@ Grafana stays on `127.0.0.1`. To open it from a browser without Tailscale, the
 server connects out to Cloudflare, and Cloudflare Access asks for a login
 before it lets anyone through
 ([Grafana on Pro, with one command](cloudflare-tunnel-setup.md#grafana-on-pro-with-one-command)).
+`smoking-pi cloud access apply` creates the Cloudflare side, and
+`smoking-pi tunnel enable` starts the connector on the lead.
 Grafana can accept that login in place of its own
 ([Sign in once](cloudflare-tunnel-setup.md#4-sign-in-once)).
 Without a Cloudflare account, an SSH tunnel opens the same page, and
@@ -239,7 +241,8 @@ in tests or on throwaway machines:
 - **The tailnet.** The commands for B have run with a fake `tailscale`, not in
   a real tailnet.
 - **Cloudflare Access.** `smoking-pi tunnel` has run against local servers that
-  answer as Cloudflare does, not against an account.
+  answer as Cloudflare does, and `smoking-pi cloud access` against a fake of
+  Cloudflare's API. Neither has run against an account.
 - **The history copy** has run between two leads on one computer, not between
   two hosts.
 - **Light probes and probes with no store** have run in throwaway fleets.

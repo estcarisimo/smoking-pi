@@ -1,7 +1,7 @@
 #!/bin/sh
 # A simulated host behind `ssh`: a test fixture of cli.bats (lead_host_setup
-# says what is in $SIM) and cloud.bats. It answers what `smoking-pi fleet lead
-# install` and `smoking-pi cloud` run there, and keeps what that changed.
+# says what is in $SIM), cloud.bats and access.bats. It answers what `smoking-pi
+# fleet lead install` and `smoking-pi cloud` run there, and keeps what that changed.
 printf '%s\n' "$*" >> "$SSH_LOG"
 env >> "$SSH_LOG.env"
 case "$1" in -G) echo "user admin"; echo "hostname $SIM_ADDR"; echo "identityfile ~/.ssh/id_ed25519"; exit 0 ;; esac
@@ -31,7 +31,7 @@ case "$cmd" in
         fi
         [ ! -f "$SIM/volumes" ] || echo "traces $(cat "$SIM/volumes")"
         if [ -f "$SIM/role" ]; then
-            echo "env yes"; echo "edition pro"; echo "role $(cat "$SIM/role")"
+            echo "env yes"; echo "edition $(cat "$SIM/edition" 2>/dev/null || echo pro)"; echo "role $(cat "$SIM/role")"
             [ ! -f "$SIM/urls" ] || echo "urls $(cat "$SIM/urls")"
             [ ! -f "$SIM/release" ] || echo "data_release $(cat "$SIM/release")"
             [ ! -f "$SIM/fleet" ] || [ ! -f "$SIM/up" ] || echo "fleet {\"lead\": {\"role\": \"$(cat "$SIM/fleet")\", \"state\": \"serving\", \"fleet_id\": \"0b1e2f3a-0000-4000-8000-000000000001\"}}"
@@ -75,6 +75,10 @@ case "$cmd" in
     *"smoking-pi fleet lead join "*)
         cut_here fleet && exit 255
         echo standby > "$SIM/fleet"; urls_of > "$SIM/urls" ;;
+    "smoking-pi --help") [ -f "$SIM/no_tunnel_sso" ] || echo "  tunnel sso [TAG | off]" ;;
+    # $CONNECTOR: a connector runs the tunnel (fake_cloudflare.py).
+    *"smoking-pi tunnel enable "*) [ -z "${SIM_ENABLE:-}" ] || exit "$SIM_ENABLE"; touch "$CONNECTOR" ;;
+    *"smoking-pi tunnel sso "*) ;;
     *) echo "the simulated host does not know: $cmd" >&2; exit 97 ;;
 esac
 exit 0

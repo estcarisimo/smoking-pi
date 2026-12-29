@@ -22,10 +22,107 @@ login.
 
 !!! note "Not yet run against Cloudflare"
     These commands have run against local servers that answer as Cloudflare
-    does, and Grafana's sign-in against tokens signed with a test key. They have
-    not run against a real Access application or tunnel.
+    does, and Grafana's sign-in against tokens signed with a test key.
+    `cloud access` has run against a fake of Cloudflare's API. None of them has run
+    against a real account. On your first run, look at the dashboard after each
+    command.
 
 ### 1. Protect the name, then point it at Grafana
+
+`smoking-pi cloud access apply` does this step from your own machine. You can also
+do it [by hand](#by-hand).
+
+#### Before the command
+
+Four things stay manual, because an API token cannot do them or should not:
+
+1. Have a domain whose DNS is at Cloudflare.
+2. In Zero Trust, choose a team name. It is `TEAM` in
+   `TEAM.cloudflareaccess.com`.
+3. In Zero Trust, choose how people sign in, such as a one-time PIN by email.
+4. Create an [API token](https://developers.cloudflare.com/fundamentals/api/get-started/create-token/)
+   with these permissions and no others:
+
+    | Scope | Permission |
+    | --- | --- |
+    | Account | Cloudflare Tunnel: Edit |
+    | Account | Access: Apps and Policies: Edit |
+    | Zone, only the domain of the name | DNS: Edit |
+
+Then copy the **Account ID** and the **Zone ID** from the **API** section of the
+domain's **Overview** page. They are not secrets.
+
+Your machine needs `python3`, `curl` and OpenTofu, which the command can download
+([Before you start](lead-on-hetzner.md#before-you-start)). The first run also
+downloads Cloudflare's plugin for OpenTofu (39 MB).
+
+#### With the command
+
+```bash
+smoking-pi cloud access apply grafana.example.com --team TEAM \
+	--email you@example.com --account-id ACCOUNT_ID --zone-id ZONE_ID
+```
+
+The command asks for the API token and does not show it. A script can set
+`CLOUDFLARE_API_TOKEN`. The command shows the plan, and asks you to type the name.
+`cloud access plan` shows the same plan and changes nothing.
+
+It creates these, in this order, so that the name never answers without the login:
+
+1. A policy that lets in the addresses that you gave with `--email`, and nobody else.
+   Repeat `--email` for each person.
+2. The Access application for the whole name.
+3. A tunnel.
+4. The tunnel's route to `http://grafana:3000`. The connector refuses a request that
+   does not carry a token of this application.
+5. The DNS record.
+
+Then it prints the commands of [step 2](#2-start-the-connector) and
+[step 4](#4-sign-in-once), which run on the lead. The first one asks for the tunnel's
+token. To copy it, open **Networking** > **Tunnels** in Cloudflare's dashboard, select
+the tunnel, and use its **Tunnel token** card.
+
+To let this command run both on the lead, add `--lead`:
+
+```bash
+smoking-pi cloud access apply grafana.example.com --lead USER@HOST
+```
+
+`ssh USER@HOST` and `sudo` on the lead must work without a password. On a lead that
+`cloud apply` made, they do, and the user is `smokingpi`. The lead needs the package of the
+Pro edition, in a release that has `tunnel sso`. The command checks this before it
+changes anything at Cloudflare. Then it asks Cloudflare
+for the tunnel's token, and sends it to the lead on SSH's standard input. The token is
+in no argument and no file on your machine. If the command exits 4, the lead did not see
+your team's login at the name, and says what it saw. For the login of another team, correct
+`--team`. For no login, wait some minutes and run the command again.
+
+The command remembers what you chose. Run it again to finish an interrupted run or
+to change something. When you give `--email`, those addresses replace the whole list.
+
+What it remembers and OpenTofu's state are in
+`~/.local/state/smoking-pi/cloud-access/grafana.example.com`. They hold no token.
+
+Before each plan, the command also asks Cloudflare what exists for the name. It shows what
+this machine has no record of, and takes it over when you confirm. A run that was cut may
+have left it, or another machine may have made it. So a second machine that you give the
+same name takes the name over. Its list of addresses replaces the first one's, and its
+`destroy` deletes what the first machine made.
+
+If one of these things also serves something else, the command says so and changes nothing.
+It looks at the tunnel's public hostnames and WARP routing, at the application's domains and
+destinations, and at which applications use the policy. It does not look at the tunnel's
+private network routes. If you added some, move them to another tunnel before `destroy`.
+
+`apply` also refuses a name that has an A, AAAA or CNAME record to anything but its own
+tunnel. `destroy` leaves such a record there and shows it, also when the command made the
+record and somebody edited it. A CNAME to a tunnel that Cloudflare reports as deleted is
+taken over.
+
+If somebody deletes the tunnel in the dashboard, run `cloud access apply` again. It
+creates another one, and the lead needs the new token.
+
+#### By hand
 
 Do this at Cloudflare, in this order. The menu names may differ.
 
@@ -256,6 +353,17 @@ sudo smoking-pi tunnel disable
 sudo smoking-pi config unset CLOUDFLARE_TUNNEL_TOKEN   # and forget the token
 ```
 
+If `cloud access apply` created the Cloudflare side, delete that next, from your own
+machine:
+
+```bash
+smoking-pi cloud access destroy grafana.example.com
+```
+
+It deletes the DNS record first and the login last. If the connector still runs,
+Cloudflare does not delete the tunnel. The name is gone then, and the login stays. Turn
+the connector off, and run the command again.
+
 ## Other pages and editions, by hand
 
 Basic and Standard have no `tunnel enable`, and on Pro it publishes only
@@ -347,7 +455,8 @@ Do not give an assistant a tunnel address. `sudo smoking-pi connect
 
 - `tunnel enable` exits 4: the name does not ask for your team's login yet. The
   application, the route or its DNS record is missing, or the DNS record is too
-  new for this network.
+  new for this network. If the output names the login of another team, `--team` is
+  wrong.
 - `tunnel enable` exits 5: read the connector's last lines, which the command
   prints. `Unauthorized` means that Cloudflare no longer takes the token. A
   timeout means that the network blocks outbound port 7844.

@@ -11,6 +11,27 @@ version gets a matching GitHub release and git tag.
 
 ### Added
 
+- **The Cloudflare side of Grafana's public name, with one command.**
+  `smoking-pi cloud access apply HOSTNAME`, run on your own machine, creates the
+  Access policy and application, the tunnel, its route and the DNS record. Until now
+  an operator made each of them in Cloudflare's dashboard, and copied the tunnel's
+  token and the application's audience tag to the lead. Whoever made the route before
+  the application, on a tunnel whose connector ran, put Grafana on the Internet without
+  Access's login. Whoever left the audience tag out of the route had a connector that
+  checked nothing. The command creates the login first and the DNS record last, and
+  deletes them in the reverse order. The connector refuses a request without that
+  application's token. The policy lets in the addresses that you give with `--email`, and
+  nobody else. Before each plan it asks Cloudflare what the name has. It takes over what a
+  run that was cut or another machine made, after you confirm, and stops if the tunnel has
+  another public hostname or WARP routing, the application another domain or destination, or
+  the policy another application. It does not look at a tunnel's private network routes.
+  With `--lead USER@HOST` the command also runs `tunnel enable` and `tunnel sso` on the
+  lead. The API token comes from `CLOUDFLARE_API_TOKEN` or a prompt
+  that does not show it. That token and the tunnel's are in no argument, plan or OpenTofu
+  state. The domain, the Zero Trust team, the way people sign in, and the API token itself stay
+  manual. CI runs the module, `shared/cloud/cloudflare`, against a fake of
+  Cloudflare's API. It has not run against a real account
+  (docs/cloudflare-tunnel-setup.md).
 - **One page for the ways to split Smoking Pi over several machines.** The
   architecture page draws everything on one Pi. The roles, the leads on rented
   servers and Cloudflare Access each had a guide of their own, and nothing

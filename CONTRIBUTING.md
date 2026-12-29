@@ -80,6 +80,12 @@ tofu fmt -check -recursive .
 for m in keep host; do tofu -chdir=$m init -backend=false -lockfile=readonly && tofu -chdir=$m test; done
 uvx --with-requirements tests/requirements.txt pytest tests
 bats ../../../cli/tests/cloud.bats
+
+# The Cloudflare module, in shared/cloud/cloudflare, with the same cache. Its
+# provider takes 200 MB there.
+tofu init -backend=false -lockfile=readonly && tofu test
+uvx --with-requirements tests/requirements.txt pytest tests
+bats ../../../cli/tests/access.bats
 ```
 
 CI runs, on every PR: ruff (critical rules), shell syntax for every `.sh`,
@@ -88,7 +94,7 @@ the doctor's static checks, every module's test suite on Python 3.14, the
 strict docs build, CodeQL, every image built for arm64 and amd64
 (nothing pushed), the `.deb` built and installed in containers of each
 supported Debian (arm64 and amd64) and Ubuntu (amd64 only), and the OpenTofu
-modules in `shared/cloud/` against a fake Hetzner API. All of it has to be
+modules in `shared/cloud/` against fakes of Hetzner's and Cloudflare's APIs. All of it has to be
 green. The release adds on top of that, never instead: `release.yml`
 publishes the nine images to
 `ghcr.io/estcarisimo/smoking-pi/<service>` from the `vX.Y.Z` tag, installs

@@ -348,6 +348,28 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      when this machine lost its state. Exits 1 when something
                      differs. No NAME: the leads this machine has a state of
                      and, with HCLOUD_TOKEN set, those of its project.
+  cloud access plan HOSTNAME [--team TEAM] [--email ADDRESS...]
+          [--account-id ID] [--zone-id ID] [--lead USER@HOST] [--get-tofu]
+                     On your own machine, without sudo: what 'cloud access apply'
+                     would create or change at Cloudflare. Changes nothing. The
+                     API token comes from CLOUDFLARE_API_TOKEN, or is asked for
+                     unseen. docs/cloudflare-tunnel-setup.md
+  cloud access apply HOSTNAME [the options of 'cloud access plan']
+          [--confirm HOSTNAME]
+                     Grafana at HOSTNAME, behind Cloudflare Access: the login and
+                     who may pass it, then the tunnel, then the DNS record. Each
+                     --email is one person, and together they are the whole list.
+                     What was chosen is remembered: the first run needs --team,
+                     --email, --account-id and --zone-id, and a later one only
+                     what changes. Asks for the name (--confirm HOSTNAME from a
+                     script). Then it prints the two commands that the lead
+                     needs, 'tunnel enable' and 'tunnel sso'. With --lead it runs
+                     them there over SSH, and the lead gets the tunnel's token on
+                     standard input. Exits 4 when the lead did not see TEAM's
+                     login at the name, and says what it saw.
+  cloud access destroy HOSTNAME [--confirm HOSTNAME] [--get-tofu]
+                     Deletes the DNS record, the tunnel and the login, in that
+                     order. First, on the lead: 'tunnel disable'.
   tunnel [status | start [--yes] | stop]
                      Cloudflare quick tunnels: public trycloudflare.com URLs
                      for the web pages, no account needed. Anyone with a URL

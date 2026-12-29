@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+env:
+  TOFU_VERSION: 1.13.13
+  TOFU_SHA256: a3abfbe70027d0fe860b3c47d8fb4cdc7c306a74cc7ffaf1761cd7a99234088f
+
 jobs:
   hetzner:
     name: OpenTofu modules (hetzner)
@@ -22,14 +26,14 @@ jobs:
       run:
         working-directory: shared/cloud/hetzner
     steps:
-      - uses: actions/checkout@v7
+      - &checkout
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v7
-      - name: Install OpenTofu, pinned and verified
-        env:
-          TOFU_VERSION: 1.13.13
-          TOFU_SHA256: a3abfbe70027d0fe860b3c47d8fb4cdc7c306a74cc7ffaf1761cd7a99234088f
+      - &uv
+        uses: astral-sh/setup-uv@v7
+      - &tofu
+        name: Install OpenTofu, pinned and verified
         run: |
           archive="$RUNNER_TEMP/tofu.tar.gz"
           curl -fsSL --retry 3 -o "$archive" \
@@ -58,7 +62,8 @@ jobs:
           done
       - name: The modules against a fake Hetzner API
         run: uvx --with-requirements tests/requirements.txt pytest tests -ra -q
-      - name: Install bats
+      - &bats
+        name: Install bats
         # The commit that ci.yml pins. It says there why not from apt.
         run: |
           git init -q "$RUNNER_TEMP/bats-core"
@@ -66,3 +71,33 @@ jobs:
           git -C "$RUNNER_TEMP/bats-core" checkout -q FETCH_HEAD
       - name: smoking-pi cloud against the same fake
         run: '"$RUNNER_TEMP/bats-core/bin/bats" --jobs 4 ../../../cli/tests/cloud.bats'
+
+  cloudflare:
+    name: OpenTofu modules (cloudflare)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: shared/cloud/cloudflare
+    steps:
+      - *checkout
+      - *uv
+      - *tofu
+      - name: Install parallel, for bats
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq parallel
+      - name: tofu fmt and ruff
+        run: |
+          tofu fmt -check -diff -recursive .
+          uvx ruff check --select E9,F63,F7,F82 tests ../../../cli/lib
+      # As above, the init fills TF_PLUGIN_CACHE_DIR. The provider takes 200 MB.
+      - name: tofu validate and tofu test
+        run: |
+          tofu init -backend=false -lockfile=readonly -input=false
+          tofu validate
+          tofu test
+      - name: The module against a fake Cloudflare API
+        run: uvx --with-requirements tests/requirements.txt pytest tests -ra -q
+      - *bats
+      - name: smoking-pi cloud access against the same fake
+        run: '"$RUNNER_TEMP/bats-core/bin/bats" --jobs 4 ../../../cli/tests/access.bats'
