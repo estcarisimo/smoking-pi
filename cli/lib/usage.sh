@@ -365,8 +365,8 @@ Usage: smoking-pi <command> [args]   (no command: what is installed and running)
                      script). Then it prints the two commands that the lead
                      needs, 'tunnel enable' and 'tunnel sso'. With --lead it runs
                      them there over SSH, and the lead gets the tunnel's token on
-                     standard input. Exits 4 when the lead does not see the login
-                     at the name yet: run it again.
+                     standard input. Exits 4 when the lead did not see TEAM's
+                     login at the name, and says what it saw.
   cloud access destroy HOSTNAME [--confirm HOSTNAME] [--get-tofu]
                      Deletes the DNS record, the tunnel and the login, in that
                      order. First, on the lead: 'tunnel disable'.

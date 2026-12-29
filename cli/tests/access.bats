@@ -34,6 +34,7 @@ setup() {
     chmod -R a-w "$SMOKING_PI_HOME"
     ssh-keygen -q -t ed25519 -N '' -f "$SIM/hostkey"
     printf '%s\n' "system debian:13" "sudo yes" > "$SIM/base"
+    echo lead > "$SIM/role"
 
     mkdir -p "$BATS_TEST_TMPDIR/bin"
     cd "$BATS_TEST_TMPDIR/bin"
@@ -209,11 +210,30 @@ Nothing was created or changed. To do it: smoking-pi cloud access apply grafana.
     cloudflare
     SIM_ENABLE=4 access apply "$NAME" "${CHOSEN[@]}" --confirm "$NAME" --lead operator@192.0.2.7
     exits 4
-    says "The same command again goes on from here"
+    says "the login of another team"
+    says "the same command goes on from here"
     if grep -q "tunnel sso" "$CALLS"; then false; fi
     access apply "$NAME" --lead operator@192.0.2.7
     exits 0
     grep -q "tunnel sso" "$CALLS"
+}
+
+@test "cloud access apply --lead: a host that cannot run 'tunnel enable' is said before Cloudflare is asked to change" {
+    cloudflare
+    refused() {
+        access apply "$NAME" "${CHOSEN[@]}" --confirm "$NAME" --lead operator@192.0.2.7
+        exits 1
+        says "$1"
+        says "Nothing was changed at Cloudflare"
+        changed ""
+    }
+    rm "$SIM/role"; refused "no Smoking Pi"
+    echo probe > "$SIM/role"; refused "the role probe"
+    echo all > "$SIM/role"; echo standard > "$SIM/edition"; refused "the standard edition"
+    rm "$SIM/edition"; touch "$SIM/no_tunnel_sso"; refused "upgrade it first"
+    # Pair: a lead that also measures has the role all.
+    rm "$SIM/no_tunnel_sso"
+    created --lead operator@192.0.2.7
 }
 
 @test "cloud access: no secret in a state, a plan, a file, an argument or the output" {
@@ -255,7 +275,7 @@ Nothing was created or changed. To do it: smoking-pi cloud access apply grafana.
     TOFU_INT='^POST .*/access/apps' access apply "$NAME" "${CHOSEN[@]}" --confirm "$NAME"
     exits 1
     says "Stopped."
-    if grep -q dns_records.*POST "$LOG"; then false; fi
+    if grep -q '^POST .*/dns_records' "$LOG"; then false; fi
     access apply "$NAME" --confirm "$NAME"
     exits 0
     [ "$(grep -c '^POST .*/access/apps' "$LOG")" = 1 ]
@@ -307,6 +327,81 @@ PY
     grep -q '^DELETE .*/access/apps/' "$LOG"
 }
 
+# deleted_by_hand KIND: somebody deletes it at Cloudflare, with a token of theirs.
+deleted_by_hand() {
+    local id; id="$("$REAL_PYTHON" -c 'import json, sys
+print(*(r["instances"][0]["attributes"]["id"] for r in json.load(open(sys.argv[1]))["resources"] if r["type"] == sys.argv[2]))' "$STATES/$NAME/cloudflare/terraform.tfstate" "$1")"
+    curl -fsS -X DELETE -H "Authorization: Bearer $TOKEN" "$CLOUDFLARE_BASE_URL/$2/$id" >/dev/null
+}
+
+@test "cloud access: after somebody deleted the tunnel, destroy finishes and apply makes another" {
+    local gone
+    for gone in deleted_at 404; do
+        cloudflare --gone "$gone"
+        created
+        deleted_by_hand cloudflare_zero_trust_tunnel_cloudflared "accounts/$ACCOUNT/cfd_tunnel"
+        : > "$LOG"
+        access apply "$NAME" --confirm "$NAME"
+        exits 0
+        changed "POST cfd_tunnel" "PUT cfd_tunnel/ID/configurations" "PUT dns_records/ID"
+        deleted_by_hand cloudflare_zero_trust_tunnel_cloudflared "accounts/$ACCOUNT/cfd_tunnel"
+        : > "$LOG"
+        access destroy "$NAME" --confirm "$NAME"
+        exits 0
+        changed "DELETE dns_records/ID" "DELETE access/apps/ID" "DELETE access/policies/ID"
+        [ ! -e "$STATES/$NAME" ]
+        kill "$FAKE_PID"
+        : > "$LOG"
+    done
+}
+
+@test "cloud access destroy: a DNS record that is not in the state is said" {
+    cloudflare
+    created
+    # As a run that was killed while Cloudflare created it.
+    "$REAL_PYTHON" - "$STATES/$NAME/cloudflare/terraform.tfstate" <<'PY'
+import json, sys
+state = json.load(open(sys.argv[1]))
+state["resources"] = [r for r in state["resources"] if r["type"] != "cloudflare_dns_record"]
+json.dump(state, open(sys.argv[1], "w"))
+PY
+    access destroy "$NAME" --confirm "$NAME"
+    exits 1
+    says "Cloudflare still has a DNS record with that name"
+    says_not "Cloudflare has no DNS record"
+}
+
+@test "cloud access destroy: the state is not forgotten without the name, even when Cloudflare has nothing" {
+    cloudflare
+    created
+    kill "$FAKE_PID"
+    cloudflare
+    access destroy "$NAME"
+    exits 1
+    says "Cloudflare has nothing of what this machine created"
+    says "add --confirm $NAME"
+    grep -q cloudflare_dns_record "$STATES/$NAME/cloudflare/terraform.tfstate"
+    access destroy "$NAME" --confirm "$NAME"
+    exits 0
+    [ ! -e "$STATES/$NAME" ]
+}
+
+@test "cloud access apply: a name outside the domain of --zone-id stops before the lead" {
+    cloudflare
+    access apply grafana.example.net "${CHOSEN[@]}" --confirm grafana.example.net --lead operator@192.0.2.7
+    exits 1
+    says "has none named grafana.example.net"
+    if grep "tunnel enable" "$SSH_LOG"; then false; fi
+    # Nothing to change now, and still not right.
+    access apply grafana.example.net
+    exits 1
+    says "has none named grafana.example.net"
+    : > "$LOG"
+    access destroy grafana.example.net --confirm grafana.example.net
+    exits 0
+    grep -q '^DELETE .*/dns_records/' "$LOG"
+}
+
 @test "cloud access: another account or domain is refused while the name is in the first one" {
     cloudflare
     created
@@ -354,11 +449,25 @@ PY
     changed ""
 }
 
+@test "cloud access: an address is what was typed, and OpenTofu evaluates nothing in it" {
+    cloudflare
+    local email
+    for email in 'a%{if(true)}b@example.com%{endif}' 'a${1+1}@example.com' 'a$${b}@example.com'; do
+        access apply "$NAME" --team example --email "$email" --account-id "$ACCOUNT" --zone-id "$ZONE" --confirm "$NAME"
+        # Refused, or let in exactly as shown.
+        [ "$status" = 1 ] || grep -qF "\"$email\"" "$STATES/$NAME/cloudflare/terraform.tfstate"
+    done
+    if grep -E '"(ab|a2)@example.com"' "$STATES/$NAME/cloudflare/terraform.tfstate"; then false; fi
+    grep -qF 'a$${b}@example.com' "$STATES/$NAME/cloudflare/terraform.tfstate"
+}
+
 @test "cloud access: a global API key in the environment does not take the token's place" {
     cloudflare
     CLOUDFLARE_API_KEY="$(printf 'f%.0s' {1..37})" CLOUDFLARE_EMAIL=you@example.com CLOUDFLARE_API_TOKEN="$TOKEN" \
         run "$CLI" cloud access apply "$NAME" "${CHOSEN[@]}" --confirm "$NAME" < /dev/null
     exits 0
+    grep -q '^POST ' "$LOG"
+    if grep X-Auth- "$LOG"; then false; fi
 }
 
 @test "cloud access: two runs for one name do not overlap" {

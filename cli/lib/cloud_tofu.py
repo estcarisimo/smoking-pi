@@ -68,10 +68,7 @@ class Tofu:
             **self._call(module, *args), stderr=subprocess.PIPE, check=False
         )
 
-    def changes(
-        self, module: str, variables: dict, *options: str, lock: str
-    ) -> dict[str, str]:
-        """What an apply would do now: our word for a resource, then the action."""
+    def init(self, module: str) -> None:
         state = self.home / module / "terraform.tfstate"
         ready = self._run(
             module,
@@ -84,6 +81,12 @@ class Tofu:
         )
         if ready.returncode:
             raise Refused(f"tofu init failed in {module}:\n{ready.stderr.strip()}")
+
+    def changes(
+        self, module: str, variables: dict, *options: str, lock: str
+    ) -> dict[str, str]:
+        """What an apply would do now: our word for a resource, then the action."""
+        self.init(module)
         planned = self._run(
             module,
             "plan",

@@ -36,14 +36,6 @@ resource "cloudflare_zero_trust_tunnel_cloudflared" "lead" {
   # Cloudflare does not delete a tunnel whose connector runs. When that stops a
   # destroy, the application has to be there still.
   depends_on = [cloudflare_zero_trust_access_application.grafana]
-
-  lifecycle {
-    # The API goes on answering for a tunnel that was deleted, with this date.
-    postcondition {
-      condition     = self.deleted_at == null
-      error_message = "Somebody deleted this tunnel at Cloudflare. Run 'smoking-pi cloud access destroy' for this name, and then 'apply' again."
-    }
-  }
 }
 
 resource "cloudflare_zero_trust_tunnel_cloudflared_config" "lead" {

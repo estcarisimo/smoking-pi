@@ -2,8 +2,6 @@
 
 import zipfile
 
-from fake_cloudflare import CREATED
-
 CREATED_IN_ORDER = [
     ("POST", "policies"),
     ("POST", "apps"),
@@ -92,17 +90,6 @@ def test_a_tunnel_whose_connector_runs_keeps_the_login(api, tofu, tmp_path):
     (tmp_path / "connector").unlink()
     tofu.destroy()
     assert api.left() == []
-
-
-def test_a_tunnel_that_somebody_deleted_is_not_taken_for_ours(api, tofu):
-    tofu.apply()
-    api.only("tunnels")["deleted_at"] = CREATED
-
-    assert "Somebody deleted this tunnel" in tofu.apply(ok=(1,))
-
-    tofu.destroy()
-    tofu.apply()
-    assert api.left() == ["policies", "apps", "tunnels", "dns_records"]
 
 
 def test_no_secret_reaches_the_state_a_plan_or_the_output(api, tofu, tmp_path):

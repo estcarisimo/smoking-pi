@@ -41,7 +41,7 @@ someone else takes over does not control your probes.
 
 | | One machine | A. Lead at home | B. Rented server, tailnet | C. Rented server, Cloudflare Access |
 | --- | --- | --- | --- | --- |
-| **Set up with** | `smoking-pi install` | `smoking-pi fleet init` | `smoking-pi cloud apply` | `smoking-pi cloud apply --listen public`, then `smoking-pi cloud access apply` |
+| **Set up with** | `smoking-pi install` | `smoking-pi fleet init` | `smoking-pi cloud apply` | `smoking-pi cloud apply --listen public`, then `smoking-pi cloud access apply --lead` |
 | **Probes reach the lead** | No probes | On your network. From elsewhere, by a forwarded port or a VPN | Over the tailnet | On the server's public address |
 | **Port 8443 listens on** | Closed | Every address | The tailnet address | The public address |
 | **Grafana and InfluxDB listen on** | Every address | Every address | The tailnet address | `127.0.0.1` |

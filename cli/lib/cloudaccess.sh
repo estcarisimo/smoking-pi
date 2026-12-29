@@ -82,7 +82,7 @@ access_read() {
 
 # The lead that --lead names, before anything changes at Cloudflare.
 access_read_lead() {
-    local arg pins rc=0
+    local arg pins why="" rc=0
     for arg in ssh ssh-keygen; do
         command -v "$arg" >/dev/null 2>&1 || { echo "--lead needs $arg on this machine." >&2; return 1; }
     done
@@ -92,9 +92,16 @@ access_read_lead() {
     lead_host_read || rc=$?
     lead_host_key_shown "$pins"
     if [ "$rc" != 0 ] || [ "${LEAD_HOST[sudo]:-no}" = no ]; then
-        echo "$LEAD_HOST_SSH does not let this machine in and run sudo without a password, which --lead needs. Nothing was changed. Without --lead, this command says what to type on the lead." >&2
-        return 1
+        why="does not let this machine in and run sudo without a password, which --lead needs"
+    # What `tunnel enable` asks for there. A lead that also measures has the role all.
+    elif [ "${LEAD_HOST[env]:-no}" != yes ]; then why="has no Smoking Pi installed from the package"
+    elif [ "${LEAD_HOST[edition]:-pro}" != pro ]; then why="runs the ${LEAD_HOST[edition]} edition, and this publishes Grafana, which only Pro has"
+    elif [[ "${LEAD_HOST[role]:-all}" != @(all|lead) ]]; then why="has the role ${LEAD_HOST[role]}, which does not serve Grafana"
+    elif [[ "$(lead_ssh "smoking-pi --help" </dev/null)" != *"tunnel sso"* ]]; then why="has a smoking-pi without 'tunnel sso': upgrade it first"
     fi
+    [ -n "$why" ] || return 0
+    echo "$LEAD_HOST_SSH $why. Nothing was changed at Cloudflare. Without --lead, this command says what to type on the lead." >&2
+    return 1
 }
 
 # The lead's side: the connector, and then one login instead of two. $1 is the
@@ -120,7 +127,7 @@ NEXT
     printf '%s\n' "$token" | lead_ssh "$LEAD_HOST_SUDO$enable" || rc=$?
     token=""
     if [ "$rc" = 4 ]; then
-        echo "Cloudflare may need some minutes for a new name. The same command again goes on from here." >&2
+        echo "The lead says above what it saw at the name. If that is the login of another team, run this again with the right --team. If it is no login, a new name may need some minutes: then the same command goes on from here." >&2
         return 4
     fi
     [ "$rc" = 0 ] || { lead_ssh_failed "$rc" "smoking-pi tunnel enable"; return 1; }

@@ -31,7 +31,7 @@ case "$cmd" in
         fi
         [ ! -f "$SIM/volumes" ] || echo "traces $(cat "$SIM/volumes")"
         if [ -f "$SIM/role" ]; then
-            echo "env yes"; echo "edition pro"; echo "role $(cat "$SIM/role")"
+            echo "env yes"; echo "edition $(cat "$SIM/edition" 2>/dev/null || echo pro)"; echo "role $(cat "$SIM/role")"
             [ ! -f "$SIM/urls" ] || echo "urls $(cat "$SIM/urls")"
             [ ! -f "$SIM/release" ] || echo "data_release $(cat "$SIM/release")"
             [ ! -f "$SIM/fleet" ] || [ ! -f "$SIM/up" ] || echo "fleet {\"lead\": {\"role\": \"$(cat "$SIM/fleet")\", \"state\": \"serving\", \"fleet_id\": \"0b1e2f3a-0000-4000-8000-000000000001\"}}"
@@ -75,6 +75,7 @@ case "$cmd" in
     *"smoking-pi fleet lead join "*)
         cut_here fleet && exit 255
         echo standby > "$SIM/fleet"; urls_of > "$SIM/urls" ;;
+    "smoking-pi --help") [ -f "$SIM/no_tunnel_sso" ] || echo "  tunnel sso [TAG | off]" ;;
     # $CONNECTOR: a connector runs the tunnel (fake_cloudflare.py).
     *"smoking-pi tunnel enable "*) [ -z "${SIM_ENABLE:-}" ] || exit "$SIM_ENABLE"; touch "$CONNECTOR" ;;
     *"smoking-pi tunnel sso "*) ;;

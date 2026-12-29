@@ -1,12 +1,6 @@
 # No credentials and no API: the provider is a mock. What the provider sends, and
 # in which order, is tested against a fake API in tests/.
-mock_provider "cloudflare" {
-  mock_resource "cloudflare_zero_trust_tunnel_cloudflared" {
-    defaults = {
-      deleted_at = null
-    }
-  }
-}
+mock_provider "cloudflare" {}
 
 variables {
   hostname   = "grafana.example.com"

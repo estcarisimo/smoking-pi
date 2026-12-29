@@ -52,7 +52,7 @@ Four things stay manual, because an API token cannot do them or should not:
 Then copy the **Account ID** and the **Zone ID** from the **API** section of the
 domain's **Overview** page. They are not secrets.
 
-Your machine needs `python3` and OpenTofu, which the command can download
+Your machine needs `python3`, `curl` and OpenTofu, which the command can download
 ([Before you start](lead-on-hetzner.md#before-you-start)). The first run also
 downloads Cloudflare's plugin for OpenTofu (39 MB).
 
@@ -89,10 +89,13 @@ smoking-pi cloud access apply grafana.example.com --lead USER@HOST
 ```
 
 `ssh USER@HOST` and `sudo` on the lead must work without a password. On a lead that
-`cloud apply` made, they do, and the user is `smokingpi`. The command asks Cloudflare
+`cloud apply` made, they do, and the user is `smokingpi`. The lead needs the package of the
+Pro edition, in a release that has `tunnel sso`. The command checks this before it
+changes anything at Cloudflare. Then it asks Cloudflare
 for the tunnel's token, and sends it to the lead on SSH's standard input. The token is
-in no argument and no file on your machine. If the command exits 4, the lead does not
-see the login at the name yet. Run the command again.
+in no argument and no file on your machine. If the command exits 4, the lead did not see
+your team's login at the name, and says what it saw. For the login of another team, correct
+`--team`. For no login, wait some minutes and run the command again.
 
 The command remembers what you chose. Run it again to finish an interrupted run or
 to change something. When you give `--email`, those addresses replace the whole list.
@@ -101,6 +104,9 @@ What it remembers and OpenTofu's state are in
 `~/.local/state/smoking-pi/cloud-access/grafana.example.com`. They hold no token, but
 only a machine that has them can change or delete what the command created. The command
 refuses a name that has a DNS record which it did not create.
+
+If somebody deletes the tunnel in the dashboard, run `cloud access apply` again. It
+creates another one, and the lead needs the new token.
 
 #### By hand
 
@@ -435,7 +441,8 @@ Do not give an assistant a tunnel address. `sudo smoking-pi connect
 
 - `tunnel enable` exits 4: the name does not ask for your team's login yet. The
   application, the route or its DNS record is missing, or the DNS record is too
-  new for this network.
+  new for this network. If the output names the login of another team, `--team` is
+  wrong.
 - `tunnel enable` exits 5: read the connector's last lines, which the command
   prints. `Unauthorized` means that Cloudflare no longer takes the token. A
   timeout means that the network blocks outbound port 7844.

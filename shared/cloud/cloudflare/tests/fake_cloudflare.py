@@ -3,10 +3,12 @@
 It keeps the resources in memory, on a loopback port, and answers the calls that
 provider 5.30.0 makes for this module, and the ones of cli/lib/cloud_access.py.
 It follows what Cloudflare documents where a test depends on it: an application
-names policies that exist, a name has one CNAME, a tunnel with a connector is not
-deleted, and a deleted one still answers, with `deleted_at`. The answer to a new
-tunnel also has its secret and its token, which the API gave before. It proves
-nothing about the real API.
+names policies that exist, a name has one CNAME, and a tunnel with a connector is
+not deleted. The answer to a new tunnel also has its secret and its token, which the
+API gave before. Nobody has seen what the real API does with a tunnel that is deleted
+already, or a record whose name is outside its zone. This one refuses every call for
+that tunnel but GET, which has two answers (`gone`), and puts the zone's name after
+the record's. It proves nothing about the real API.
 
 test_module.py uses it as an object. cli/tests/access.bats runs this file, and
 reads the address to call from its output and every request from --log.
@@ -27,6 +29,7 @@ Resource = dict[str, Any]
 
 ACCOUNT = "0123456789abcdef0123456789abcdef"
 ZONE = "fedcba9876543210fedcba9876543210"
+DOMAIN = "example.com"
 CREATED = "2026-01-01T00:00:00Z"
 #: Each collection's path below /client/v4, and our word for it.
 KINDS = {
@@ -65,12 +68,15 @@ class FakeCloudflare:
         log: Path | None = None,
         connector: Path | None = None,
         denied: tuple[str, ...] = (),
+        gone: str = "deleted_at",
     ) -> None:
         self.token = token
         #: While this file exists, a connector runs the tunnel.
         self.connector = connector
         #: The kinds that the token has no permission for.
         self.denied = denied
+        #: What GET answers for a deleted tunnel: "deleted_at", or "404".
+        self.gone = gone
         self.resources: dict[str, dict[str, Resource]] = {
             kind: {} for kind in KINDS.values()
         }
@@ -96,8 +102,10 @@ class FakeCloudflare:
                 answer = {"success": True, "errors": [], "messages": []}
                 with api._lock:
                     if log:
+                        # With the headers of a global API key, if there are any.
+                        keys = [h for h in self.headers if h.startswith("X-Auth-")]
                         with log.open("a") as lines:
-                            lines.write(f"{self.command} {self.path}\n")
+                            print(self.command, self.path, *keys, file=lines)
                     try:
                         if self.headers.get("Authorization") != f"Bearer {api.token}":
                             raise ApiError(401, 10000, "Authentication error")
@@ -177,6 +185,8 @@ class FakeCloudflare:
             case "POST", []:
                 return self.create(kind, body)
             case "GET", [ref]:
+                if self.gone == "deleted_at" and ref in self.resources[kind]:
+                    return self.shown(kind, self.resources[kind][ref])
                 return self.shown(kind, self.find(kind, ref))
             case "PUT" | "PATCH", [ref]:
                 self.find(kind, ref).update(body)
@@ -193,9 +203,10 @@ class FakeCloudflare:
         raise NOT_FOUND
 
     def find(self, kind: str, ref: str) -> Resource:
-        if ref not in self.resources[kind]:
+        found = self.resources[kind].get(ref)
+        if found is None or found.get("deleted_at"):
             raise NOT_FOUND
-        return self.resources[kind][ref]
+        return found
 
     def shown(self, kind: str, resource: Resource) -> Resource:
         """A resource as the API writes it: with what other resources say."""
@@ -212,6 +223,8 @@ class FakeCloudflare:
         return resource
 
     def create(self, kind: str, body: Resource) -> Resource:
+        if kind == "dns_records" and not f".{body['name']}".endswith(f".{DOMAIN}"):
+            body = body | {"name": f"{body['name']}.{DOMAIN}"}
         for other in self.resources[kind].values():
             if other.get("deleted_at"):
                 continue
@@ -330,9 +343,10 @@ def main() -> None:
     parser.add_argument("--log", type=Path, required=True)
     parser.add_argument("--connector", type=Path, metavar="FILE")
     parser.add_argument("--denied", action="append", default=[], choices=KINDS.values())
+    parser.add_argument("--gone", default="deleted_at", choices=("deleted_at", "404"))
     args = parser.parse_args()
     with FakeCloudflare(
-        args.token, args.log, args.connector, tuple(args.denied)
+        args.token, args.log, args.connector, tuple(args.denied), args.gone
     ) as fake:
         print(fake.endpoint, flush=True)
         threading.Event().wait()
