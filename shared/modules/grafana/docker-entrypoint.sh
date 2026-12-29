@@ -369,20 +369,29 @@ postgres_reader() {
     # The connection limit keeps the rest of the server's 100 for the stack:
     # without it a user's queries could shut config-manager and the web admin
     # out. The dashboards need one connection (a variable, in ClickHouse
-    # mode). The data source opens 5 at most (maxOpenConns), for a person's
-    # own panels, and 10 leaves room for the old pool while it is reloaded.
+    # mode). The data source's pool is 5 (maxOpenConns), for a person's own
+    # panels. A reload opens a new pool while the old one ends its queries, so
+    # there can be 10 for a moment.
     #
     # The role's sessions end first: one that has changed the role and not
     # committed holds the lock that ALTER ROLE needs, and outlives the Grafana
-    # that opened it. All are told at once, with no wait for each (0.1 s or
-    # more), so that this is done before Grafana serves new ones. A statement_timeout on the role would not prevent that:
-    # the role can change it, and a DO block can catch the cancellation.
+    # that opened it. All are told at once: a wait for each costs 0.1 s or
+    # more, and with many of them Grafana was already serving new ones. When
+    # PostgreSQL answers late, Grafana may serve some anyway: a try can then end
+    # on lock_timeout, and it comes again. A statement_timeout on the role would
+    # not keep a session from holding the lock: the role can change that
+    # setting, and a DO block can catch the cancellation.
     #
     # No `timeout` around psql: BusyBox's leaves a process behind each time,
     # and Grafana, PID 1 by then, reaps none. The connection's own limits end
-    # it when the server's machine is gone. The server logs no statement of
-    # this session, because ALTER ROLE has the password in it, and sends
-    # errors only, because the first line of the output is the log's reason.
+    # psql when PostgreSQL does not take the connection or its machine is
+    # gone. One case has no limit: a PostgreSQL that is paused or frozen after
+    # it took the connection. Its machine still answers for it, so psql waits,
+    # and nothing is logged, until PostgreSQL runs again or restarts.
+    #
+    # The server logs no statement of this session, because ALTER ROLE has the
+    # password in it, and sends errors only, because the first line of the
+    # output is the log's reason.
     if error="$(PGPASSWORD="$POSTGRES_PASSWORD" \
         PGOPTIONS="-c lock_timeout=5s -c statement_timeout=10s -c client_min_messages=error -c log_statement=none -c log_min_error_statement=panic -c log_min_duration_statement=-1" \
         psql -X -q -v ON_ERROR_STOP=1 -v VERBOSITY=terse \
@@ -433,7 +442,14 @@ influxdb_reload() {
     answer="${answer##*$'\n'}"
     case "$answer" in
         200) RELOAD_DUE="" ;;
-        000) WHY=""; return 1 ;;  # Grafana is not up yet: nothing to warn of
+        000)
+            # No answer. Grafana's first start migrates its database, which
+            # took over a minute with five of them at once on a fast machine.
+            # Five minutes since this script started is several times that,
+            # for a small one. Until then there is nothing to warn of.
+            WHY=""
+            [ "$SECONDS" -lt 300 ] || WHY="Grafana does not answer, so it has not loaded the new read token"
+            return 1 ;;
         401|403)
             # Not again: a wrong password sent every minute locks the account.
             echo "grafana-entrypoint: WARNING — influxdb: Grafana's read-only credential is made, but Grafana refused its admin password and did not load it: restart Grafana" >&2

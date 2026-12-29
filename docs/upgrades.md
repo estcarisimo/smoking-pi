@@ -270,8 +270,10 @@ Some things of your own may stop working after the upgrade:
     sudo docker exec "$(sudo docker ps -q --filter label=com.docker.compose.service=postgres)" psql -U smokeping smokeping_targets -c 'GRANT SELECT ON target_categories TO grafana_reader'
     ```
 
-- `grafana_reader` can hold 10 PostgreSQL connections, and Grafana uses 5 of
-  them at most. More queries at the same time wait for a free one.
+- Grafana uses 5 PostgreSQL connections, and more queries at the same time wait
+  for a free one. Just after a data source reload it can use up to 10 for a
+  moment, because the old connections close when their queries end. So
+  `grafana_reader` can hold 10.
 - A person or a tool that logs in to PostgreSQL as `grafana_reader` is
   disconnected each time Grafana starts. If the role cannot be set up, that
   happens again at each retry. Give them an account of their own.

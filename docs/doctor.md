@@ -433,6 +433,11 @@ It fails on:
   credentials, the image is older than the data source files. Run
   `sudo smoking-pi upgrade`.
 
+One case leaves no line in Grafana's log. If PostgreSQL is paused or frozen
+while the container sets up the role, that step waits until PostgreSQL runs
+again. The other data sources do not wait for it. If the log has no line that
+says `postgres:`, run `sudo smoking-pi restart postgres`.
+
 A data source that a person added in Grafana is not checked. It has the
 credential that person gave it. [Upgrades](upgrades.md#what-the-data-sources-can-do)
 says what each credential allows. The check needs the env file, so run it with

@@ -240,9 +240,15 @@ def test_a_grafana_that_does_not_load_the_token_is_said_once(run):
 
 def test_a_grafana_that_is_still_starting_is_no_warning(run):
     run.state["reload"] = [0] * 16
-    out = run.start()
+    out = run.start(SECONDS="200")  # bash counts on from here
     assert "WARNING" not in out
     assert "influxdb: Grafana's read-only credential is in place" in out
+
+
+def test_a_grafana_that_never_answers_is_named_once_after_five_minutes(run):
+    run.state["reload"] = [0] * 16
+    out = run.start(SECONDS="300")
+    assert out.count("Grafana does not answer, so it has not loaded the new read token") == 1
 
 
 def test_psql_has_a_time_limit_on_the_server_and_on_the_connection(run):
