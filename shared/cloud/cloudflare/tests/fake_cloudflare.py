@@ -91,7 +91,9 @@ class FakeCloudflare:
         #: What GET answers for a deleted tunnel: "deleted_at", or "404".
         self.gone = gone
         #: While this file exists, requests fail: "STATUS METHOD PART-OF-THE-PATH".
-        #: With "hold" for the status, they are carried out and not answered.
+        #: With "hold" for the status, they are carried out and not answered; with
+        #: "ignore", answered and not carried out. The part may also be of the name
+        #: that a program gives itself (User-Agent).
         self.failing = failing
         self.resources: dict[str, dict[str, Resource]] = {
             kind: {} for kind in KINDS.values()
@@ -115,6 +117,7 @@ class FakeCloudflare:
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length) or b"{}")
                 url = urlparse(self.path)
+                asked = f"{self.path} {self.headers.get('User-Agent')}"
                 answer = {"success": True, "errors": [], "messages": []}
                 with api._lock:
                     if log:
@@ -123,8 +126,13 @@ class FakeCloudflare:
                         with log.open("a") as lines:
                             print(self.command, self.path, *keys, file=lines)
                     try:
-                        code = api.told_to_fail(self.command, self.path)
-                        if code not in ("", "hold"):
+                        code = api.told_to_fail(self.command, asked)
+                        if code == "hold" and log:
+                            with log.open("a") as lines:
+                                print("HELD", asked, file=lines)
+                        if code == "ignore":
+                            body, self.command = {}, "GET"
+                        elif code not in ("", "hold"):
                             raise ApiError(int(code), 0, "The test asked for it")
                         if self.headers.get("Authorization") != f"Bearer {api.token}":
                             raise ApiError(401, 10000, "Authentication error")
@@ -138,7 +146,7 @@ class FakeCloudflare:
                         status = exc.status
                         error = {"code": exc.code, "message": str(exc)}
                         answer |= {"success": False, "errors": [error], "result": None}
-                while code == "hold" == api.told_to_fail(self.command, self.path):
+                while code == "hold" == api.told_to_fail(self.command, asked):
                     time.sleep(0.05)
                 if isinstance(answer["result"], list):
                     found = answer["result"]
@@ -204,7 +212,7 @@ class FakeCloudflare:
             self.requests.append(Request(method, what, body))
         match method, rest:
             case "GET", []:
-                return list(self.resources[kind].values())
+                return [self.shown(kind, r) for r in self.resources[kind].values()]
             case "POST", []:
                 return self.create(kind, body)
             case "GET", [ref]:

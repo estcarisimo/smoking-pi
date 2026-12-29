@@ -15,6 +15,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -63,26 +64,36 @@ class Tofu:
             "args": [self.binary, f"-chdir={self.modules / module}", *args],
             "env": env,
             "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.PIPE,
             "text": True,
             # Ctrl-C is for this process to handle.
             "start_new_session": True,
         }
 
     def _run(self, module: str, *args: str) -> subprocess.CompletedProcess:
-        """Run what changes nothing outside this machine. It never outlives this
-        process: OpenTofu's provider would be left, with the API token."""
+        """Run what changes nothing outside this machine. When this process is
+        stopped or, on Linux, killed, OpenTofu is asked to stop. Its output goes to
+        files: a pipe that nobody reads kills it before it stops its provider,
+        which would be left with the API token."""
         call = self._call(module, *args)
-        tofu = subprocess.Popen(
-            **call, stderr=subprocess.PIPE, preexec_fn=stop_with_parent
-        )
-        with interrupting(tofu) as stopped:
-            output, problems = tofu.communicate()
-        if stopped:
-            raise KeyboardInterrupt
-        return subprocess.CompletedProcess(
-            call["args"], tofu.returncode, output, problems
-        )
+        with (
+            tempfile.TemporaryFile("w+") as output,
+            tempfile.TemporaryFile("w+") as problems,
+        ):
+            tofu = subprocess.Popen(
+                **call,
+                stdout=output,
+                stderr=problems,
+                preexec_fn=stop_with_parent,
+            )
+            with interrupting(tofu, insist=True) as stopped:
+                tofu.wait()
+            if stopped:
+                raise KeyboardInterrupt
+            output.seek(0)
+            problems.seek(0)
+            return subprocess.CompletedProcess(
+                call["args"], tofu.returncode, output.read(), problems.read()
+            )
 
     def init(self, module: str) -> None:
         state = self.home / module / "terraform.tfstate"
@@ -139,8 +150,8 @@ class Tofu:
         output = saved.with_name("output")
         with output.open("w") as file:
             tofu = subprocess.Popen(
-                **self._call(module, "apply", "-json", "-input=false", str(saved))
-                | {"stdout": file},
+                **self._call(module, "apply", "-json", "-input=false", str(saved)),
+                stdout=file,
                 stderr=subprocess.STDOUT,
             )
         events, other = [], []
@@ -183,17 +194,25 @@ def stop_with_parent() -> None:
 
 
 @contextlib.contextmanager
-def interrupting(tofu: subprocess.Popen) -> Iterator[list[int]]:
+def interrupting(
+    tofu: subprocess.Popen, *, insist: bool = False
+) -> Iterator[list[int]]:
     """A signal that would end this process stops OpenTofu, once, as Ctrl-C does.
-    Gives the signals that came."""
+    With `insist`, the next one kills it. Gives the signals that came."""
     stopped = []
 
     def stop(signum: int, frame: object) -> None:
-        if not stopped and tofu.poll() is None:
-            os.killpg(tofu.pid, signal.SIGINT)
+        if tofu.poll() is None and (insist or not stopped):
+            os.killpg(tofu.pid, signal.SIGKILL if stopped else signal.SIGINT)
         stopped.append(signum)
 
-    before = {number: signal.signal(number, stop) for number in SIGNALS}
+    # (Not a SIGHUP that nohup has this process ignore.)
+    taken = [
+        number
+        for number in SIGNALS
+        if number != signal.SIGHUP or signal.getsignal(number) != signal.SIG_IGN
+    ]
+    before = {number: signal.signal(number, stop) for number in taken}
     try:
         yield stopped
     finally:

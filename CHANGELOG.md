@@ -21,7 +21,9 @@ version gets a matching GitHub release and git tag.
   checked nothing. The command creates the login first and the DNS record last, and
   deletes them in the reverse order. The connector refuses a request without that
   application's token. The policy lets in the addresses that you give with `--email`, and
-  nobody else. With `--lead USER@HOST` the command also runs `tunnel enable` and
+  nobody else. Before each plan it asks Cloudflare what the name has. It takes over what a
+  run that was cut or another machine made, after you confirm, and stops if any of it also
+  serves something else. With `--lead USER@HOST` the command also runs `tunnel enable` and
   `tunnel sso` on the lead. The API token comes from `CLOUDFLARE_API_TOKEN` or a prompt
   that does not show it. That token and the tunnel's are in no argument, plan or OpenTofu
   state. The domain, the Zero Trust team, the way people sign in, and the API token itself stay

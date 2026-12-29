@@ -60,6 +60,8 @@ case "\$TOFU_CUT:\$*" in
         until grep -q "Stopping operation" "$BATS_TEST_TMPDIR/cut"; do sleep 0.05; done
         sleep 1; rm "$BATS_TEST_TMPDIR/hold"
         wait; cat "$BATS_TEST_TMPDIR/cut"; exit ;;
+    # A second Ctrl-C, while the first one is cleaned up after.
+    INT:*\ untaint*) kill -INT \$PPID; sleep 0.5 ;;
     keep:*/keep\ apply*|host:*/host\ apply*) "$REAL_TOFU" "\$@"; kill -KILL \$PPID; exit ;;
     INT:*/keep\ apply*|KILL:*/keep\ apply*)
         trap : INT
@@ -822,6 +824,9 @@ POST volumes/N/actions/change_protection" ] || { happened; false; }
     says "Stopped. What was made is in this machine's state"
     grep -q '"name": "office-data"' "$STATES/office/keep/terraform.tfstate"
     if happened | grep -x 'POST servers'; then false; fi
+    # The volume that it was creating is not one to create again.
+    grep -q '^tofu .* untaint hcloud_volume' "$CALLS"
+    if grep tainted "$STATES/office/keep/terraform.tfstate"; then false; fi
     cloud apply office --confirm office
     exits 4
     [ "$(happened | grep -cx 'POST volumes')" -eq 1 ]

@@ -40,10 +40,13 @@ setup() {
     cd "$BATS_TEST_TMPDIR/bin"
     # Each plan that is applied is kept. TOFU_INT: Ctrl-C, once Cloudflare was
     # asked for this. TOFU_KILL: SIGKILL then, for the command and all of OpenTofu.
+    # TOFU_STUCK: a plan that does not end at Ctrl-C.
     cat > tofu <<STUB
 #!/bin/sh
 echo "tofu \$*" >> "$CALLS"
-case "\$*" in *" apply -json "*)
+case "\$*" in
+*" plan "*) [ -z "\$TOFU_STUCK" ] || { trap '' INT; echo \$\$ > "$BATS_TEST_TMPDIR/stuck"; while :; do sleep 1; done; } ;;
+*" apply -json "*)
     for plan; do :; done; cp "\$plan" "$BATS_TEST_TMPDIR/plan.\$\$"
     if [ -n "\$TOFU_INT" ]; then
         trap : INT
@@ -107,7 +110,7 @@ says_not() { [[ "$output" != *"$1"* ]] || { printf 'said: %s\n--- output:\n%s\n'
 changed() {
     local got want
     want="$(printf '%s\n' "$@")"
-    got="$(sed -E '/^GET /d; s#/client/v4/(accounts|zones)/[0-9a-f]+/##; s#\?.*##; s#[0-9a-f-]{36}#ID#' "$LOG")"
+    got="$(sed -E '/^(GET|HELD) /d; s#/client/v4/(accounts|zones)/[0-9a-f]+/##; s#\?.*##; s#[0-9a-f-]{36}#ID#' "$LOG")"
     [ "$got" = "$want" ] || { printf 'wanted:\n%s\n--- got:\n%s\n' "$want" "$got"; false; }
 }
 
@@ -438,7 +441,7 @@ left_of() {
         [ ! -s "$STATES/$host/cloudflare/terraform.tfstate" ]
         access plan "$host"
         exits 0
-        says "probably from a run that was cut"
+        says "This command takes it over:"
         access apply "$host"
         exits 1
         [ ! -s "$STATES/$host/cloudflare/terraform.tfstate" ]
@@ -545,7 +548,7 @@ left_of() {
     : > "$LOG"
     access destroy "$NAME" --confirm "$NAME"
     exits 0
-    says "It has another DNS record with that name, A 192.0.2.1"
+    says "It has a DNS record with that name that does not go to its tunnel: A 192.0.2.1."
     if grep '^DELETE .*/dns_records' "$LOG"; then false; fi
 }
 
@@ -573,10 +576,10 @@ left_of() {
     echo stale > "$STATES/$NAME/draft/plan"
     echo stale > "$STATES/$NAME/draft/leftover"
     # As a run that looks at the draft in the middle.
-    echo "hold GET /configurations" > failing
+    echo "hold GET terraform-provider" > failing
     CLOUDFLARE_API_TOKEN="$TOKEN" "$CLI" cloud access plan "$NAME" < /dev/null > planned 2>&1 3>&- &
     : > "$LOG"
-    until grep -q /configurations "$LOG"; do sleep 0.1; done
+    until grep -q ^HELD "$LOG"; do sleep 0.1; done
     [ ! -e "$STATES/$NAME/draft/leftover" ]
     rm failing
     wait $!
@@ -588,22 +591,155 @@ left_of() {
     [ "$(uname)" = Linux ] || skip "the signal of a parent that was killed is Linux's"
     cloudflare
     created
-    local signal
+    local signal run
     # The ones of this test: OpenTofu runs them from its data directory.
     providers() { pgrep -f "$STATES/$NAME/cloudflare/data/providers/.*terraform-provider-cloudflare"; }
-    for signal in TERM HUP KILL; do
-        echo "hold GET /configurations" > failing
+    # `import` does not stop in the middle of a request, but when that ends.
+    for signal in TERM HUP KILL import; do
+        [ "$signal" != import ] || rm "$STATES/$NAME/cloudflare/terraform.tfstate"
+        echo "hold GET terraform-provider" > failing
         : > "$LOG"
         CLOUDFLARE_API_TOKEN="$TOKEN" "$CLI" cloud access plan "$NAME" < /dev/null > planned 2>&1 3>&- &
-        until grep -q /configurations "$LOG"; do sleep 0.1; done
-        local run=$!
-        providers
-        pkill "-$signal" -f "cloud_access.py plan .*$HOME"
-        for _ in $(seq 100); do providers || break; sleep 0.1; done
+        run=$!
+        until grep -q ^HELD "$LOG"; do sleep 0.1; done
+        providers >/dev/null
+        pkill "-${signal/import/KILL}" -f "cloud_access.py plan .*$HOME"
+        [ "$signal" != import ] || rm failing
+        for _ in $(seq 100); do providers >/dev/null || break; sleep 0.1; done
         if providers; then echo "$signal"; pkill -KILL -f "$STATES/$NAME/cloudflare/data/providers/"; false; fi
-        rm failing
+        rm -f failing
         wait "$run" || true
     done
+    tail -n 1 "$CALLS" | grep -q '^tofu .* import '
+}
+
+@test "cloud access: a stuck OpenTofu ends at the second signal, and nohup's SIGHUP stays ignored" {
+    cloudflare
+    created
+    TOFU_STUCK=1 CLOUDFLARE_API_TOKEN="$TOKEN" "$CLI" cloud access plan "$NAME" < /dev/null > planned 2>&1 3>&- &
+    local run=$!
+    until [ -e stuck ]; do sleep 0.1; done
+    pkill -TERM -f "cloud_access.py plan .*$HOME"
+    sleep 1
+    kill -0 "$(cat stuck)"
+    pkill -TERM -f "cloud_access.py plan .*$HOME"
+    for _ in $(seq 100); do kill -0 "$(cat stuck)" || break; sleep 0.1; done
+    if kill -0 "$(cat stuck)"; then kill -KILL "$(cat stuck)"; false; fi
+    wait "$run" || [ $? = 130 ]
+
+    echo "hold GET terraform-provider" > failing
+    : > "$LOG"
+    (trap '' HUP; CLOUDFLARE_API_TOKEN="$TOKEN" exec "$CLI" cloud access plan "$NAME" < /dev/null > planned 2>&1 3>&-) &
+    run=$!
+    until grep -q ^HELD "$LOG"; do sleep 0.1; done
+    pkill -HUP -f "cloud_access.py plan .*$HOME"
+    sleep 0.5
+    rm failing
+    wait "$run"
+    grep -q "OpenTofu would change nothing" planned
+}
+
+@test "cloud access: while the OpenTofu of a killed run is at work, the next run waits its turn" {
+    cloudflare
+    echo "hold POST /access/apps" > failing
+    CLOUDFLARE_API_TOKEN="$TOKEN" "$CLI" cloud access apply "$NAME" "${CHOSEN[@]}" --confirm "$NAME" < /dev/null > applied 2>&1 3>&- &
+    local run=$!
+    until grep -q ^HELD "$LOG"; do sleep 0.1; done
+    pkill -KILL -f "cloud_access.py apply .*$HOME"
+    wait "$run" || [ $? = 137 ]
+    access apply "$NAME" --confirm "$NAME"
+    exits 1
+    says "OpenTofu is still at work"
+    rm failing
+    for _ in $(seq 100); do [ ! -s "$STATES/$NAME/cloudflare/terraform.tfstate" ] || break; sleep 0.1; done
+    sleep 1
+    access apply "$NAME"
+    exits 0
+    says "OpenTofu would change nothing"
+    changed "POST access/policies" "POST access/apps" "POST cfd_tunnel" "PUT cfd_tunnel/ID/configurations" "POST dns_records"
+}
+
+# cloudflare_api METHOD PATH JSON: what somebody else does in the account. Prints an ID.
+cloudflare_api() {
+    curl -fsS -X "$1" -H "Authorization: Bearer $TOKEN" "$CLOUDFLARE_BASE_URL/$2" -d "$3" \
+        | "$REAL_PYTHON" -c 'import json, sys; print(json.load(sys.stdin)["result"].get("id"))'
+}
+
+# untouched TEXT...: apply and destroy stop, say this, and change nothing.
+untouched() {
+    local command said
+    : > "$LOG"
+    for command in apply destroy; do
+        access "$command" "$NAME" --confirm "$NAME"
+        exits 1
+        for said in "$@"; do says "$said"; done
+        changed ""
+    done
+}
+
+@test "cloud access: what serves another name too is not taken over, changed or deleted" {
+    cloudflare
+    created
+    local account="accounts/$ACCOUNT" tunnel app policy id
+    id() { "$REAL_PYTHON" -c 'import json, sys
+print(*(r["instances"][0]["attributes"]["id"] for r in json.load(open(sys.argv[1]))["resources"] if r["type"] == sys.argv[2]))' "$STATES/$NAME/cloudflare/terraform.tfstate" "$1"; }
+    tunnel="$(id cloudflare_zero_trust_tunnel_cloudflared)"
+    app="$(id cloudflare_zero_trust_access_application)"
+    policy="$(id cloudflare_zero_trust_access_policy)"
+    route() { cloudflare_api PUT "$account/cfd_tunnel/$tunnel/configurations" "{\"config\": {\"ingress\": [{\"hostname\": \"$NAME\", \"service\": \"http://grafana:3000\"}, $1]}}"; }
+    touch "$CONNECTOR"
+
+    # In the state, and then only at Cloudflare under this name.
+    for _ in known found; do
+        route '{"hostname": "nas.example.com", "service": "http://nas"}, {"service": "http_status:404"}'
+        untouched "tunnel \"smoking-pi $NAME\" $tunnel (connector: healthy): nas.example.com"
+        route '{"service": "http://nas"}'
+        untouched "every name, to http://nas"
+        route '{"service": "http_status:404"}'
+
+        id="$(cloudflare_api POST "$account/access/apps" "{\"name\": \"wiki\", \"domain\": \"wiki.example.com\", \"policies\": [{\"id\": \"$policy\", \"precedence\": 1}]}")"
+        untouched "Access policy \"smoking-pi $NAME\" $policy: application wiki"
+        cloudflare_api DELETE "$account/access/apps/$id" "" >/dev/null
+
+        cloudflare_api PATCH "$account/access/apps/$app" '{"self_hosted_domains": ["wiki.example.com"]}' >/dev/null
+        untouched "Access application \"smoking-pi $NAME\" $app: wiki.example.com"
+        cloudflare_api PATCH "$account/access/apps/$app" "{\"self_hosted_domains\": [\"$NAME\"]}" >/dev/null
+        rm -f "$STATES/$NAME/cloudflare/terraform.tfstate"
+    done
+    # Pair: each of them is ours again.
+    access plan "$NAME"
+    exits 0
+    says "Access policy \"smoking-pi $NAME\" $policy"
+}
+
+@test "cloud access: a record to a tunnel that Cloudflare says was deleted is nobody's" {
+    cloudflare
+    created
+    deleted_by_hand cloudflare_zero_trust_tunnel_cloudflared "accounts/$ACCOUNT/cfd_tunnel"
+    rm "$STATES/$NAME/cloudflare/terraform.tfstate"
+    : > "$LOG"
+    access destroy "$NAME" --confirm "$NAME"
+    exits 0
+    changed "DELETE dns_records/ID" "DELETE access/apps/ID" "DELETE access/policies/ID"
+    says_not "It stays"
+    # One that Cloudflare does not find may be somebody's.
+    cloudflare_api POST "zones/$ZONE/dns_records" "{\"name\": \"$NAME\", \"type\": \"CNAME\", \"content\": \"00000000-0000-4000-8000-000000000000.cfargotunnel.com\"}" >/dev/null
+    access apply "$NAME" "${CHOSEN[@]}" --confirm "$NAME"
+    exits 1
+    says "does not go to its tunnel: CNAME 00000000-0000-4000-8000-000000000000.cfargotunnel.com"
+}
+
+@test "cloud access destroy: what Cloudflare still has after the delete is said, and the directory stays" {
+    cloudflare
+    created
+    echo "ignore DELETE /access/policies/" > failing
+    access destroy "$NAME" --confirm "$NAME"
+    exits 1
+    says "Cloudflare still has this of $NAME: Access policy"
+    [ -e "$STATES/$NAME/access.json" ]
+    rm failing
+    access destroy "$NAME" --confirm "$NAME"
+    exits 0
 }
 
 @test "cloud access destroy: the state is not forgotten without the name, even when Cloudflare has nothing" {
