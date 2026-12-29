@@ -9011,7 +9011,8 @@ public_lead_that_measures() {
     printf 'COMPOSE_PROFILES=influxdb\n' > "$SMOKING_PI_ENV_FILE"
     run bash -c "'$CLI' up < /dev/null"
     [ "$status" -eq 0 ]
-    if grep -q 'ps -aq --filter\|inspect --format' "$DOCKER_LOG"; then false; fi
+    # (But for how Grafana signs people in, before every start.)
+    if grep -v 'service=grafana$' "$DOCKER_LOG" | grep -q 'ps -aq --filter\|inspect --format'; then false; fi
 }
 
 @test "up waits off a terminal for the listen address to appear, then starts (the boot-order trap)" {

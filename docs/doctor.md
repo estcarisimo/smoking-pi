@@ -91,7 +91,7 @@ goes red.
 | Every edition | `deployed-code-current`, `container-dns-fresh`, `targets-measured`, `uplink-interface`, `public-address`, `avahi-host-name`, `disk-free` |
 | Standard and Pro | `config-manager-database`, `targets-labeled` |
 | Pro with InfluxDB | `influxdb-query-limits`, `silent-series`, `targets-in-tsdb`, `monitor-radio` |
-| Pro, either backend | `uplink-counters`, `dashboard-queries-run`, `grafana-data-sources-read-only`, and `listen-address` when it is set |
+| Pro, either backend | `uplink-counters`, `dashboard-queries-run`, `grafana-data-sources-read-only`, `grafana-access-login`, and `listen-address` when it is set |
 | Pro, in a fleet | `fleet-*`, `spool-*`, `pathmeter-targets` and `light-probe`, each on the role its entry names |
 
 A check that does not apply skips and says why. Without Docker the Docker
@@ -318,6 +318,17 @@ When images of other releases are on disk, the finding lists their tags.
 `sudo smoking-pi upgrade` removes them
 ([Upgrades](upgrades.md#with-the-command)). `docker system df -v` shows
 what else takes space ([Maintenance](maintenance.md)).
+
+### `grafana-access-login`
+
+Compares the Grafana that runs with the settings of
+[`smoking-pi tunnel sso`](cloudflare-tunnel-setup.md#4-sign-in-once). It fails
+when Grafana takes Cloudflare Access's tokens and the tunnel is off or no audience
+tag is set, and when it does not take them and should. When it should take them, the
+check compares every `GF_AUTH_JWT_` variable of the container with
+`docker-compose.access-login.yml`: the team's keys, the issuer, the audience tag,
+the role, the user name and the rest. `sudo smoking-pi up` recreates Grafana from the
+settings. The check skips when no audience tag is set and Grafana takes no tokens.
 
 ### `influxdb-query-limits`
 

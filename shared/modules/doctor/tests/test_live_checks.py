@@ -14,6 +14,7 @@ import json
 import pathlib
 
 import pytest
+import yaml
 
 from doctor import live_checks
 from doctor.report import Status
@@ -605,6 +606,7 @@ def test_run_all_returns_every_check(repo, host_resolv):
         "uplink-counters",
         "avahi-host-name",
         "disk-free",
+        "grafana-access-login",
         "influxdb-query-limits",
         "fleet-lead-role",
         "fleet-lead-credential",
@@ -3131,3 +3133,103 @@ def test_census_turned_off_or_never_written_says_nothing():
         docker = _with_census(labels) if labels else _with_kinds(
             _unknown({"version": 1, "targets": []}), {"YouTube": "cdn"})
         assert live_checks.check_targets_labeled(docker, now=lambda: TODAY).status == Status.OK
+
+
+# --- grafana-access-login -------------------------------------------------
+
+ACCESS_TAG = "a1b2c3d4" * 8
+_GRAFANA_PS = "ps --filter label=com.docker.compose.service=grafana"
+_CONTAINER_ENV = "inspect -f {{range .Config.Env}}"
+
+
+def _access_grafana(team=None, tag=ACCESS_TAG, **other):
+    """A running Grafana; with a team, as docker-compose.access-login.yml makes it."""
+    lines = ["GF_SECURITY_ADMIN_PASSWORD=secret"]
+    if team:
+        overlay = yaml.safe_load(
+            (REAL_REPO.root / "editions/pro/docker-compose.access-login.yml").read_text())
+        for key, value in overlay["services"]["grafana"]["environment"].items():
+            value = value.replace("${CLOUDFLARE_ACCESS_TEAM:?}", team)
+            lines.append(f"{key}={value.replace('${CLOUDFLARE_ACCESS_AUD:?}', tag)}")
+    # (Docker keeps one line per variable; the reader keeps the last.)
+    lines += [f"GF_AUTH_JWT_{key}={value}" for key, value in other.items()]
+    return FakeDocker({_GRAFANA_PS: (0, "pro-grafana-1\n"),
+                       _CONTAINER_ENV: (0, "\n".join(lines) + "\n")})
+
+
+def _access_check(tmp_path, docker, profiles="influxdb,tunnel", tag=ACCESS_TAG,
+                  team="example"):
+    env = tmp_path / "env"
+    env.write_text(f"COMPOSE_PROFILES={profiles}\nCLOUDFLARE_ACCESS_TEAM={team}\n"
+                   f"CLOUDFLARE_ACCESS_AUD={tag}\n")
+    return live_checks.check_grafana_access_login(
+        REAL_REPO, docker, environ={"SMOKING_PI_ENV_FILE": str(env)})
+
+
+def test_access_login_as_the_settings_say_is_ok(tmp_path):
+    res = _access_check(tmp_path, _access_grafana("example"))
+    assert res.status is Status.OK
+    assert "example" in res.summary
+    res = _access_check(tmp_path, _access_grafana(), profiles="influxdb")
+    assert res.status is Status.OK
+    assert "the tunnel is off" in res.summary
+
+
+def test_access_login_off_skips(tmp_path):
+    assert _access_check(tmp_path, _access_grafana(), tag="").status is Status.SKIP
+    assert _access_check(tmp_path, FakeDocker({})).status is Status.SKIP
+
+
+@pytest.mark.parametrize("grafana, settings, said", [
+    (("example",), {"profiles": "influxdb"}, "the tunnel is off"),
+    (("example",), {"tag": ""}, "no audience tag"),
+    ((), {}, "does not take"),
+    (("somebody-else",), {}, "GF_AUTH_JWT_JWK_SET_URL"),
+    (("example", "f" * 64), {}, "in GF_AUTH_JWT_EXPECT_CLAIMS:"),
+])
+def test_access_login_that_differs_from_the_settings_fails(tmp_path, grafana, settings, said):
+    res = _access_check(tmp_path, _access_grafana(*grafana), **settings)
+    assert res.status is Status.FAIL
+    assert said in res.findings[0].message
+    assert "smoking-pi up" in res.findings[0].message
+
+
+@pytest.mark.parametrize("settings, advice", [
+    ({"tag": ACCESS_TAG.upper()}, "tunnel sso TAG"),
+    ({"tag": ACCESS_TAG[:-1]}, "tunnel sso TAG"),
+    ({"tag": "not-a-tag"}, "tunnel sso TAG"),
+    # The CLI takes neither double quotes nor a space nor a carriage return off a value.
+    ({"tag": f'"{ACCESS_TAG}"'}, "tunnel sso TAG"),
+    ({"tag": f"{ACCESS_TAG} "}, "tunnel sso TAG"),
+    ({"team": "example\r"}, "tunnel enable HOST --team TEAM"),
+    ({"team": '"example"'}, "tunnel enable HOST --team TEAM"),
+    ({"team": "-example"}, "tunnel enable HOST --team TEAM"),
+    ({"team": "example.com"}, "tunnel enable HOST --team TEAM"),
+    ({"team": ""}, "tunnel enable HOST --team TEAM"),
+])
+@pytest.mark.parametrize("grafana", [(), ("example",)])
+def test_access_login_with_a_value_the_cli_does_not_take_says_how_to_set_it(
+        tmp_path, settings, advice, grafana):
+    res = _access_check(tmp_path, _access_grafana(*grafana), **settings)
+    assert res.status is Status.FAIL
+    assert res.findings[0].message.endswith(f"`sudo smoking-pi {advice}`")
+    assert "smoking-pi up" not in res.findings[0].message
+
+
+def test_access_login_takes_a_value_in_single_quotes_as_the_cli_does(tmp_path):
+    res = _access_check(tmp_path, _access_grafana("example"), team="'example'")
+    assert res.status is Status.OK
+
+
+@pytest.mark.parametrize("name, value", [
+    ("ROLE_ATTRIBUTE_PATH", "'Admin'"),
+    ("USERNAME_ATTRIBUTE_PATH", "email"),
+    ("AUTO_SIGN_UP", "false"),
+    ("HEADER_NAME", "X-Other"),
+    # Not in the file at all: a person would become the account of that email.
+    ("EMAIL_CLAIM", "email"),
+])
+def test_access_login_compares_every_jwt_setting(tmp_path, name, value):
+    res = _access_check(tmp_path, _access_grafana("example", **{name: value}))
+    assert res.status is Status.FAIL
+    assert f"in GF_AUTH_JWT_{name}:" in res.findings[0].message

@@ -227,6 +227,29 @@ jobs:
           on=$(CLOUDFLARE_TUNNEL_TOKEN=not-a-token COMPOSE_PROFILES=influxdb,tunnel docker compose config --format json)
           echo "$on" | jq -e '.services.cloudflared | has("ports") or has("network_mode") | not' >/dev/null || { echo "cloudflared is reachable from outside"; exit 1; }
           if grep -q not-a-token <<< "$on"; then echo "the token is rendered"; exit 1; fi
+      - name: Grafana takes one application's tokens, and only with its file (pro only)
+        if: matrix.edition == 'pro'
+        working-directory: editions/pro
+        run: |
+          # docs/cloudflare-tunnel-setup.md, "Sign in once".
+          files="-f docker-compose.yml -f docker-compose.access-login.yml -f docker-compose.packaged.yml"
+          grafana() { docker compose "$@" config --format json | jq -c .services.grafana.environment; }
+          if grep -q GF_AUTH <<< "$(CLOUDFLARE_ACCESS_TEAM=example CLOUDFLARE_ACCESS_AUD=abc grafana -f docker-compose.yml)"; then echo "Grafana takes tokens without the file"; exit 1; fi
+          # shellcheck disable=SC2086
+          CLOUDFLARE_ACCESS_TEAM=example CLOUDFLARE_ACCESS_AUD=abc grafana $files | jq -e '
+            .GF_AUTH_JWT_JWK_SET_URL == "https://example.cloudflareaccess.com/cdn-cgi/access/certs"
+            and (.GF_AUTH_JWT_EXPECT_CLAIMS | fromjson) == {iss: "https://example.cloudflareaccess.com", aud: ["abc"]}
+            and .GF_AUTH_JWT_ROLE_ATTRIBUTE_PATH == "\u0027Viewer\u0027"
+            and (has("GF_AUTH_JWT_EMAIL_CLAIM") or has("GF_AUTH_JWT_USERNAME_CLAIM") | not)' >/dev/null \
+            || { echo "Grafana does not check the issuer, the audience and the keys"; exit 1; }
+          # `tunnel` compares Grafana with the file as Compose renders it.
+          # shellcheck disable=SC2086
+          compose=$(CLOUDFLARE_ACCESS_TEAM=example CLOUDFLARE_ACCESS_AUD=abc grafana $files | jq -r 'to_entries[] | select(.key | startswith("GF_AUTH_")) | "\(.key)=\(.value)"' | LC_ALL=C sort)
+          command=$(. ../../cli/lib/tunnel.sh; tunnel_sso_wanted() { echo example abc; }; EDITION_DIR=. tunnel_sso_settings)
+          [ -n "$command" ] && [ "$command" = "$compose" ] || { echo "smoking-pi tunnel reads the file differently from Compose:"; diff <(echo "$command") <(echo "$compose"); exit 1; }
+          # An empty tag or team would check nothing: Compose refuses it.
+          # shellcheck disable=SC2086
+          if CLOUDFLARE_ACCESS_TEAM=example CLOUDFLARE_ACCESS_AUD= docker compose $files config -q 2>/dev/null; then echo "an empty audience tag renders"; exit 1; fi
       - name: Validate the dedicated lead role (pro only)
         if: matrix.edition == 'pro'
         working-directory: editions/pro

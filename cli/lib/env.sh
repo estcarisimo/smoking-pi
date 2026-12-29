@@ -27,6 +27,15 @@ env_quote() {
 curl_cfg_quote() { printf '%s' "$1" | sed 's/[\\"]/\\&/g'; }
 
 env_set() {
+    # The settings of Grafana's sign-in have an order of their own (cli/lib/tunnel.sh),
+    # but not in ENV_STAGED, a file that is not in place yet.
+    case "${ENV_STAGED:-}$1" in
+        COMPOSE_PROFILES|CLOUDFLARE_ACCESS_*) tunnel_sso_env_set "$@" ;;
+        *) env_put "$@" ;;
+    esac
+}
+
+env_put() {
     # Add or replace VAR=value, keeping the rest of the file and its mode:
     # this file holds every secret, so a widened mode here undoes what
     # `passwords` checks for.

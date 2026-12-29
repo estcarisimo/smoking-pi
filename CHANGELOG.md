@@ -44,6 +44,30 @@ version gets a matching GitHub release and git tag.
   address. The tunnel's token comes from standard input or a prompt that does
   not show it. It is in no argument and not in `docker inspect`. This has not run
   against a real Cloudflare account (docs/cloudflare-tunnel-setup.md).
+- **One login for Grafana behind Cloudflare Access.** A person who passed
+  Access's login then met Grafana's own. To let somebody look at the charts, the
+  operator had to make them a Grafana account or give them the admin's password.
+  `smoking-pi tunnel sso TAG`, with the audience tag of the Access application,
+  makes Grafana accept the token that Access signs for each request. Grafana checks
+  its signature, issuer, audience and dates. Anything else gets Grafana's own
+  login. A valid token also works on port 3000 until it expires. The person is a
+  Viewer, never the local admin, even with the same email. A Viewer can send any
+  query to Grafana's data sources, whose credentials can only read
+  ([Upgrading](upgrades.md#what-the-data-sources-can-do)). So such a person can read
+  all the measurements and the target list. With InfluxDB they can also send what
+  they read to a public address. They can make the PostgreSQL data source fail until
+  Grafana restarts. The guide and the command say to let in only people who may see
+  all of that. `tunnel sso off` takes it back. Grafana
+  accepts these tokens only while the tunnel is on. A command that turns the
+  sign-in off removes Grafana's old container before it writes the settings, so
+  an interrupted command never leaves a Grafana that takes tokens against them.
+  If Docker does not remove the container, `up` starts the rest of the stack
+  without it, and fails only when `grafana` was named. `tunnel check` and the
+  doctor's new `grafana-access-login` compare every JWT setting of the container
+  with the file that sets them. The real
+  Grafana image has accepted and refused tokens signed with a test key, and
+  nothing has run against a real Cloudflare account
+  (docs/cloudflare-tunnel-setup.md).
 - **A dedicated lead on Hetzner with one command.** `smoking-pi cloud apply
   NAME` creates the volume, the firewall and the server, waits for SSH, and
   installs the lead on it. Until now an operator created the server by hand,

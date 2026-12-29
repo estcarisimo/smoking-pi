@@ -22,7 +22,8 @@ login.
 
 !!! note "Not yet run against Cloudflare"
     These commands have run against local servers that answer as Cloudflare
-    does. They have not run against a real Access application or tunnel.
+    does, and Grafana's sign-in against tokens signed with a test key. They have
+    not run against a real Access application or tunnel.
 
 ### 1. Protect the name, then point it at Grafana
 
@@ -57,7 +58,7 @@ would keep it. It asks for the name without cookies, starts the connector, and
 asks again. If Grafana answers without a login, the command stops the connector.
 If you interrupt it, or the SSH session drops, it turns the connector off. Until
 the second answer is right, Docker does not start the connector again after a
-power cut either.
+power cut either, and the next `smoking-pi up` turns the tunnel off.
 
 To change the token or the name, run the command again. If the connector does not
 connect, the one that ran before starts again with the settings it had. If that
@@ -117,9 +118,9 @@ would end the TLS that the lead and its probes
 | 0 | Everything that was asked is right |
 | 1 | The name answers without a login. The connector was stopped, if this host has one. If Docker did not remove it, the command says so |
 | 2 | The command was typed wrong, or cannot do that on this host |
-| 3 | A port is not as it should be |
+| 3 | A port, or how Grafana signs people in, is not as it should be, or Grafana does not run |
 | 4 | An answer is not your team's login, and it does not say whether Grafana is open: a 403, a 5xx, another team's login, or no answer. Nothing was stopped |
-| 5 | `enable` only: the connector did not start, did not connect, or could not be kept on. It is off, or runs again with the settings it had |
+| 5 | `enable`: the connector did not start, did not connect, or could not be kept on. It is off, or runs again with the settings it had. Or Docker did not remove a Grafana with the old name's tag, and nothing changed. `sso`: Grafana did not take the change. After `sso TAG`, the tag is the one it had before |
 
 The check cannot see these:
 
@@ -132,7 +133,123 @@ A route at Cloudflare can name any service on the stack's network, not only
 Grafana. Whoever can edit the tunnel in your Cloudflare account can publish
 InfluxDB too, so protect that account with a second factor.
 
-### 4. Turn it off
+### 4. Sign in once
+
+A person who passes Access's login then meets Grafana's own. `smoking-pi tunnel
+sso` makes Grafana accept the identity that Access already checked. Access adds a
+signed token to every request that it lets through, in the
+`Cf-Access-Jwt-Assertion` header. Grafana checks the token on every request.
+
+!!! warning "Each of these people can read everything that Grafana's data sources read"
+    Grafana lets every signed-in person send any query to its data sources, a Viewer
+    included. The data sources have
+    [credentials that can only read](upgrades.md#what-the-data-sources-can-do), so
+    nobody can write, delete, or run commands through them. A person whom your policy
+    lets in can still:
+
+    - read all the measurements and the `targets` table, not only what a dashboard shows
+    - with InfluxDB, send what they read to a public address, with Flux's `http.post()`.
+      InfluxDB refuses private, loopback, and tailnet addresses
+    - make the PostgreSQL data source fail until Grafana restarts
+
+    Let in only people who may see all of that.
+
+1. In [Cloudflare's dashboard](https://dash.cloudflare.com/), go to **Zero
+   Trust** > **Access controls** > **Applications**.
+2. Select **Edit** for the application of `grafana.example.com`.
+3. Under **Additional settings**, copy the **Application Audience (AUD) Tag**. It
+   has 64 characters.
+4. On the host, with the tunnel on, run the command with that tag:
+
+    ```bash
+    sudo smoking-pi tunnel sso TAG
+    ```
+
+Steps 1 to 3 follow
+[Cloudflare's documentation](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/).
+Nobody has followed them in a real account for this guide.
+
+The command restarts Grafana. Open `https://grafana.example.com`: after Access's
+login, Grafana opens without asking for another one.
+
+| Question | Answer |
+| --- | --- |
+| Who gets in | A person whose token has your team's signature and issuer, the tag of this application, and dates that are valid now |
+| Who they are in Grafana | A user named `you@example.com (access)`, created on the first visit |
+| What they can do | The **Viewer** role, set again on every request. A role in the organization that you give them in Grafana does not last. Server administrator, membership of a team, and permissions on a folder or a dashboard do last, so do not give them to such a user by mistake |
+| A token of another application or another team | Grafana's own login |
+| A service token of Access | Grafana's own login, because it names no person |
+| Port 3000, on your network or tailnet | Grafana's own login. A header that somebody writes there has no valid signature, so it changes nothing |
+
+A person's token also works on port 3000 until it expires, as that same Viewer.
+Treat it as a password, and note that port 3000 has no `https`.
+
+The local `admin` account stays as it was. No address at Cloudflare becomes that
+account, even if both have the same email. Through the public name, Access's token
+wins over Grafana's login form, so you are always the Viewer there. To administer
+Grafana, open port 3000 of the host and sign in as `admin`.
+
+**Sign out** in Grafana does nothing through the public name, because the next
+request carries Access's token again. To sign out, open
+`https://grafana.example.com/cdn-cgi/access/logout`, which is Access's own. Nobody
+has tried this against a real Access for this guide.
+
+To go back to Grafana's own login after Access's, run:
+
+```bash
+sudo smoking-pi tunnel sso off
+```
+
+Grafana accepts Access's tokens only while the tunnel is on. `tunnel disable`, a
+`restore`, a `check` that finds the name open, and a move to another machine all turn
+off the tunnel and the sign-in. `tunnel enable` brings both back. If you enable
+another name or another team, the command removes the tag, because it belongs to the
+application before.
+
+A command that turns the sign-in off, or changes its tag, does three things in this
+order:
+
+1. It removes Grafana's container. Grafana's data is in a volume and stays.
+2. It writes the settings.
+3. It makes Grafana's container again.
+
+If the command is interrupted, no Grafana runs with a sign-in that the settings do not
+describe. Grafana can be down then, and `smoking-pi up` makes it again. If Docker
+cannot make the new container, the command says so, and `up` tries again too.
+
+A `restore` that replaces the env file (with `--force`, or on a host that has none)
+does the first two steps before it asks you to confirm. Grafana's container comes back
+when the stack starts. If you answer no, or restore with `--no-start`, run
+`smoking-pi up`.
+
+If Docker does not remove the old container while the tunnel is on, three commands stop
+before they write anything: `tunnel sso`, such a `restore`, and a `config set
+COMPOSE_PROFILES` without `tunnel`. They start Grafana again as it was, with Access's
+sign-in. `tunnel disable` has removed the connector by then,
+and leaves the profile on. A `check` that finds the name open, and `up` on another
+machine, turn the tunnel off all the same. So does `role probe`. They stop Grafana if
+Docker lets them, and show a warning. `up` and `restart` never start such a container,
+and start the other services. They fail for this reason only when you named `grafana`.
+A `config set` of a key that Grafana reads writes the value, does not apply it to
+Grafana, and fails too.
+
+Three things can still leave a Grafana that takes tokens against your settings, until
+the next `smoking-pi up`:
+
+- Somebody edited the env file by hand.
+- A `check`, an `up` or `role probe` turned the tunnel off, and Docker neither removed
+  nor stopped the container. The warning says so.
+- The disk or card is in another machine, which has booted. Docker starts Grafana's
+  container as it was made, as it does the connector's
+  ([Start the connector](#2-start-the-connector)).
+
+`sudo smoking-pi tunnel sso` says how Grafana signs people in now. `tunnel check` and
+`sudo smoking-pi doctor --live` compare the Grafana that runs with the settings.
+
+The apt package runs `up` at every boot. On a clone or a Homebrew install, run
+`smoking-pi up` yourself.
+
+### 5. Turn it off
 
 ```bash
 sudo smoking-pi tunnel disable
