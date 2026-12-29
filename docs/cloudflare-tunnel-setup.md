@@ -109,11 +109,15 @@ have left it, or another machine may have made it. So a second machine that you 
 same name takes the name over. Its list of addresses replaces the first one's, and its
 `destroy` deletes what the first machine made.
 
-The command only takes over, changes or deletes what serves this name and nothing else. If
-the tunnel also has a route for another name, or another application uses the policy, the
-command says so and changes nothing. It also refuses a name that has an A, AAAA or CNAME
-record to anything but its own tunnel. A CNAME to a tunnel that Cloudflare reports as
-deleted is taken over.
+If one of these things also serves something else, the command says so and changes nothing.
+It looks at the tunnel's public hostnames and WARP routing, at the application's domains and
+destinations, and at which applications use the policy. It does not look at the tunnel's
+private network routes. If you added some, move them to another tunnel before `destroy`.
+
+`apply` also refuses a name that has an A, AAAA or CNAME record to anything but its own
+tunnel. `destroy` leaves such a record there and shows it, also when the command made the
+record and somebody edited it. A CNAME to a tunnel that Cloudflare reports as deleted is
+taken over.
 
 If somebody deletes the tunnel in the dashboard, run `cloud access apply` again. It
 creates another one, and the lead needs the new token.

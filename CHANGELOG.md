@@ -22,9 +22,11 @@ version gets a matching GitHub release and git tag.
   deletes them in the reverse order. The connector refuses a request without that
   application's token. The policy lets in the addresses that you give with `--email`, and
   nobody else. Before each plan it asks Cloudflare what the name has. It takes over what a
-  run that was cut or another machine made, after you confirm, and stops if any of it also
-  serves something else. With `--lead USER@HOST` the command also runs `tunnel enable` and
-  `tunnel sso` on the lead. The API token comes from `CLOUDFLARE_API_TOKEN` or a prompt
+  run that was cut or another machine made, after you confirm, and stops if the tunnel has
+  another public hostname or WARP routing, the application another domain or destination, or
+  the policy another application. It does not look at a tunnel's private network routes.
+  With `--lead USER@HOST` the command also runs `tunnel enable` and `tunnel sso` on the
+  lead. The API token comes from `CLOUDFLARE_API_TOKEN` or a prompt
   that does not show it. That token and the tunnel's are in no argument, plan or OpenTofu
   state. The domain, the Zero Trust team, the way people sign in, and the API token itself stay
   manual. CI runs the module, `shared/cloud/cloudflare`, against a fake of

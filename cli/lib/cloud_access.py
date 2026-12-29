@@ -157,6 +157,7 @@ class Access:
 
     def __init__(self, args: argparse.Namespace) -> None:
         self.host = args.host
+        self.command = args.command
         self.home = args.dir / args.host
         self.chosen = read_json(self.home / "access.json")
         # What a run has before a person confirms, and then throws away: the
@@ -193,25 +194,30 @@ class Access:
             return [
                 r for r in things if r.get("name") == name and not r.get("deleted_at")
             ]
-        to_us = [
+        to_tunnels = [
             r
             for tunnel in sorted(self.tunnels)
             for r in listed(path, **{"content.exact": target(tunnel)})
-            if r["type"] == "CNAME" and r.get("content") == target(tunnel)
-            # The API may add the domain to a name that is outside it.
-            if f"{r['name']}.".startswith(f"{self.host}.")
         ]
-        to_nobody = [
-            r for r in records(self, settings) if self.to_deleted_tunnel(r, settings)
+        return [
+            r
+            for r in [*to_tunnels, *records(self, settings)]
+            if self.at_name(r) and self.to_our_tunnel(r, settings)
         ]
-        return to_us + to_nobody
 
-    def to_deleted_tunnel(self, record: dict, settings: dict) -> bool:
-        """Whether Cloudflare says that the record's tunnel was deleted. (One that
-        it does not find may be in another account, and in use.)"""
+    def at_name(self, record: dict) -> bool:
+        # The API may add the domain to a name that is outside it.
+        return f"{record['name']}.".startswith(f"{self.host}.")
+
+    def to_our_tunnel(self, record: dict, settings: dict) -> bool:
+        """Whether it is a CNAME to a tunnel of this name, or to one that Cloudflare
+        says was deleted. (One that it does not find may be in another account, and
+        in use.)"""
         tunnel = record["content"].removesuffix(target(""))
-        if record["type"] != "CNAME" or target(tunnel) != record["content"]:
+        if record["type"] != "CNAME" or record["content"] != target(tunnel):
             return False
+        if tunnel in self.tunnels:
+            return True
         try:
             found = get(f"{PLACES[TUNNEL][0].format(**settings)}/{tunnel}")
         except Missing:
@@ -228,20 +234,23 @@ class Access:
                 if any(p["id"] == thing["id"] for p in app.get("policies") or ())
             }
         if kind == APPLICATION:
-            uris = [d.get("uri") for d in thing.get("destinations") or ()]
             names = [thing.get("domain"), *(thing.get("self_hosted_domains") or ())]
-            return {name for name in [*names, *uris] if name}
+            others = [
+                ", ".join(f"{key} {value}" for key, value in d.items() if value)
+                for d in thing.get("destinations") or ()
+                if d.get("uri") != self.host
+            ]
+            return {name for name in [*names, *others] if name}
         if kind == TUNNEL:
             path = f"{PLACES[TUNNEL][0].format(**settings)}/{thing['id']}"
             config = (fetch(f"{path}/configurations") or {}).get("config") or {}
-            return {
+            private = (config.get("warp-routing") or {}).get("enabled")
+            return ({"private networks (WARP routing)"} if private else set()) | {
                 rule.get("hostname") or f"every name, to {rule.get('service')}"
                 for rule in config.get("ingress") or ()
                 if rule.get("hostname") or rule.get("service") != "http_status:404"
             }
-        # The API may add the domain to a name that is outside it.
-        ours = f"{thing['name']}.".startswith(f"{self.host}.")
-        return {self.host if ours else thing["name"]}
+        return {self.host if self.at_name(thing) else thing["name"]}
 
     def refuse_shared(self, things: dict[str, dict], settings: dict) -> None:
         """What this command takes over, changes or deletes serves this name and
@@ -254,24 +263,31 @@ class Access:
                     f"  {label(kind, thing)}{status}: {', '.join(sorted(other))}"
                 )
         if shared:
+            way_out = (
+                f"delete there yourself what only {self.host} used"
+                if self.command == "destroy"
+                else "use another name"
+            )
             raise Refused(
-                f"This is for {self.host} at Cloudflare, and serves something else too:\n"
+                f"This command found these for {self.host} at Cloudflare, and they"
+                " serve something else:\n"
                 + "\n".join(shared)
-                + "\nThis command only touches what serves its own name, so nothing was"
-                " changed. Take the rest off it in Cloudflare's dashboard, or use"
-                " another name."
+                + "\nIt stopped, and changed none of them. Take that off them in"
+                f" Cloudflare's dashboard and run this again, or {way_out}."
             )
 
     def look(self, settings: dict, state: dict[str, dict]) -> tuple[list, dict]:
-        """What is in the state and not at Cloudflare, and what is there and not in
-        the state. A run that is killed leaves both: OpenTofu writes the state when
-        it ends."""
+        """What is in the state and no longer ours at Cloudflare, and what is there
+        and not in the state. A run that is killed leaves both: OpenTofu writes the
+        state when it ends."""
         gone, things = [], {}
         for kind, (path, _) in PLACES.items():
             ref = state[kind]["id"] if kind in state else None
             if kind == TUNNEL and ref:
                 self.tunnels.add(ref)
             known = fetch(f"{path.format(**settings)}/{ref}") if ref else None
+            if kind == RECORD and known and not self.to_our_tunnel(known, settings):
+                known = None
             if ref and not known:
                 gone.append(kind)
             same = [*([known] if known else ()), *self.ours(kind, settings)]
@@ -307,7 +323,10 @@ class Access:
         if gone or found:
             self.tofu.init(MODULE)
         if gone:
-            print("This is in the state here, and Cloudflare no longer has it:")
+            print(
+                "This is in the state here. Cloudflare no longer has it, or it no longer"
+                " goes to this name's tunnel:"
+            )
             for kind in gone:
                 print(f"  {WORDS[kind]}")
             out = [*gone, ROUTE] if TUNNEL in gone and ROUTE in self.state() else gone

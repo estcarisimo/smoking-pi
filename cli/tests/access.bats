@@ -683,12 +683,16 @@ untouched() {
     done
 }
 
+# id TYPE: the ID that the state has.
+id() {
+    "$REAL_PYTHON" -c 'import json, sys
+print(*(r["instances"][0]["attributes"]["id"] for r in json.load(open(sys.argv[1]))["resources"] if r["type"] == sys.argv[2]))' "$STATES/$NAME/cloudflare/terraform.tfstate" "$1"
+}
+
 @test "cloud access: what serves another name too is not taken over, changed or deleted" {
     cloudflare
     created
     local account="accounts/$ACCOUNT" tunnel app policy id
-    id() { "$REAL_PYTHON" -c 'import json, sys
-print(*(r["instances"][0]["attributes"]["id"] for r in json.load(open(sys.argv[1]))["resources"] if r["type"] == sys.argv[2]))' "$STATES/$NAME/cloudflare/terraform.tfstate" "$1"; }
     tunnel="$(id cloudflare_zero_trust_tunnel_cloudflared)"
     app="$(id cloudflare_zero_trust_access_application)"
     policy="$(id cloudflare_zero_trust_access_policy)"
@@ -701,21 +705,83 @@ print(*(r["instances"][0]["attributes"]["id"] for r in json.load(open(sys.argv[1
         untouched "tunnel \"smoking-pi $NAME\" $tunnel (connector: healthy): nas.example.com"
         route '{"service": "http://nas"}'
         untouched "every name, to http://nas"
+        cloudflare_api PUT "$account/cfd_tunnel/$tunnel/configurations" '{"config": {"ingress": [], "warp-routing": {"enabled": true}}}' >/dev/null
+        untouched "(connector: healthy): private networks (WARP routing)"
         route '{"service": "http_status:404"}'
 
         id="$(cloudflare_api POST "$account/access/apps" "{\"name\": \"wiki\", \"domain\": \"wiki.example.com\", \"policies\": [{\"id\": \"$policy\", \"precedence\": 1}]}")"
         untouched "Access policy \"smoking-pi $NAME\" $policy: application wiki"
         cloudflare_api DELETE "$account/access/apps/$id" "" >/dev/null
 
-        cloudflare_api PATCH "$account/access/apps/$app" '{"self_hosted_domains": ["wiki.example.com"]}' >/dev/null
+        # Each of the three places alone.
+        serving() { cloudflare_api PATCH "$account/access/apps/$app" "{\"domain\": \"$1\", \"self_hosted_domains\": [\"$2\"], \"destinations\": [{\"type\": \"public\", \"uri\": \"$NAME\"}$3]}" >/dev/null; }
+        serving wiki.example.com "$NAME" ""
         untouched "Access application \"smoking-pi $NAME\" $app: wiki.example.com"
-        cloudflare_api PATCH "$account/access/apps/$app" "{\"self_hosted_domains\": [\"$NAME\"]}" >/dev/null
+        serving "$NAME" wiki.example.com ""
+        untouched "$app: wiki.example.com"
+        serving "$NAME" "$NAME" ', {"type": "public", "uri": "wiki.example.com"}'
+        untouched "$app: type public, uri wiki.example.com"
+        serving "$NAME" "$NAME" ', {"type": "private", "cidr": "10.0.0.0/24", "hostname": "nas.internal"}'
+        untouched "$app: type private, cidr 10.0.0.0/24, hostname nas.internal"
+        says "delete there yourself what only $NAME used"
+        serving "$NAME" "$NAME" ""
         rm -f "$STATES/$NAME/cloudflare/terraform.tfstate"
     done
     # Pair: each of them is ours again.
     access plan "$NAME"
     exits 0
     says "Access policy \"smoking-pi $NAME\" $policy"
+}
+
+@test "cloud access: a record that no longer goes to this name's tunnel stays, also one that this command made" {
+    cloudflare
+    created
+    local zone="zones/$ZONE/dns_records" record other
+    record="$(id cloudflare_dns_record)"
+    other="$(cloudflare_api POST "accounts/$ACCOUNT/cfd_tunnel" '{"name": "nas"}')"
+
+    # Renamed: it goes to our tunnel, for another name.
+    cloudflare_api PATCH "$zone/$record" '{"name": "nas.example.com"}' >/dev/null
+    untouched "DNS record \"nas.example.com\" $record: nas.example.com"
+    # To an address, to another host, and to another tunnel that is in use.
+    cloudflare_api PATCH "$zone/$record" "{\"name\": \"$NAME\", \"type\": \"A\", \"content\": \"192.0.2.55\"}" >/dev/null
+    : > "$LOG"
+    access apply "$NAME" --confirm "$NAME"
+    exits 1
+    says "does not go to its tunnel: A 192.0.2.55. Nothing was changed. Use another name, or delete that record"
+    changed ""
+    # A name that is no tunnel's is not looked up as one.
+    cloudflare_api PATCH "$zone/$record" "{\"name\": \"$NAME\", \"type\": \"CNAME\", \"content\": \"www.example.com\"}" >/dev/null
+    access apply "$NAME" --confirm "$NAME"
+    exits 1
+    says "does not go to its tunnel: CNAME www.example.com. Nothing was changed."
+    if grep cfd_tunnel/www "$LOG"; then false; fi
+    cloudflare_api PATCH "$zone/$record" "{\"name\": \"$NAME\", \"type\": \"CNAME\", \"content\": \"$other.cfargotunnel.com\"}" >/dev/null
+    : > "$LOG"
+    access apply "$NAME" --confirm "$NAME"
+    exits 1
+    says "does not go to its tunnel: CNAME $other.cfargotunnel.com. Nothing was changed."
+    changed ""
+    access destroy "$NAME" --confirm "$NAME"
+    exits 0
+    says "does not go to its tunnel: CNAME $other.cfargotunnel.com. It stays."
+    changed "DELETE cfd_tunnel/ID/configurations" "DELETE cfd_tunnel/ID" "DELETE access/apps/ID" "DELETE access/policies/ID"
+
+    # And with no state here.
+    : > "$LOG"
+    access apply "$NAME" "${CHOSEN[@]}" --confirm "$NAME"
+    exits 1
+    says "does not go to its tunnel: CNAME $other.cfargotunnel.com"
+    changed ""
+}
+
+@test "cloud access: a text record that has the tunnel's name is not the name's record" {
+    cloudflare
+    created
+    cloudflare_api POST "zones/$ZONE/dns_records" "{\"name\": \"$NAME\", \"type\": \"TXT\", \"content\": \"$(id cloudflare_zero_trust_tunnel_cloudflared).cfargotunnel.com\"}" >/dev/null
+    access plan "$NAME"
+    exits 0
+    says "OpenTofu would change nothing"
 }
 
 @test "cloud access: a record to a tunnel that Cloudflare says was deleted is nobody's" {
