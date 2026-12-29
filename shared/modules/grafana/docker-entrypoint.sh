@@ -366,6 +366,12 @@ postgres_reader() {
     # superuser and needs no grant. A role may change its own password and
     # settings, for every database or for one, so a start sets them back.
     #
+    # The connection limit keeps the rest of the server's 100 for the stack:
+    # without it a user's queries could shut config-manager and the web admin
+    # out. The dashboards need one connection (a variable, in ClickHouse
+    # mode). The data source opens 5 at most (maxOpenConns), for a person's
+    # own panels, and 10 leaves room for the old pool while it is reloaded.
+    #
     # The role's sessions end first: one that has changed the role and not
     # committed holds the lock that ALTER ROLE needs, and outlives the Grafana
     # that opened it. All are told at once, with no wait for each (0.1 s or
@@ -388,7 +394,7 @@ BEGIN;
 SELECT 'CREATE ROLE grafana_reader'
 WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'grafana_reader') \gexec
 ALTER ROLE grafana_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
-    PASSWORD :'password';
+    CONNECTION LIMIT 10 PASSWORD :'password';
 ALTER ROLE grafana_reader RESET ALL;
 ALTER ROLE grafana_reader IN DATABASE :"DBNAME" RESET ALL;
 GRANT USAGE ON SCHEMA public TO grafana_reader;
@@ -427,6 +433,7 @@ influxdb_reload() {
     answer="${answer##*$'\n'}"
     case "$answer" in
         200) RELOAD_DUE="" ;;
+        000) WHY=""; return 1 ;;  # Grafana is not up yet: nothing to warn of
         401|403)
             # Not again: a wrong password sent every minute locks the account.
             echo "grafana-entrypoint: WARNING — influxdb: Grafana's read-only credential is made, but Grafana refused its admin password and did not load it: restart Grafana" >&2
@@ -487,7 +494,7 @@ make_reader() {
     until "$1"; do
         tries=$((tries + 1))
         if [ "$tries" -le 12 ] && [ $((SECONDS - since)) -lt 60 ]; then sleep 5; continue; fi
-        if [ "$WHY" != "$said" ]; then
+        if [ -n "$WHY" ] && [ "$WHY" != "$said" ]; then
             said="$WHY"
             echo "grafana-entrypoint: WARNING — ${1%_reader}: Grafana's read-only credential is not in place yet, so its panels stay empty. $WHY. Still trying." >&2
         fi

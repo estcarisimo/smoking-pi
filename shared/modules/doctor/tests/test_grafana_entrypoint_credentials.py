@@ -238,6 +238,13 @@ def test_a_grafana_that_does_not_load_the_token_is_said_once(run):
     assert len(run.called("/datasources/reload")) == 17
 
 
+def test_a_grafana_that_is_still_starting_is_no_warning(run):
+    run.state["reload"] = [0] * 16
+    out = run.start()
+    assert "WARNING" not in out
+    assert "influxdb: Grafana's read-only credential is in place" in out
+
+
 def test_psql_has_a_time_limit_on_the_server_and_on_the_connection(run):
     # The curl stand-in refuses a request without one.
     run.start()
@@ -300,6 +307,17 @@ def test_the_postgresql_role_reads_the_dashboards_table_and_is_no_superuser(run)
     assert password not in re.search(r"^args .*$", run.psql, re.MULTILINE).group(0)
     assert "NOSUPERUSER NOCREATEDB NOCREATEROLE" in run.psql
     assert re.findall(r"GRANT SELECT ON (.*) TO", run.psql) == ["targets"]
+
+
+def test_grafana_opens_fewer_connections_than_its_role_may_hold(run):
+    run.start()
+    limit = int(re.search(r"CONNECTION LIMIT (\d+) PASSWORD", run.psql).group(1))
+    assert limit == 10
+    for path in (GRAFANA / "provisioning/datasources").glob("*.yaml"):
+        pools = [ds["jsonData"]["maxOpenConns"]
+                 for ds in yaml.safe_load(path.read_text())["datasources"]
+                 if ds["type"] == "postgres"]
+        assert len(pools) == 1 and pools[0] < limit
 
 
 def test_the_postgresql_statements_that_undo_the_roles_own_changes_are_sent(run):

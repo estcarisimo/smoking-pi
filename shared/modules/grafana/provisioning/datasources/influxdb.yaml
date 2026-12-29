@@ -38,7 +38,7 @@ datasources:
 
     jsonData:
       sslmode: disable
-      maxOpenConns: 100
+      maxOpenConns: 5  # below grafana_reader's limit of 10 (the entrypoint)
       maxIdleConns: 2
       connMaxLifetime: 14400
       postgresVersion: 1500
