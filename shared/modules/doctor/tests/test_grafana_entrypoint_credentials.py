@@ -52,6 +52,10 @@ if url.endswith("/datasources/reload"):
     if state["reload"]:
         answer(state["reload"].pop(0))
     answer(200)
+if cfg.get("request") == ["DELETE"]:
+    assert auth == "Authorization: Token " + state["operator"]
+    state["deleted"].append(url.rsplit("/", 1)[1])
+    answer(204)
 token = auth.removeprefix("Authorization: Token ")
 if "/buckets" in url:
     answer(200 if token in state["read"] else 401)
@@ -64,12 +68,23 @@ if url.endswith("/orgs"):
 if url.endswith("/authorizations"):
     made = f"READ-{len(state['read'])}=="
     state["read"].append(made)
-    answer(201, json.dumps({"id": "00000000000000bb", "token": made}, indent=1))
+    if state["volume_fails"]:
+        state["volume_fails"] = False
+        new = pathlib.Path(os.environ["GF_PATHS_DATA"], "influxdb-read-token.new")
+        new.unlink()
+        new.mkdir()
+    answer(201, json.dumps({"id": f"00000000000000b{len(state['read'])}", "token": made},
+                           indent=1))
 answer(404)
 """
 _PSQL = """#!/bin/sh
 { echo "args $*"; echo "as $PGPASSWORD"; echo "reader $GRAFANA_POSTGRES_READER_PASSWORD"; cat; } >> "$STUB/psql"
 if [ -s "$STUB/pg-down" ]; then sed -i 1d "$STUB/pg-down"; exit 2; fi
+"""
+# The volume takes files again after $STUB/volume-fails-for waits.
+_SLEEP = """#!/bin/sh
+[ -s "$STUB/volume-fails-for" ] || exec rm -rf "$GF_PATHS_DATA/influxdb-read-token.new"
+sed -i 1d "$STUB/volume-fails-for"
 """
 
 
@@ -79,11 +94,12 @@ class Run:
         self.data = tmp_path / "data"
         self.data.mkdir()
         self.stub.mkdir()
-        self.state = {"operator": "OPERATOR", "read": [], "down": 0, "reload": []}
+        self.state = {"operator": "OPERATOR", "read": [], "down": 0, "reload": [],
+                      "deleted": [], "volume_fails": False}
         self.token_file = self.data / "influxdb-read-token"
         bindir = tmp_path / "bin"
         bindir.mkdir()
-        for name, text in (("curl", _CURL), ("psql", _PSQL), ("sleep", "#!/bin/sh\n")):
+        for name, text in (("curl", _CURL), ("psql", _PSQL), ("sleep", _SLEEP)):
             (bindir / name).write_text(text)
             (bindir / name).chmod(0o755)
         etc = tmp_path / "etc"
@@ -189,6 +205,25 @@ def test_late_databases_get_their_reader_when_they_answer(run):
     assert "the data sources' read-only credentials are in place" in out
 
 
+def test_a_volume_that_takes_no_file_makes_influxdb_no_token(run):
+    # A directory in the file's place: a write fails, as root too.
+    (run.data / "influxdb-read-token.new").mkdir()
+    (run.stub / "volume-fails-for").write_text("x\n" * 14)
+    out = run.start()
+    assert "takes no file: it is full or read-only" in out
+    assert run.state["read"] == ["READ-0=="]
+    assert run.state["deleted"] == []
+    assert run.token_file.read_text() == "READ-0==\n"
+
+
+def test_a_token_that_cannot_be_kept_is_deleted(run):
+    run.state["volume_fails"] = True
+    run.start()
+    assert run.state["deleted"] == ["00000000000000b1"]
+    assert run.state["read"] == ["READ-0==", "READ-1=="]
+    assert run.token_file.read_text() == "READ-1==\n"
+
+
 def test_a_grafana_that_refuses_its_admin_password_is_named(run):
     run.state["reload"] = [401]
     assert "restart Grafana" in run.start()
@@ -204,6 +239,13 @@ def test_the_postgresql_role_reads_the_dashboards_table_and_is_no_superuser(run)
     assert password not in re.search(r"^args .*$", run.psql, re.MULTILINE).group(0)
     assert "NOSUPERUSER NOCREATEDB NOCREATEROLE" in run.psql
     assert re.findall(r"GRANT SELECT ON (.*) TO", run.psql) == ["targets"]
+
+
+def test_what_the_postgresql_role_can_change_of_itself_is_set_back(run):
+    run.start()
+    assert "PASSWORD :'password';" in run.psql
+    assert "ALTER ROLE grafana_reader RESET ALL;" in run.psql
+    assert 'ALTER ROLE grafana_reader IN DATABASE :"DBNAME" RESET ALL;' in run.psql
 
 
 def test_every_table_the_dashboards_read_from_postgresql_is_granted():

@@ -420,11 +420,15 @@ refuses and which stores nothing if the token can write.
 
 It fails on:
 
-- a credential that can write. `sudo smoking-pi up` recreates Grafana, which
-  makes a read-only one.
-- a credential that the database refuses. The panels of that data source are
-  empty. `sudo smoking-pi logs grafana` says why the read-only credential could
-  not be made, and `sudo smoking-pi restart grafana` tries again.
+- a credential that can write. `sudo smoking-pi upgrade` brings the Grafana
+  image that makes a read-only one. If somebody granted `grafana_reader` a write
+  in PostgreSQL, revoke that grant.
+- a credential that does not work. The panels of that data source are empty.
+  `sudo smoking-pi restart grafana` sets it up again, and also takes back a
+  password or a setting that the PostgreSQL role changed for itself. If that is
+  not enough, `sudo smoking-pi logs grafana` says why. If the log never names
+  read-only credentials, the image is older than the data source files. Run
+  `sudo smoking-pi upgrade`.
 
 A data source that a person added in Grafana is not checked. It has the
 credential that person gave it. [Upgrades](upgrades.md#what-the-data-sources-can-do)

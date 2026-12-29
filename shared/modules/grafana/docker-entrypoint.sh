@@ -361,7 +361,7 @@ postgres_reader() {
     # make temporary tables and large objects (and, on a database older than
     # version 15, tables), so that is taken back from PUBLIC. The owner is a
     # superuser and needs no grant. A role may change its own password and
-    # settings, so a start sets both back.
+    # settings, for every database or for one, so a start sets them back.
     PGPASSWORD="$POSTGRES_PASSWORD" PGCONNECT_TIMEOUT=10 psql -X -q -v ON_ERROR_STOP=1 \
         -h postgres -U smokeping smokeping_targets >/dev/null 2>&1 <<'SQL'
 \getenv password GRAFANA_POSTGRES_READER_PASSWORD
@@ -371,6 +371,7 @@ WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'grafana_reader') \gexec
 ALTER ROLE grafana_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
     PASSWORD :'password';
 ALTER ROLE grafana_reader RESET ALL;
+ALTER ROLE grafana_reader IN DATABASE :"DBNAME" RESET ALL;
 GRANT USAGE ON SCHEMA public TO grafana_reader;
 GRANT SELECT ON targets TO grafana_reader;
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
@@ -396,7 +397,7 @@ clickhouse_reader() {
 }
 
 influxdb_reader() {
-    local url=http://influxdb:8086/api/v2 operator token answer org
+    local url=http://influxdb:8086/api/v2 new="$INFLUX_READ_TOKEN_FILE.new" operator token answer org id
     WHY="InfluxDB does not answer"
     token="$(cat "$INFLUX_READ_TOKEN_FILE")"
     if [ -n "$token" ]; then
@@ -412,14 +413,23 @@ influxdb_reader() {
     [ "${answer##*$'\n'}" != 401 ] || WHY="InfluxDB refuses INFLUX_TOKEN"
     [ "${answer##*$'\n'}" = 200 ] || return 1
     org="$(grep -oE '"id": *"[0-9a-f]{16}"' <<< "$answer" | head -n 1 | grep -oE '[0-9a-f]{16}')"
+    # InfluxDB keeps each token it makes, so this makes none that has no
+    # place: a write of the same size first, and the token deleted if its own
+    # write still fails.
+    WHY="Grafana's volume (grafana-data) takes no file: it is full or read-only"
+    { printf '%0100d\n' 0 > "$new"; } 2>/dev/null || return 1
     WHY="InfluxDB did not make a read token"
     # Every bucket: a fleet lead makes one per node, when the node enrolls.
     answer="$(database_call "$url/authorizations" "$operator" \
         "{\"orgID\":\"$org\",\"description\":\"smoking-pi grafana: read only\",\"permissions\":[{\"action\":\"read\",\"resource\":{\"type\":\"buckets\",\"orgID\":\"$org\"}}]}")"
     [ "${answer##*$'\n'}" = 201 ] || return 1
     token="$(grep -oE '"token": *"[^"]+"' <<< "$answer" | cut -d'"' -f4)"
-    [ -n "$token" ] || return 1
-    printf '%s\n' "$token" > "$INFLUX_READ_TOKEN_FILE.new" && mv "$INFLUX_READ_TOKEN_FILE.new" "$INFLUX_READ_TOKEN_FILE" || return 1
+    if ! { [ -n "$token" ] && printf '%s\n' "$token" > "$new" && mv -f "$new" "$INFLUX_READ_TOKEN_FILE"; } 2>/dev/null; then
+        WHY="the read token could not be kept in Grafana's volume (grafana-data)"
+        id="$(grep -oE '"id": *"[0-9a-f]{16}"' <<< "$answer" | head -n 1 | grep -oE '[0-9a-f]{16}')"
+        database_call "$url/authorizations/$id" "$operator"$'\n''request = "DELETE"' >/dev/null
+        return 1
+    fi
     echo "grafana-entrypoint: InfluxDB made Grafana's read token"
     # Grafana read the file when it started, or is about to.
     while :; do

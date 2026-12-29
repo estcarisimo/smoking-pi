@@ -116,15 +116,20 @@ def check_data_sources_read_only(repo=None, docker=None, grafana=None,
         if access == "reads":
             read_only.append(ds["name"])
         elif access == "writes":
+            # PostgreSQL keeps a grant to the role; the other two readers are
+            # as Grafana's last start made them.
+            granted = (" A right that somebody granted to grafana_reader stays until it is "
+                       "revoked." if SERVICES[ds["type"]] == "postgres" else "")
             findings.append(Finding(
                 "its credential can write: any Grafana user, a Viewer included, can change "
-                "or delete data through it. `smoking-pi up` recreates Grafana on this "
-                "release, which gives it one that only reads", where=ds["name"]))
+                "or delete data through it. `smoking-pi upgrade` brings the Grafana image "
+                "that makes a read-only one." + granted, where=ds["name"]))
         else:
             findings.append(Finding(
-                f"its credential does not work ({error}), so its panels are empty: "
-                "`smoking-pi logs grafana` says whether the read-only one could be made, "
-                "and `smoking-pi restart grafana` tries again", where=ds["name"]))
+                f"its credential does not work ({error}), so its panels are empty. "
+                "`smoking-pi restart grafana` sets it up again. If that is not enough, "
+                "`smoking-pi logs grafana` says why. A log that never names read-only "
+                "credentials is an older image's: `smoking-pi upgrade`", where=ds["name"]))
     if findings or unknown:
         noun = "problem" if len(findings + unknown) == 1 else "problems"
         return CheckResult(NAME, Status.FAIL if findings else Status.WARN,

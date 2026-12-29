@@ -244,22 +244,33 @@ credential that can only read:
 | PostgreSQL | The role `grafana_reader` | The table `targets` |
 | ClickHouse | The user `grafana_reader` | The `smokeping` database |
 
-The Grafana container makes these credentials each time it starts, so
-`smoking-pi upgrade` and `smoking-pi up` are enough. No measurement changes
-and there is nothing to set. If a database is down, Grafana starts without that
-credential and tries again until the database answers. It never uses the
-account that writes. `sudo smoking-pi doctor --live` checks the result
+The Grafana container makes these credentials each time it starts.
+`sudo smoking-pi upgrade` is enough. No measurement changes and there is
+nothing to set.
+
+This change needs the new Grafana image. In a clone, Grafana reads the data
+source files from the checkout, and the old image cannot make their
+credentials. After a `git pull`, run `sudo smoking-pi upgrade`, which builds
+or pulls the images. `up` and `restart` keep the old image, and once Grafana
+starts again every panel is empty.
+
+If a database is down, Grafana starts without that credential and tries again
+until the database answers. It never uses the account that writes. `sudo smoking-pi doctor --live` checks the result
 (`grafana-data-sources-read-only`).
 
-Four things of your own may stop working after the upgrade:
+Some things of your own may stop working after the upgrade:
 
 - A dashboard or an alert rule that reads another PostgreSQL table gets
-  `permission denied`. Grant the role that table, and the grant stays:
+  `permission denied`. Grant the role that table. PostgreSQL keeps the grant:
 
     ```bash
     sudo docker exec "$(sudo docker ps -q --filter label=com.docker.compose.service=postgres)" psql -U smokeping smokeping_targets -c 'GRANT SELECT ON target_categories TO grafana_reader'
     ```
 
+- A right of your own on ClickHouse's `grafana_reader` goes away. Each start of
+  Grafana replaces that user, with `SELECT` on the `smokeping` database and
+  nothing else. For more, add a data source in Grafana with a ClickHouse user of
+  your own.
 - A Flux query in Grafana that writes with `to()` is refused. Run it with a
   token of your own.
 - A Flux query or an InfluxDB task that makes an HTTP request to a private
