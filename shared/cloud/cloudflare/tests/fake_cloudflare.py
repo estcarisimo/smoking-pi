@@ -17,20 +17,25 @@ reads the address to call from its output and every request from --log.
 
 import argparse
 import base64
+import contextlib
 import json
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 Resource = dict[str, Any]
 
 ACCOUNT = "0123456789abcdef0123456789abcdef"
 ZONE = "fedcba9876543210fedcba9876543210"
 DOMAIN = "example.com"
+#: How much a page of a list has, whatever was asked for: few, so that a second
+#: page is needed.
+PAGE = 2
 CREATED = "2026-01-01T00:00:00Z"
 #: Each collection's path below /client/v4, and our word for it.
 KINDS = {
@@ -60,6 +65,12 @@ class ApiError(Exception):
 NOT_FOUND = ApiError(404, 7003, "Could not route to that, or it does not exist")
 
 
+def in_domain(kind: str, body: Resource) -> Resource:
+    if kind != "dns_records" or f".{body['name']}".endswith(f".{DOMAIN}"):
+        return body
+    return body | {"name": f"{body['name']}.{DOMAIN}"}
+
+
 class FakeCloudflare:
     """The API of one account with one domain. Use it as a context manager."""
 
@@ -79,7 +90,8 @@ class FakeCloudflare:
         self.denied = denied
         #: What GET answers for a deleted tunnel: "deleted_at", or "404".
         self.gone = gone
-        #: While this file exists, requests fail: "STATUS PART-OF-THE-PATH".
+        #: While this file exists, requests fail: "STATUS METHOD PART-OF-THE-PATH".
+        #: With "hold" for the status, they are carried out and not answered.
         self.failing = failing
         self.resources: dict[str, dict[str, Resource]] = {
             kind: {} for kind in KINDS.values()
@@ -111,10 +123,9 @@ class FakeCloudflare:
                         with log.open("a") as lines:
                             print(self.command, self.path, *keys, file=lines)
                     try:
-                        if api.failing and api.failing.exists():
-                            code, part = api.failing.read_text().split()
-                            if part in self.path:
-                                raise ApiError(int(code), 0, "The test asked for it")
+                        code = api.told_to_fail(self.command, self.path)
+                        if code not in ("", "hold"):
+                            raise ApiError(int(code), 0, "The test asked for it")
                         if self.headers.get("Authorization") != f"Bearer {api.token}":
                             raise ApiError(401, 10000, "Authentication error")
                         status = 200
@@ -127,21 +138,26 @@ class FakeCloudflare:
                         status = exc.status
                         error = {"code": exc.code, "message": str(exc)}
                         answer |= {"success": False, "errors": [error], "result": None}
+                while code == "hold" == api.told_to_fail(self.command, self.path):
+                    time.sleep(0.05)
                 if isinstance(answer["result"], list):
-                    found = len(answer["result"])
+                    found = answer["result"]
+                    page = int(parse_qs(url.query).get("page", ["1"])[0])
+                    answer["result"] = found[(page - 1) * PAGE : page * PAGE]
                     answer["result_info"] = {
-                        "page": 1,
-                        "per_page": 100,
-                        "count": found,
-                        "total_count": found,
-                        "total_pages": 1,
+                        "page": page,
+                        "per_page": PAGE,
+                        "count": len(answer["result"]),
+                        "total_count": len(found),
                     }
                 payload = json.dumps(answer).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                # A test may have killed who asked.
+                with contextlib.suppress(ConnectionError):
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
 
             do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = respond
 
@@ -155,6 +171,13 @@ class FakeCloudflare:
     def __exit__(self, *exc: object) -> None:
         self._server.shutdown()
         self._server.server_close()
+
+    def told_to_fail(self, method: str, path: str) -> str:
+        """What `failing` has for this request."""
+        if not self.failing or not self.failing.exists():
+            return ""
+        code, verb, part = self.failing.read_text().split() or ("", "", "")
+        return code if verb == method and part in path else ""
 
     def only(self, kind: str) -> Resource:
         """The one resource of a kind; fails when there is not exactly one."""
@@ -189,7 +212,7 @@ class FakeCloudflare:
                     return self.shown(kind, self.resources[kind][ref])
                 return self.shown(kind, self.find(kind, ref))
             case "PUT" | "PATCH", [ref]:
-                self.find(kind, ref).update(body)
+                self.find(kind, ref).update(in_domain(kind, body))
                 return self.shown(kind, self.find(kind, ref))
             case "DELETE", [ref]:
                 self.delete(kind, self.find(kind, ref))
@@ -223,12 +246,15 @@ class FakeCloudflare:
         return resource
 
     def create(self, kind: str, body: Resource) -> Resource:
-        if kind == "dns_records" and not f".{body['name']}".endswith(f".{DOMAIN}"):
-            body = body | {"name": f"{body['name']}.{DOMAIN}"}
+        body = in_domain(kind, body)
         for other in self.resources[kind].values():
             if other.get("deleted_at"):
                 continue
-            if kind == "dns_records" and other["name"] == body["name"]:
+            if (
+                kind == "dns_records"
+                and other["name"] == body["name"]
+                and {other["type"], body["type"]} <= {"A", "AAAA", "CNAME"}
+            ):
                 raise ApiError(
                     400, 81053, "An A, AAAA, or CNAME record with that host exists"
                 )

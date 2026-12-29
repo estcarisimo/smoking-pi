@@ -8,14 +8,20 @@ operator cannot write.
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import json
 import os
 import signal
 import subprocess
+import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
 
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+LIBC = ctypes.CDLL(None)
+PR_SET_PDEATHSIG = 1
 #: What a changed resource says when OpenTofu is done with it.
 DONE = {"create": "created", "update": "changed", "delete": "deleted"}
 
@@ -64,8 +70,18 @@ class Tofu:
         }
 
     def _run(self, module: str, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            **self._call(module, *args), stderr=subprocess.PIPE, check=False
+        """Run what changes nothing outside this machine. It never outlives this
+        process: OpenTofu's provider would be left, with the API token."""
+        call = self._call(module, *args)
+        tofu = subprocess.Popen(
+            **call, stderr=subprocess.PIPE, preexec_fn=stop_with_parent
+        )
+        with interrupting(tofu) as stopped:
+            output, problems = tofu.communicate()
+        if stopped:
+            raise KeyboardInterrupt
+        return subprocess.CompletedProcess(
+            call["args"], tofu.returncode, output, problems
         )
 
     def init(self, module: str) -> None:
@@ -127,31 +143,24 @@ class Tofu:
                 | {"stdout": file},
                 stderr=subprocess.STDOUT,
             )
-        stopped = []
-
-        def stop(signum: int, frame: object) -> None:
-            if not stopped:
-                os.killpg(tofu.pid, signal.SIGINT)
-            stopped.append(signum)
-
-        signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-        before = {number: signal.signal(number, stop) for number in signals}
         events, other = [], []
-        for line in follow(output, tofu):
-            try:
-                event = json.loads(line)
-            except ValueError:
-                other.append(line)
-                continue
-            events.append(event)
-            if event["type"] == "apply_complete":
-                hook = event["hook"]
-                if word := self.words.get(hook["resource"]["resource_type"]):
-                    say(f"  {word} {DONE[hook['action']]}")
-        if stopped or tofu.returncode:
-            self.cut(module)
-        for number, handler in before.items():
-            signal.signal(number, handler)
+        with interrupting(tofu) as stopped:
+            for line in follow(output, tofu):
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    other.append(line)
+                    continue
+                events.append(event)
+                if event["type"] == "apply_complete":
+                    hook = event["hook"]
+                    if word := self.words.get(hook["resource"]["resource_type"]):
+                        say(f"  {word} {DONE[hook['action']]}")
+            if stopped or tofu.returncode:
+                # Nothing cuts this short: a signal waits until it is done.
+                signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+                self.cut(module)
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS)
         output.unlink()
         if stopped:
             raise Refused(self.stopped)
@@ -165,6 +174,31 @@ class Tofu:
 
     def cut(self, module: str) -> None:
         """What to do about a state that an apply left half-way."""
+
+
+def stop_with_parent() -> None:
+    """In a new child: Linux sends it Ctrl-C when this process is killed."""
+    if sys.platform == "linux":
+        LIBC.prctl(PR_SET_PDEATHSIG, signal.SIGINT)
+
+
+@contextlib.contextmanager
+def interrupting(tofu: subprocess.Popen) -> Iterator[list[int]]:
+    """A signal that would end this process stops OpenTofu, once, as Ctrl-C does.
+    Gives the signals that came."""
+    stopped = []
+
+    def stop(signum: int, frame: object) -> None:
+        if not stopped and tofu.poll() is None:
+            os.killpg(tofu.pid, signal.SIGINT)
+        stopped.append(signum)
+
+    before = {number: signal.signal(number, stop) for number in SIGNALS}
+    try:
+        yield stopped
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
 
 
 def follow(path: Path, process: subprocess.Popen) -> Iterator[str]:

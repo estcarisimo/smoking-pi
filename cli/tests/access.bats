@@ -39,7 +39,7 @@ setup() {
     mkdir -p "$BATS_TEST_TMPDIR/bin"
     cd "$BATS_TEST_TMPDIR/bin"
     # Each plan that is applied is kept. TOFU_INT: Ctrl-C, once Cloudflare was
-    # asked for this.
+    # asked for this. TOFU_KILL: SIGKILL then, for the command and all of OpenTofu.
     cat > tofu <<STUB
 #!/bin/sh
 echo "tofu \$*" >> "$CALLS"
@@ -51,6 +51,11 @@ case "\$*" in *" apply -json "*)
         until grep -q "\$TOFU_INT" "$LOG"; do sleep 0.05; done
         kill -INT \$PPID
         wait; wait; exit
+    fi
+    if [ -n "\$TOFU_KILL" ]; then
+        "$REAL_TOFU" "\$@" &
+        until grep -q "\$TOFU_KILL" "$LOG"; do sleep 0.05; done
+        kill -KILL \$PPID 0
     fi ;;
 esac
 exec "${REAL_TOFU:-false}" "\$@"
@@ -262,7 +267,9 @@ Nothing was created or changed. To do it: smoking-pi cloud access apply grafana.
     says "three permissions"
     changed ""
     kill "$FAKE_PID"
-    cloudflare --denied tunnels
+    cloudflare
+    # A token that only reads tunnels.
+    echo "403 POST /cfd_tunnel" > failing
     access apply "$NAME" "${CHOSEN[@]}" --confirm "$NAME"
     exits 1
     says "Access application created"
@@ -297,7 +304,7 @@ PY
     exits 1
     says "already has a DNS record"
     changed ""
-    grep -q "dns_records?name.exact=$NAME$" "$LOG"
+    grep -q "dns_records?name.exact=$NAME&" "$LOG"
     # Pair: a record with another name is no reason, also when the filter is ignored.
     access apply other.example.com "${CHOSEN[@]}" --confirm other.example.com
     exits 0
@@ -371,26 +378,6 @@ print(*(r["instances"][0]["attributes"]["id"] for r in json.load(open(sys.argv[1
     done
 }
 
-# As a run that was killed while Cloudflare created it.
-without_dns_record() {
-    "$REAL_PYTHON" - "$STATES/$NAME/cloudflare/terraform.tfstate" <<'PY'
-import json, sys
-state = json.load(open(sys.argv[1]))
-state["resources"] = [r for r in state["resources"] if r["type"] != "cloudflare_dns_record"]
-json.dump(state, open(sys.argv[1], "w"))
-PY
-}
-
-@test "cloud access destroy: a DNS record that is not in the state is said" {
-    cloudflare
-    created
-    without_dns_record
-    access destroy "$NAME" --confirm "$NAME"
-    exits 1
-    says "Cloudflare still has a DNS record with that name"
-    says_not "Cloudflare has no DNS record"
-}
-
 @test "cloud access: a tunnel lookup that fails changes no state" {
     cloudflare
     created
@@ -398,7 +385,7 @@ PY
     : > "$LOG"
     local code command
     for code in 500 403; do
-        echo "$code /cfd_tunnel/" > failing
+        echo "$code GET /cfd_tunnel/" > failing
         for command in plan "apply --confirm $NAME" "destroy --confirm $NAME"; do
             # shellcheck disable=SC2086
             access ${command%% *} "$NAME" $([ "$command" = plan ] || echo "${command#* }")
@@ -413,34 +400,211 @@ PY
 @test "cloud access destroy: when only the last look at Cloudflare fails, the same command finishes" {
     cloudflare
     created
-    echo "500 name.exact" > failing
+    echo "500 GET name.exact" > failing
     access destroy "$NAME" --confirm "$NAME"
     exits 1
     says "DNS record deleted"
     rm failing
     access destroy "$NAME" --confirm "$NAME"
     exits 0
-    says "Cloudflare has no DNS record with that name"
+    says "Cloudflare has no Access policy, Access application or tunnel of $NAME now"
     [ ! -e "$STATES/$NAME" ]
 }
 
-@test "cloud access apply: after a run that was killed before the DNS record was in the state, it says the way out" {
+# killed METHOD PART COMMAND HOSTNAME [ARGS]: a run whose power is cut once Cloudflare
+# has done that request, and before OpenTofu has the answer.
+killed() {
+    local request="$1 $2" log="^$1 .*$2"
+    shift 2
+    echo "hold $request" > failing
+    : > "$LOG"
+    TOFU_KILL="$log" access "$@" --confirm "$2"
+    exits 137
+    rm failing
+}
+
+# How many of each kind Cloudflare was asked to create, less the deleted ones.
+left_of() {
+    printf '%s\n' $(($(grep -c "^POST .*/$1" "$LOG") - $(grep -c "^DELETE .*/$1/[0-9a-f-]*\( \|\$\|?\)" "$LOG")))
+}
+
+@test "cloud access: after a first apply that was killed at any point, apply finishes with one of each" {
     cloudflare
-    created
-    cp "$STATES/$NAME/cloudflare/terraform.tfstate" whole
-    without_dns_record
-    access apply "$NAME" --confirm "$NAME"
+    local kind host number=0
+    for kind in access/policies access/apps cfd_tunnel dns_records; do
+        number=$((number + 1)) host="grafana$number.example.com"
+        killed POST "$kind" apply "$host" "${CHOSEN[@]}"
+        # OpenTofu writes nothing until it ends.
+        [ ! -s "$STATES/$host/cloudflare/terraform.tfstate" ]
+        access plan "$host"
+        exits 0
+        says "probably from a run that was cut"
+        access apply "$host"
+        exits 1
+        [ ! -s "$STATES/$host/cloudflare/terraform.tfstate" ]
+        access apply "$host" --confirm "$host"
+        exits 0
+        for kind in access/policies access/apps cfd_tunnel dns_records; do
+            [ "$(left_of "$kind")" = 1 ] || { cat "$LOG"; false; }
+        done
+        : > "$LOG"
+        access apply "$host"
+        exits 0
+        says "OpenTofu would change nothing"
+    done
+}
+
+@test "cloud access: after a first apply that was killed at any point, destroy leaves nothing" {
+    cloudflare
+    local kind host number=0
+    for kind in access/policies access/apps cfd_tunnel dns_records; do
+        number=$((number + 1)) host="grafana$number.example.com"
+        killed POST "$kind" apply "$host" "${CHOSEN[@]}"
+        access destroy "$host" --confirm "$host"
+        exits 0
+        says "Cloudflare has no Access policy, Access application or tunnel of $host now"
+        for kind in access/policies access/apps cfd_tunnel dns_records; do
+            [ "$(left_of "$kind")" = 0 ] || { cat "$LOG"; false; }
+        done
+        [ ! -e "$STATES/$host" ]
+    done
+    # The order holds for what was found too: the last one had all of them.
+    grep '^DELETE ' "$LOG" > deleted
+    LOG=deleted changed "DELETE dns_records/ID" "DELETE cfd_tunnel/ID" "DELETE access/apps/ID" "DELETE access/policies/ID"
+}
+
+@test "cloud access: a later run that was killed is finished too" {
+    cloudflare
+    # An apply that lacked only the DNS record.
+    echo "403 POST dns_records" > failing
+    access apply "$NAME" "${CHOSEN[@]}" --confirm "$NAME"
     exits 1
-    says "If a run of this command was cut here, delete the record in Cloudflare's dashboard, and run it again."
-    # What it says to do.
-    cp "$STATES/$NAME/cloudflare/terraform.tfstate" cut
-    cp whole "$STATES/$NAME/cloudflare/terraform.tfstate"
-    deleted_by_hand cloudflare_dns_record "zones/$ZONE/dns_records"
-    cp cut "$STATES/$NAME/cloudflare/terraform.tfstate"
+    killed POST dns_records apply "$NAME"
     access apply "$NAME" --confirm "$NAME"
     exits 0
-    access plan "$NAME"
-    says "OpenTofu would change nothing"
+    [ "$(left_of dns_records)" = 1 ]
+    # The new tunnel, in place of one that somebody deleted.
+    deleted_by_hand cloudflare_zero_trust_tunnel_cloudflared "accounts/$ACCOUNT/cfd_tunnel"
+    killed POST cfd_tunnel apply "$NAME"
+    access apply "$NAME" --confirm "$NAME"
+    exits 0
+    [ "$(left_of cfd_tunnel)" = 1 ]
+    # A destroy.
+    killed DELETE access/apps destroy "$NAME"
+    access destroy "$NAME" --confirm "$NAME"
+    exits 0
+    grep -q '^DELETE .*/access/policies/' "$LOG"
+    [ ! -e "$STATES/$NAME" ]
+}
+
+@test "cloud access destroy: without its state, it finds and deletes what is there" {
+    cloudflare
+    created
+    rm "$STATES/$NAME/cloudflare/terraform.tfstate"
+    access destroy "$NAME"
+    exits 1
+    says "Access application"
+    [ -e "$STATES/$NAME/access.json" ]
+    # The login outlives the tunnel, also when nothing here knew either.
+    touch "$CONNECTOR"
+    access destroy "$NAME" --confirm "$NAME"
+    exits 1
+    if grep '^DELETE .*/access/' "$LOG"; then false; fi
+    rm "$CONNECTOR"
+    access destroy "$NAME" --confirm "$NAME"
+    exits 0
+    local kind
+    for kind in access/policies access/apps cfd_tunnel dns_records; do
+        [ "$(left_of "$kind")" = 0 ]
+    done
+}
+
+@test "cloud access: two of one kind with this name stop it, with the ID of each" {
+    cloudflare
+    created
+    curl -fsS -H "Authorization: Bearer $TOKEN" "$CLOUDFLARE_BASE_URL/accounts/$ACCOUNT/access/policies" \
+        -d "{\"name\": \"smoking-pi $NAME\", \"decision\": \"allow\", \"include\": []}" > second
+    cp "$STATES/$NAME/cloudflare/terraform.tfstate" before
+    : > "$LOG"
+    local command
+    for command in apply destroy; do
+        access "$command" "$NAME" --confirm "$NAME"
+        exits 1
+        says "more than one Access policy of $NAME"
+        says "$("$REAL_PYTHON" -c 'import json; print(json.load(open("second"))["result"]["id"])')"
+    done
+    changed ""
+    cmp before "$STATES/$NAME/cloudflare/terraform.tfstate"
+}
+
+@test "cloud access destroy: a record of somebody else at the name stays, and is said" {
+    cloudflare
+    created
+    deleted_by_hand cloudflare_dns_record "zones/$ZONE/dns_records"
+    curl -fsS -H "Authorization: Bearer $TOKEN" "$CLOUDFLARE_BASE_URL/zones/$ZONE/dns_records" \
+        -d "{\"name\": \"$NAME\", \"type\": \"A\", \"content\": \"192.0.2.1\"}" >/dev/null
+    : > "$LOG"
+    access destroy "$NAME" --confirm "$NAME"
+    exits 0
+    says "It has another DNS record with that name, A 192.0.2.1"
+    if grep '^DELETE .*/dns_records' "$LOG"; then false; fi
+}
+
+@test "cloud access apply: mail and text records at the name are no reason to refuse" {
+    cloudflare
+    local type
+    for type in MX TXT; do
+        curl -fsS -H "Authorization: Bearer $TOKEN" "$CLOUDFLARE_BASE_URL/zones/$ZONE/dns_records" \
+            -d "{\"name\": \"example.com\", \"type\": \"$type\", \"content\": \"mail.example.com\"}" >/dev/null
+    done
+    access apply example.com "${CHOSEN[@]}" --confirm example.com
+    exits 0
+}
+
+@test "cloud access: what was not confirmed is not remembered, and what a killed run left is not used" {
+    cloudflare
+    created
+    cp "$STATES/$NAME/access.json" before
+    access apply "$NAME" --email another@example.com
+    exits 1
+    cmp before "$STATES/$NAME/access.json"
+    mkdir "$STATES/$NAME/draft"
+    echo '{"version": 4, "resources": []}' > "$STATES/$NAME/draft/terraform.tfstate"
+    echo '{"emails": ["stale@example.com"]}' > "$STATES/$NAME/draft/asked.json"
+    echo stale > "$STATES/$NAME/draft/plan"
+    echo stale > "$STATES/$NAME/draft/leftover"
+    # As a run that looks at the draft in the middle.
+    echo "hold GET /configurations" > failing
+    CLOUDFLARE_API_TOKEN="$TOKEN" "$CLI" cloud access plan "$NAME" < /dev/null > planned 2>&1 3>&- &
+    : > "$LOG"
+    until grep -q /configurations "$LOG"; do sleep 0.1; done
+    [ ! -e "$STATES/$NAME/draft/leftover" ]
+    rm failing
+    wait $!
+    grep -q "OpenTofu would change nothing" planned
+    [ ! -e "$STATES/$NAME/draft" ]
+}
+
+@test "cloud access: a run that is stopped while OpenTofu plans leaves no program with the API token" {
+    [ "$(uname)" = Linux ] || skip "the signal of a parent that was killed is Linux's"
+    cloudflare
+    created
+    local signal
+    # The ones of this test: OpenTofu runs them from its data directory.
+    providers() { pgrep -f "$STATES/$NAME/cloudflare/data/providers/.*terraform-provider-cloudflare"; }
+    for signal in TERM HUP KILL; do
+        echo "hold GET /configurations" > failing
+        : > "$LOG"
+        CLOUDFLARE_API_TOKEN="$TOKEN" "$CLI" cloud access plan "$NAME" < /dev/null > planned 2>&1 3>&- &
+        until grep -q /configurations "$LOG"; do sleep 0.1; done
+        local run=$!
+        providers
+        pkill "-$signal" -f "cloud_access.py plan .*$HOME"
+        for _ in $(seq 100); do providers || break; sleep 0.1; done
+        if providers; then echo "$signal"; pkill -KILL -f "$STATES/$NAME/cloudflare/data/providers/"; false; fi
+        rm failing
+        wait "$run" || true
+    done
 }
 
 @test "cloud access destroy: the state is not forgotten without the name, even when Cloudflare has nothing" {
@@ -450,7 +614,7 @@ PY
     cloudflare
     access destroy "$NAME"
     exits 1
-    says "Cloudflare has nothing of what this machine created"
+    says "This deletes nothing there, and makes this machine forget the name"
     says "add --confirm $NAME"
     grep -q cloudflare_dns_record "$STATES/$NAME/cloudflare/terraform.tfstate"
     access destroy "$NAME" --confirm "$NAME"

@@ -101,9 +101,10 @@ The command remembers what you chose. Run it again to finish an interrupted run 
 to change something. When you give `--email`, those addresses replace the whole list.
 
 What it remembers and OpenTofu's state are in
-`~/.local/state/smoking-pi/cloud-access/grafana.example.com`. They hold no token, but
-only a machine that has them can change or delete what the command created. The command
-refuses a name that has a DNS record which it did not create.
+`~/.local/state/smoking-pi/cloud-access/grafana.example.com`. They hold no token. Before
+each plan, the command also asks Cloudflare what exists for the name. It shows what a run
+that was cut left there, and takes it over when you confirm. It refuses a name that has an
+A, AAAA or CNAME record which does not go to its own tunnel.
 
 If somebody deletes the tunnel in the dashboard, run `cloud access apply` again. It
 creates another one, and the lead needs the new token.
