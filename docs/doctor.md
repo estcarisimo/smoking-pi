@@ -427,7 +427,8 @@ It fails on:
   `sudo smoking-pi restart grafana` sets it up again. A person who can log in to
   Grafana can change the password or the settings of the PostgreSQL role, and
   can leave a query open that locks it. The restart ends the role's sessions
-  and takes back what it changed. If that is not enough,
+  and takes back what it changed. The same person can do it again, so take
+  their Grafana login away first. If that is not enough,
   `sudo smoking-pi logs grafana` says why. If the log never names read-only
   credentials, the image is older than the data source files. Run
   `sudo smoking-pi upgrade`.

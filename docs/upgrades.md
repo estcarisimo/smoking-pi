@@ -270,6 +270,9 @@ Some things of your own may stop working after the upgrade:
     sudo docker exec "$(sudo docker ps -q --filter label=com.docker.compose.service=postgres)" psql -U smokeping smokeping_targets -c 'GRANT SELECT ON target_categories TO grafana_reader'
     ```
 
+- A person or a tool that logs in to PostgreSQL as `grafana_reader` is
+  disconnected each time Grafana starts. If the role cannot be set up, that
+  happens again at each retry. Give them an account of their own.
 - A right of your own on ClickHouse's `grafana_reader` goes away. Each start of
   Grafana replaces that user, with `SELECT` on the `smokeping` database and
   nothing else. For more, add a data source in Grafana with a ClickHouse user of

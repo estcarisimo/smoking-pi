@@ -238,11 +238,23 @@ def test_a_grafana_that_does_not_load_the_token_is_said_once(run):
     assert len(run.called("/datasources/reload")) == 17
 
 
-def test_psql_has_a_time_limit_on_the_server_and_here(run):
+def test_psql_has_a_time_limit_on_the_server_and_on_the_connection(run):
     # The curl stand-in refuses a request without one.
     run.start()
-    assert "options -c lock_timeout=5s -c statement_timeout=10s" in run.psql
-    assert "timeout 30 psql " in (GRAFANA / "docker-entrypoint.sh").read_text()
+    assert "options -c lock_timeout=5s -c statement_timeout=10s " in run.psql
+    assert " connect_timeout=10 tcp_user_timeout=10000 keepalives_idle=10 " in run.psql
+
+
+def test_no_busybox_timeout_runs_beside_grafana():
+    """It leaves a process that Grafana, PID 1 by then, never reaps."""
+    code = [line for line in (GRAFANA / "docker-entrypoint.sh").read_text().splitlines()
+            if not line.lstrip().startswith("#")]
+    assert not [line for line in code if re.search(r"(^|[\s(|])timeout ", line)]
+
+
+def test_postgresql_logs_no_statement_that_has_the_password(run):
+    run.start()
+    assert "-c log_statement=none -c log_min_error_statement=panic" in run.psql
 
 
 def test_a_volume_that_takes_no_file_makes_influxdb_no_token(run):
@@ -271,7 +283,11 @@ def test_a_token_that_influxdb_does_not_delete_is_named(run):
 
 def test_a_grafana_that_refuses_its_admin_password_is_named(run):
     run.state["reload"] = [401]
-    assert "restart Grafana" in run.start()
+    out = run.start()
+    assert "influxdb: Grafana's read-only credential is made, but Grafana refused" in out
+    assert "restart Grafana" in out
+    assert "influxdb: Grafana's read-only credential is in place" not in out
+    assert len(run.called("/datasources/reload")) == 1
     assert run.token_file.read_text() == "READ-0==\n"
 
 
@@ -289,7 +305,7 @@ def test_the_postgresql_role_reads_the_dashboards_table_and_is_no_superuser(run)
 def test_the_postgresql_statements_that_undo_the_roles_own_changes_are_sent(run):
     """Only that psql gets them. What they undo was tried on a real server."""
     run.start()
-    assert run.psql.index("pg_terminate_backend(pid, 5000)") < run.psql.index("BEGIN;")
+    assert run.psql.index("pg_terminate_backend(pid) FROM") < run.psql.index("BEGIN;")
     assert "PASSWORD :'password';" in run.psql
     assert "ALTER ROLE grafana_reader RESET ALL;" in run.psql
     assert 'ALTER ROLE grafana_reader IN DATABASE :"DBNAME" RESET ALL;' in run.psql

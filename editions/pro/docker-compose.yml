@@ -208,7 +208,7 @@ services:
     environment:
       # Database configuration. The entrypoint makes the data sources'
       # read-only credentials with the token and passwords here, then drops
-      # them: Grafana itself never has them.
+      # them: Grafana's own process never has them.
       TSDB_TYPE: ${TSDB_TYPE:-influxdb}  # influxdb or clickhouse
       INFLUX_TOKEN: ${INFLUX_TOKEN}
       INFLUX_BUCKET: ${INFLUX_BUCKET}
