@@ -1,0 +1,342 @@
+"""A fake of the Cloudflare API: a test fixture. Only the tests run it.
+
+It keeps the resources in memory, on a loopback port, and answers the calls that
+provider 5.30.0 makes for this module, and the ones of cli/lib/cloud_access.py.
+It follows what Cloudflare documents where a test depends on it: an application
+names policies that exist, a name has one CNAME, a tunnel with a connector is not
+deleted, and a deleted one still answers, with `deleted_at`. The answer to a new
+tunnel also has its secret and its token, which the API gave before. It proves
+nothing about the real API.
+
+test_module.py uses it as an object. cli/tests/access.bats runs this file, and
+reads the address to call from its output and every request from --log.
+"""
+
+import argparse
+import base64
+import json
+import threading
+import uuid
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+Resource = dict[str, Any]
+
+ACCOUNT = "0123456789abcdef0123456789abcdef"
+ZONE = "fedcba9876543210fedcba9876543210"
+CREATED = "2026-01-01T00:00:00Z"
+#: Each collection's path below /client/v4, and our word for it.
+KINDS = {
+    f"accounts/{ACCOUNT}/access/policies": "policies",
+    f"accounts/{ACCOUNT}/access/apps": "apps",
+    f"accounts/{ACCOUNT}/cfd_tunnel": "tunnels",
+    f"zones/{ZONE}/dns_records": "dns_records",
+}
+
+
+@dataclass(frozen=True)
+class Request:
+    """A call that changes something: what, on which kind, and with what body."""
+
+    method: str
+    kind: str
+    body: Resource
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, code: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+NOT_FOUND = ApiError(404, 7003, "Could not route to that, or it does not exist")
+
+
+class FakeCloudflare:
+    """The API of one account with one domain. Use it as a context manager."""
+
+    def __init__(
+        self,
+        token: str,
+        log: Path | None = None,
+        connector: Path | None = None,
+        denied: tuple[str, ...] = (),
+    ) -> None:
+        self.token = token
+        #: While this file exists, a connector runs the tunnel.
+        self.connector = connector
+        #: The kinds that the token has no permission for.
+        self.denied = denied
+        self.resources: dict[str, dict[str, Resource]] = {
+            kind: {} for kind in KINDS.values()
+        }
+        self.configurations: dict[str, Resource] = {}
+        self.requests: list[Request] = []
+        #: Every tunnel's secret, in the forms that the API writes it.
+        self.secrets: list[str] = []
+        self._tokens: dict[str, str] = {}
+        self._lock = threading.Lock()
+
+        api = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+            def respond(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+                url = urlparse(self.path)
+                answer = {"success": True, "errors": [], "messages": []}
+                with api._lock:
+                    if log:
+                        with log.open("a") as lines:
+                            lines.write(f"{self.command} {self.path}\n")
+                    try:
+                        if self.headers.get("Authorization") != f"Bearer {api.token}":
+                            raise ApiError(401, 10000, "Authentication error")
+                        status = 200
+                        answer["result"] = api.handle(
+                            self.command,
+                            url.path.removeprefix("/client/v4/"),
+                            parse_qs(url.query),
+                            body,
+                        )
+                    except ApiError as exc:
+                        status = exc.status
+                        error = {"code": exc.code, "message": str(exc)}
+                        answer |= {"success": False, "errors": [error], "result": None}
+                if isinstance(answer["result"], list):
+                    found = len(answer["result"])
+                    answer["result_info"] = {
+                        "page": 1,
+                        "per_page": 100,
+                        "count": found,
+                        "total_count": found,
+                        "total_pages": 1,
+                    }
+                payload = json.dumps(answer).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = respond
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.endpoint = f"http://127.0.0.1:{self._server.server_port}/client/v4"
+
+    def __enter__(self) -> "FakeCloudflare":
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+    def only(self, kind: str) -> Resource:
+        """The one resource of a kind; fails when there is not exactly one."""
+        (resource,) = self.resources[kind].values()
+        return resource
+
+    def left(self) -> list[str]:
+        """The kinds of which the account still has something."""
+        return [
+            kind
+            for kind, found in self.resources.items()
+            if any(not r.get("deleted_at") for r in found.values())
+        ]
+
+    def handle(
+        self, method: str, path: str, query: dict[str, list[str]], body: Resource
+    ) -> Any:
+        prefix = next((p for p in KINDS if path == p or path.startswith(p + "/")), None)
+        if prefix is None:
+            raise ApiError(403, 9109, "Unauthorized to access requested resource")
+        kind, rest = KINDS[prefix], path.removeprefix(prefix).split("/")[1:]
+        if kind in self.denied:
+            raise ApiError(403, 10000, "Authentication error")
+        if method != "GET":
+            what = "configurations" if rest[1:] == ["configurations"] else kind
+            self.requests.append(Request(method, what, body))
+        match method, rest:
+            case "GET", []:
+                names = query.get("name.exact")
+                return [
+                    r
+                    for r in self.resources[kind].values()
+                    if not names or r["name"] in names
+                ]
+            case "POST", []:
+                return self.create(kind, body)
+            case "GET", [ref]:
+                return self.shown(kind, self.find(kind, ref))
+            case "PUT" | "PATCH", [ref]:
+                self.find(kind, ref).update(body)
+                return self.shown(kind, self.find(kind, ref))
+            case "DELETE", [ref]:
+                self.delete(kind, self.find(kind, ref))
+                return {"id": ref}
+            case "GET", [ref, "token"] if kind == "tunnels":
+                self.find(kind, ref)
+                return self._tokens[ref]
+            case _, [ref, "configurations"] if kind == "tunnels":
+                self.find(kind, ref)
+                return self.configure(method, ref, body)
+        raise NOT_FOUND
+
+    def find(self, kind: str, ref: str) -> Resource:
+        if ref not in self.resources[kind]:
+            raise NOT_FOUND
+        return self.resources[kind][ref]
+
+    def shown(self, kind: str, resource: Resource) -> Resource:
+        """A resource as the API writes it: with what other resources say."""
+        if kind == "apps":
+            # The API writes out the policies that an application names.
+            policies = [
+                self.find("policies", p["id"]) | {"precedence": p["precedence"]}
+                for p in resource["policies"]
+            ]
+            return resource | {"policies": policies}
+        if kind == "tunnels":
+            on = bool(self.connector and self.connector.exists())
+            return resource | {"status": "healthy" if on else "inactive"}
+        return resource
+
+    def create(self, kind: str, body: Resource) -> Resource:
+        for other in self.resources[kind].values():
+            if other.get("deleted_at"):
+                continue
+            if kind == "dns_records" and other["name"] == body["name"]:
+                raise ApiError(
+                    400, 81053, "An A, AAAA, or CNAME record with that host exists"
+                )
+            if kind == "tunnels" and other["name"] == body["name"]:
+                raise ApiError(409, 1013, "You already have a tunnel with this name")
+        ref = str(uuid.uuid4())
+        resource = {"id": ref, "created_at": CREATED, "updated_at": CREATED} | body
+        secret: Resource = {}
+        match kind:
+            case "policies":
+                # No session length: the API gives one only when somebody set it.
+                resource = {
+                    "app_count": 0,
+                    "exclude": [],
+                    "require": [],
+                    "reusable": True,
+                    "uid": ref,
+                } | resource
+            case "apps":
+                for policy in body["policies"]:
+                    self.find("policies", policy["id"])
+                resource = {
+                    "aud": uuid.uuid4().hex * 2,
+                    "allowed_idps": [],
+                    "app_launcher_visible": True,
+                    "auto_redirect_to_identity": False,
+                    "destinations": [{"type": "public", "uri": body["domain"]}],
+                    "enable_binding_cookie": False,
+                    "http_only_cookie_attribute": True,
+                    "options_preflight_bypass": False,
+                    "self_hosted_domains": [body["domain"]],
+                    "session_duration": "24h",
+                    "tags": [],
+                } | resource
+            case "tunnels":
+                resource |= {
+                    "account_tag": ACCOUNT,
+                    "connections": [],
+                    "conns_active_at": None,
+                    "conns_inactive_at": CREATED,
+                    "deleted_at": None,
+                    "metadata": {},
+                    "remote_config": True,
+                    "tun_type": "cfd_tunnel",
+                }
+                secret = self.make_secret(ref)
+            case "dns_records":
+                resource = {
+                    "created_on": CREATED,
+                    "meta": {},
+                    "modified_on": CREATED,
+                    "proxiable": True,
+                    "settings": {},
+                    "tags": [],
+                } | resource
+        self.resources[kind][ref] = resource
+        return self.shown(kind, resource) | secret
+
+    def make_secret(self, tunnel: str) -> Resource:
+        """A tunnel's secret, as the API answers a new tunnel with it."""
+        secret = base64.b64encode(f"NotARealSecret{uuid.uuid4().hex}".encode()).decode()
+        token = base64.b64encode(
+            json.dumps({"a": ACCOUNT, "t": tunnel, "s": secret}).encode()
+        ).decode()
+        self._tokens[tunnel] = token
+        self.secrets += [secret, token]
+        file = {"AccountTag": ACCOUNT, "TunnelID": tunnel, "TunnelSecret": secret}
+        return {"credentials_file": file, "token": token, "tunnel_secret": secret}
+
+    def configure(self, method: str, tunnel: str, body: Resource) -> Resource:
+        made = self.configurations.get(tunnel, {"version": 0, "config": None})
+        if method == "PUT":
+            config = json.loads(json.dumps(body["config"]))
+            # The API writes this where nobody set it.
+            for rule in config["ingress"]:
+                rule.setdefault("originRequest", {})
+            made = {"version": made["version"] + 1, "config": config}
+            self.configurations[tunnel] = made
+        elif method == "DELETE":
+            self.configurations.pop(tunnel, None)
+        return made | {
+            "tunnel_id": tunnel,
+            "account_id": ACCOUNT,
+            "source": "cloudflare",
+            "created_at": CREATED,
+        }
+
+    def delete(self, kind: str, resource: Resource) -> None:
+        ref = resource["id"]
+        match kind:
+            case "tunnels":
+                if self.connector and self.connector.exists():
+                    raise ApiError(
+                        400, 1022, "Cannot delete tunnel because it has connections"
+                    )
+                resource["deleted_at"] = CREATED
+            case "policies":
+                if any(
+                    ref == p["id"]
+                    for app in self.resources["apps"].values()
+                    for p in app["policies"]
+                ):
+                    raise ApiError(409, 12131, "policy is in use")
+                del self.resources[kind][ref]
+            case _:
+                del self.resources[kind][ref]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--token", required=True)
+    parser.add_argument("--log", type=Path, required=True)
+    parser.add_argument("--connector", type=Path, metavar="FILE")
+    parser.add_argument("--denied", action="append", default=[], choices=KINDS.values())
+    args = parser.parse_args()
+    with FakeCloudflare(
+        args.token, args.log, args.connector, tuple(args.denied)
+    ) as fake:
+        print(fake.endpoint, flush=True)
+        threading.Event().wait()
+
+
+if __name__ == "__main__":
+    main()

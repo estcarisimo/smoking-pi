@@ -1,7 +1,7 @@
 #!/bin/sh
 # A simulated host behind `ssh`: a test fixture of cli.bats (lead_host_setup
-# says what is in $SIM) and cloud.bats. It answers what `smoking-pi fleet lead
-# install` and `smoking-pi cloud` run there, and keeps what that changed.
+# says what is in $SIM), cloud.bats and access.bats. It answers what `smoking-pi
+# fleet lead install` and `smoking-pi cloud` run there, and keeps what that changed.
 printf '%s\n' "$*" >> "$SSH_LOG"
 env >> "$SSH_LOG.env"
 case "$1" in -G) echo "user admin"; echo "hostname $SIM_ADDR"; echo "identityfile ~/.ssh/id_ed25519"; exit 0 ;; esac
@@ -75,6 +75,9 @@ case "$cmd" in
     *"smoking-pi fleet lead join "*)
         cut_here fleet && exit 255
         echo standby > "$SIM/fleet"; urls_of > "$SIM/urls" ;;
+    # $CONNECTOR: a connector runs the tunnel (fake_cloudflare.py).
+    *"smoking-pi tunnel enable "*) [ -z "${SIM_ENABLE:-}" ] || exit "$SIM_ENABLE"; touch "$CONNECTOR" ;;
+    *"smoking-pi tunnel sso "*) ;;
     *) echo "the simulated host does not know: $cmd" >&2; exit 97 ;;
 esac
 exit 0

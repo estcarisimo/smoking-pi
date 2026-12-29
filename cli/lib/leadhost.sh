@@ -65,6 +65,12 @@ lead_string_refused() {
     return 2
 }
 
+lead_host_ssh_valid() {
+    [[ "$LEAD_HOST_SSH" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@:%-]*$ ]] && return 0
+    echo "'$LEAD_HOST_SSH' is not a USER@HOST that ssh takes." >&2
+    return 2
+}
+
 # --name, as a fleet takes one.
 lead_host_name_valid() {
     fleet_valid name "$1" && return 0
@@ -952,8 +958,7 @@ fleet_lead_install() {
         } >&2
         return 2
     fi
-    [[ "$LEAD_HOST_SSH" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@:%-]*$ ]] \
-        || { echo "'$LEAD_HOST_SSH' is not a USER@HOST that ssh takes." >&2; return 2; }
+    lead_host_ssh_valid || return
     [[ "$listen" =~ ^(tailscale|public|all)$ ]] || ipv4_valid "$listen" \
         || { echo "--listen $listen: tailscale, public, all, or an IPv4 address of the host." >&2; return 2; }
     [ "$listen" != 0.0.0.0 ] || listen=all

@@ -618,6 +618,7 @@ cmd_cloud() {
         plan) shift ;;
         status) shift; needs+=" timeout" ;;
         apply|destroy) shift; needs+=" timeout ssh ssh-keygen" ;;
+        access) shift; needs=python3 ;;
         *) command_help cloud >&2; return 2 ;;
     esac
     for arg in "$@"; do

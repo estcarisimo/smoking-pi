@@ -34,6 +34,7 @@ tofu fmt -check -recursive .
 for m in keep host; do tofu -chdir=$m init -backend=false -lockfile=readonly && tofu -chdir=$m test; done
 uvx --with-requirements tests/requirements.txt pytest tests     # offline; skips without the provider
 bats ../../../cli/tests/cloud.bats                              # `smoking-pi cloud` over them; the same
+# shared/cloud/cloudflare is one module: init, test and pytest there, and cli/tests/access.bats
 
 # Deploy one service, from editions/pro
 docker compose build <service> && docker compose up -d <service>
@@ -47,7 +48,7 @@ tests, the strict docs build, CodeQL, **every image built for arm64 and
 amd64** (not pushed; `Images build (all)` is the required check), and the
 `.deb` built and installed in Debian and Ubuntu containers
 (`package-hosts.yml`, which `release.yml` calls too), and the OpenTofu
-modules against a fake Hetzner API (`cloud-modules.yml`). All must be
+modules against fakes of Hetzner's and Cloudflare's APIs (`cloud-modules.yml`). All must be
 green; CodeQL on a PR is diff-only, so "0 results" on a PR means *no new
 alerts*, not "fixed". The release adds what only a release can prove:
 `release.yml` publishes the fourteen images to GHCR from the tag, starts the
@@ -76,8 +77,9 @@ merge: CI proves it builds, the Pi proves it runs.
 | `shared/modules/common/` | The only code shared between images: Flux, charts, links, mutes, OpenClaw client, AS lookup (`asn.py`) |
 | `shared/modules/grafana/provisioning/` | Dashboards as JSON; separate trees for InfluxDB and ClickHouse |
 | `shared/cloud/hetzner/` | OpenTofu modules for a dedicated lead's machine on Hetzner Cloud: `keep/` (volume, and the IPv4 in public mode) and `host/` (server, firewall, SSH key), each with its own state so that destroying the host cannot reach the data. No secret goes in a variable or in `cloud-init.yaml`. `tests/` runs them against a fake API. `smoking-pi cloud` (`cli/lib/cloud.sh`, `cloud_hetzner.py`) applies them. `cloud destroy --with-data` is the only path that sets `protect_volume=false`; keep it that way (a test looks) |
+| `shared/cloud/cloudflare/` | OpenTofu module for Grafana behind Cloudflare Access: policy, application, tunnel, its route, DNS record. That order is its dependencies, so the name never answers without the login: keep every `depends_on`. No tunnel secret and no token data source, which would write one to the state. `smoking-pi cloud access` (`cli/lib/cloudaccess.sh`, `cloud_access.py`) applies it |
 | `docs/` | getting-started, fleet (the guide) and fleet-reference, alerting, mcp-server, openclaw-integration, remote-openclaw, wifi, http-probes, dns-probes, doctor, clickhouse, ipv6-gating, dns-observer, upgrades, packaging, release-acceptance |
-| `cli/` | The `smoking-pi` command: `smoking-pi` (bootstrap + dispatch), `lib/<area>.sh` (one file per command area), `tests/cli.bats`, and `tests/cloud.bats` for `cloud`, which needs OpenTofu. Anything a user runs goes here, not into a new script |
+| `cli/` | The `smoking-pi` command: `smoking-pi` (bootstrap + dispatch), `lib/<area>.sh` (one file per command area), `tests/cli.bats`, and `tests/cloud.bats` and `tests/access.bats` for `cloud`, which need OpenTofu. Anything a user runs goes here, not into a new script |
 | `packaging/` | The shipped install path since v2.12.0: the systemd unit, the `.deb` builder, the apt repository builder, the Homebrew formula and their tests — see `docs/packaging.md` |
 
 ## Constraints
