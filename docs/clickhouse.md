@@ -59,7 +59,7 @@ should show:
 grafana-entrypoint: building ClickHouse provisioning tree in /var/lib/grafana/provisioning-active
 grafana-entrypoint: ClickHouse dashboard provider activated
 grafana-entrypoint: datasources provisioned from /var/lib/grafana/provisioning-active
-grafana-entrypoint: the data sources' read-only credentials are in place
+grafana-entrypoint: clickhouse: Grafana's read-only credential is in place
 ```
 
 ## Traps

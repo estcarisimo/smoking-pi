@@ -424,10 +424,12 @@ It fails on:
   image that makes a read-only one. If somebody granted `grafana_reader` a write
   in PostgreSQL, revoke that grant.
 - a credential that does not work. The panels of that data source are empty.
-  `sudo smoking-pi restart grafana` sets it up again, and also takes back a
-  password or a setting that the PostgreSQL role changed for itself. If that is
-  not enough, `sudo smoking-pi logs grafana` says why. If the log never names
-  read-only credentials, the image is older than the data source files. Run
+  `sudo smoking-pi restart grafana` sets it up again. A person who can log in to
+  Grafana can change the password or the settings of the PostgreSQL role, and
+  can leave a query open that locks it. The restart ends the role's sessions
+  and takes back what it changed. If that is not enough,
+  `sudo smoking-pi logs grafana` says why. If the log never names read-only
+  credentials, the image is older than the data source files. Run
   `sudo smoking-pi upgrade`.
 
 A data source that a person added in Grafana is not checked. It has the

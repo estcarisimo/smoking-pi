@@ -251,11 +251,14 @@ nothing to set.
 This change needs the new Grafana image. In a clone, Grafana reads the data
 source files from the checkout, and the old image cannot make their
 credentials. After a `git pull`, run `sudo smoking-pi upgrade`, which builds
-or pulls the images. `up` and `restart` keep the old image, and once Grafana
-starts again every panel is empty.
+or pulls the images. `sudo smoking-pi restart` never changes the image.
+`sudo smoking-pi up` gets a new one only when this machine has no image of that
+version yet, so it does not rebuild a clone that is not on a release tag. With
+the old image, every panel is empty once Grafana starts again.
 
 If a database is down, Grafana starts without that credential and tries again
-until the database answers. It never uses the account that writes. `sudo smoking-pi doctor --live` checks the result
+until the database answers. It never uses the account that writes.
+`sudo smoking-pi doctor --live` checks the result
 (`grafana-data-sources-read-only`).
 
 Some things of your own may stop working after the upgrade:

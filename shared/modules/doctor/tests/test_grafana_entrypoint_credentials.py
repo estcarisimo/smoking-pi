@@ -35,6 +35,7 @@ for line in sys.stdin.read().splitlines():
     key, sep, value = line.partition(" = ")
     value = re.sub(r"\\(.)", r"\1", value[1:-1]) if value.startswith('"') else value
     cfg.setdefault(key, []).append(value)
+assert int(cfg["max-time"][0]) <= 10
 state = json.loads((stub / "state.json").read_text())
 url, auth = cfg["url"][0], (cfg.get("header") or cfg.get("user"))[0]
 with open(stub / "log", "a") as log:
@@ -55,7 +56,7 @@ if url.endswith("/datasources/reload"):
 if cfg.get("request") == ["DELETE"]:
     assert auth == "Authorization: Token " + state["operator"]
     state["deleted"].append(url.rsplit("/", 1)[1])
-    answer(204)
+    answer(state["delete_answer"])
 token = auth.removeprefix("Authorization: Token ")
 if "/buckets" in url:
     answer(200 if token in state["read"] else 401)
@@ -78,8 +79,18 @@ if url.endswith("/authorizations"):
 answer(404)
 """
 _PSQL = """#!/bin/sh
-{ echo "args $*"; echo "as $PGPASSWORD"; echo "reader $GRAFANA_POSTGRES_READER_PASSWORD"; cat; } >> "$STUB/psql"
-if [ -s "$STUB/pg-down" ]; then sed -i 1d "$STUB/pg-down"; exit 2; fi
+{ echo "args $*"; echo "options $PGOPTIONS"; echo "as $PGPASSWORD"; echo "reader $GRAFANA_POSTGRES_READER_PASSWORD"; cat; } >> "$STUB/psql"
+if [ -e "$STUB/pg-waits" ]; then
+    # Until InfluxDB's token is there: 10 s at most.
+    for _ in $(seq 100); do
+        if [ -s "$GF_PATHS_DATA/influxdb-read-token" ]; then echo "token came first" >> "$STUB/psql"; exit 0; fi
+        /bin/sleep 0.1
+    done
+fi
+if [ -s "$STUB/pg-down" ]; then
+    sed -i 1d "$STUB/pg-down"
+    echo "ERROR:  canceling statement due to lock timeout" >&2; echo "second line" >&2; exit 3
+fi
 """
 # The volume takes files again after $STUB/volume-fails-for waits.
 _SLEEP = """#!/bin/sh
@@ -95,7 +106,7 @@ class Run:
         self.data.mkdir()
         self.stub.mkdir()
         self.state = {"operator": "OPERATOR", "read": [], "down": 0, "reload": [],
-                      "deleted": [], "volume_fails": False}
+                      "deleted": [], "volume_fails": False, "delete_answer": 204}
         self.token_file = self.data / "influxdb-read-token"
         bindir = tmp_path / "bin"
         bindir.mkdir()
@@ -199,10 +210,39 @@ def test_late_databases_get_their_reader_when_they_answer(run):
     run.state["down"] = 20
     (run.stub / "pg-down").write_text("x\n" * 3)
     out = run.start()
-    assert "WARNING — influxdb: Grafana's read-only credential is not made yet" in out
+    assert out.count("WARNING — influxdb: Grafana's read-only credential is not in place yet") == 1
     assert "WARNING — postgres" not in out
     assert run.token_file.read_text() == "READ-0==\n"
-    assert "the data sources' read-only credentials are in place" in out
+    for backend in ("influxdb", "postgres"):
+        assert f"{backend}: Grafana's read-only credential is in place" in out
+
+
+def test_a_database_that_hangs_does_not_hold_up_the_other_ones_credential(run):
+    (run.stub / "pg-waits").touch()
+    run.start()
+    assert "token came first" in run.psql
+
+
+def test_postgresql_says_why_the_reader_is_not_made(run):
+    (run.stub / "pg-down").write_text("x\n" * 15)
+    out = run.start()
+    assert out.count("ERROR:  canceling statement due to lock timeout. Still trying.") == 1
+    assert "second line" not in out
+
+
+def test_a_grafana_that_does_not_load_the_token_is_said_once(run):
+    run.state["reload"] = [500] * 16
+    out = run.start()
+    assert out.count("Grafana has not loaded the new read token (HTTP 500)") == 1
+    assert run.state["read"] == ["READ-0=="]
+    assert len(run.called("/datasources/reload")) == 17
+
+
+def test_psql_has_a_time_limit_on_the_server_and_here(run):
+    # The curl stand-in refuses a request without one.
+    run.start()
+    assert "options -c lock_timeout=5s -c statement_timeout=10s" in run.psql
+    assert "timeout 30 psql " in (GRAFANA / "docker-entrypoint.sh").read_text()
 
 
 def test_a_volume_that_takes_no_file_makes_influxdb_no_token(run):
@@ -224,6 +264,11 @@ def test_a_token_that_cannot_be_kept_is_deleted(run):
     assert run.token_file.read_text() == "READ-1==\n"
 
 
+def test_a_token_that_influxdb_does_not_delete_is_named(run):
+    run.state.update(volume_fails=True, delete_answer=500)
+    assert "an unused one stays (authorization 00000000000000b1)" in run.start()
+
+
 def test_a_grafana_that_refuses_its_admin_password_is_named(run):
     run.state["reload"] = [401]
     assert "restart Grafana" in run.start()
@@ -241,8 +286,10 @@ def test_the_postgresql_role_reads_the_dashboards_table_and_is_no_superuser(run)
     assert re.findall(r"GRANT SELECT ON (.*) TO", run.psql) == ["targets"]
 
 
-def test_what_the_postgresql_role_can_change_of_itself_is_set_back(run):
+def test_the_postgresql_statements_that_undo_the_roles_own_changes_are_sent(run):
+    """Only that psql gets them. What they undo was tried on a real server."""
     run.start()
+    assert run.psql.index("pg_terminate_backend(pid, 5000)") < run.psql.index("BEGIN;")
     assert "PASSWORD :'password';" in run.psql
     assert "ALTER ROLE grafana_reader RESET ALL;" in run.psql
     assert 'ALTER ROLE grafana_reader IN DATABASE :"DBNAME" RESET ALL;' in run.psql

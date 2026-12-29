@@ -85,6 +85,24 @@ def test_a_credential_that_does_not_work_fails_and_says_why():
     assert "logs grafana" in res.findings[0].message
 
 
+@pytest.mark.parametrize("ds, answer, service, says, never", [
+    # An old image: only `upgrade` replaces it in every kind of install.
+    (INFLUXDB, "", "influxdb", ["`smoking-pi upgrade`"], ["revoked", "smoking-pi up`"]),
+    (CLICKHOUSE, "writes", "clickhouse", ["`smoking-pi upgrade`"], ["revoked", "smoking-pi up`"]),
+    # PostgreSQL keeps a grant that somebody gave the role.
+    (POSTGRES, "writes", "postgres", ["`smoking-pi upgrade`", "stays until it is revoked"],
+     ["smoking-pi up`"]),
+    (POSTGRES, Exception("password authentication failed"), "postgres",
+     ["`smoking-pi restart grafana` sets it up again", "`smoking-pi logs grafana` says why",
+      "older image's: `smoking-pi upgrade`"], ["revoked"]),
+])
+def test_each_failure_names_the_command_that_repairs_it(ds, answer, service, says, never):
+    res, _ = check([ds], {ds["uid"]: answer}, service)
+    message = res.findings[0].message
+    assert all(text in message for text in says)
+    assert not any(text in message for text in never)
+
+
 def test_no_answer_is_a_warning():
     res, _ = check([POSTGRES], {"postgresql-targets": dq.Timeout()}, "postgres")
     assert res.status is Status.WARN
